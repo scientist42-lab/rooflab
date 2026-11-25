@@ -1,0 +1,151 @@
+{
+  "wave_name": "Wave 2: W-Phase Strictly 0% Lossless Campaign (W1, W3, W4, W7, W8)",
+  "created_at": "2026-11-25",
+  "status": "QUEUED_WAITING_FOR_LOCK",
+  "blocked_by": "Orion Remaining Optimizations Team (<run-id>, Candidates 3..10)",
+  "target_repo": "./llama.cpp",
+  "source_research_report": "docs/PAPER_RESEARCH_2026_EN.md",
+  "global_invariants": {
+    "quality_loss": "0% lossless (bit-exact or exact target distribution)",
+    "peak_vram_cap_mib": 3900,
+    "worker_vmswap_kb": 0,
+    "ab_protocol": "A/A null noise-floor calibration + >=3 alternating interleaved AB/BA pairs on same binary via env kill-switch with Student-t 95% CI, bootstrap 95% CI, MDE95, and thermal drift check (orion_opt_lab.stats_gate)",
+    "unit_tests": "test-backend-ops CPU and CUDA0 ON/OFF 100% PASS",
+    "bad_dashes_allowed": 0,
+    "never_use_sudo": true,
+    "never_touch_paths": [
+      "./llama.cpp-baseline",
+      "./tests/e2e/"
+    ]
+  },
+  "slices": [
+    {
+      "order": 1,
+      "slice_id": "W1",
+      "title": "need_n_rs_seq() N-Gram Rollback + ReplaySSM/EvSpark Ring-Buffer State Recovery",
+      "status": "QUEUED",
+      "primary_sources": [
+        "arXiv:2610.13778 (ReplaySSM)",
+        "arXiv:2607.16673 (SpecLA)",
+        "DOI:10.64898/2026.09.02.749017 (EvSpark)",
+        "llama.cpp PR #26623"
+      ],
+      "target_models": ["lfm3", "lfm24b", "qwen36-35b", "qwen36-35b-128k"],
+      "target_files": [
+        "common/common.h",
+        "src/llama-memory-recurrent.cpp",
+        "src/models/delta-net-base.cpp"
+      ],
+      "kill_switch": "ORION_DISABLE_W1_NGRAM_RS_ROLLBACK",
+      "vram_delta_mib": 0,
+      "expected_gain": "+8%..+25% on code/edit N-Gram presets",
+      "implementation_notes": "Update need_n_rs_seq() in common/common.h:420-431 to return >=1u for NGRAM_* and DRAFT_SIMPLE; replace multi-slot GDN matrix cloning during linear-chain verify with a bounded ReplaySSM input ring buffer (<100 KiB) replaying only accepted steps on commit.",
+      "verification_gate": "test-backend-ops + 100% greedy bit-exact parity + 3-pair alternating A/B on code/edit/German/English prompts."
+    },
+    {
+      "order": 2,
+      "slice_id": "W3",
+      "title": "Native sm_61 DKQ=512 fattn-vec (No F16 Scratch) + fattn-vec-rel.cuh Unroll Cap",
+      "status": "QUEUED",
+      "primary_sources": [
+        "arXiv:2607.02770 (Gemma 4 Technical Report)",
+        "llama.cpp fattn.cu:709,833-838 & fattn-vec.cuh & fattn-vec-rel.cuh"
+      ],
+      "target_models": ["gemma4-26b-mtp", "gemma4-26b", "gemma4-e2b", "inkling2-q4km-128k-solo"],
+      "target_files": [
+        "ggml/src/ggml-cuda/fattn-vec.cuh",
+        "ggml/src/ggml-cuda/fattn.cu",
+        "ggml/src/ggml-cuda/fattn-vec-rel.cuh"
+      ],
+      "kill_switch": "ORION_DISABLE_W3_FATTN_VEC_D512",
+      "vram_delta_mib": -128,
+      "expected_gain": "-2..-16 ms/tok at 4K..32K + ~128..256 MiB VRAM freed on Gemma-4",
+      "implementation_notes": "Verified source fact: gemma4.cpp has attn_soft_cap == false (final_logit_softcapping=30.0 only). Lift fattn.cu:709 Q->ne[0]<=256 cap for sm_61 DKQ=512 (ncols<=4) via split-register 2-pass Q8_0/F16 vec kernel <=64 regs, 0 B spill; cap #pragma unroll 4 in fattn-vec-rel.cuh.",
+      "verification_gate": "ptx_gate.py (0 B spill, <=64 regs) + test-backend-ops FLASH_ATTN_EXT D=512 & REL_BIAS + 3-pair A/B on gemma4-26b-mtp and gemma4-e2b."
+    },
+    {
+      "order": 3,
+      "slice_id": "W4",
+      "title": "S3-FIFO / W-TinyLFU Admission Guard + Optional Domain MoE Expert Heatmap Preload",
+      "status": "QUEUED",
+      "primary_sources": [
+        "DOI:10.1145/3600006.3613147 (S3-FIFO, SOSP 2023)",
+        "arXiv:1512.00727 (W-TinyLFU)",
+        "arXiv:2608.12103 (Who Should Own the Expert Cache?)"
+      ],
+      "target_models": ["gemma4-26b-mtp", "qwen36-35b-dflash", "lfm24b-dflash", "inkling2-q4km-128k-solo"],
+      "target_files": [
+        "src/llama-moe-cache.cpp",
+        "common/arg.cpp"
+      ],
+      "kill_switch": "ORION_DISABLE_W4_MOE_ADMISSION_GUARD",
+      "vram_delta_mib": 0,
+      "expected_gain": "+2%..+6% decode on tight-cache MoE presets + instant warm hit rate per domain",
+      "implementation_notes": "Current llama-moe-cache.cpp:353-370 admits every non-CPU miss unconditionally. Add <64 KiB host-side S3-FIFO small/ghost ring or 4-bit W-TinyLFU Count-Min Sketch so cold one-hit misses stay on CPU instead of burning 0.45 ms PCIe H2D. Add optional ORION_MOE_TRACE_DUMP / --moe-cache-profile JSON expert heatmap preloader for domain-warmed starts (code vs german).",
+      "verification_gate": "100% bit-exact parity + stats_gate.py 95%-CI alternating A/B on multi-turn prose + code + German workloads."
+    },
+    {
+      "order": 4,
+      "slice_id": "W7",
+      "title": "LoopSpec + LoopCache + LoopFill Training-Free 3-Loop Self-Speculation (Inkling-2-Mini)",
+      "status": "QUEUED",
+      "primary_sources": [
+        "arXiv:2609.17184 (LoopSpec)",
+        "arXiv:2611.24301 (LoopCache)",
+        "arXiv:2611.19649 (LoopFill)"
+      ],
+      "target_models": ["inkling2-q4km-128k-solo", "inkling2-iq4xs-dflash"],
+      "target_files": [
+        "src/models/inkling2-loop.cpp",
+        "common/speculative.cpp"
+      ],
+      "kill_switch": "ORION_DISABLE_W7_LOOPSPEC",
+      "vram_delta_mib": 0,
+      "expected_gain": "1.2x..1.6x decode (~15..19 t/s) on Inkling-2-Mini with 0 MiB external drafter VRAM",
+      "implementation_notes": "Strictly distinct from disproven V4a/V4b: MUST run exact 3-loop verification on all accepted tokens (0% quality loss). Use Loop-1 shallow lm_head + LoopFill suffix draft for K<=3..4 tokens, verify Loops 2..3 in batch with EVICT truncation and LoopCache cyclic KV rollback.",
+      "verification_gate": "100% greedy exact 3-loop parity + autoregressive KLD <= 0.001 + stats_gate.py 95%-CI A/B on 128k-solo and 16K ctx."
+    },
+    {
+      "order": 5,
+      "slice_id": "W8",
+      "title": "Async P1000 GPU-Drafter / CPU DDR4-MoE-Target Pipeline (PipeSpec + SSD/Saguaro)",
+      "status": "QUEUED",
+      "primary_sources": [
+        "arXiv:2505.01572 (PipeSpec)",
+        "arXiv:2603.03251 (Speculative Speculative Decoding / Saguaro, ICLR 2026)"
+      ],
+      "target_models": ["lfm24b-dflash", "gemma4-26b-mtp", "qwen36-35b-dflash"],
+      "target_files": [
+        "tools/server/server-context.cpp",
+        "common/speculative.cpp"
+      ],
+      "kill_switch": "ORION_DISABLE_W8_ASYNC_PIPESPEC",
+      "vram_delta_mib": 0,
+      "expected_gain": "-1.5..-4.0 ms/step (+4%..+10%) by hiding GPU draft inside CPU MoE verify across EN/DE/Code",
+      "implementation_notes": "Decouple synchronous common_speculative_draft() at server-context.cpp:3881-3885 so ctx_dft pre-computes top-2 likely next drafts on CUDA0 async stream while target CPU DDR4 MoE mul_mat_id executes. Guard CUDA graph stream isolation cleanly.",
+      "verification_gate": "Determinism/thread check + 100% greedy bit-exact parity + stats_gate.py 95%-CI A/B on all 3 MoE+drafter presets."
+    },
+    {
+      "order": 6,
+      "slice_id": "W14",
+      "title": "Hot-Swap Domain Drafter LoRA Support (--lora-draft on ctx_dft)",
+      "status": "QUEUED",
+      "primary_sources": [
+        "llama.cpp native llama_adapter_lora_init / llama_set_adapter_lora API",
+        "On-policy speculative self-distillation (exact p_target verification)"
+      ],
+      "target_models": ["all-speculative-presets", "rtx3090-target", "strix-halo-target"],
+      "target_files": [
+        "common/common.h",
+        "common/arg.cpp",
+        "common/speculative.cpp",
+        "tools/server/server-context.cpp"
+      ],
+      "kill_switch": "ORION_DISABLE_W14_LORA_DRAFT",
+      "vram_delta_mib": 15,
+      "expected_gain": "+15%..+80% acceptance on domain workloads (Code/German/JSON) via ~10 MiB hot-swap drafter LoRAs with 0% base-model change",
+      "implementation_notes": "Attach existing llama_adapter_lora API to ctx_dft (~30-50 lines C++). Base target model remains 100% untouched; rejection sampling guarantees exact p_target distribution regardless of drafter LoRA.",
+      "verification_gate": "100% greedy bit-exact parity against base target model + unit tests + domain_bench.py per-domain acceptance check."
+    }
+  ]
+}

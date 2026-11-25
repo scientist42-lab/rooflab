@@ -1,0 +1,766 @@
+# Workstation Orion & Multi-Hardware Local AI Master Guide
+
+**Typ:** Lebendes Architektur-Handbuch, Engineering-Playbook & Live-Experiment-Protokoll  
+**Stand:** 25.11.2026  
+**Primärsystem (Workstation Orion):** Lenovo ThinkPad P52 | Intel Core i7-8850H (`6C/12T`, AVX2/FMA3/F16C) | `31.836 MiB` DDR4-2666 Dual-Channel | NVIDIA Quadro P1000 Mobile (`GP107GLM`, `sm_61` Pascal, `4 SMs`, `4.031 MiB` GDDR5) | Intel UHD Graphics 630 (`Vulkan0`) | Samsung 980 PRO `1 TB` NVMe (`PCIe Gen3 x4`)  
+**Sekundär- & Zielplattformen:** NVIDIA RTX 3090 (`24 GB`), AMD Strix Halo (`128 GB`), Lenovo Yoga 7 14ARB7 (`6800U` / `16 GB`), EPYC + MI50 Server-Build, Direct-NVMe / P2PDMA / Radeon Pro SSG  
+**Quellen & Referenzdateien:**
+- `skills/roofline-audit.md`
+- `skills/ab-gate.md`
+- `skills/kernel-evolve.md`
+- `./inference/CONSTRAINTS.md`
+- `./inference/models.ini`
+- `legacy/orion_cuda_lab/runs.jsonl`
+- `./docs/model-overview.html`
+- `./docs/orion-systemtuning-und-werkzeuge.md`
+- `docs/ORION_LOCAL_AI_MASTER_GUIDE_DE.md`
+- `./artifacts/orion-system-analysis-von-neumann.md`
+- `docs/PAPER_RESEARCH_2026_EN.md`
+
+---
+
+## Inhaltsverzeichnis
+
+1. [System-Philosophie & Methodik (Orion Engineering Playbook)](#1-system-philosophie--methodik-orion-engineering-playbook)
+   - [1.1 Hardware-Roofline-First (Gemessene Decken auf Orion)](#11-hardware-roofline-first-gemessene-decken-auf-orion)
+   - [1.2 Single-Slice Measure-Hypothesize-Implement-Gate-Keep/Revert Loop](#12-single-slice-measure-hypothesize-implement-gate-keeprevert-loop)
+   - [1.3 Hard Invariants & Reproduzierbare Gate-Kommandos](#13-hard-invariants--reproduzierbare-gate-kommandos)
+2. [Workstation Orion (ThinkPad P52): Komplette Modell- & Slice-Bilanz](#2-workstation-orion-thinkpad-p52-komplette-modell---slice-bilanz)
+   - [2.1 Vorher-Nachher-Bilanz aller 6 Modellfamilien](#21-vorher-nachher-bilanz-aller-6-modellfamilien)
+   - [2.2 Chronologische Tabelle aller KEPT Slices (Start bis heute)](#22-chronologische-tabelle-aller-kept-slices-start-bis-heute)
+   - [2.3 Vollständiges Disproven- & Reverted-Ledger](#23-vollständiges-disproven---reverted-ledger)
+3. [Physik der zwei Mauern: B=1 Speichermauer vs. Spekulative Mauer](#3-physik-der-zwei-mauern-b1-speichermauer-vs-spekulative-mauer)
+   - [3.1 Fundamentale Gleichung spekulativer Dekodierung](#31-fundamentale-gleichung-spekulativer-dekodierung)
+   - [3.2 Dense-Modelle vs. Sparse-MoEs (Experten-Fan-Out)](#32-dense-modelle-vs-sparse-moes-experten-fan-out)
+   - [3.3 Vier verlustfreie Wege über die Spekulative Mauer](#33-vier-verlustfreie-wege-über-die-spekulative-mauer)
+4. [Shannon-Entropie vs. Semantische/Strukturelle Kompression](#4-shannon-entropie-vs-semantischestrukturelle-kompression)
+   - [4.1 Echte Shannon-Entropie-Messungen direkt auf Orion-GGUFs](#41-echte-shannon-entropie-messungen-direkt-auf-orion-ggufs)
+   - [4.2 Die 4 objektiven Metriken für semantische & strukturelle Information](#42-die-4-objektiven-metriken-für-semantische--strukturelle-information)
+   - [4.3 Forschungs-Schnittstelle: 2024..2026er Paper-Audit (Abgeschlossen)](#43-forschungs-schnittstelle-20242026er-paper-audit-abgeschlossen)
+5. [Multi-Hardware-Playbook: RTX 3090, AMD Strix Halo, Lenovo Yoga 7 & Server-Builds](#5-multi-hardware-playbook-rtx-3090-amd-strix-halo-lenovo-yoga-7--server-builds)
+   - [5.1 Hardware-Gesamtvergleich](#51-hardware-gesamtvergleich)
+   - [5.2 NVIDIA RTX 3090 (24 GB GDDR6X @ 936 GB/s, sm_86)](#52-nvidia-rtx-3090-24-gb-gddr6x--936-gbs-sm_86)
+   - [5.3 AMD Strix Halo (Ryzen AI Max+ 395, 128 GB LPDDR5X-8000, gfx1151)](#53-amd-strix-halo-ryzen-ai-max-395-128-gb-lpddr5x-8000-gfx1151)
+   - [5.4 Kombi-Architektur RTX 3090 + Strix Halo in Open WebUI](#54-kombi-architektur-rtx-3090--strix-halo-in-open-webui)
+   - [5.5 Lenovo Yoga 7 14ARB7 (82QF, Ryzen 7 6800U / 16 GB)](#55-lenovo-yoga-7-14arb7-82qf-ryzen-7-6800u--16-gb)
+   - [5.6 Günstige Alternativen für 100B..671B Riesenmodelle (Build A / B / C)](#56-günstige-alternativen-für-100b671b-riesenmodelle-build-a--b--c)
+6. [Direct-NVMe / P2PDMA / Radeon Pro SSG Deep Dive](#6-direct-nvme--p2pdma--radeon-pro-ssg-deep-dive)
+   - [6.1 Verifizierte Specs der 2017er AMD Radeon Pro SSG & Quellenabgleich](#61-verifizierte-specs-der-2017er-amd-radeon-pro-ssg--quellenabgleich)
+   - [6.2 Layer-Split vs. 4-Way Expert-Striping über PCIe Gen3/Gen4/Gen5](#62-layer-split-vs-4-way-expert-striping-über-pcie-gen3gen4gen5)
+   - [6.3 Die 6-Ebenen-Direct-NVMe-Engine & GitHub-Referenzen](#63-die-6-ebenen-direct-nvme-engine--github-referenzen)
+   - [6.4 Community-Stack für Legacy-AMD-GPUs (MI50 32 GB, gfx906)](#64-community-stack-für-legacy-amd-gpus-mi50-32-gb-gfx906)
+7. [W-Phase Backlog (W1..W13, strikt 0 % verlustfrei) & Semantische Opt-In-Kategorie (Section 4)](#7-w-phase-backlog-w1w13-strikt-0--verlustfrei--semantische-opt-in-kategorie-section-4)
+   - [7.1 Quellcode-Korrekturen & Deduplizierung gegen b12631 / Phase V8](#71-quellcode-korrekturen--deduplizierung-gegen-b12631--phase-v8)
+   - [7.2 Gerankter W-Phase Backlog (W1..W13, 100 % verlustfrei)](#72-gerankter-w-phase-backlog-w1w13-100--verlustfrei)
+   - [7.3 Semantische Opt-In-Kategorie (Section 4, strikt Gated Only)](#73-semantische-opt-in-kategorie-section-4-strikt-gated-only)
+   - [7.4 Zwingende Architektur-Regeln (Inkling-2 Rel-Bias kq_b & Ausschluss-Katalog)](#74-zwingende-architektur-regeln-inkling-2-rel-bias-kq_b--ausschluss-katalog)
+8. [Live-Protokoll-Log (Laufend aktualisiert)](#8-live-protokoll-log-laufend-aktualisiert)
+
+---
+
+## 1. System-Philosophie & Methodik (Orion Engineering Playbook)
+
+Das lokale KI-Engineering auf Workstation Orion folgt einem streng physikalisch fundierten Prinzip: **Erst messen, gegen die harte Hardware-Roofline rechnen, dann exakt einen isolierten Slice bauen und gegen ein gnadenloses A/B-, Bit-Exakt- und Qualitäts-Gate prüfen.** Vermutungen, Einzelmessungen ohne Gegenprobe und ungetestete Konfigurationsmythen werden nicht akzeptiert.
+
+### 1.1 Hardware-Roofline-First (Gemessene Decken auf Orion)
+
+Jede Optimierungsidee wird vor der ersten Codezeile gegen die live auf dem ThinkPad P52 gemessenen physikalischen Grenzen geprüft (`orion-roofline-audit`):
+
+| Hardware-Subsystem | Exakte Konfiguration auf Orion | Gemessene physikalische Decke | Wichtige Architektur-Eigenheiten |
+| :--- | :--- | :--- | :--- |
+| **GPU-VRAM (GDDR5)** | `4.031 MiB` GDDR5 128-bit @ `3004 MHz`, `512 KiB` L2 | **`82,39 GB/s`** D2D (`2,24x` DDR4) | VBIOS-Takte fest `[0, 0]`; harter Produktionsdeckel `< 3.900 MiB` Peak VRAM |
+| **dGPU-Rechenwerk** | NVIDIA Quadro P1000 Mobile (`GP107GLM`, `sm_61` Pascal) | `~1,55 TFLOPS` FP32 / `~6,2 TOPS` INT8 | **`4 SMs`** (`512` Cores @ `1518 MHz`), **`65.536` Register/SM**, keine Tensor Cores, **`1/64` FP16-Rate**, **`1/4` `F2F.F32.F16`-Rate**, natives **`__dp4a`** |
+| **Hauptspeicher (DDR4)** | `31.836 MiB` DDR4-2666 Dual-Channel | **`36,12..36,71 GB/s`** 6T Read (`21,69 GB/s` Copy) | `NVFP4` erreicht `~30,3 GB/s` (`82,5 %`), `Q5_K` `29,0 GB/s` (`79,0 %`), `Q8_0` `32,5 GB/s` (`88,5 %`) |
+| **CPU-Rechenwerk & Caches** | Intel Core i7-8850H (`6C/12T`, `AVX2/FMA3/F16C`, `-99,61 mV` Core / `-75,20 mV` Cache) | **`744,2 GFLOPS`** FP32 Peak; L3 Read **`190,78 GB/s`** | `192 KiB` L1d, `192 KiB` L1i, `1,5 MiB` L2, `9 MiB` L3 Shared; `45 W` PL1 Default (`48 W` + IRQ-Steering via `orion-ai-boost on`) |
+| **PCIe-Systembus** | PCIe Gen3 x16 zur Quadro P1000 | **`12,95 GB/s`** H2D pinned / **`13,03 GB/s`** D2H pinned (`6,89 GB/s` pageable) | `NVreg_EnableStreamMemOPs=1` + `NVreg_EnablePCIERelaxedOrderingMode=1` aktiv |
+| **CPU->GPU Staging (NT-Copy)** | `1T AVX2 _mm256_stream_si256` über `2 x 4 MiB` Pinned-Ring | **`10,86 GB/s`** (`3 x 10,86 = 32,6 GB/s` = `89 %` DDR4-Bus) | Schlägt NVIDIA Pageable (`10,51 GB/s`), `1T memcpy` (`9,43 GB/s`), `2T..6T` NT-Stream (`10,06..9,10 GB/s`) und `cudaHostRegister` (`6,93 GB/s`) |
+| **NVMe-Speicher** | Samsung 980 PRO `1 TB` (PCIe Gen3 x4) | **`3,0 GB/s`** `O_DIRECT` Read | Zero-Copy `mmap` für `12..20 GiB` MoE-GGUFs |
+| **Integrierte GPU (iGPU)** | Intel UHD Graphics 630 (`Vulkan0`, 24 EUs @ `1150 MHz`, UMA `23,8 GiB`) | `~880 GFLOPS` FP16 (`int dot: 0`, keine Matrix-Cores) | Für LLMs `10x..28x` langsamer als `CUDA0`; reserviert für `gnome-shell` / `tern` / Sidecars |
+
+#### Pflicht-Roofline-Prüfung vor jedem Patch
+
+1. **Exakte bewegte Bytes zählen:** Immer mit der *realen* schichtgruppenspezifischen Cache-Trefferrate rechnen. Beispiel `Inkling-2-Mini` (`128K, mc=1580`): `blk.0..19` (`NVFP4`) erzielt `~50 %` GPU-Cache-Treffer, während `blk.20..23` (`Q5_K`/`Q8_0`) bei nur `28` Slots auf `512` Experten lediglich `~5,5 %` Treffer erreicht (`~7,5` CPU-Experten/Call = `~194 MB/tok`).
+2. **Sättigungsregel (`achieved_GB_s = actual_bytes / measured_time_s`):**
+   - Läuft ein GPU-Kernel bereits bei `>= 70 GB/s` (`>= 85 %` von `82,39 GB/s`) oder ein CPU-`mmap`-MoE-Kernel bei `>= 29..32 GB/s` (`>= 80..88 %` von `36,71 GB/s`), bringt reines Mikro-Unrolling unter `< 0,2 ms/eval`. Echte Sprünge erfordern dann **weniger bewegte Bytes**, **Kernel-/Graph-Fusion**, **besseres Überlappen (Async Copy Engine / Shared-Expert-Overlap)** oder ein **anderes Datenlayout**.
+3. **Kritische Pfad-Attribution:** Vor jeder Änderung Profile ziehen mit `ORION_SPLIT_PROFILE=1`, `ORION_SPLIT_PROFILE=2` (MoE-Copy-Aufschlüsselung) und `ORION_CPU_PROFILE=1` (Op-Zeit + OpenMP-Barrieren-Wartezeit).
+   - `copy_wgt`: `ggml_backend_synchronize(CUDA0)` wartend auf GPU-Dense + `lru.plan` (`pcie_upload = 0,0 ms` im Steady-State unter deferred Copy Engine).
+   - `copy_inp`: `ggml_backend_synchronize(CUDA0)` vor CPU-Attention-Splits (`~7,8 ms` nach Slice L1; reine PCIe-Drahtzeit bei `B=1` nur `~0,29 ms`, aber `24 MiB/Step` bei `B=8` und `384 MiB/ubatch` bei `ub=128`).
+   - `gpu_launch`: `2,7..2,8 ms` über `104` Splits auf Inkling-2 bestehen zu `~95 %` aus NVIDIA-Treiber-`cudaGraphLaunch`-`ioctl`-Overhead (bewiesen durch Slice L2).
+
+### 1.2 Single-Slice Measure-Hypothesize-Implement-Gate-Keep/Revert Loop
+
+Der Orion-Optimierungsprozess adaptiert das evolutionäre Single-Slice-Muster (`karpathy/autoresearch` / `OpenEvolve`, kodifiziert in `orion-kernel-evolve/SKILL.md` und `orion-ab-gate/SKILL.md`):
+
+```text
+[1. MEASURE]       ORION_SPLIT_PROFILE=1/2 + ORION_CPU_PROFILE=1 auf Zielregime
+       |
+       v
+[2. HYPOTHESIZE]   Exakte Byte-/FLOP-/Register-Rechnung gegen Hardware-Roofline
+                   + Pruefung gegen Disproven-Ledger (keine toten Pfade wiederholen)
+       |
+       v
+[3. IMPLEMENT]     Genau EIN minimaler, isolierter Slice + Runtime Kill-Switch
+                   (ORION_DISABLE_<SLICE>=1 -> ON & OFF testen exakt dasselbe Binary)
+       |
+       v
+[4. GATE]          a) Unit-Tests: test-backend-ops (CUDA0 + CPU), test-quantize-fns, test-llama-mmap
+                   b) 3-Pair alternating interleaved A/B (ON/OFF, OFF/ON, ON/OFF) via ab_gate.py
+                   c) Bit-Exakt-Paritaet + (bei Nicht-Identitaet) autoregressives
+                      llama-perplexity --kl-divergence -ub 16 + logit_regression_gate.py
+                   d) Live-Router Check: Peak VRAM < 3.900 MiB, 0 kB Worker-VmSwap
+                   e) Independent Review / Adversarial Audit
+       |
+       v
+[5. KEEP / REVERT] 3/3 Siege (oder sauberer Regime-Gewinn bei 0 Regressionen) + Parity PASS -> KEEP
+                   Sonst (< 3/3, Rauschen, Drift, OOM, KLD-Regression) -> SOFORT REVERT + LOG
+```
+
+**Entscheidende Qualitätslehre aus Slice V4:** Ein Single-Batch-Prefill-KLD-Check (`-ub 512`) prüft nur die Vorwärtsrechnung ohne autoregressives KV-Feedback. Erst **`llama-perplexity --kl-divergence -ub 16`** deckt strukturelle KV- oder Loop-Degradationen zuverlässig auf (wie `+10,63 %` PPL / `KLD = 0,1378` bei Inkling-2 `last_loop`).
+
+**Portables Multi-Hardware-Tooling (`orion-opt-lab`):** Unter `./` (komplett außerhalb von `llama.cpp`, `0` GPU-/Build-Konflikt, **`8/8` Unit-Tests PASS in `0,318 s`**) liegen die eigenständigen Analyse-, Statistik-, Domänen- und Governance-Werkzeuge für Orion und alle Zielplattformen:
+- `wsp_inspect.py`: GGUF v2/v3 Weight-Space-Forensik inkl. Entropie-Bounds, Outlier/Kurtosis, SVD `r95`, Router-Metriken und automatischer Pitfall-Flags.
+- `roofline_probe.py`: `B=1`-Ceiling-Rechner für `orion-p52`, `rtx-3090`, `strix-halo-128g` und `yoga7-6800u` inkl. `--detect-only`.
+- `stats_gate.py`: Unsicherheits-, Telemetrie- & Rauschboden-Gate (`python3 -m orion_opt_lab stats ab` / `stats aa`, ab sofort Pflichtrichtlinie für alle A/B-Gates): exakte zweiseitige Student-t 95-%-CI (`df = N - 1`), deterministisches Bootstrap-CI, gepaarter Sign-Flip-Randomisierungs-p-Wert, `MDE_95%`, `N_needed`, `DRIFT_CONTAMINATED`, A/A-Null-Kalibrierung, `sample_telemetry()`, `clock_normalize()` (unterdrückt 45-W-PL1-Taktjitter), `NVIDIA/nvbench`-inspiriertes `adaptive_stop_decision()` (`STOP_WIN`, `STOP_REGRESSION`, `STOP_DRIFT_REWARM`, `CONTINUE_NEXT_PAIR`) sowie **`wait_for_cooldown()`** (`orion_opt_lab stats wait-cool --max-temp 80 --max-wait 30`, verhindert `DRIFT_CONTAMINATED` durch `99..100 C` Build-Restwärme) und **`binary_sha256()`** (`orion_opt_lab stats bin-hash <binary>`, verhindert doppelte 11K-Testläufe derselben Binary).
+- `perf_gate.py`: CPU-Gegenstück zu `ptx_gate.py` (`perf stat -x ,` oder privilegienfreies `rusage` + Takt-/Temp-Sampling mit automatischer Diagnose für `LOW_IPC_MEM_BOUND`, `HIGH_CACHE_MISS_OR_FALSE_SHARING`, `HIGH_BRANCH_MISS`, `PL1_CPU_THERMAL_THROTTLING`, `OS_CONTENTION_CTX_SW`).
+- `doe_tuner.py`: 2-stufiges Design of Experiments nach `bigattichouse/llama-optimize` (Morris Elementary Effects `mu*`/`mu`/`sigma` + Taguchi Orthogonal Arrays `L4/L8/L9/L16`, z. B. `L9` = `9` statt `81` Grid-Läufe = `9x` weniger Benchmarks; Presets `orion-moe-spec`, `rtx3090-gpu`, `strix-halo-uma`).
+- `domain_bench.py`: Anwendungs-adaptives Spekulieren & On-Policy Self-Distillation (`domain list|export|classify|distill`): 4 feste Anwendungs-Suiten (`code_edit`, `german_prose`, `json_agent`, `long_rag`), deterministischer Request-Klassifikator und On-Policy Self-Distillation Collector (erzeugt ChatML-JSONL aus der exakten Zielverteilung `p_target` eines OpenAI-Endpunkts für 10-MiB Domain-Drafter-LoRAs auf RTX 3090 / Strix Halo bei `0 %` Basismodell-Änderung).
+- `ledger.py` + `ledger/orion_runs.chained.jsonl`: SHA-256 Hash-Chained Anti-Cheat-Ledger (`23` verifizierte Einträge `U1..V8` + `Cand 1..2`, siehe Kapitel 8 Einträge `2026-11-25-07`, `-09`, `-10`, `-12`, `-13`).
+- **Aktualisierte Globale Skills & Agent-Standards:** `orion-ab-gate/SKILL.md`, `orion-kernel-evolve/SKILL.md` und `inference/antigravity-agent.md` wurden auf den neuen Standard gehoben (`stats ab/aa`, `wait-cool`, `bin-hash`, `< 5 s` Fast-Path, Pflicht-`de_uml`, autoregressiver KLD `-ub 16`, Pipelined Read-Only Pre-Exploration, Rollenzuordnung `claude-opus-5-5` + `gemini-4-hydrogen`).
+- **Verifizierte Methodik- & Profiling-Referenz-Repos:** `NVIDIA/nvbench`, `golang/perf` (`benchstat`), `RightNow-AI/autokernel`, `RRZE-HPC/likwid`, `ROCm/rocprofiler-compute`, `SakanaAI/ShinkaEvolve`, `flashinfer-ai/flashinfer-bench`, `ScalingIntelligence/KernelBench`.
+
+### 1.3 Hard Invariants & Reproduzierbare Gate-Kommandos
+
+Folgende Invarianten gelten ausnahmslos für alle Arbeiten im Orion-Stack (`./inference/CONSTRAINTS.md`):
+
+1. **0 % Qualitätsverlust als Default:** Verlustfreie Quantisierung (`UD-Q4_K_M`, `UD-Q4_K_S`, `QAD-Q4_0`, `QAT UD-Q4_K_XL`, `Q8_0`), `Top-8` Routing, `q8_0/q8_0` KV (bzw. strikt präziseres natives `f16/f16` KV auf `gemma4-e2b`), volle Loop-Tiefe (`3` Pässe bei Inkling-2). Verlustbehaftete Fast-Modi sind strikt opt-in.
+2. **Speichergrenzen:** **`Peak VRAM < 3.900 MiB`** und **`Worker VmSwap = 0 KiB`** (`Delta-Swap <= 0 MiB`) auf jedem einzelnen Live-Preset.
+3. **Kein `sudo` durch Agenten:** System-Tuning (`sudo <optional-tdp-boost-script> on`, `scx_lavd`) führt ausschließlich der Nutzer manuell aus.
+4. **Kein `llm-ctl.sh restart`:** `llm-ctl.sh` bevorzugt das Referenz-Binary `llama.cpp-opt`. Änderungen an `models.ini` werden immer per Hot-Reload aktiviert (`GET http://127.0.0.1:8081/models?reload=1`) und über `sync-presets.py` synchronisiert.
+5. **Sauberer `PATH` beim Bauen:** Immer `export PATH=/usr/bin:/bin:/opt/cuda/bin` setzen, damit `~/.local/bin/as` (bzw. `.orchestra/bin/as`) den GNU-Assembler `as` nicht überschattet.
+6. **Core-Dump- & Disk-Schutz:** Jeden `llama-*`- und `test-*`-Aufruf mit **`ulimit -c 0`** starten; mindestens `>= 5 GiB` freier Platz unter `./ai-stack`.
+7. **Unantastbare Referenzen:** `./llama.cpp-baseline` und `./tests/e2e/` niemals editieren.
+8. **Netzwerk & Dienste:** **Port `11434` strikt geschlossen** (`0` Ollama-Prozesse), Bindung ausschließlich `127.0.0.1`.
+9. **Sauberer GPU-Leerlauf:** Nach jedem Lauf alle Modelle entladen (`POST http://127.0.0.1:8081/models/unload`), sodass die Quadro P1000 in den sauberen Idle zurückkehrt (**`~132..136 MiB`** reiner Treiber-Idle; mit Vulkan-Desktop-Client wie `tern` `~153..266 MiB`, per `VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/intel_icd.json` auf Intel UHD 630 auslagerbar).
+
+#### Reproduzierbare Gate-Kommandos (Referenz)
+
+```bash
+# 1. Build (PATH gegen ~/.local/bin/as bzw. .orchestra/bin/as absichern)
+export PATH=/usr/bin:/bin:/opt/cuda/bin
+cmake --build ./llama.cpp/build \
+  --target llama-cli llama-server llama-bench test-backend-ops -j6
+
+# 2. Unit-Tests (ohne ^(...)$-Regex-Anker bei test-backend-ops -o!)
+ulimit -c 0
+BIN=./llama.cpp/build/bin
+$BIN/test-backend-ops test -b CUDA0 -o 'MUL_MAT$|MUL_MAT_ID|SSM_CONV|RMS_NORM|SOFT_MAX|SUB|CPY|CONCAT|FLASH_ATTN_EXT|SWIGLU|GLU'
+$BIN/test-backend-ops test -b CPU -o 'MUL_MAT$|MUL_MAT_ID|FLASH_ATTN_EXT|GLU|ADD$|MUL$'
+$BIN/test-quantize-fns
+$BIN/test-llama-mmap
+
+# 3. 3-Pair Alternating Interleaved A/B + Bit-Exakt-Paritaet
+ulimit -c 0
+python3 ./orion_opt/ab_gate.py \
+  --name "<Slice-Name>" \
+  --off-env "ORION_DISABLE_<SLICE>=1" \
+  --pairs 3 --tokens 128
+
+# 4. Autoregressives KLD-Qualitaets-Gate (immer -ub 16, nicht nur ub=512!)
+ulimit -c 0
+$BIN/llama-perplexity -m <MODEL.gguf> -f <WIKITEXT_SAMPLE.txt> \
+  --kl-divergence -ub 16 --kl-divergence-base <BASE_LOGITS.kld>
+
+# 5. Live-Router Hot-Reload & Clean-Idle Unload
+curl -sf "http://127.0.0.1:8081/models?reload=1"
+curl -sf -X POST "http://127.0.0.1:8081/models/unload" -H "Content-Type: application/json" -d '{}'
+```
+
+---
+
+## 2. Workstation Orion (ThinkPad P52): Komplette Modell- & Slice-Bilanz
+
+### 2.1 Vorher-Nachher-Bilanz aller 6 Modellfamilien
+
+Alle Werte wurden live auf Workstation Orion (ThinkPad P52, `llama.cpp b12631 + Orion Slices`, `Peak VRAM < 3.900 MiB`, `0 KiB` Worker-`VmSwap`, `100 %` verlustfrei) verifiziert:
+
+| Modellfamilie & GGUF | Start-Baseline (Decode / Prefill) | Aktueller Live-Endstand (Phase V8) | Gesamtgewinn vs. Start | Peak VRAM | Besonderheiten / Aktiver Stand |
+| :--- | :--- | :--- | :--- | :---: | :--- |
+| **Qwen3.6-35B-A3B**<br>`UD-Q4_K_S` (`19,46 GiB`, `117x Q4_K + 3x Q6_K`, 256 Exp) | Plain (`IQ4_XS`, `mc=300`):<br>`tg 11,07 t/s`<br>`pp ~36 t/s` | **Plain (`24K`, `mc=1220`):** `tg 19,01 t/s` / `pp 181,0..190,7 t/s`<br>**DFlash2 (`16K`, `mc=510`, `n_max=3`, `acc=85,0 %`):** `tg 26,83 t/s` / `pp 173,9+ t/s`<br>**128K (`mc=1550`, DDR4-KV):** `10K` Ctx `pp 93,75 t/s` (`+95,8 %`) / `tg 11,86 t/s` (`+46,7 %`); kurz `15,03 t/s` Live<br>**128K-DFlash (`mc=850`, `--kv-offload-draft`):** `10K` Ctx `pp +93,7 %` / `tg +54,1 %`, Tech-Prompt **`17,33 t/s`** (`da/dn = 175/238 = 0,735`) | Plain: **`+72 %`** tg / **`5,3x`** pp<br>DFlash2: **`+142 %` (`2,42x`)** tg<br>128K (10K): **`+46,7..+54,1 %`** tg | `3.817 MiB` Plain<br>`3.827 MiB` DFlash<br>`3.850 MiB` 128K<br>`3.778 MiB` 128K-DFlash | **KEPT (AUDITED CLEAN) (Cand 2 + `--kv-offload-draft`):** AVX2 `Q8_0` All-Heads GQA-FA `DK=DV=256`; KV-Split verifiziert (Target CPU `1.360 MiB`, Drafter CUDA0 SWA `28,69 MiB`, `0 kB` Swap) |
+| **LFM2.5-24B-A2B**<br>Offizielles LiquidAI `QAD-Q4_0` (`12,65 GiB`, `114x Q4_0`, 64 Exp) | Plain (`Q4_K_M`, `3.816 MiB`):<br>`tg 19,7 t/s`<br>`pp 34,0 t/s` | **Plain (`48K`, `mc=2250`):** `tg 27,2..29,8 t/s` (A/B `28,26`) / `pp 263,9..274,3 t/s`<br>**DSpark-Q4_0 (`40K`, `mc=1820`, `-otd markov_w1` CPU):** `tg 25,7..26,7 t/s` (A/B `26,69`, `acc=59,6 %`) / `pp 255,1+ t/s`<br>**4,2K-Ctx (V8):** DSpark **`+14,50 %`** (`18,35 -> 21,01 t/s`) | Plain: **`+51 %`** tg / **`8,1x`** pp | `3.779 MiB` Plain<br>`3.837 MiB` DSpark | `QAD-Q4_0` schlägt `Q4_K_M` bei Decode (`+12,7 %`), Prefill (`+11..19 %`), Akzeptanz (`+12,2 pp`) & VRAM (`-42..-58 MiB`) |
+| **Gemma-4-26B-A4B-it-qat**<br>`QAT UD-Q4_K_XL` (`13,27 GiB`, `60x Q4_0`, 128 Exp) | Plain (`mc=650`, `ub=1024`):<br>`tg 18,2..19,2 t/s`<br>`pp 43,4 t/s` | **Plain (`32K`, `q8_0/q8_0` KV, `mc=1520`, `ub=512`):** `tg 23,0..23,7 t/s` / `pp 158,3..184,3 t/s`<br>**MTP (`32K`, `mc=1100`, Unsloth QAT MTP, `acc=78,6 %`):** `tg 26,4..27,3 t/s` / `pp 164,0+ t/s`<br>**4,2K-Ctx (V8):** MTP **`+3,97 %`** (`14,74 -> 15,33 t/s`) | Plain: **`+25 %`** tg / **`4,2x`** pp<br>MTP: **`+42 %`** tg | `3.817 MiB` Plain<br>`3.829 MiB` MTP | `q8_0/q8_0` KV ist schneller als `q4_0` KV bei strikt `0 %` Qualitätsverlust |
+| **Inkling-2-Mini**<br>`UD-Q4_K_M` (`15,47 GiB`, `40x NVFP4`, 3-Loop 48L, 128 Exp) | Solo (`Q4_K_M` / `IQ4_XS`):<br>`tg 8,52 / 8,58 t/s`<br>`pp 26,9..31,5 t/s` | **Solo 256K (`inkling2-q4km-128k-solo`, `mc=2050`, `ub=512`):** `tg 12,07 t/s` / `pp 73,7 t/s`<br>**8-Slot 128K/256K (`mc=1560`, `sps=0.5`, `ub=256`):** `tg 16,7..17,0 t/s` (Aggregat bis `18,34 t/s`) / `pp 64,4 t/s` | Solo: **`+42 %`** tg / **`2,7x` (`+174 %`)** pp | `3.795..3.818 MiB` | Hybrid-ISWA (40 SWA GPU + 8 Global DDR4), `0 KiB` Swap bei `256K` Kontext; `T1` Rel-Bias FA `25,2x` schneller |
+| **Gemma-4-E2B-it-qat**<br>`QAT UD-Q4_K_XL` (`2,44 GiB`, 100 % GPU + CPU-PLE) | `64K` Baseline:<br>`tg ~35,0 t/s`<br>`pp 668 t/s` | **Plain (`128K`, natives `f16/f16` KV):** `tg 40,95..42,10 t/s` / `pp 1.220..1.440 t/s`<br>**3,5K-Ctx (V5c):** **`+21,82 %`** (`30,32 -> 36,93 t/s`)<br>**Spec (`ngram-cache`):** bis **`55+ t/s`** auf Edits | Plain: **`+20 %`** tg / **`+115 %`** pp | **`2.416 MiB`** | Einziges Modell mit strikt präziserem nativem `f16/f16` KV (`> 1,4 GiB` VRAM-Reserve) |
+| **LFM3-1.7B-Q8_0**<br>`Q8_0` (`1,72 GiB`, 100 % GPU, `160K`) | Baseline:<br>`tg 25,78 t/s`<br>`pp 639,83 t/s` | **Plain (`160K`, `ub=512` + `ngram`):** `tg 35,0..37,3 t/s` (A/B `37,27`) / `pp 711..798 t/s`<br>**DSpark (`32K`, `ub=512`, `V5d`):** `tg 33,7..34,2 t/s` Prosa / bis **`40+ t/s`** Code | Plain: **`+45 %`** tg | `3.476 MiB` Plain<br>`2.828..2.848 MiB` DSpark | **98 % GDDR5-Sättigung (`80,7 GB/s` von `82,39 GB/s`)** durch Slice U1 `Q8_0` 2x-Unroll |
+
+### 2.2 Chronologische Tabelle aller KEPT Slices (Start bis heute)
+
+Alle aufgeführten Produktiv-Slices sind `100 %` verlustfrei (Ausnahme: explizit markierter Opt-in-Modus `O1` mit Default `OFF`), unit-getestet und per 3-Pair alternating A/B verifiziert:
+
+| Slice / Phase | Ziel-Dateien & Kill-Switch | Technischer Mechanismus | Verifizierter Effekt auf Orion (P52) |
+| :--- | :--- | :--- | :--- |
+| **Slices 1..10** (inkl. `B..K`, `H4/H6a`, `I1..I3b`, `J1`, `K2b`, `K3a`, `K4a/K4b`) | `mmvq.cu`, `ggml-cpu`, `ops.cpp`, `llama-moe-cache.cpp`, `ssm-conv.cu`, `fattn-common.cuh` | `sm_61` `NVFP4`, `Q8_0` `LDG.32` (`72,7 GB/s`), AVX2 Lo/Hi-`NVFP4` (`32,5 GB/s`), fusionierte CPU-MoE-Pipeline (`900 -> 318` Barrieren), Async Copy-Engine MoE-Cache (`0,0 ms` Steady-State-Stall), `192/192` `ShortConv` fused, AVX2 `Q8_0` FA (`4,61x`) | `Inkling-2-Mini`: Decode `8,52 -> 11,7 t/s` (`+37 %`), `19,2K` Deep-Decode `6,1 -> 8,3..8,48 t/s` (`+36 %`), `pp128` `39,25 t/s` (`2,6x`), 8-Slot bis `17,0..18,3 t/s` |
+| **Slice E1 / E2** | `fattn-vec-rel.cuh`, `llama-kv-cache.cpp` | Fused Rel-Bias SWA FlashAttention + Hybrid-ISWA (`40` SWA-Layer GPU + `8` Global-Layer DDR4) | Schaltet **`128K` & `256K` Kontext** auf 4-GiB-GPU frei bei `0 KiB` Swap und schlägt `8K..32K` 100 %-GPU-Layouts durch größeren MoE-Cache |
+| **Slice L1** | `ggml-cuda.cu`, `ggml-backend.cpp` | Zero-Sync Async Pinned `2 MiB` H2D Staging (eliminiert alle `57` blockierenden CPU->GPU-Syncs) | `copy_inp` **`13,88 -> 7,81 ms`** (`-6,07 ms`!), `-0,69 ms/ev` netto (`3/3`, bit-exakt), `16K` Deep-Decode `8,09 -> 8,48 t/s` |
+| **Slice O1** *(Opt-in)* | `ORION_MOE_TOP_P` / `--moe-top-p` + `--moe-min-k` (Default `1.0` = OFF) | Dynamisches Wahrscheinlichkeits-Top-p MoE-Routing für explizite Turbo-Läufe | Standard `OFF` (`100 %` bit-exakt); Opt-in Turbo: `Inkling-2` `12,10 -> 14,70 t/s` (`top_p=0.65, min_k=3`), `LFM2.5` `22,2 -> 25,5 t/s` (`top_p=0.80, min_k=2`) |
+| **Slice P1** | `llama-graph.cpp`, `gemma4.cpp`, `qwen35moe.cpp`<br>`ORION_DISABLE_SHARED_EXPERT_OVERLAP=1` | GPU Shared-Expert (`cur_mlp` / `ffn_shexp`) im asynchronen GPU-MoE-Split direkt vor CPU-MoE-Misses ausführen | `3/3`, `100 %` bit-exakt: `Gemma-4-26B` **`19,23 -> 21,17 t/s` (`+10,1 %`)**, `Qwen3.6-35B` **`14,70 -> 15,30 t/s` (`+4,1 %`)** |
+| **Slice Q1** | `arch/x86/quants.c`, `ggml-cpu.c`<br>`ORION_DISABLE_Q1_AVX2=1` | Multi-Row AVX2 GEMV + 4-Token GEMM für `Q4_0`, `Q4_K`, `Q6_K` (`1270/1270` CPU `MUL_MAT_ID` Tests PASS) | `Gemma-4-26B` pp `+9,0..9,7 %`, `cpu_exec -6,0..-8,3 %`; `LFM2.5` pp `+5,9..6,0 %`, `100 %` bit-exakt |
+| **Slice R1** | `arch/x86/quants.c`, `ggml-cpu.c`<br>`ORION_DISABLE_R1_Q40_OPT=1` | `Q4_0` 2-Row x 4-Token Register-Tiled AVX2 GEMM + `chunk_size=64` (`Q4_0`) / `32` (`Q4_K/Q6_K/NVFP4`) bei `nr1 > 1` | `3/3`, `100 %` bit-exakt, `0,0 %` tg-Regression: CPU-Prefill `Gemma-4-26B` **`+25,3..27,2 %`** (`55,8 -> 71,1 t/s`), `LFM2.5-QAD-Q4_0` **`+33,8 %`** (`64,9 -> 86,8 t/s`) |
+| **Slice R2** | `ggml-cuda.cu` | Capped GPU `op-offload` (`MIN_BATCH=64`, `MAX_TENSOR_MIB=180` auf `<= 4,5 GiB` GPUs) | Schaltet GPU-MMQ-Prefill ohne 4-GiB-OOM frei: `LFM2.5` pp **`57 -> 187,5 t/s` (`3,3x`)**, `Qwen3.6` pp **`88,8 -> 136,5 t/s` (`+53,7 %`)** |
+| **Slice R5a** | `llama-context.cpp`<br>`ORION_DISABLE_R5_TB_THRESH=1` | Schaltet erst ab `ubatch.n_tokens > 8` (statt `> 1`) auf `n_threads_batch` um | Erlaubt `threads-batch = 12` für Prefill, ohne `B=2..5` Speculative-Verify oder `B=8` SoT-Decode durch SMT-Thrashing zu bremsen |
+| **Slice S1a + S1b** | `ggml-backend.cpp`, `ggml-cuda.cu`, `llama-moe-cache.cpp`<br>`ORION_DISABLE_S1_BORROW_SCRATCH=1`, `ORION_DISABLE_S1B_ASYNC_PREFETCH=1` | Zero-VRAM MoE-Cache-Borrowing (`>= 1 MiB` strikt vor `borrow_limit_node`) + Multi-Split Looped Op-Offload + Async Double-Buffered Copy-Engine Prefetch (`cudaStreamNonBlocking`, `2 x 4 MiB` Ring, `pf_compute_has[0..1]` bleibt chunk-übergreifend aktiv) | `0 MiB` Extra-VRAM, `100 %` multi-chunk bit-exakt: `Gemma-4-26B` pp **`70,2 -> 184,3 t/s` (`2,6x`)**, `LFM2.5` pp **`187,5 -> 274,3 t/s` (`+46 %`)**, `Qwen3.6` pp **`+22 %`**, `Inkling-2` pp **`+59 %`** |
+| **Slice S2** | `ggml-cpu.c`<br>`ORION_DISABLE_S2_GATE_UP_FUSE=1` | CPU Single-Pass Fusion `MUL_MAT_ID(gate) + MUL_MAT_ID(up) + GLU(SWIGLU)` | OpenMP-Barrieren **`-40 %`** (`24.454 -> 14.724` LFM2.5, `25.734 -> 15.492` Qwen3.6), CPU-Zeit **`-6,5 %`**, `231/231` Tests PASS |
+| **Slice T1** | `fattn-vec-rel.cuh`, `fattn.cu`<br>`ORION_DISABLE_T1_TILE_REL=1` | Tiled GQA FlashAttention (`DKQ=DV=128, ncols=32`) mit fused Inkling-2 `rel_bias` (`<= 32 MiB` F16-KV-Cap für 64K/96K-Sicherheit) | `FLASH_ATTN_EXT` **`25,2x`** schneller (`23.335 -> 926 ms` auf `1.079` Tok): `Inkling-2` pp **`28,67 -> 67,41 t/s` (`+135,2 %`, Live `73,7 t/s`)**, `0 MiB` Extra-VRAM |
+| **Slice T2** | `ggml-cuda.cu`, `llama-moe-cache.cpp`<br>`ORION_DISABLE_T2_ADAPTIVE_MIN_BATCH=1` | Adaptive MoE `op_offload_min_batch` (`160` Qwen3.6, `136` Inkling-2, `104` LFM2.5, `88` Gemma-4-26B) | Vermeidet PCIe-Upload-Boden bei mittleren Batches und schont den warmen MoE-Cache: `~95`-Tok-Chat `Qwen3.6` pp **`+51,8 %`** / tg `+2,6 %`, `Inkling-2` pp **`+40,0 %`** / tg `+5,0 %`, `LFM2.5` pp `+5,5 %` / tg **`+10,6 %`** |
+| **Slice T3** | `ggml-backend.cpp`, `ggml-cuda.cu`<br>`ORION_DISABLE_T3_NT_COPY=1` | `1T AVX2 _mm256_stream_si256` Non-Temporal Copy (`ggml_orion_nt_memcpy`) für S1b-Staging | Staging **`9,43 -> 10,86 GB/s` (`+15,2 %`)**: `Qwen3.6` pp **`+11,0 %`** (`171,81 -> 190,65 t/s`), `LFM2.5` pp **`+13,3 %`** (`174,30 -> 197,41 t/s`) |
+| **Slice T4** | `mmvq.cu`<br>`ORION_DISABLE_T4_Q6K_WR=1` | `Q6_K` `lm_head` `warp_rows` auf `sm_61` (`71/71` CUDA `Q6_K` Tests PASS) | `Qwen3.6` `lm_head` `8,74 -> 7,73 ms`: tg **`+2,67 %`** (`17,50 -> 17,97 t/s`); `LFM2.5` tg **`+1,65 %`** (`26,32 -> 26,76 t/s`) |
+| **Slice U1** | `mmvq.cu`<br>`ORION_DISABLE_U1_MMVQ=1` | `sm_61` MMVQ: `Q4_0 ldg32 + warp_rows`, `Q8_0` 2x-Unroll (**`80,7 GB/s = 98 % GDDR5`**) + `warp_rows >= 256`, `Q4_K warp_rows >= 256` (`40..48` Regs, `0` Spill) | **`15/15` A/B-Siege** über alle 5 Modelle: `gemma4-e2b +8,69 %`, `gemma4-26b +6,44 %`, `lfm24b +5,37 %`, `lfm3 +5,36 %`, `qwen36-35b +3,16 %` |
+| **Slice U2** | `gated_delta_net.cu`<br>`ORION_DISABLE_U2_GDN=1` | `sm_61` Pascal Gated Delta Net: `vec4_1cpw` (`T <= 8`, `48` Regs, `62,5 %` Occ) + `2cpw_smem` (`T > 8`, `B_TOK=4`, `64` Regs, `4.128 B` SMEM, `0 B` Spill) | `84/84` Tests, `100 %` bit-exakt, kumulativ auf U1 (`Qwen3.6`): pp **`+4,23 %`** (`173,61 -> 180,95 t/s`), tg **`+3,36 %`** (`17,85 -> 18,45 t/s`) |
+| **Slice U4a + U4b** | `mmvq.cu`, `mmq.cuh`<br>`ORION_DISABLE_U4A_MOE_Q40=1`, `ORION_DISABLE_U4B_MMQ_J8=1` | `U4a`: `mul_mat_vec_q_moe` `Q4_0 ldg32` (`40` Regs, `75 %` Occ, `+12,1 %` isoliert); `U4b`: DP4A `MMQ J=8` Idle-Warp-Skip (`+18..37 %` bei `n=2, 4`, `0 %` Reg. bei `n=8`) | **`12/12` Drafter-Siege**, `100 %` bit-exakt: `qwen36-35b-dflash` **`+9,12 %`** (`21,53 -> 23,50`), `gemma4-26b-mtp` **`+8,20 %`** (`23,37 -> 25,28`), `lfm24b-dflash` **`+4,68 %`**, `lfm3-dflash` **`+2,07 %`** |
+| **Slice V1 + Tight-VRAM-Guard** | `ggml-cuda.cu`, `common.cuh`, `llama-context.h/cpp`<br>`ORION_DISABLE_V1_CUDA_GRAPH=1` | Begrenzter Multi-Shape CUDA-Graph-Cache `(first_node_ptr, shape_sig)` (`K=4` single / `K=2` multi) + 3. `gf_res_prev`-Arena + Tight-VRAM-Guard (`cap=1` bei `distinct_ptrs > 4` & `free < 288 MiB`, globale Eviction `< 192 MiB`, OOM-Retry) | Eliminiert `82 -> 0` `inject/draft` Warmup-Resets: `qwen36-35b-dflash` Live **`23,04 -> 26,83 t/s`**, `inkling2-q4km-128k-solo` Live **`11,56 -> 12,07 t/s`** |
+| **Slice V5a / V5c / V5d** | `models.ini`, `sync-presets.py` | `V5a`: `DSpark-Q4_0` (`191,5` vs. `625,1 MiB` F16) + `-otd markov_w1.weight=CPU` + `mc 1650 -> 1820`; `V5c`: natives `f16/f16` KV auf `gemma4-e2b`; `V5d`: `lfm3-dflash ub=512` | `V5a`: `lfm24b-dflash` **`+4,25 %`** (`25,60 -> 26,69 t/s`); `V5c`: `gemma4-e2b` **`+7,20 %`** kurz (`42,10 t/s`) / **`+21,82 %`** bei `3,5K` Ctx (`36,93 t/s`, `2.416 MiB`); `V5d`: **`-112 MiB`** VRAM |
+| **Slice V6** | `ggml-cpu.c`<br>`ORION_DISABLE_V6_CPU_FUSE=1` | CPU MoE Merged `ffn_gate_up_exps` + `GeGLU` & `B <= 512` CPU-Prefill-Fusion (`1.270/1.270 + 36/36` Tests) | `qwen36-35b` `B=128` CPU-Prefill **`+13,27 %`** (`83,1 -> 94,1 t/s`), `gemma4-26b-mtp` **`+0,51 %`** (`27,19 -> 27,33 t/s`), `100 %` bit-exakt |
+| **Slice V8** | `fattn-common.cuh`, `fattn-vec.cuh`, `fattn.cu`<br>`ORION_DISABLE_V8_FATTN_GQA=1` | Nativer Pascal `sm_61` GQA-Grouped FlashAttention Decode (`ncols <= 4` spill-frei, gehoistete `Q8_0`/`F16` Multi-Query K-Loads; `7.815/7.815` CUDA0 Tests, Kernel bis `2,29x`) | `4,2K`-Ctx E2E (`100 %` bit-exakt, `0 MiB` Extra-VRAM): `qwen36-35b` **`+17,18 %`**, `lfm24b-dflash` **`+14,50 %`**, `qwen36-35b-dflash` **`+9,66 %`**, `gemma4-26b-mtp` **`+3,97 %`**, `0 %` Regression |
+| **Cand 2 + `--kv-offload-draft`** *(KEPT, AUDITED CLEAN)* | `ggml-cpu/ops.cpp`, `ggml-cpu.c`, `models.ini` | Generalisierte AVX2 `Q8_0` All-Heads GQA-FA für Non-RelBias `DK=DV=256` (`W9`, `qwen36-35b-128k`) + Draft-KV-Offload (Target CPU KV `1.360 MiB`, Drafter CUDA0 SWA KV `28,69 MiB`) für neues Preset **`[qwen36-35b-128k-dflash]`** (`mc=850`) | **Unabhängig verifiziert (`auditor_cand2_1` CLEAN):** `10K` Ctx `qwen36-35b-128k` pp **`+95,8 %`** (`47,87 -> 93,75 t/s`), tg **`+46,7 %`** (`8,08 -> 11,86 t/s`, `3.850 MiB`); `qwen36-35b-128k-dflash` pp **`+93,7 %`** (`3/3`), tg **`+54,1 %`** (`3/3`, `3.778 MiB`, Tech-Prompt **`17,33 t/s`**, `da/dn=175/238=0,735`); `~5K` Ctx `+60,2 %`/`+15,1 %` (`128k`) & `+59,2 %`/`+13,4 %` (`128k-dflash`), CPU-FA `2,99x..3,11x`, `7.327/7.327` CPU-Tests ON/OFF, Inkling-2 `3/3` `100 %` bit-exakt, `0 kB` Swap |
+
+#### Empirisch ermittelte `sm_61` Pascal FlashAttention-Registergrenzen (Slice V8, niemals verletzen)
+- `ncols <= 4` ist das harte spill-freie Register-Limit auf Pascal `sm_61` (`ncols = 8` spillt `-15 %..-38 %` auf `D=64 Q8_0` und `D=128 F16`).
+- `D=256 F16` spillt bereits bei `ncols = 4`; hier gewinnt `ncols = 2` (`+55 %..+129 %`).
+- `D=512` läuft auf `fattn-tile` `15..42 %` schneller als auf `fattn-vec`.
+- `D=256 Q8_0` (`gqa=2, B=1`) benötigt `K->ne[1] >= 2048`, um auf `1024`-SWA keine SM-Wave-Occupancy zu verlieren.
+
+### 2.3 Vollständiges Disproven- & Reverted-Ledger
+
+Jeder dieser Pfade wurde unter kontrollierten Bedingungen auf Orion gemessen, wissenschaftlich widerlegt und sauber zurückgerollt. **Niemals ohne fundamental neuen Mechanismus wiederholen:**
+
+| Verworfen / Slice | Getesteter Ansatz | Gemessenes Ergebnis | Physikalische Root-Cause |
+| :--- | :--- | :--- | :--- |
+| **`U3`** | `fattn-tile.cuh` `half2` SMEM für `DKQ=256/512` | **`-11,76 %`** (`pp1024`: `1200 -> 1059 t/s`), **`-14,02 %`** (`pp2048`), `588 -> 338 GFLOPS` | `F2F.F32.F16` läuft auf Pascal `sm_61` nur mit **`1/4`-Rate** |
+| **`U4-fused`** | Pascal Dense `MMVQ` `gate+up+GLU` Fusion (`ggml-cuda.cu`) | **`-1,21 %`** (`gemma4-e2b`), **`-4,33 %`** (`lfm3`), `0/3` | Occupancy fällt `75 % -> 62,5 %` + 2-Stream GDDR5 Row-Buffer-Thrashing |
+| **`U5`** | `mmq-load-tiles.cuh` `Q4_0`/`Q8_0` `ldg32` + Warp-Shuffle | **`0,87x`** (`Q4_0`, `39 -> 64` Regs), **`0,89x`** (`Q8_0`, `52 -> 105` Regs) | Warp-Shuffle + Branch zerstören 8-Row `#pragma unroll` ILP (nie committed) |
+| **`V2` (`V2a/V2b`)** | AVX2 `Q8_K` Quant + `mid/row` Split | `V2b`: **`-6,29 %`** pp / **`-1,26 %`** tg; `V2a`: Rauschen (`+0,27 %`, `2/3`) | `292 B` `Q8_K`-Blöcke erzeugen Cache-Line False Sharing über 6 Kerne |
+| **`V3a`** | `DFlash2` Dead-Anchor Row-0 Skip im `lm_head` | **`-0,88 %`** (`24,05 -> 23,83 t/s`, `1/3`) | `Q6_K lm_head MMQ J=8` ist GDDR5-Weight-Bandwidth-bound (`B=3` kostet gleich wie `B=4`); View-Offset addiert Overhead |
+| **`V4` (`V4a/V4b`)** | `Inkling-2-Mini` `last_loop` Shared KV (`#51161`) + `LoopCD-Hidden` (`arXiv:2610.02185`) | `last_loop`: **`+10,63 %` PPL** (`3,3591 -> 3,7163`, `KLD=0,1378`, Top-1 `89,4 %`) bei `-ub 16` (`pp -2,84 %`); `LoopCD-Hidden`: **`+0,53..+1,46 %` PPL**, `0 %` Speedup | `Inkling-2-Mini` wurde mit `per_loop`-KV trainiert (`last_loop` nur nativ auf `varloop`); Single-Batch `ub=512` maskierte den Fehler (`0,000001` KLD) |
+| **`V5b`** | `qwen36-35b-dflash` `-otd selector_(predecessor\|successor).weight=CPU` | **`-2,17 %`** (`24,39 -> 23,86 t/s`, `0/3`) | Zusätzlicher CPU-Split zerbricht den `DFlash2` CUDA-Graph |
+| **`Cand 1`** | Naives ID-Prefix FR-Spec / VocabTrim auf `lm_head` | **`-5 %..-14,3 %`** Regression | OOV-Strafe auf deutschen Umlauten und BPE-Subword-Tokens mit höheren Token-IDs (nur korpus-kalibriertes Frequenz-FR-Spec zulässig!) |
+| **`Cand 3A`** | `DFlash2-Conv-Fusion` (`216 -> 24` CUDA-Ops in `ssm-conv.cuh/cu` + `ggml-cuda.cu`) | **Neutral im Steady-State** (`en_tech -0,19 %` `1/3`, `de_uml -0,18 %` `1/3`, `code_cpp +0,49 %` `3/3`, `0 MiB` VRAM-Delta) | PTX/Parity makellos (`18/32` Regs, `0 B` Spill, `100 %` Occ, `100 %` bit-exakt, `7.104` Launches/Run eingespart), aber der Multi-Shape CUDA-Graph aus Slice `V1` versteckt den Launch-Overhead bereits weitgehend |
+| **`R4`** | `sm_61` DP4A MMQ `Q4_K`/`Q6_K` `I=128` bei `J=64` | **`-4,8 %`** (`168,7 -> 160,6 t/s` auf `LFM2.5-Q4_K_M`) | Registerdruck überschreitet `65.536` Regs/SM -> Occupancy-Drop (`I=64` optimal) |
+| **Intel UHD 630 (`Vulkan0`)** | LLM-Inferenz auf CoffeeLake-H iGPU (24 EUs, `int dot: 0`) | **`10x..28x` langsamer** als `CUDA0`, **`3x..11x` langsamer** als 6C CPU (`LFM2.5` `7,11` tg16; `Gemma-4-26B` `4,72` tg16; `Qwen3.6` `3,12` tg16) | Kein INT8-Dot-Product, teilt `36,71 GB/s` DDR4-Bus und `48 W` Package-TDP mit der CPU |
+| **`H6b`** | `c_rows=4` `Q8_0` MMVQ auf `sm_61` | **`+62 ms`** pro Eval | Überschreitet `65.536` Regs/SM -> massiver `.local`-Memory-Spill |
+| **`K1` / `K2a` / `K3b`** | `blk.20..23` Whole-Row-Quant / Hit-Shedding / Global-Table-CPU | `K1`: `+11 ms` Barrier-Imbalance; `K2a`: neutral unter `45 W` PL1; `K3b`: `+1,01 ms` + 1-ULP Drift | `blk.20..23` liefen bereits bei `29..32,5 GB/s` (`80..88 %` DDR4) |
+| **`L2` / `L3` / `M1` / Pinning** | Graph-`memcmp`-Bypass / `cudaSetDeviceFlags` / `GGML_OPENMP=OFF` / `-C 0x3f --cpu-strict 1` | `L2`: `+0,17 ms`; `L3 block`: `+5,0 ms`; `M1 --poll 50`: `+9,6 ms` (`--poll 2`: `+0,43 ms`); Pinning: `+0,46 ms` | `gpu_launch` (`2,76 ms`) ist Treiber-`ioctl`; `libgomp` (`GOMP_SPINCOUNT=300000`) trifft den `45 W` PL1 Sweet-Spot besser als Threadpool/Busy-Spin (`OMP_WAIT_POLICY=ACTIVE` `+0,8 ms`) |
+| **`N0` / `N1` / `N2`** | `MADV_COLLAPSE` THP / Predictive Prefetch `cpu_share < 0,98` / Offline-SoA `_r4` | `N0`: `-0,11 ms` (`2/3`) bei `+4 s` Load; `N1`: `84,98 -> 86,01..88,10 ms`; `N2`: `< 0,4 t/s` Decke | Ein `4,27 MiB` Experten-Upload kostet `~0,45 ms` (`>= 6,5` Hits nötig zum Break-Even); `_r4` bricht direkten `mmap`-GPU-MoE-Cache-Upload |
+| **`Q1-IQ4_XS` / `R2-Stage` / `R3`** | `IQ4_XS` Repack / `2x4 MiB` Sync-Stage / MoE Reduction-Pinning | `IQ4_XS`: `-2,5 %` + 1-ULP; `R2-Stage`: `-2,7..-7,4 %`; `R3`: `-1,0 %` tg (`0/3`) | `80/120` Tensoren in `Qwen3.6-UD-IQ4_XS` waren `IQ3_S`; Host-`memcpy`-Stall langsamer als direkter CUDA-DMA |
+| **Config-Mythen (Phase A)** | `gemma4-e2b` GPU-PLE (`ub=1024`) / `lfm3 ub=1024` / `gemma4-26b q4_0` KV | `gemma4-e2b`: `+1.483 MiB` VRAM & langsamer; `lfm3`: `+198 MiB` & langsamer; `gemma4-26b q4_0`: `21,0` vs. `21,7 t/s` (`q8_0`) | CPU-PLE + `ub=512` + `q8_0/q8_0` KV (`f16/f16` auf `gemma4-e2b`) dominieren in Tempo, VRAM und Präzision gleichzeitig |
+
+---
+
+## 3. Physik der zwei Mauern: B=1 Speichermauer vs. Spekulative Mauer
+
+Wer lokale Inferenz bis an das physikalische Limit optimiert, trifft nacheinander auf **zwei grundverschiedene Mauern**: zuerst die klassische **Von-Neumann-Speichermauer bei Batchgröße `B = 1`**, danach die **Spekulative Mauer bei Sparse-MoE-Modellen**.
+
+### 3.1 Fundamentale Gleichung spekulativer Dekodierung
+
+Der effektive Durchsatz jeder spekulativen Dekodierung (N-Gram, SuffixDecoding, MTP, DSpark, DFlash2) folgt exakt dieser Gleichung:
+
+$$\text{tok/s} = \frac{1 + E[\text{accepted}]}{T_{\text{draft}}(K) + T_{\text{verify}}(K + 1)}$$
+
+Dabei bedeuten:
+- `K`: Anzahl der vorgeschlagenen Draft-Tokens pro Runde.
+- `tau(K) = 1 + E[accepted]`: Erwartete Anzahl gültiger Tokens pro Verifikationsschritt (mindestens `1` Bonus-/Korrekturtoken vom Zielmodell).
+- `T_draft(K)`: Zeit für die Erstellung der `K` Entwurfstokens (`~0,05 ms` bei N-Gram/Suffix, `~10..25 ms` bei kleinen neuralen Draftern inkl. Graph-Overhead).
+- `T_verify(K + 1)`: Zeit des Zielmodells, um alle `K + 1` Tokens parallel in einem Vorwärtspass zu prüfen.
+
+### 3.2 Dense-Modelle vs. Sparse-MoEs (Experten-Fan-Out)
+
+| Dimension | Dense-Modelle (`Gemma-4-E2B`, `LFM3-1.7B`) | Sparse-MoE-Modelle (`Qwen3.6` 256-Exp, `Gemma-4-26B` 128-Exp, `Inkling-2` 128-Exp) |
+| :--- | :--- | :--- |
+| **Mauer 1 (`B=1` Speichermauer)** | Jedes Gewicht wird für `1` Token aus GDDR5 geladen (`LFM3` bereits bei `80,7 / 82,39 GB/s = 98 %`). Ohne Spekulation physikalisch kaum mehr steigerbar. | Pro Token werden `~1,7..2,5 GB` kalte Experten aus DDR4 (`36,71 GB/s`) + Dense/Hot-Cache aus GDDR5 (`82,39 GB/s`) gelesen. |
+| **Verhalten bei `Verify(B = K+1)`** | **Gewichte werden genau 1x geladen** und in Registern/SMEM auf alle `K+1` Tokens angewendet, bis das Pascal INT8 **`__dp4a`-Compute-Limit** greift (`T_verify(K+1) ≈ T_verify(1)`). | **Experten-Fan-Out (Coupon-Collector-Effekt):** Jedes der `B` Tokens wählt eigene Top-`k` Experten. Bei **`B = 4`** aktiviert der Router typischerweise **`~20..24` eindeutige Experten** statt `8` -> **`~2,7x` mehr DDR4-Bytes**! |
+| **Reale Messwerte auf Orion** | `Gemma-4-E2B`: Plain `42,1 t/s` -> mit Zero-VRAM N-Gram/MTP **`55..75 t/s` (`1,5x..3x` über `B=1`-Mauer)**. | `Inkling-2-Mini` (`128` Exp, `Top-8`): `B=1` = `84,7 ms` (`11,8 t/s`), `Verify(B=2)` = `166,6 ms`, `Verify(B=3)` = `198,8 ms`, `Verify(B=4)` = `243,7 ms` -> selbst `87,3 %` Pos-1-Akzeptanz (`n_max=1`: `10,34 t/s`) verliert gegen Plain! |
+| **Wann gewinnt ein neuraler Drafter?** | Fast immer (solange `E[accepted] > 0,5` und `T_draft` klein bleibt). | Nur bei **sehr hoher Akzeptanz** (`Qwen3.6-DFlash2` `85,0 %` -> **`26,83 t/s`** vs. `19,0 t/s` Plain; `Gemma-4-26B-MTP` `78,6 %` -> **`27,3 t/s`** vs. `23,7 t/s`) **plus** U4b `MMQ J=8` Idle-Warp-Skip & V1 Multi-Shape CUDA Graph! |
+
+**Wichtiger Hardware-Kontrast:** Sobald ein Sparse-MoE **vollständig in schnellem VRAM liegt** (z. B. RTX 3090 `936 GB/s` oder Strix Halo `256 GB/s` ohne `4 GiB`-Cache-Verdrängung), kostet der Fan-Out deutlich weniger Zeit und der Drafter verdrängt keinen MoE-Cache -> die Spekulative Mauer verschiebt sich drastisch nach oben (`n_max = 5..8`).
+
+### 3.3 Vier verlustfreie Wege über die Spekulative Mauer
+
+Um auch bei Hybrid-MoEs den Nenner `T_draft(K) + T_verify(K+1)` zu drücken und den Zähler `1 + E[accepted]` zu maximieren, greifen vier komplementäre Mechanismen:
+
+1. **Draft-while-Verify Pipelining:** Die leichte GPU-Berechnung des Drafters wird asynchron gegen den CPU-MoE-Tail bzw. I/O-Wartezeiten überlappt, sodass `T_draft(K)` aus dem kritischen Pfad verschwindet.
+2. **Adaptive Draft-Länge (`P_surv` / `AdaptiveSD` / `p_min`):** Statt fixer Draft-Länge `K` bricht der Controller den Entwurf dynamisch ab, sobald die kumulierte Überlebenswahrscheinlichkeit `P_surv = prod(p_i)` unter die reale MoE-Fan-Out-Grenzkostenkurve `dT_verify/dK` fällt. Ergebnis: kurzes `K=1..2` in kreativer Prosa (minimiert DDR4-Fan-Out), langes `K=4..8` in strukturiertem Code/JSON.
+3. **SuffixDecoding & Multi-Stage N-Gram-Kaskade:** Vorschalten einer Zero-VRAM-Kaskade (`ngram-map-k,ngram-mod,ngram-cache` bzw. Suffix-Automaton, `~0,05 ms` Draft-Latenz, `0 MiB` VRAM-Verlust für den MoE-Cache). Bei Code-Refactoring, Tool-Outputs und Agent-Loops erreicht diese Stufe bis zu `100 %` Akzeptanz ohne einen einzigen Byte VRAM-Verdrängung.
+4. **Hot-Shared-Expert Batch-Routing & mehrsprachig-sicheres Frequenz-FR-Spec:**
+   - Im Verify-Batch den GPU-Shared-Expert (Slice P1) und den Hot-MoE-Cache über alle `B` Tokens dedupliziert bedienen, damit heiße Experten nur einmal geladen werden.
+   - Für den `lm_head`-Engpass bei großen Vokabularen (`150K..256K` Tokens) ein **mehrsprachig-sicheres Frequenz-FR-Spec** auf Basis realer Korpus-Frequenzen (Deutsch + Englisch + Code inkl. Umlaute/Subwords), statt naiver Token-ID-Präfix-Abschneidung (vgl. widerlegtes Cand 1).
+
+---
+
+## 4. Shannon-Entropie vs. Semantische/Strukturelle Kompression
+
+Eine der wichtigsten Grundfragen lokaler KI lautet: *Lassen sich quantisierte Modellgewichte im Speicher oder auf der NVMe verlustfrei weiter komprimieren?* Die Antwort liefert nicht Bauchgefühl, sondern die direkte Shannon-Entropie-Messung auf unseren eigenen Orion-GGUFs.
+
+### 4.1 Echte Shannon-Entropie-Messungen direkt auf Orion-GGUFs
+
+Direkt auf den produktiven Modell-Dateien unter `./ai-stack/models/` gemessen:
+
+| Format & gemessene Orion-Datei | Byte-Entropie `byte_H` | % von 8 Bit | `zlib` Ratio | Block-/Substruktur-Entropie | Ideales ANS-Limit | Max. verlustfreie Ersparnis | Ingenieur-Fazit |
+| :--- | :---: | :---: | :---: | :--- | :---: | :---: | :--- |
+| **`F16`**<br>`LFM2.5-DSpark-F16` | `6,07 / 8 b` | `75,9 %` | `77,1 %` | `hi = 5,50 b`, `lo = 5,01 b` | **`65,6 %`** | **`-34,4 %`** | **DFloat11 / ZipNN lohnt massiv!** (FP16/BF16-Exponenten tragen enorme Redundanz) |
+| **`Q4_0`**<br>`LFM2.5-24B-QAD-Q4_0` | `7,55 / 8 b` | `94,3 %` | `95,2 %` | `sc_H = 5,18 b`, `qs_nib_H = 3,77 / 4,0 b` | **`90,9 %`** | **`-9,1 %` max.** | Moderates Potenzial; nur über langsame Links (NVMe/PCIe) via leichtgewichtiges `tANS` prüfenswert |
+| **`Q8_0`**<br>`LFM3-1.7B-Q8_0` | `7,63 / 8 b` | `95,4 %` | `96,1 %` | `sc_H = 5,75 b`, `qs_H = 7,64 / 8,0 b` | **`94,1 %`** | **`-5,9 %` max.** | Dekompressions-Aufwand lohnt im DDR4/GDDR5-Hotpath nicht |
+| **`Q4_K`**<br>`Qwen3.6-35B-UD-Q4_K_S` | `7,79 / 8 b` | `97,4 %` | `98,0 %` | `qs_nib_H = 3,86 / 4,0 b` (`96,6 %`) | **`~96..97 %`** | **`-3..4 %` max.** | **Praktisch unkomprimierbar** (K-Quant-Superblocks schöpfen die Bit-Entropie fast voll aus) |
+| **`Q6_K`**<br>`Qwen3.6 output.weight` | `7,94 / 8 b` | `99,2 %` | `99,2 %` | Nahe Gleichverteilung | **`> 99 %`** | **`< 1 %`** | **Reines statistisches Rauschen** (Shannon-Bit-Decke erreicht) |
+
+**Kernerkenntnis:** Verlustfreie Entropie-Codierung (`DFloat11`, `ZipNN`, `ANS`) ist ein gewaltiger Hebel für **16-Bit-Gewichte (`BF16`/`F16`: `-30..-34,4 %`)**, prallt aber bei modernen **4-Bit- und 6-Bit-K-Quants (`Q4_K`/`Q6_K`)** hart an der Shannon-Grenze (`97,4..99,2 %`) ab. Wer bei `Q4_K`/`Q4_0`-MoEs trotzdem deutlich weniger Bytes bewegen will, muss **strukturelle und semantische Redundanz** jenseits der Byte-Ebene nutzen.
+
+### 4.2 Die 4 objektiven Metriken für semantische & strukturelle Information
+
+Um strukturelle Verfahren sauber zu bewerten, ohne in blinde Qualitätsverluste zu laufen, nutzt das Orion-Playbook genau 4 objektive Metriken:
+
+1. **Activation-Aware SVD Rang `r_99` auf MoE-Differenzen (`W_i - W_base`):**
+   - Zerlegt die Experten eines Layers in eine gemeinsame Basis `W_base` plus niedrig-rangige Experten-Deltas `Delta_i = W_i - W_base ≈ U_i V_i^T` im kalibrierten Aktivierungsraum (`X * Delta_i`).
+   - Der minimale Rang `r_99`, der `99 %` der Aktivierungs-Varianz abdeckt, misst exakt das strukturelle Kompressionspotenzial von **Shared-Basis + Low-Rank-Delta**-Architekturen (wie `D2-MoE` / `Sub-MoE`).
+2. **Effektive Router-Entropie `k_eff = exp(H(p))`:**
+   - Berechnet aus der normierten Router-Verteilung `p = (p_1, ..., p_k)` der Top-`k`-Experten via `H(p) = -sum_i p_i * ln(p_i)`.
+   - `k_eff = 1,0` bedeutet volle Konzentration auf einen einzigen Experten; `k_eff = k` bedeutet gleichmäßige Verteilung über alle `k` Experten. Dient als objektives Maß für die reale Routing-Redundanz und steuert opt-in dynamisches Top-p-Routing (Slice O1).
+3. **Bedingte Output-Entropie `H(Y_t | Kontext) = log2(PPL)`, `KL(P_target || P_draft)` & Akzeptanz `tau(K)`:**
+   - Misst den tatsächlichen Informationsgehalt pro generiertem Token. Niedriges `H(Y_t | Kontext)` (Code, Strukturdaten, Boilerplate) und kleine Divergenz `KL(P_target || P_draft)` treiben `tau(K) = 1 + E[accepted]` nach oben und bestimmen das theoretische Deckenpotenzial spekulativer Verfahren.
+4. **Qualitäts-Schutzschild via autoregressiver KLD + deterministischer Code-/Mathe-Checks:**
+   - Pflicht-Messung: **`llama-perplexity --kl-divergence -ub 16`** gegen die unveränderte Baseline.
+   - Verbindliche Qualitätskorridore:
+     - **`KLD = 0,0000`:** Bit-exakt (Standard für alle verlustfreien Orion-Presets).
+     - **`KLD < 0,005`:** Zulässiger Korridor für explizit gekennzeichnete Opt-in-Fast-Modi.
+     - **`KLD > 0,05`:** **Defekt / zwingend verworfen** (vgl. Slice V4 `Inkling-2 last_loop` mit `Mean KLD = 0,1378` und `+10,63 %` PPL).
+   - Flankiert durch deterministische Code- und Mathe-Verifikationen (`pytest`, SymPy, feste Greedy-Suiten in `logit_regression_gate.py`).
+
+### 4.3 Forschungs-Schnittstelle: 2024..2026er Paper-Audit (Abgeschlossen)
+
+> **Status (`2026-11-25 13:37`, `VICTORY CONFIRMED`):** Der vollständige, live-verifizierte `414`-Zeilen-Forschungsbericht des Orion Paper Research Teams (`<agent-run>`) liegt unter `docs/PAPER_RESEARCH_2026_EN.md` vor (`85.420` Bytes, `0` Em-/En-Dashes). Er trennt alle 2024..2026er Verfahren streng in **13 zu 100 % verlustfreie W-Phase-Backlog-Slices (`W1..W13`)**, eine strikt isolierte **Semantische Opt-In-Kategorie (Section 4)** sowie einen **Ausschluss-Katalog** (u. a. warum `D2-MoE`/`Sub-MoE` nicht auf bereits quantisierte `Q4_0`/`Q4_K`-GGUFs anwendbar sind und `EntroLLM` unsere Shannon-Messungen aus 4.1 theoretisch bestätigt). Die vollständige Synthese ist in **Kapitel 7** dokumentiert.
+
+---
+
+## 5. Multi-Hardware-Playbook: RTX 3090, AMD Strix Halo, Lenovo Yoga 7 & Server-Builds
+
+Die auf Orion gewonnenen Architektur-Prinzipien (Roofline-First, MoE-Cache-Dimensionierung, `q8_0/q8_0` vs. `f16/f16` KV, Speculative Verify, getrennte Endpunkte statt LAN-RPC) skalieren direkt auf stärkere Desktop-, Mobil- und Server-Hardware.
+
+### 5.1 Hardware-Gesamtvergleich
+
+| Plattform | GPU / Compute | Speicher & reale Bandbreite | Typisches Ziel-Modell-Spektrum | Realistische Decode-Performance |
+| :--- | :--- | :--- | :--- | :--- |
+| **Workstation Orion** (ThinkPad P52) | Quadro P1000 (`sm_61`, `4 SMs`) + i7-8850H (`6C/12T`) | `4 GiB` GDDR5 (`82,39 GB/s`) + `32 GiB` DDR4 (`36,71 GB/s`) | `2B..35B` (Dense 100 % GPU; MoE Hybrid-Cache) | `2B`: `37..55+ t/s`; `24B..35B` MoE: `19..29,8 t/s` (`26,8` DFlash2) |
+| **Lenovo Yoga 7 14ARB7** (`82QF`) | Radeon 680M (`RDNA2`, 12 CUs) + Ryzen 7 6800U (`8C/16T`) | `16 GB` LPDDR5-6400 fest verlötet (`~70..78 GB/s`; Win11 WDDM `~8..9,5 GB` GPU) | `2B..9B` lokal (100 % Vulkan-GPU) + Remote-Client für `24B..235B` | `Gemma-4-E2B + MTP`: **`55..75 t/s`**; `8B`: flüssiger Alltag |
+| **NVIDIA RTX 3090** | Ampere `sm_86` (Tensor Cores, FP16/BF16/INT8) | **`24 GB` GDDR6X @ `936 GB/s`** | Alle `24B..35B` MoEs 100 % VRAM; `70B..122B` im Orion-Hybrid-Modus | `24B..35B` MoE + Drafter (`n_max=5..8`): **`120..280+ t/s`** |
+| **AMD Strix Halo** (Ryzen AI Max+ 395) | Radeon 8060S (`gfx1151`, RDNA3.5, 40 CUs) | **`128 GB` Unified LPDDR5X-8000 @ `256 GB/s`** (`~112 GB` GPU-Budget) | `35B` @ `128K..256K` (`f16` KV), `122B`, `235B` 100 % Unified GPU | `Qwen3.6-35B` DFlash2: **`140..200+ t/s`**; `122B`: **`30..50+ t/s`**; `235B`: **`15..25 t/s`** |
+| **Build A: Budget-Server** (`~800..1.300 EUR`) | 1x MI50 `32 GB` (`gfx906`) oder RTX 3090 + EPYC 7002/7003 | `32 GB` HBM2 (`1.024 GB/s`) + **`256..512 GB` 8-Ch DDR4 ECC (`~180 GB/s`)** | **`235B..671B`** Riesen-MoEs (Dense/KV/Hot-Cache in HBM2, Cold-MoE 8-Ch DDR4) | `235B..671B` MoE: **`10..30+ t/s`** |
+
+### 5.2 NVIDIA RTX 3090 (24 GB GDDR6X @ 936 GB/s, `sm_86`)
+
+#### Exakte CMake-Build-Flags
+
+```bash
+cmake -B build -G Ninja \
+  -DGGML_CUDA=ON \
+  -DCMAKE_CUDA_ARCHITECTURES=86 \
+  -DGGML_CUDA_FA_ALL_QUANTS=ON \
+  -DGGML_NATIVE=ON
+cmake --build build --target llama-server llama-cli llama-bench test-backend-ops -j$(nproc)
+```
+
+#### Runtime-Strategie
+- **Alle 24B..35B MoEs zu 100 % im VRAM:** `LFM2.5-24B` (`12,65 GiB`), `Gemma-4-26B` (`13,27 GiB`), `Inkling-2-Mini` (`15,47 GiB`) und `Qwen3.6-35B-UD-Q4_K_S` (`19,46 GiB`) passen vollständig in `24 GB` GDDR6X. Ohne DDR4-Flaschenhals skaliert die spekulative Draft-Länge auf **`spec-draft-n-max = 5..8`** und liefert **`120..280+ t/s`**!
+- **70B..122B Modelle (Orion-Hybrid-Stack hochskaliert):** Dasselbe Orion-Hybrid-Konzept (`override-tensor = \.ffn_.*_exps=CPU` + MoE-Cache + S1b/T3-Prefetch), aber mit **`moe-cache-mib = 16000..18000`** im 936-GB/s-GDDR6X.
+
+### 5.3 AMD Strix Halo (Ryzen AI Max+ 395, 128 GB LPDDR5X-8000, `gfx1151`)
+
+#### Linux-Kernel (`>= 6.12 / 6.14`) GRUB-Parameter für `~112 GB` Unified VRAM
+
+Standardmäßig begrenzt der Linux-`amdgpu`/`ttm`-Treiber das GTT-/VRAM-Budget deutlich unterhalb der 128 GB System-RAM. Für ca. `112 GiB` (`114.688 MiB`) Unified GPU-Budget in `/etc/default/grub` ergänzen:
+
+```bash
+# /etc/default/grub -> in GRUB_CMDLINE_LINUX_DEFAULT eintragen:
+amdgpu.gttsize=114688 ttm.pages_limit=29360128
+
+# Danach GRUB aktualisieren und neu starten:
+# Debian/Ubuntu: sudo update-grub
+# Arch/Manjaro:  sudo grub-mkconfig -o /boot/grub/grub.cfg
+```
+
+*(Hinweis: `29360128 * 4 KiB = 114.688 MiB = 112 GiB`; lässt `~16 GiB` Reserve für Linux-Kernel, Desktop und OS-Caches.)*
+
+#### Vulkan vs. ROCm (`gfx1151`) CMake-Flags & Verifizierte Strix-Halo-Fallen
+
+```bash
+# Variante A: Vulkan RADV (VK_KHR_cooperative_matrix, sehr stabil, oft top auf gfx1151)
+cmake -B build-vk -G Ninja \
+  -DGGML_VULKAN=ON \
+  -DGGML_NATIVE=ON
+cmake --build build-vk --target llama-server llama-cli llama-bench -j$(nproc)
+
+# Variante B1: ROCm / HIP Standard (OHNE ROCWMMA_FATTN als Pflicht-Baseline!)
+cmake -B build-rocm -G Ninja \
+  -DGGML_HIP=ON \
+  -DAMDGPU_TARGETS=gfx1151 \
+  -DGGML_NATIVE=ON
+cmake --build build-rocm --target llama-server llama-cli llama-bench -j$(nproc)
+
+# Variante B2: ROCm / HIP mit ROCWMMA_FATTN (NUR nach eigenem Long-Context-Prefill-A/B!)
+cmake -B build-rocm-wmma -G Ninja \
+  -DGGML_HIP=ON \
+  -DAMDGPU_TARGETS=gfx1151 \
+  -DGGML_HIP_ROCWMMA_FATTN=ON \
+  -DGGML_NATIVE=ON
+cmake --build build-rocm-wmma --target llama-server llama-cli llama-bench -j$(nproc)
+```
+
+> **Zwei verifizierte Strix-Halo-Fallen (unbedingt beachten):**
+> 1. **`--no-mmap` ist Pflicht:** Auf Strix Halo beim Start von `llama-server` / `llama-cli` unbedingt **`--no-mmap`** setzen (sonst drohen starke Performance-Klippen unter ROCm und extrem langsames Modell-Laden unter Vulkan).
+> 2. **`-DGGML_HIP_ROCWMMA_FATTN=ON` Long-Context-Falle:** Dieses Flag kann Long-Context-Prefill auf `gfx1151` drastisch ausbremsen. Daher **immer** im direkten A/B gegen ROCm **ohne** `ROCWMMA_FATTN` sowie gegen **Vulkan RADV (`VK_KHR_cooperative_matrix`)** gegentesten!
+>
+> **Verifizierte Strix-Halo Community-Repos:** `kyuz0/amd-strix-halo-toolboxes` (ROCm-/Vulkan-Container & Tuning-Skripte) und `halo-box/strix-llama.cpp`.
+
+#### Ziel-Presets auf Strix Halo (`256 GB/s` Unified Memory)
+- **`Qwen3.6-35B-A3B` (`128K..256K` Kontext):** Mit nativem **`f16/f16` KV-Cache** (kein KV-Quantisierungs-Overhead nötig) + `DFlash2` -> **`140..200+ t/s`**.
+- **`Qwen3.5-122B` (Sparse-MoE):** Passt komplett in die `112 GiB` Unified VRAM -> **`30..50+ t/s`**.
+- **`Qwen3-235B` (Sparse-MoE):** Passt bei `Q3/Q4`-Quantisierung komplett in Unified VRAM -> **`15..25 t/s`**.
+
+### 5.4 Kombi-Architektur RTX 3090 + Strix Halo in Open WebUI
+
+- **Empfohlene Topologie: Getrennte `llama-server`-Endpunkte** statt LAN-RPC!
+  - **Endpunkt 1 (RTX 3090, `936 GB/s`):** Alle extrem reaktionsschnellen `2B..35B`-Modelle (`120..280+ t/s`), Vision/Multimodal-Encode, schnelle Coding-Agent-Schleifen und Best-of-N-Samplings.
+  - **Endpunkt 2 (Strix Halo, `112 GiB` Unified):** Ultra-Long-Context (`128K..256K` `f16` KV) sowie `122B..235B` Deep-Reasoning-Modelle (`15..50+ t/s`).
+  - Beide Endpunkte werden in Open WebUI parallel als separate OpenAI-API-Verbindungen registriert (`http://<3090>:8081/v1` und `http://<strix-halo>:8081/v1`).
+- **Warum kein LAN-RPC-Split:** Über `1..2,5 GbE` (`~125..300 MB/s`) ist das Netzwerk `850x..3.000x` langsamer als LPDDR5X/GDDR6X. Layer-Splitting über LAN-RPC zwingt jeden einzelnen Forward-Pass in Netzwerk-Roundtrips und degradiert beide Maschinen gleichzeitig.
+
+### 5.5 Lenovo Yoga 7 14ARB7 (82QF, Ryzen 7 6800U / 16 GB)
+
+- **Hardware-Realität:** AMD Ryzen 7 6800U (`8C/16T` Zen 3+) + integrierte **Radeon 680M** (`RDNA2`, 12 CUs) + **`16 GB` LPDDR5-6400 fest verlötet** (**kein SO-DIMM-Slot, kein RAM-Upgrade möglich**).
+- **Windows 11 WDDM 50-%-Shared-Limit:** Unter Windows 11 begrenzt WDDM den gemeinsam genutzten GPU-Speicher standardmäßig auf ca. `50 %` des System-RAM -> praktisch nutzbares Vulkan-GPU-Budget **`~8..9,5 GB`** bei voller Unified-Speicherbandbreite von **`~70..78 GB/s`** (nahezu das Niveau der Quadro P1000 GDDR5, aber mit doppelt so viel nutzbarem VRAM!).
+- **Optimale lokale Modelle (`2B..9B`, `llama.cpp` Vulkan-Backend):**
+  - `LFM3-1.7B-Q8_0` (ultraschnell, winziger Footprint)
+  - `Gemma-4-E2B` + MTP (**`55..75 t/s`**)
+  - `Gemma-4-E4B`
+  - `Qwen3-8B` (passt sauber in `~8..9,5 GB` inkl. Kontext)
+- **Workflow für `24B..35B+`:** Das Yoga 7 arbeitet mobil autark auf `2B..9B` und greift für `24B..35B+` (oder `122B..235B`) per WireGuard/Tailscale/LAN direkt auf Orion, RTX 3090 oder Strix Halo zu.
+
+### 5.6 Günstige Alternativen für 100B..671B Riesenmodelle (Build A / B / C)
+
+| Build | Hardware-Kern | Kostenrahmen (ca.) | Modellklasse & erwartetes Tempo | Stärken / Grenzen |
+| :--- | :--- | :---: | :--- | :--- |
+| **Build A (EPYC + HBM2/3090)** | Gebrauchter **8-Channel AMD EPYC 7002/7003** (`~180 GB/s` real) + **`256..512 GB` DDR4 ECC** + **1x AMD MI50 `32 GB` HBM2 (`1.024 GB/s`)** oder **RTX 3090** | **`~800..1.300 EUR`** | **`235B..671B`** Sparse-MoEs: **`10..30+ t/s`**! | Unschlagbares EUR-pro-GB-Verhältnis für Riesen-MoEs; erfordert Server-/Workstation-Gehäuse & Netzteil |
+| **Build B (Strix Halo 128 GB)** | AMD Ryzen AI Max+ 395 + `128 GB` LPDDR5X-8000 (`256 GB/s`) | Kompakt-Workstation / Mini-PC | `35B` (`140..200+ t/s`), `122B` (`30..50+ t/s`), `235B` (`15..25 t/s`) | Leise, kompakt, niedriger Idle-Verbrauch, 100 % Unified GPU; hartes Limit bei `~112 GiB` GPU-Budget |
+| **Build C (Direct-NVMe Streaming)** | GPU mit PCIe Gen4/Gen5 x16 + `4x` NVMe RAID/Striping + P2PDMA-Engine (Kapitel 6) | Variabel (nutzt günstigen Flash statt teurem RAM) | Modelle **`> 500 GB`** bzw. jenseits physischer RAM-Kapazität | Bandbreite begrenzt durch GPU-PCIe-Link (`Gen4 ~28 GB/s`, `Gen5 ~56 GB/s`); nur mit Hot-Expert-Cache & Batch-Dedup flüssig |
+
+---
+
+## 6. Direct-NVMe / P2PDMA / Radeon Pro SSG Deep Dive
+
+Wenn Modelle größer werden als VRAM und System-RAM zusammen, stellt sich die Frage nach **direktem Streaming von NVMe-Flash in den GPU-Speicher ohne Umweg über CPU und DDR4**. Historischer Vorläufer dieser Idee ist die AMD Radeon Pro SSG (2017); die moderne Umsetzung kombiniert P2PDMA, 4-Way Expert-Striping und Zipf-Caching.
+
+### 6.1 Verifizierte Specs der 2017er AMD Radeon Pro SSG & Quellenabgleich
+
+| Merkmal | Verifizierte Spezifikation (AMD Radeon Pro SSG, 2017) |
+| :--- | :--- |
+| **GPU-Architektur** | Vega 10 (`gfx900`), `64 CUs` (`4.096` Shader) |
+| **Rechenleistung** | `12,3 TFLOPS` FP32 / `24,6 TFLOPS` FP16 (Rapid Packed Math), **kein `dot4` (`s_dot4_i32_i8`)** |
+| **VRAM** | **`16 GB` HBM2 ECC @ `483,84 GB/s`** |
+| **On-Board-SSG-Flash** | **`2 TB` NVMe Flash im RAID-0** |
+| **Interner PCIe-Switch** | **PLX PEX8747** (`48`-Lane PCIe-3.0-Switch auf dem Board) |
+| **AMD-Bandbreitenangabe** | bis **`8 GB/s` Lesen** / **`6 GB/s` Schreiben** |
+| **Leistungsaufnahme** | **`< 260 W`** Board-Power |
+
+**Ehrlicher Quellenabgleich (Hardware-Bestückung vs. PCIe-3.0-Drahtphysik):**
+- In zeitgenössischen Datenblättern, Reviews und Teardowns finden sich teils Angaben über **2x 1 TB M.2** (entspricht 2x PCIe 3.0 x4 = `8` Lanes -> physikalische Drahtgrenze **`~7 GB/s`** effektiv) und teils **4x 512 GB M.2** (entspricht 4x PCIe 3.0 x4 = `16` Lanes -> theoretische PCIe-3.0-x16-Drahtphysik **`~13 GB/s`**, real durch Switch-/Controller-Overhead nahe der AMD-Angabe von `~8 GB/s`).
+- Für LLM-Inferenz hat die 2017er SSG zudem zwei harte Hürden: `gfx900` besitzt kein INT8-`dot4` und wird von aktuellen ROCm-Releases nicht mehr offiziell gepflegt. Als **Architektur-Blaupause** (GPU + lokaler PCIe-Switch + parallele NVMes) ist das Prinzip jedoch aktueller denn je.
+
+### 6.2 Layer-Split vs. 4-Way Expert-Striping über PCIe Gen3/Gen4/Gen5
+
+- **Warum klassischer Layer-Split bei MoEs bremst:** Verteilt man komplette Layer nacheinander über mehrere SSDs, liest im kritischen Pfad immer nur *eine* SSD gleichzeitig (`~3..7 GB/s`), während die anderen Laufwerke warten.
+- **Warum 4-Way Expert-Striping parallel skaliert:** Jeder einzelne MoE-Experte wird über **4 unabhängige NVMe-SSDs** gestript (z. B. `4 x 128 KiB` Stripes). Sobald der Router die aktiven Top-`k`-Experten ermittelt, feuern alle 4 NVMes gleichzeitig parallele DMA-Reads.
+- **Harte physikalische Decke = PCIe-Link der GPU:**
+
+| PCIe-Generation (GPU x16) | Effektive reale DMA-Decke | Vergleich mit RAM / Praxis-Einordnung |
+| :--- | :---: | :--- |
+| **PCIe Gen3 x16** | **`~13 GB/s`** | `~35 %` von Orion-DDR4 (`36,7 GB/s`); nur mit starkem HBM2/VRAM-Hot-Cache nutzbar |
+| **PCIe Gen4 x16** | **`~28 GB/s`** | Bereits **`76 %` von Dual-Channel DDR4**; auf RTX 3090 / EPYC Rome+Milan praxistauglich |
+| **PCIe Gen5 x16** | **`~56 GB/s`** | **Schneller als Dual-Channel DDR4 (`1,5x`)**; mit `4x` Gen5 NVMe echte Hochgeschwindigkeits-Flash-Inferenz |
+
+### 6.3 Die 6-Ebenen-Direct-NVMe-Engine & GitHub-Referenzen
+
+Eine praxistaugliche Direct-NVMe-Inferenz-Engine für große Sparse-MoEs kombiniert sechs ineinandergreifende Ebenen:
+
+```text
++-----------------------------------------------------------------------------+
+| Ebene 6: 1-Layer-Lookahead-Expert-Prefetch (Overlap Compute L mit I/O L+1) |
++-----------------------------------------------------------------------------+
+| Ebene 5: HBM2/VRAM-Drafter + dedupliziertes LBA-Batch-Verify (K+1 Tokens)  |
++-----------------------------------------------------------------------------+
+| Ebene 4: Verlustfreie On-GPU-Dekompression (DFloat11 BF16/F16; opt. tANS)  |
++-----------------------------------------------------------------------------+
+| Ebene 3: Zipf-Hot-Expert-Cache im HBM2/VRAM (faengt 50..80% der Aufrufe)   |
++-----------------------------------------------------------------------------+
+| Ebene 2: Zero-CPU P2PDMA / GPU-initiated NVMe I/O (kein DDR4-Umweg)        |
++-----------------------------------------------------------------------------+
+| Ebene 1: Raw-NVMe MoE-Direct Format + 4-Way Expert-Striping (ohne FS)      |
++-----------------------------------------------------------------------------+
+```
+
+1. **Ebene 1 (Raw-NVMe MoE-Direct Format + 4-Way Expert-Striping):** Verzicht auf Dateisystem und Linux-Page-Cache; Experten liegen als ausgerichtete, zusammenhängende LBA-Extents über 4 NVMes gestript, adressiert über eine winzige LBA-Lookup-Tabelle im RAM.
+2. **Ebene 2 (Zero-CPU P2PDMA / GPU-initiated NVMe I/O):** Daten fließen per PCIe Peer-to-Peer DMA (oder GPUDirect Storage / GPU-gesteuerter NVMe-Submission-Queue) direkt aus dem NVMe-Controller in den GPU-BAR-Adressraum, ohne den Host-DDR4-Bus zu belasten.
+   - **Verifizierte GitHub-Referenzen:**
+     - `xaskasdf/gpu-nvme-direct` (direkte GPU-NVMe P2PDMA-Anbindung)
+     - `xaskasdf/ntransformer` (NVMe-gestützte Transformer-Inferenz)
+     - `rscunha13/gdsllm` (NVIDIA GPUDirect Storage für LLMs)
+     - `kibbyd/llm_upper` (Direct-Storage- & P2P-LLM-Prototypen)
+3. **Ebene 3 (Zipf-Hot-Expert-Cache im HBM2/VRAM):** Da Experten-Aktivierungen stark Zipf-verteilt sind, fängt ein `16..32 GB` Hot-Cache im HBM2/VRAM den Großteil der Zugriffe ab (dasselbe Grundprinzip wie der Orion-MoE-Cache) und multipliziert die effektive NVMe-Bandbreite um `2x..4x`.
+4. **Ebene 4 (Verlustfreie On-GPU-Dekompression):** Direkte Umsetzung der Shannon-Messungen aus Kapitel 4:
+   - **`DFloat11`** für `BF16`/`F16`-Gewichte spart `~30..34 %` PCIe/NVMe-Volumen und dekomprimiert verlustfrei auf der GPU.
+   - **`tANS`** optional für `Q4_0` (max. `-9,1 %`, nur bei hartem I/O-Engpass); bei `Q4_K`/`Q6_K` weglassen (`97,4..99,2 %` Entropie).
+5. **Ebene 5 (HBM2-Drafter + dedupliziertes LBA-Batch-Verify):** Ein kompakter Drafter (`150..600 MiB`) läuft permanent im HBM2/VRAM. Beim Verifizieren von `B = K + 1` Tokens werden alle benötigten Cold-Experten-LBAs über den gesamten Batch **dedupliziert**, sodass jeder Cold-Experte genau 1x von der NVMe geladen und sofort für mehrere Tokens verrechnet wird.
+6. **Ebene 6 (1-Layer-Lookahead-Expert-Prefetch):** Ein leichter Early-Router-Prädiktor (oder der frühe Hidden-State-Abschluss) startet die P2PDMA-Reads für Layer `L+1`, während die GPU noch Dense-/Hot-Cache-Arbeit auf Layer `L` ausführt.
+
+### 6.4 Community-Stack für Legacy-AMD-GPUs (`MI50 32 GB`, `gfx906`)
+
+Für praxisnahe Budget-Server (Build A) ist die gebrauchte **AMD Instinct MI50 (`32 GB` HBM2 @ `1.024 GB/s`, `gfx906`)** der 2017er Radeon Pro SSG (`gfx900`) deutlich überlegen:
+- `gfx906` verfügt im Gegensatz zu `gfx900` über natives **`s_dot4_i32_i8`** (Hardware-INT8-Dot-Product) sowie doppelt so viel und doppelt so schnelles HBM2 (`32 GB` @ `1.024 GB/s` vs. `16 GB` @ `483,84 GB/s`).
+- Über den aktiven Community-Stack (**`llama.cpp-gfx906`** und gepatchte **ROCm 7.x**-Community-Toolchains) laufen moderne `Q4_0`/`Q4_K`/`Q8_0` MMQ- und FlashAttention-Kernel zuverlässig auf `gfx906`, womit eine einzelne MI50 im Verbund mit einem 8-Channel-EPYC `235B..671B`-MoEs lokal bei `10..30+ t/s` antreiben kann.
+
+---
+
+## 7. W-Phase Backlog (W1..W13, strikt 0 % verlustfrei) & Semantische Opt-In-Kategorie (Section 4)
+
+Dieses Kapitel fasst die live-verifizierte 5-Track-Forschungssynthese (`2024..2026`, `414` Zeilen, `85.420` Bytes) des Orion Paper Research Teams (`<agent-run>`, Quelle: `docs/PAPER_RESEARCH_2026_EN.md`) zusammen, vollständig abgeglichen gegen `./llama.cpp` (`b12631` / `e300919`), die Orion-Roofline und alle bereits gelandeten Phase-V-Slices.
+
+### 7.1 Quellcode-Korrekturen & Deduplizierung gegen `b12631` / Phase V8
+
+Die direkte Primärquellen- und Quellcode-Prüfung hat zwei kritische Fehlannahmen korrigiert und umfangreiche Duplikate eliminiert:
+
+1. **Korrektur `NVFP4` auf Orion:** `NVFP4` verwendet **keinen** generischen Dequantisierungs-Fallback. Native `sm_61` `__dp4a` + `__byte_perm` Kernel (`mmvq.cu:415..420, 1852..1856`, `vecdotq.cuh:335..391`, `mmq.cu:427..464` `I=64`) sowie CPU-`I2` Lo/Hi AVX2 (`quants.c:1616..1984`) sind bereits aktiv.
+2. **Korrektur `Gemma-4` (`attn_soft_cap == false` & `kv_shared`):** `src/models/gemma4.cpp:27, 504..507` setzt ausschließlich `f_final_logit_softcapping = 30.0` (post-`lm_head`), **nicht** `attn_soft_cap` (`false` in `FLASH_ATTN_EXT`). Die `DKQ=512` Global-Layer auf `Gemma-4-26B` und `Gemma-4-E2B` umgehen Slice `V8` (`fattn-vec`) **ausschließlich**, weil `fattn.cu:709` `fattn-vec` bei `Q->ne[0] <= 256` kappt und dadurch `fattn-tile` + `F16`-Scratch erzwingt. Zudem bricht `gemma4` `kv_shared` (`map_layer_ids`) `cache_prompt` **nicht** (Prefix-Reuse hängt nur von SWA via `--ctx-checkpoints` / `--swa-full` ab).
+3. **Bereits in `b12631` gemergt (nicht erneut vorschlagen):**
+   - **`PR #21038` Online FWHT / Hadamard KV-Rotation** (`llama-kv-cache.cpp:295..417`, `fwht.cu:10..240`, aktiv bei `q8_0/q8_0` KV).
+   - Upstream-PRs **`#32217`** (`b12406`, Inkling-2), **`#32342`** (`b12588`, Gemma-4 multi-seq PP), **`#32694`** (`b12600`, Inkling-2 Load), **`#32704`** (`b12611`, Inkling-2 NVFP4 Scale-Sharing-Fix) sowie **`#31356`** (vor `b12406`).
+   - `d2t` + `ggml_set_rows`, Composite `--spec-type`, `ORION_DSPARK_ADAPT` (nur Markov-DSpark), `--no-kv-offload-base` ISWA, `fattn-vec` `parallel_blocks` Split-KV, `ClassLRU` `3x` `layer_weight`, `ggml_cuda_try_gdn_cache_fusion`, `SSM_CONV+Bias+SiLU` und `K4a` Inkling-2 Channels-Major ShortConv.
+4. **Korrigierte Zitate & bereinigte Labels:** Unverifiziertes Label `Ghost-CRF` -> ersetzt durch **`S3-FIFO` / `W-TinyLFU` / `ARC`**; `HF PR #51161` -> **`HF PR #50099` (`modeling_dory.py`)**; `Qrita` -> **`arXiv:2602.01518`**; `AdaCode` -> **`https://aclanthology.org/2026.emnlp-main.269/`**.
+
+### 7.2 Gerankter W-Phase Backlog (`W1..W13`, 100 % verlustfrei)
+
+Jeder der 13 Kandidaten ist **trainingsfrei**, **strikt `0 %` verlustfrei** (bit-exakt oder exakte Ziel-Sampling-Verteilung) und direkt gegen die Orion-Roofline (`82,39 GB/s` GDDR5, `36,71 GB/s` DDR4, `13,03 GB/s` PCIe, `< 3.900 MiB` VRAM, `0 kB` Swap) validiert:
+
+| Slice | Kernmechanismus & Live-Verifizierte Quellen | Ziel-Modelle & Dateien | Erwarteter Effekt & Orion-Roofline-Begründung |
+| :---: | :--- | :--- | :--- |
+| **`W1`** | **`need_n_rs_seq()` für N-Gram-Drafter** (`common/common.h:420..431` gibt bisher `0u` für `NGRAM_*` / `DRAFT_SIMPLE` zurück!) + **`ReplaySSM`** (`arXiv:2610.13778`) / **`SpecLA`** (`2607.16673`) / **`LumoTree`** (`2609.23900`) / **`EvSpark`** (`DOI:10.64898/2026.09.02.749017`) / `PR #26623` Input-Ring-Buffer State Recovery | `LFM3`, `LFM2.5`, `Qwen3.6`, `Inkling-2`<br>`common/common.h`, `llama-memory-recurrent.cpp`, `delta-net-base.cpp` | **`+8 %..+25 %`** auf Code/Edit-N-Gram; `< 100 KiB` Input-Ring statt Klonen von 30 GDN-Matrix-States auf GDDR5 (`0 MiB` Extra-VRAM) |
+| **`W2`** | **MoE-Routing-Aware Verification Gating & Truncation:** **`Cascade`** (`arXiv:2506.20675`) + **`EVICT`** (`arXiv:2605.00342`, EMNLP 2026) + **`S2-MoE`** (`arXiv:2608.15018`) + Generalisierung von `AdaptiveSD`/`P_surv` auf `DFlash2`, `MTP` & `N-Gram` | `LFM2.5-DSpark`, `Gemma-4-26B-MTP`, `Qwen3.6-DFlash2`, `Inkling-2`, N-Gram<br>`common/speculative.cpp` | Beseitigt Experten-Fan-Out-Regressionen (`K=4`: `3,64x..3,82x` DDR4-Bytes) auf schwerer Prosa/Long-Ctx: `lfm24b-dflash` **`26,69 -> 28,5+ t/s`**, `qwen36-dflash` `4,2K` **`13,01 -> 15,2+ t/s`** (`0 MiB` VRAM, `< 5 us`) |
+| **`W3`** | **Natives `sm_61` `DKQ=512` `fattn-vec`** (hebt `fattn.cu:709` Cap `Q->ne[0] <= 256` dank korrigierter `Gemma-4` `attn_soft_cap == false` Prämisse; `<= 64` Regs, `0 B` Spill) + **`fattn-vec-rel.cuh` `#pragma unroll 4` Cap** | `Gemma-4-26B` (5 Global `D=512`), `Gemma-4-E2B` (7 Global `D=512`), `Inkling-2`<br>`fattn.cu`, `fattn-vec.cuh`, `fattn-vec-rel.cuh` | Eliminiert `need_f16_K/V`-Scratch: spart **`~128 MiB` VRAM** auf `Gemma-4-26B` (`mtp` `mc 1100 -> 1228`), **`~256 MiB` VRAM** auf `Gemma-4-E2B`, **`-2,0..-16,3 ms/tok`** bei `4K..32K` (`15,33 -> 17,5+ t/s`) |
+| **`W4`** | **`S3-FIFO`** (ACM SOSP 2023, `DOI:10.1145/3600006.3613147`) / **`W-TinyLFU`** (`arXiv:1512.00727`) MoE-Cache Admission Guard auf `ClassLRU` (`arXiv:2608.12103`, `Belady-MoE` `2608.07911`, `MoEpic` `2509.08342`; gestützt durch `Bevy` `2611.04794`) + **`--moe-cache-profile` Domänen-Heatmap-Preload** | Alle 4 MoEs (besonders `mc=510..1100` & `Inkling-2` `blk.20..23`)<br>`src/llama-moe-cache.cpp:274..370` | Stoppt unbedingte One-Hit-Wonder-Admission und lädt domänen-heiße Experten vorab in GDDR5: **`+2 %..+6 %`** Decode (`0 MiB` Extra-VRAM, `< 64 KiB` Host-Sketch) |
+| **`W5`** | **BPE-Closure + 256-UTF-8-Byte-Fallback DE/EN/Code `d2t` Draft-Shortlist** (`16K..24K`, `FR-Spec` `2502.14856`, `2605.30580`) + exaktes Target-Sampling **`FlashSampling`** (`arXiv:2603.15854`) + **`Qrita`** (`arXiv:2602.01518`) + **`BADC`** (`2611.04042`) Check | `Gemma-4-E2B` / `26B` (`262K` Vocab), `Qwen3.6` (`151K`), `LFM` (`65K`)<br>Offline-`d2t`-Skript, `ggml-cuda`, `llama-sampling.cpp` | Senkt Draft-`lm_head`-Traffic **`~10x..16x`** ohne Cand-1-Umlaut-OOV-Falle; spart `[B, 262144]` Logit-Alloc & Full-Sort: **`+1,5 %..+5 %`** (`0 %` DE-Verlust) |
+| **`W6`** | **Multi-Stage Model-Free -> Neural Cascade:** **`SAM-Decoding`** (`arXiv:2411.10666`) / **`SuffixDecoding`** (`2411.04975`) / **`Token Recycling`** (`2408.08696`) / `Carryover Drafting` (`2609.14717`) vor `DSpark`/`DFlash2`/`MTP` | Alle 6 Modellfamilien (Composite `--spec-type`)<br>`common/speculative.cpp` | `SAM` Suffix-Automaton (`< 10 MiB` DDR4, `0 MiB` VRAM, `< 50 us`) fängt Code/JSON/Edits vor GPU-Drafter ab: **`+10 %..+45 %`** auf Agent-/Code-Loops |
+| **`W7`** | **Trainingsfreie 3-Loop Self-Speculation für `Inkling-2-Mini`:** **`LoopSpec`** (`arXiv:2609.17184`) + **`LoopCache`** (`2611.24301`) + **`LoopFill`** (`2611.19649`) | `Inkling-2-Mini` (`UD-Q4_K_M` & `UD-IQ4_XS`, Loops `6..17`)<br>`inkling2-loop.cpp`, `common/speculative.cpp` | Loop-1-Draft + **exakte 3-Loop-Verifikation** (`0 %` Verlust vs. verworfenes `V4a`/`V4b`!), spart `215 MiB` Drafter-VRAM vs. `DSpark`, amortisiert `1,71 GB/tok` DDR4: Ziel **`1,2x..1,6x` (`12,07 -> ~15..19 t/s`)** |
+| **`W8`** | **Async GPU-Draft / CPU-Verify Pipeline:** **`PipeSpec`** (`arXiv:2505.01572`) + **`SSD / Saguaro`** (`arXiv:2603.03251`, ICLR 2026) | `LFM2.5-DSpark`, `Gemma-4-26B-MTP`, `Qwen3.6-DFlash2`, `Inkling-2`<br>`tools/server/server-context.cpp:3881..3885` | P1000 pre-draftet Top-2-Outcomes (`~1..4 ms`) asynchron auf `cudaStreamNonBlocking` während CPU-MoE-Verify (`30..90 ms`) läuft: **`-1,5..4,0 ms/Step` (`+4 %..+10 %`)** |
+| **`W9`** | **Generalisierte AVX2 `Q8_0` `D=256` All-Heads Split-KV & Tiled Prefill FA** *(**KEPT (AUDITED CLEAN)** als Kernel-Team **Cand 2**!)* | `Qwen3.6-35B-A3B` `128K` (`qwen36-35b-128k` + `128k-dflash`)<br>`ggml-cpu/ops.cpp`, `ggml-cpu.c` | Bis `8x` weniger DDR4-KV-Reads (`8:1` GQA); `10K` Ctx verifiziert **`+95,8 %` pp / `+46,7 %` tg** (`128k`) bzw. **`+93,7 %` pp / `+54,1 %` tg** (`128k-dflash`, `17,33 t/s` Tech-Prompt), `0 MiB` Extra-VRAM |
+| **`W10`** | **`sm_61` FP32 WY Chunked `fused_gdn_ch`** (`C=16/32`, `arXiv:2412.06464`, `18,86 FLOP/B`, kein `1/64` FP16) + **`LFM` `6->1` Channels-Major ShortConv** (`lfm-base.cpp:21..66`) + `DFlash2`/`DSpark` Graph-Fusionen (`216->24` Conv, pre-`lm_head` Row-0 Pruning, `32K`-Loop/`O(K^2)`-Concat) | `Qwen3.6` (`30x` GDN), `LFM3` (`13x`), `LFM2.5` (`30x`), `DFlash2`/`DSpark`<br>`gated_delta_net.cu:398`, `lfm-base.cpp`, `ssm-conv.cu`, `dflash.cpp`, `dspark.cpp` | Spart `78`/`180` Ops/Tok auf `LFM3`/`LFM2.5` (`+2,5 %..+8 %`), beschleunigt GDN-Prefill **`+15 %..+35 %`** ohne `V3a`-View-Offset-Falle |
+| **`W11`** | **Unprivilegiertes `MADV_HUGEPAGE`** (`llama-mmap.cpp`, zero stall vs. `N0` `MADV_COLLAPSE` & `sudo` `MAP_HUGETLB`) + **`_MM_HINT_NTA` / `_MM_HINT_T0` Prefetch** (`Q4_K`/`Q6_K`/`R1` in `quants.c`) + **Grouped AVX2 `mul_mat_id`** (`KTransformers`/`MLX gather_qmm` für `cne1=2..7`) + **`SiTU`/FFN-Fusion** | Alle 4 MoE-Modelle (`Qwen3.6`, `Gemma-4-26B`, `LFM2.5`, `Inkling-2`)<br>`llama-mmap.cpp`, `quants.c`, `ggml-cpu.c` | Schützt Orions `9 MiB` L3 vor Cold-Expert-Pollution, senkt TLB-Misses: **`+3 %..+12 %`** CPU-MoE-Prefill/Verify (`0 MiB` VRAM, kein `sudo`) |
+| **`W12`** | **Verlustfreier F16/AVX2 Exponent-Codec** (**`GAAC`** `2610.38210`, **`ZipFusion`** `2610.33719`, **`AdaCode`** `2026.emnlp-main.269`, **`SplitZip`** `2605.01708`) + **`Marconi`** (`arXiv:2411.19379`, MLSys 2025) Reuse-Aware Hybrid Prefix Checkpointing | `Gemma-4-E2B` (`128K` `f16` KV), `Inkling-2` (`256K` DDR4 `kv_base`), `Qwen3.6` GDN, `LFM`<br>`llama-memory-hybrid-iswa.cpp`, `server-slot-sched.cpp` | **`~1,15x..1,22x`** bit-exakte F16-KV-Bandbreiten-/-Kapazitätsersparnis (nur nach realer KV-Dump-Entropieprüfung); `Marconi` eliminiert Multi-Turn-TTFT auf GDN/ShortConv |
+| **`W13`** | **Offene Roadmap Quick-Wins:** (1) **`models.ini` Bugfix** (`reasoning-budget=8` auf allen `inkling2-*` entfernen!) + `--cache-type-k-swa` (`#31514`); (2) **`77M` `gemma-4-E2B-it-assistant` MTP** (`arXiv:2607.02770`); (3) **`RoPE + SET_ROWS(Q8_0)` Fusion** & **`sm_61` `MMQ` Cliffs** (`% I`, `J=32 occ=3`, `J=64 Q8_0/Q4_0/NVFP4`) | `Inkling-2`, `Gemma-4-E2B`, `LFM3`, `LFM2.5`, `Gemma-4-26B`<br>`models.ini`, `rope.cu`, `set-rows.cu`, `mmq-config-pascal-dp4a.cuh` | Sofortiger CoT-Fix auf Inkling-2; `Gemma-4-E2B` -> **`55..75 t/s`** (`~2,68 GiB` VRAM); `RoPE+SET_ROWS` `+2..5 %` tg; `MMQ` `LFM3 -> ~880..920`, `LFM2.5 -> ~295 t/s` pp |
+| **`W14`** *(neu)* | **`--lora-draft` Hot-Swap Domain Drafter LoRA auf `ctx_dft`** + On-Policy Self-Distillation aus exakter Zielverteilung `p_target` (`orion_opt_lab/domain_bench.py`: `code_edit`, `german_prose`, `json_agent`, `long_rag`) | Alle neuralen Drafter (`DFlash2`, `DSpark`, `MTP`, Multi-Hardware RTX 3090 / Strix Halo / Orion)<br>`common/speculative.cpp`, `server-context.cpp`, `domain_bench.py` | `~10 MiB` Domänen-LoRAs heben die Drafter-Akzeptanz domänenspezifisch bei **`0 %` Basismodell-Änderung** und voller exakter Target-Verifikation (`0 %` Qualitätsverlust) |
+
+> **Wave 2 W-Phase Queue & direkter Handoff an `<agent-run>` (Kandidat 10):** Im Manifest `waves/wave2_w_phase.json` (Status `QUEUED_WAITING_FOR_LOCK`) ist die priorisierte Limit-Brecher-Reihenfolge fest verankert und direkt als **Kandidat 10** (unmittelbar nach Abschluss von Kandidat `3..9`) an das laufende Kernel-Team `<agent-run>` übergeben worden: **`W1`** (`need_n_rs_seq()` + `ReplaySSM`) -> **`W3`** (`Gemma-4 DKQ=512 fattn-vec`) -> **`W4`** (`S3-FIFO/W-TinyLFU` + `--moe-cache-profile` Domänen-Heatmap) -> **`W7`** (`LoopSpec` 3-Loop Self-Speculation auf `Inkling-2`) -> **`W8`** (`PipeSpec/Saguaro` Async GPU-Draft/CPU-Verify) -> **`W14`** (`--lora-draft` Hot-Swap Domain Drafter LoRA auf `ctx_dft`).
+
+### 7.3 Semantische Opt-In-Kategorie (Section 4, strikt Gated Only)
+
+Alle folgenden Verfahren verändern Attention-Ausgaben, KV-Präzision jenseits `q8_0`/FWHT, Experten-Routing oder Target-`lm_head`-Kandidaten (`delta > 0`). **Keines davon darf jemals auf einem Orion-Standard-Preset aktiv sein.** Aktivierung erfolgt ausschließlich per explizitem Opt-In-Flag/Preset mit PPL-, KLD- (`-ub 16`), NIAH-, RULER- und DE/Code-Gate:
+
+| Unterkategorie | Geprüfte 2024..2026er Verfahren & Quellen | Mechanismus & Orion-Einsatzkorridor (Opt-In) |
+| :--- | :--- | :--- |
+| **Opt-In KV-Quantisierung** *(trainingsfrei)* | **`TurboQuant`** (`arXiv:2504.19874`, ICLR 2026; `#20977`/`#20979`/`#23032`), **`PolarQuant`** (`2502.02617`/`2502.00527`), **`KIVI`** (`2402.02750`), **`KVQuant`** (`2401.18079`), **`JoLT`** (`2607.12550`) | `TurboQuant` (WHT + Skalar-Quant + 1-Bit QJL): qualitätsneutral bei `~3,5` Bit, `100 %` NIAH bei 3 Bit (`2,0 GiB` `128K` KV -> **`~380 MiB`**). Auf `sm_61` lohnt der höhere ALU-Aufwand nur, wenn dadurch DDR4-KV-Spill vermieden wird. |
+| **Opt-In Sparse Attention & CPU-GPU Sparse Recall** | **`ShadowKV`** (`arXiv:2410.21465`, ICML 2025), **`ArkVale`** (`arXiv:2603.08727`, NeurIPS 2024), **`MagicPIG`** (`arXiv:2410.16179`, ICLR 2025), **`Quest`** (`2406.10774`), **`Twilight`** (`2502.02770`) / **`CriticalKV`** (`2502.03805`), **`MInference`**/`FlexPrefill`/`POEM` | **`ShadowKV`** auf `Qwen3.6` `128K`: `1,34 GiB` DDR4-Scan (`36,5 ms/tok`) -> `2.048` Sparse-Tokens (`10,5..21 MiB`) = **`0,8..1,6 ms` PCIe (`> 10x`)**; **`MagicPIG`**: `< 2 %` Delta in DDR4 (`~1,5..3 ms/tok`, `0` PCIe); **`ArkVale`**: `1,7x..2,2x`. |
+| **Opt-In Cross-Loop KV (Inkling-2)** | **`LLA`** (`arXiv:2607.15456`, SVD+Codec bis `32x`), **`LoopVQ`** (`arXiv:2611.05304`, `0,25..0,5` bpw Cross-Loop VQ) | **Korrekter Ersatz für verworfenes `V4a` `last_loop` (`+10,63 %` PPL).** Dekompression auf `sm_61` zwingend in FP32/`__dp4a` (niemals `1/64` FP16). |
+| **Opt-In MoE-Verify-Pruning, LM-Head & Hybrid State** | **`MoE-Spec`** (`2602.16052`) / **`AcceptMoE`** (`2608.02989`) / `ik_llama.cpp -ser` (`PR #239`); **`FlashHead`** (`2603.14591`, `1,75x..2,0x` `262K` LM-Head); **`SuffixReplay`** (`2609.33477`) / **`Tail-Replay`** (`2608.30310`) / **`SinkState`** (`2611.14246`) | `+10..30 %` Verify-Durchsatz (verändert Target-Logits -> nur Opt-In); `FlashHead` für `262K` Target nur Opt-In (Standard nutzt verlustfreies `Qrita`/`FlashSampling`); `SinkState` CPU-SVD birgt 6-Kern-Contention auf i7-8850H. |
+
+### 7.4 Zwingende Architektur-Regeln (`Inkling-2` `Rel-Bias` `kq_b` & Ausschluss-Katalog)
+
+#### Pflicht-Constraints für Sparse-Attention-Prototypen auf Orion
+1. **`Inkling-2-Mini` `Rel-Bias` (`kq_b`) Regel (UNVERLETZLICH):** Der relative Attention-Bias `B[q_pos - k_pos]` hängt von der exakten logischen Distanz `i - j` ab. Jede Sparse-/Eviction-Methode (`ShadowKV`, `ArkVale`, `MagicPIG`, `Quest`, `Twilight`, `CriticalKV`) **MUSS**:
+   - **(a)** die originalen logischen Token-Positionen je nicht-kontiguierlicher Page mitführen, damit `kq_b` stets den echten Abstand `q_pos - k_pos` indiziert;
+   - **(b)** **`max_{j in page} B[q_pos - j]`** zur Page-Obergrenze addieren, da eine Schranke über `Q * K^T` allein **`Q * K^T + kq_b`** mathematisch **nicht** begrenzt;
+   - **(c)** **ausschließlich** auf die `8` Global-Softmax-Layer (`kv_base`) angewendet werden (niemals auf die `40` SWA-Layer `kv_swa`, ShortConv oder GDN).
+2. **`Gemma-4-26B` `DKQ=512` Regel:** `ShadowKV` Low-Rank-Pre-RoPE-K benötigt bei `D=512` einen höheren Rang `r`, wodurch die GPU-K-Einsparung kleiner ausfällt als bei `D=128/256`.
+
+#### Kompakter Ausschluss-Katalog für Workstation Orion (Section 7 des Reports)
+- **Trainings-/Kalibrierungspflichtige Verfahren ausgeschlossen für installierte Orion-GGUFs:** `D2-MoE`, `Sub-MoE`, `MoE-SVD`, `MoBE`, `MergeMoE`, `SpinQuant`, `QuIP#`, `QTIP`, `AQLM`, `LayerSkip`, `LoopAhead`, `DuoAttention`, `SeerAttention`, `NSA`, `Palu`, `CLLA`, `CECAR`, `HOBBIT`, `BuddyMoE`. SVD auf bereits quantisierten `Q4_0`/`Q4_K`-GGUFs kumuliert Fehler, passt dennoch nicht in `3.900 MiB` VRAM und belastet Orions `9 MiB` L3. *(Nur bei künftiger Re-Quantisierung aus Upstream-BF16 relevant.)*
+- **Inkompatible Hardware (`sm_75+` Tensor Cores / AMX / AVX-512 / AMD NPU):** `Unweight`, `ZipServ`, `FLUTE`, `BitBLAS`, `SageAttention`, `KTransformers` AMX/AVX-512, `ROCm/FastFlowLM`.
+- **Entropie-Kollaps & Layout-Bruch auf 4-Bit-GGUFs:** `DFloat11`, `ZipNN`, `NeuZip`, `EntroLLM` auf Block-32 `Q4_0`/`Q4_K`/`Q8_0` (bestätigt unsere Messungen aus Kapitel 4.1!), `T-MAC`/`BitNet TL2` (1..2 Bit vs. natives 4-Bit `vpshufb`/`__dp4a`), `ik_llama.cpp -rtr` / `N2` `_r4`.
+- **I/O- & Prefetch-Ausschluss spezifisch auf Orion:** Direct-NVMe/P2PDMA/GDS (`BaM`, `gpu-nvme-direct`, `nvidia-fs`, `FlashMoE`, `LLM in a Flash`) und `B=1..4` PCIe-Prefetch (`ProMoE`, `Fate`, `ExpertFlow`) sind **speziell auf dem ThinkPad P52** ausgeschlossen (alle 4 MoEs liegen bereits mit `0 kB` Swap in `32 GiB` DDR4 @ `36,71 GB/s >> 3,0 GB/s` NVMe; `sudo` verboten; `nvidia-open` droppt `sm_61`; `Bevy` `2611.04794` bestätigt unser `N1`-Ergebnis). Auf ram-begrenzten Multi-Hardware-/Server-Plattformen behalten Direct-NVMe & `DFloat11` für `BF16` hingegen ihren vollen Stellenwert (siehe Kapitel 5 & 6).
+
+---
+
+## 8. Live-Protokoll-Log (Laufend aktualisiert)
+
+Dieser Abschnitt protokolliert chronologisch alle laufenden und abgeschlossenen Kernel-, Preset- und Forschungs-Ergebnisse. Neue Einträge werden unten im identischen Format angehängt, ohne die vorherigen Kapitel umzuschreiben.
+
+### Eintrag 2026-11-25-01 | Orion Gesamt-Meilenstein (Phase 1..V8 abgeschlossen)
+- **Team / Bereich:** Orion Core Engine & CUDA/CPU Kernel Lab
+- **Status:** `ABGESCHLOSSEN & LIVE`
+- **Scope:** Vollständige Ausrollung von `Slices 1..10`, `E1/E2`, `L1`, `P1`, `Q1`, `R1`, `R2`, `R5a`, `S1a/S1b`, `S2`, `T1..T4`, `U1`, `U2`, `U4a/U4b`, `V1 (+ Tight-VRAM-Guard)`, `V5a/c/d`, `V6`, `V8` über alle `23` aktiven Open-WebUI-Presets.
+- **Verifizierte Kennwerte:**
+  - `Qwen3.6-35B-A3B`: Plain `19,01 t/s` (`+72 %`), DFlash2 **`26,83 t/s` (`2,42x`)**, `4,2K`-Ctx `+17,18 %` (V8), `128K` `15,03 t/s`.
+  - `LFM2.5-24B-A2B (QAD-Q4_0)`: Plain `27,2..29,8 t/s`, pp `263,9..274,3 t/s` (`8,1x`), DSpark-Q4_0 `26,69 t/s` (`4,2K`-Ctx `+14,50 %`).
+  - `Gemma-4-26B-A4B`: Plain `23,0..23,7 t/s`, MTP **`26,4..27,3 t/s`**, pp `158,3..184,3 t/s`.
+  - `Inkling-2-Mini`: Solo `256K` `12,07 t/s` / pp `73,7 t/s` (`2,7x`), 8-Slot `16,7..17,0 t/s` (`0 KiB` Swap).
+  - `Gemma-4-E2B`: natives `f16/f16` KV `40,95..42,10 t/s` (`+21,82 %` bei `3,5K`), pp `1.220..1.440 t/s`, `2.416 MiB` VRAM.
+  - `LFM3-1.7B-Q8_0`: `35,0..37,3 t/s` (`80,7 GB/s = 98 % GDDR5`).
+- **Invarianten:** Alle Presets `< 3.900 MiB` Peak VRAM, `0 KiB` Worker-`VmSwap`, `100 %` bit-exakt, Port `11434` geschlossen.
+
+### Eintrag 2026-11-25-02 | Kernel-Team (`<agent-run>`) | Cand 1: Naives ID-Prefix FR-Spec / VocabTrim
+- **Team / Agent:** Kernel-Team (`<agent-run>`)
+- **Status:** `REVERTED` *(Clean nach Forensic Audit, geloggt in `DEAD_ENDS.md`)*
+- **Hypothese:** Beschleunigung des `lm_head` durch naives Abschneiden der Vokabular-Zeilen nach Token-ID-Präfix (FR-Spec / VocabTrim).
+- **Verifizierte Messung:** **`-5,0 %` bis `-14,3 %` Regression** auf deutschen Umlaut-Prompts und Code.
+- **Root-Cause & Lehre:** Deutsche Umlaute und häufige BPE-Subword-Tokens liegen auf hohen Token-IDs und fallen aus dem naiven ID-Präfix (OOV-Effekt). Künftige Umsetzung erfolgt ausschließlich nach **Slice `W5`** (256-UTF-8-Byte-Fallback + DE/EN/Code BPE-Closure `d2t` + `Qrita`/`FlashSampling`).
+
+### Eintrag 2026-11-25-03 | Kernel-Team (`<agent-run>`) | Cand 2 (Worker-Abschluss): AVX2 `Q8_0` All-Heads GQA-FA (`DK=DV=256`) + `--kv-offload-draft` + `[qwen36-35b-128k-dflash]`
+- **Team / Agent:** Kernel-Team (`<agent-run>`)
+- **Status:** `UEBERGEGANGEN IN EINTRAG 2026-11-25-06 (KEPT & CLEAN)`
+- **Scope:** Generalisierung der AVX2 `Q8_0` All-Heads GQA-FlashAttention auf Non-RelBias `DK=DV=256` (`W9`) + `--kv-offload-draft` + neues Preset **`[qwen36-35b-128k-dflash]`** (`moe-cache-mib = 850`).
+- **Verifizierte Worker-Messergebnisse (3-Pair A/B, `~5K ctx`):**
+  - **`qwen36-35b-128k`:** pp **`+60,2 %`** (`73,55 -> 117,81 t/s`, `3/3`), tg **`+15,1 %`** (`10,83 -> 12,46 t/s`, `3/3`), isolierter CPU-FA-Kernel **`2,99x..3,11x`** schneller (`-64,7 %` CPU-Zeit), Peak VRAM **`3.854 MiB`**, `0 kB` Swap.
+  - **`qwen36-35b-128k-dflash` (`mc=850`):** pp **`+59,2 %`** (`72,47 -> 115,39 t/s`, `3/3`), tg **`+13,4 %`** (`10,93 -> 12,40 t/s`, `3/3`), `3/3` **`100 % BIT-EXACT`**, Peak VRAM **`3.822..3.826 MiB`**, `0 kB` Swap.
+
+### Eintrag 2026-11-25-04 | Paper-Research-Team (`<agent-run>`) | Start 2024..2026 Paper-Audit (`orion-semantic-paper-research-2026.md`)
+- **Team / Agent:** Paper-Research-Team (`<agent-run>`)
+- **Status:** `UEBERGEGANGEN IN EINTRAG 2026-11-25-05`
+- **Scope:** 5-Track-Literatur- und Engine-Synthese gegen die Orion-Hardware-Roofline und `llama.cpp b12631`.
+
+### Eintrag 2026-11-25-05 | Paper-Research-Team (`<agent-run>`) | 2024..2026 Paper- & Engine-Audit abgeschlossen (`VICTORY CONFIRMED`)
+- **Zeitstempel:** `2026-11-25 13:37`
+- **Team / Agent:** Paper-Research-Team (`<agent-run>`)
+- **Status:** `VICTORY CONFIRMED & IN KAPITEL 7 INTEGRIERT`
+- **Artefakt:** `docs/PAPER_RESEARCH_2026_EN.md` (`414` Zeilen, `85.420` Bytes, `0` Em-/En-Dashes, alle Primärquellen und `llama.cpp b12631` `git log` / Quellcode-Zeilen live verifiziert).
+- **Wichtigste Ergebnisse:**
+  - **2 kritische Quellcode-Korrekturen:** `NVFP4` läuft bereits nativ auf `sm_61` `__dp4a` + CPU `I2`; `Gemma-4` setzt `attn_soft_cap == false` (`DKQ=512` verpasst `V8` nur wegen `fattn.cu:709` Cap `Q->ne[0] <= 256`); `PR #21038` FWHT KV-Rotation ist bereits in `b12631` gemergt.
+  - **13 strikt `0 %` verlustfreie W-Phase-Slices (`W1..W13`)** gerankt und dokumentiert (`ReplaySSM`/`EvSpark` + `need_n_rs_seq()`, `Cascade`/`EVICT`/`S2-MoE`, `DKQ=512` `fattn-vec`, `S3-FIFO`/`W-TinyLFU`, DE/EN/Code BPE-Closure `d2t` + `FlashSampling`/`Qrita`, `SAM-Decoding`/`SuffixDecoding`, `LoopSpec`/`LoopCache`/`LoopFill`, `PipeSpec`/`SSD`, `D=256` AVX2 Split-KV, `sm_61` FP32 WY GDN + `LFM 6->1` ShortConv, `MADV_HUGEPAGE` + `_MM_HINT_NTA`/`T0` + `SiTU`, `GAAC`/`SplitZip` + `Marconi`, `models.ini` `reasoning-budget=8` Fix + `77M` MTP).
+  - **Strikte Isolation von Section 4 (Opt-In Near-Lossless)** (`TurboQuant`, `ShadowKV`, `ArkVale`, `MagicPIG`, `LLA`, `LoopVQ`, `MoE-Spec`, `FlashHead`) inkl. verbindlicher **`Inkling-2` `Rel-Bias` `kq_b` Regel** und vollständigem Ausschluss-Katalog.
+
+### Eintrag 2026-11-25-06 | Kernel-Team (`<agent-run>`) | Cand 2 final `KEPT & CLEAN` + Start Cand 3 (Iteration 4/32)
+- **Zeitstempel:** `2026-11-25 14:48`
+- **Team / Agent:** Kernel-Team (`<agent-run>`), Forensic Audit (`auditor_cand2_1`), Explorer (`teamwork_explorer_cand3_1`)
+- **Status:** Cand 2 **`KEPT (AUDITED CLEAN)`** | Cand 3 **`GESTARTET (Iteration 4/32)`**
+- **Cand 2 Finales Audit- & 10K-Kontext-Ergebnis (`auditor_cand2_1` = CLEAN):**
+  - **`qwen36-35b-128k` (`10K` Kontext):** pp **`+95,8 %`** (`47,87 -> 93,75 t/s`), tg **`+46,7 %`** (`8,08 -> 11,86 t/s`), Peak VRAM **`3.850 MiB`**, **`0 kB` Swap**.
+  - **`qwen36-35b-128k-dflash` (`mc=850`, `10K` Kontext):** pp **`+93,7 %`** (`3/3`), tg **`+54,1 %`** (`3/3`), Peak VRAM **`3.778 MiB`**, **`0 kB` Swap**; Tech-Prompt DFlash2 **`17,33 t/s`** (`da/dn = 175/238 = 0,735`).
+  - **Verifizierter KV-Split (`--kv-offload-draft`):** Target CPU KV **`1.360 MiB`**, Drafter CUDA0 SWA KV **`28,69 MiB`**.
+  - **Forensic Audit Gate (`auditor_cand2_1` CLEAN):** Build Exit `0`, CPU `test-backend-ops` ON/OFF **`7.327/7.327` PASS**, `Inkling-2-Mini` No-Op-Gate **`3/3` `100 % BIT-EXACT`**, `0` Em-/En-Dashes, Port `11434` geschlossen, GPU Idle **`136 MiB`**.
+- **Kandidat 3 gestartet (Iteration 4/32, `teamwork_explorer_cand3_1` aktiv):**
+  - **Scope:** DFlash2-Conv-Fusion (`216 -> 24` CUDA-Ops in `dflash2.cpp`) + `spec-draft-n-max`-Re-Sweep + Adaptive Draft-Length & Multi-Stage N-Gram/Suffix-Kaskade.
+  - **Nächster Schritt:** Exploration & Roofline-Filter durch `teamwork_explorer_cand3_1`, danach Single-Slice Implementierung & 3-Pair A/B-Gate.
+
+### Eintrag 2026-11-25-07 | Multi-Hardware Tooling (`orion-opt-lab`), Wave 2 Queue & Zwischenstand Cand 3A (`<agent-run>`)
+- **Zeitstempel:** `2026-11-25 15:14`
+- **Team / Bereich:** Orion Tooling (`orion-opt-lab`) & Kernel-Team (`<agent-run>` / `worker_cand3a`)
+- **Status:** `orion-opt-lab` **`VERIFIZIERT (4/4 PASS)`** | Wave 2 **`QUEUED_WAITING_FOR_LOCK`** | Cand 3A **`IM A/B-GATE (LAUFEND)`**
+- **1. Neues portables Multi-Hardware Tooling (`./`):**
+  - Komplett außerhalb von `llama.cpp` angesiedelt (`0` GPU-/Benchmark-Konflikt mit laufendem `<agent-run>`).
+  - **`orion_opt_lab/wsp_inspect.py`:** Weight-Space-READ GGUF v2/v3 Forensik-Analyzer (Shannon-/zlib-/F16-/BF16-/Q4_0/Q8_0/Q4_K Entropie-Bounds, Outlier-Ratio/>6-Sigma/Kurtosis, SVD Effective Rank `r95`, MoE-Router-Norm-CV & Cosine-Similarity, automatische Architektur-Pitfall-Flags `DKQ=512`, `FINAL_ONLY_SOFTCAP`, `MOE_SPECULATIVE_FANOUT`, `REL_BIAS_LOGICAL_POS`, `HYBRID_SSM_ROLLBACK`).
+  - **`orion_opt_lab/roofline_probe.py`:** Portabler Multi-Hardware Roofline-Profiler & `B=1`-Ceiling-Rechner für `orion-p52` (`sm_61`), `rtx-3090` (`sm_86`), `strix-halo-128g` (`gfx1151` UMA) und `yoga7-6800u` (`gfx1035`) mit sicherem `--detect-only` Modus.
+  - **`orion_opt_lab/ledger.py` + `ledger/orion_runs.chained.jsonl`:** SHA-256 Hash-Chained Anti-Cheat Experiment-Ledger (`WeightBench` + `LoopedWSP`/`orion_cuda_lab` Prinzip), befüllt und verifiziert mit allen **`23` Einträgen** (`U1..V8` + `Cand 1 REVERTED` + `Cand 2 KEPT`, `ok: true`, `head_hash: 2cdecc3695...`).
+  - **Verifikation:** Unit-Tests **`4/4 PASS`** (`0,05 s`, synthetische GGUFs), `0` Em-/En-Dashes im gesamten Repo.
+- **2. Wave 2 W-Phase Queue fest eingeplant (`QUEUED_WAITING_FOR_LOCK`):**
+  - **Manifest:** `waves/wave2_w_phase.json`.
+  - **Sequenz nach Abschluss von `<agent-run>` (Kandidaten `3..10`):** `W1` (`need_n_rs_seq()` + `ReplaySSM`) -> `W3` (`Gemma-4 DKQ=512 fattn-vec`) -> `W4` (`S3-FIFO/W-TinyLFU` MoE-Cache Admission) -> `W7` (`LoopSpec` 3-Loop Self-Speculation auf `Inkling-2`) -> `W8` (`PipeSpec/Saguaro` Async GPU-Draft/CPU-Verify).
+- **3. Laufender Zwischenstand Kandidat 3A (`<agent-run>` / `worker_cand3a`):**
+  - Kernel **`dflash2_conv_f32`** gebaut und lokal geprüft: **`18/32` Register**, **`0 B` Spill**, **`100 %` Occupancy**, **`100 % BIT-EXACT`**, spart **`7.104` CUDA-Launches/Run**.
+  - **Aktuelle Phase:** Gewärmtes 3-Pair A/B-Gate auf `qwen36-35b-dflash` läuft (Abschluss siehe Eintrag `2026-11-25-08`).
+
+### Eintrag 2026-11-25-08 | Kernel-Team (`<agent-run>`) | Cand 3A (`DFlash2-Conv-Fusion`) `REVERTED` + Wechsel auf Sub-Slice 3B
+- **Zeitstempel:** `2026-11-25 15:24`
+- **Team / Agent:** Kernel-Team (`<agent-run>` / `worker_cand3a`)
+- **Status:** Cand 3A **`REVERTED` (neutral im Steady-State)** | Sub-Slice 3B **`GESTARTET`**
+- **Scope:** `DFlash2-Conv-Fusion` (`216 -> 24` CUDA-Ops in `ssm-conv.cuh`, `ssm-conv.cu`, `ggml-cuda.cu`).
+- **Verifizierte Messwerte (stabilisiertes 3-Pair A/B auf `qwen36-35b-dflash`, `64`-Tok Warmup + `192`-Tok Suite):**
+  - **PTX & Parität (makellos):** `18/32` Register, `0 B` Spill, `100 %` Occupancy, **`100 % BIT-EXACT`**, **`7.104` Launches/Run eingespart**; `Inkling-2-Mini` No-Op **`+0,25 %` (`100 % BIT-EXACT`)**.
+  - **Steady-State A/B:** `en_tech` **`-0,19 %` (`1/3`)**, `de_uml` **`-0,18 %` (`1/3`)**, `code_cpp` **`+0,49 %` (`3/3`)**, `0 MiB` VRAM-Delta -> netto neutral im thermischen Rauschen.
+- **Root-Cause & Konsequenz:** Der Multi-Shape CUDA-Graph aus **Slice `V1`** versteckt den Launch-Overhead der `216` kleinen Conv-Ops im Steady-State bereits weitgehend. Alle Edits in `ssm-conv.cuh`, `ssm-conv.cu` und `ggml-cuda.cu` wurden sauber zurückgerollt und in Kapitel 2.3 (Disproven/Reverted-Ledger) dokumentiert.
+- **Nächster Schritt:** Team wechselt auf **Sub-Slice 3B** (`spec-draft-n-max`-Sweep & Adaptive Draft-Length / N-Gram-Cascade).
+
+### Eintrag 2026-11-25-09 | Unsicherheits- & Rauschboden-Modul (`stats_gate.py`) + Stand Cand 3C-1 (`<agent-run>`)
+- **Zeitstempel:** `2026-11-25 15:40`
+- **Team / Bereich:** Orion Tooling (`orion-opt-lab`) & Kernel-Team (`<agent-run>` / `worker_cand3c1`)
+- **Status:** `stats_gate.py` **`VERIFIZIERT (5/5 PASS)`** | Cand 3C-1 **`IM 4-MODELL-DIAGNOSE-A/B (LAUFEND)`**
+- **1. Neues Unsicherheits- & Rauschboden-Modul (`./orion_opt_lab/stats_gate.py`):**
+  - **CLI & Tests:** `python3 -m orion_opt_lab stats ab` und `python3 -m orion_opt_lab stats aa`; **`5/5` Unit-Tests PASS** in `0,07 s`, `0` Em-/En-Dashes.
+  - **Statistische Metriken (`stats ab`):** Exakte zweiseitige **Student-t 95-%-Konfidenzintervalle** (`df = N - 1`, z. B. `t = 4,303` bei `N = 3` vs. `t = 2,776` bei `N = 5`), deterministisches Bootstrap-95-%-CI, exakter gepaarter Sign-Flip-Randomisierungs-p-Wert, **Minimal Detectable Effect (`MDE_95%`)**, benötigte Paarzahl `N_needed` für `0,5 %` / `1,0 %` Effekte sowie **Thermischer-Drift-Detektor** (`DRIFT_CONTAMINATED`, sobald die lineare Drift das Signal übersteigt).
+  - **A/A-Null-Kalibrierung (`stats aa`):** Misst den realen Hardware-/`45 W`-PL1-Rauschboden (`CV %`, `IQR %`, `sigma_AA`, `MDE_95%`-Tabelle für `N = 3, 5, 7, 10` Paare) vor Optimierungswellen; bereits im Wave-2-Manifest (`waves/wave2_w_phase.json`) fest verankert.
+- **2. Laufender Stand Kernel-Team (`<agent-run>`, Kandidat 3C-1 Adaptive Draft-Length):**
+  - `worker_cand3c1` hat **`orion_top1_prob`** + **`orion_spec_adapt_ctrl`** mit Hysterese für **`dspark`**, **`dflash2`** und **`mtp`** in `common/speculative.cpp` implementiert und erfolgreich gebaut.
+  - **Aktuelle Phase:** 4-Modell-Diagnose-A/B (`ORION_SPEC_ADAPT=1` vs. `0`) läuft (Nachjustierung siehe Eintrag `2026-11-25-10`).
+
+### Eintrag 2026-11-25-10 | `orion-opt-lab` Ausbau (`7/7 PASS`), Strix-Halo-Fallen & Cand 3C-1 Nachjustierung
+- **Zeitstempel:** `2026-11-25 15:49`
+- **Team / Bereich:** Orion Tooling (`orion-opt-lab`), Multi-Hardware-Recherche & Kernel-Team (`<agent-run>` / `worker_cand3c1`)
+- **Status:** `orion-opt-lab` **`VERIFIZIERT (7/7 PASS in 0,265 s)`** | Cand 3C-1 **`ERNEUTER 4-MODELL-DIAGNOSETEST LAUFEND`**
+- **1. Drei neue verifizierte Bausteine in `./` (`0` Em-/En-Dashes im gesamten Repo):**
+  - **`stats_gate.py` erweitert:** `sample_telemetry()` (CPU-Freq/Temp, optional RAPL, GPU SM/Mem-Takt/Temp/VRAM), `clock_normalize()` (unterdrückt 45-W-PL1-/Boost-Taktjitter) und `NVIDIA/nvbench`-inspiriertes `adaptive_stop_decision()` (`STOP_WIN`, `STOP_REGRESSION`, `STOP_DRIFT_REWARM`, `CONTINUE_NEXT_PAIR`).
+    - **Live-Telemetrie-Beleg auf Orion während `worker_cand3c1`:** Quadro P1000 stabil bei **`1.518 MHz / 65 C`**, während der i7-8850H bei **`99 C` unter `45 W` PL1** zwischen **`2.364` und `3.674 MHz`** schwankt (**`avg 3.177 MHz`**) -> erklärt die Notwendigkeit von Takt-Normalisierung und A/A-Rauschboden-Kalibrierung!
+  - **`perf_gate.py` (CPU-Gegenstück zu `ptx_gate.py`):** Nutzt `perf stat -x ,` (falls installiert), sonst privilegienfreies `rusage` + Takt-/Temp-Sampling; automatische Root-Cause-Diagnose für `LOW_IPC_MEM_BOUND`, `HIGH_CACHE_MISS_OR_FALSE_SHARING`, `HIGH_BRANCH_MISS`, `PL1_CPU_THERMAL_THROTTLING` und `OS_CONTENTION_CTX_SW`.
+  - **`doe_tuner.py` (2-stufiges Design of Experiments nach `bigattichouse/llama-optimize`):** Morris Elementary Effects Screening (`mu*`/`mu`/`sigma`) + Taguchi Orthogonal Arrays (`L4/L8/L9/L16`, z. B. `L9` = `9` statt `81` Grid-Läufe = **`9x` weniger Benchmarks**); fertige Presets für `orion-moe-spec`, `rtx3090-gpu` und `strix-halo-uma`.
+- **2. Verifizierte Referenz-Repos & Strix-Halo-Fallen dokumentiert:**
+  - **Strix Halo (`gfx1151`, Kapitel 5.3 aktualisiert):** `--no-mmap` Pflicht; `-DGGML_HIP_ROCWMMA_FATTN=ON` Long-Context-Prefill-Falle immer gegen ROCm ohne `ROCWMMA_FATTN` und Vulkan RADV (`VK_KHR_cooperative_matrix`) gegentesten; Community-Repos `kyuz0/amd-strix-halo-toolboxes` und `halo-box/strix-llama.cpp`.
+  - **Benchmark-/Profiling-Referenzen (Kapitel 1.2):** `NVIDIA/nvbench`, `golang/perf` (`benchstat`), `RightNow-AI/autokernel`, `RRZE-HPC/likwid`, `ROCm/rocprofiler-compute`, `SakanaAI/ShinkaEvolve`, `flashinfer-ai/flashinfer-bench`, `ScalingIntelligence/KernelBench`.
+- **3. Zwischenstand Kernel-Team (`<agent-run>` / `worker_cand3c1`):**
+  - EMA/Hysterese in `common/speculative.cpp` nachjustiert (**`0,75/0,25`**, `hyst_min_rounds=5`, `low_streak>=4`, `enter_rate=0,40`); erneuter 4-Modell-Diagnosetest läuft (Abschluss siehe Eintrag `2026-11-25-11`).
+  - **Neue Gate-Pflichtrichtlinie:** Alle A/B-Gates nutzen ab sofort verpflichtend `python3 -m orion_opt_lab stats ab`.
+
+### Eintrag 2026-11-25-11 | Kernel-Team (`<agent-run>`) | Cand 3C-1 Worker abgeschlossen + Start Cand 3C-2 & 3B (Iteration 6/32)
+- **Zeitstempel:** `2026-11-25 16:40`
+- **Team / Agent:** Kernel-Team (`<agent-run>`: `worker_cand3c1` abgeschlossen, `worker_cand3c2_3b` aktiv)
+- **Status:** Cand 3C-1 **`WORKER ABGESCHLOSSEN (WARTET AUF GEMEINSAMES CAND-3 REVIEW & AUDIT)`** | Cand 3C-2 & 3B **`GESTARTET (Iteration 6/32)`**
+- **1. Kandidat 3C-1 (`Adaptive Draft-Length Controller` in `common/speculative.cpp`) verifizierte Worker-Messergebnisse:**
+  - **`qwen36-35b-dflash`:** `de_uml` **`+14,90 %`** (`16,18 -> 18,59 t/s`, `3/3`), `code_cpp` **`+0,91 %`** (`exact=True`), `en_tech` **`-0,03 %`** (`exact=True`), Peak VRAM **`3.864 MiB`**, **`0 kB` Swap**.
+  - **`lfm3-dflash`:** `en_tech` **`+6,37 %`** (`3/3`), `de_uml` **`+64,36 %`** (`3/3`), `code_cpp` **`+19,76 %`** (`3/3`), Peak VRAM **`2.876 MiB`**, **`0 kB` Swap**.
+  - **Null-Regressions- & Korrektheits-Gate:** `gemma4-26b-mtp` & `lfm24b-dflash` überall `exact=True` ohne Regression; `Inkling-2-Mini` & `inkling2-iq4xs-dflash` **`100 % BIT-EXACT`**; `test-backend-ops` **`11.158/11.158`** CUDA0+CPU PASS; GPU Idle **`132 MiB`**.
+- **2. Kandidat 3C-2 (`ngram-suffix` Kaskade) & 3B (`spec-draft-n-max` Re-Sweep) gestartet (`Iteration 6/32`, `worker_cand3c2_3b`):**
+  - Läuft erstmals vollständig unter der neuen **`orion_opt_lab stats ab`** 95-%-CI-Pflichtrichtlinie; nach Abschluss erfolgt das gemeinsame Kandidat-3 Review & Forensic Audit (Live-Fortschritt siehe Eintrag `2026-11-25-12`).
+
+### Eintrag 2026-11-25-12 | Anwendungs-adaptives Spekulieren (`domain_bench.py`), Slice `W14`, Handoff Cand 10 & Stand Cand 3C-2
+- **Zeitstempel:** `2026-11-25 16:50`
+- **Team / Bereich:** Orion Tooling (`orion-opt-lab`) & Kernel-Team (`<agent-run>` / `worker_cand3c2_3b`)
+- **Status:** `domain_bench.py` **`VERIFIZIERT (8/8 PASS in 0,318 s)`** | Handoff Cand 10 **`UEBERGEBEN`** | Cand 3C-2 **`DIAGNOSE LAUFEND`**
+- **1. Anwendungs-adaptives Spekulieren & On-Policy Self-Distillation (`./orion_opt_lab/domain_bench.py`):**
+  - **CLI & Verifikation:** `python3 -m orion_opt_lab domain list|export|classify|distill`; **`8/8` Unit-Tests PASS in `0,318 s`**, `0` Em-/En-Dashes.
+  - **Funktionsumfang:** 4 feste Anwendungs-Suiten (`code_edit`, `german_prose`, `json_agent`, `long_rag`), deterministischer Request-Klassifikator und On-Policy Self-Distillation Collector (erzeugt ChatML-JSONL direkt aus der exakten Zielverteilung `p_target` eines OpenAI-Endpunkts für `~10 MiB` Domain-Drafter-LoRAs auf RTX 3090 / Strix Halo bei **`0 %` Basismodell-Änderung**).
+  - **Wave-2-Manifest erweitert (`waves/wave2_w_phase.json`):** Ergänzt um **`--moe-cache-profile`** Domänen-Heatmap-Preload in `W4` sowie neuen Slice **`W14`** (`--lora-draft` Hot-Swap Domain Drafter LoRA auf `ctx_dft`, siehe Kapitel 7.2).
+- **2. Direkter Handoff an laufendes Kernel-Team (`<agent-run>`, Kandidat 10):**
+  - Priorisierte Limit-Brecher-Sequenz unmittelbar nach Abschluss von Kandidat `3..9` übergeben: **`W1`** (`need_n_rs_seq()` + `ReplaySSM`) -> **`W3`** (`Gemma-4 DKQ=512`) -> **`W4`** (`S3-FIFO` + Heatmap) -> **`W7`** (`LoopSpec` auf `Inkling-2`) -> **`W8`** (`PipeSpec` Async GPU-Draft/CPU-Verify) -> **`W14`** (`--lora-draft`).
+- **3. Live-Stand Kandidat 3C-2 (`<agent-run>` / `worker_cand3c2_3b`):**
+  - **`COMMON_SPECULATIVE_TYPE_NGRAM_SUFFIX`** in `common/common.h` + `common/speculative.cpp` gebaut (`test-arg-parser` PASS); Diagnose auf `qwen36-35b-dflash` (`k_min=4`) läuft, gefolgt vom `n_max`-Sweep (3B) unter `orion_opt_lab stats ab` (Zwischenstand siehe Eintrag `2026-11-25-13`).
+
+### Eintrag 2026-11-25-13 | Prozess-Beschleuniger & Skill-Upgrades, Zwischenstand `Cand 3C-2` (`stats ab`) & Roadmap-Infografik
+- **Zeitstempel:** `2026-11-25 18:22`
+- **Team / Bereich:** Orion Tooling & Governance (`orion-opt-lab` + Globale Skills) & Kernel-Team (`<agent-run>` / `worker_cand3c2_3b`)
+- **Status:** Skill-Upgrades **`ABGESCHLOSSEN (8/8 PASS)`** | Cand 3C-2 **`GEFILTERT (3 STAT_WIN / 3 AUSGESCHLOSSEN)`** | Sub-Slice 3B **`LAUFEND`**
+- **1. Prozess-Beschleuniger & Skill-Upgrades (`8/8 PASS` in `orion-opt-lab`, `0` Em-/En-Dashes):**
+  - **`stats_gate.py` erweitert:** `wait_for_cooldown()` (`orion_opt_lab stats wait-cool --max-temp 80 --max-wait 30`, verhindert `DRIFT_CONTAMINATED` durch `99..100 C` Build-Restwärme) und `binary_sha256()` (`orion_opt_lab stats bin-hash <binary>`, verhindert doppelte 11K-Testläufe derselben Binary).
+  - **Globale Skills & Agent-Policy aktualisiert:** `orion-ab-gate/SKILL.md`, `orion-kernel-evolve/SKILL.md` und `inference/antigravity-agent.md` auf den neuen Standard gehoben (`stats ab/aa`, `wait-cool`, `bin-hash`, `< 5 s` Fast-Path, Pflicht-`de_uml`, autoregressiver KLD `-ub 16`, Pipelined Read-Only Pre-Exploration, `claude-opus-5-5` + `gemini-4-hydrogen` Rollenzuordnung) und live an `<agent-run>` übergeben.
+- **2. Zwischenstand `Cand 3C-2` (`ngram-suffix`, `k_min=8`, final gefiltert per `orion_opt_lab stats ab`):**
+  - **Behalten für 3 `STAT_WIN`-Presets (`exact=True`):**
+    - `qwen36-35b-dflash`: **`+17,63 %`** (`code_refactor`)
+    - `qwen36-35b-128k-dflash`: **`+11,57 %`**
+    - `gemma4-26b-mtp`: **`+10,39 %`**
+  - **Sauber ausgeschlossen durch Statistik-/Drift-Gate:**
+    - `lfm3-dflash`: `N=5: -2,15 %` (`STAT_REGRESSION` auf `code_cpp`)
+    - `lfm24b-dflash`: `-6,46 %` (`0/3`)
+    - `qwen36-35b-128k`: `0/3` im Drift-Recheck
+  - **Nächster Schritt:** Sub-Slice **`3B`** (`spec-draft-n-max`-Re-Sweep) läuft; danach gemeinsames Review & Audit für Kandidat 3 sowie A/A-Null-Kalibrierung vor Kandidat 4.
+- **3. Visualisierung gerendert:** Hochauflösende Roadmap-Infografik (**`orion-optimization-journey.png` / `.svg`**) mit Schritt-für-Schritt-Meilenstein-Tracks aller 6 Modelle gegen die physikalischen `B=1`-Busgrenzen erstellt.
+
+---
+
+<!--
+APPEND-VORLAGE FUER KUENFTIGE PROTOKOLLEINTRAEGE (strikt ohne Geviert-/Halbgeviertstriche!):
+
+### Eintrag YYYY-MM-DD-NN | <Team / Agent> | <Slice / Thema>
+- **Zeitstempel:** `YYYY-MM-DD HH:MM`
+- **Team / Agent:** <ID / Name>
+- **Status:** `IM A/B-GATE` | `IN REVIEW` | `KEPT & LIVE` | `REVERTED` | `VICTORY CONFIRMED`
+- **Kill-Switch / Preset:** `<ENV_VAR>` / `<preset-name>`
+- **Verifizierte Messwerte:** <exakte Zahlen: pp, tg, Kernel-Speedup, Peak VRAM, Worker VmSwap, KLD / Parity>
+- **Erkenntnis / Naechster Schritt:** <kurze technische Begruendung>
+-->

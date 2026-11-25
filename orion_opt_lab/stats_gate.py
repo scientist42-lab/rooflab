@@ -1,0 +1,601 @@
+"""Statistical Uncertainty, Paired A/B Confidence Intervals, and A/A Noise-Floor Calibration.
+
+Zero external dependencies beyond stdlib + numpy.
+Designed for rigorous small-N hardware benchmarking (e.g. N=3..10 alternating AB/BA pairs)
+under thermal throttling (ThinkPad P52 45 W PL1), OS jitter, and GPU boost variance.
+
+Provides:
+  - Exact two-tailed Student-t 95% CI for paired relative deltas (df = N - 1).
+  - Deterministic percentile bootstrap 95% CI.
+  - Exact paired sign-flip randomization p-value (for N <= 14; Monte Carlo above).
+  - Minimal Detectable Effect (MDE_95%) and required pair-count estimator.
+  - Thermal drift detector (linear slope across sequential pair indices).
+  - A/A Null-Calibration analyzer to measure the true hardware noise floor before tuning.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import math
+import shutil
+import subprocess
+import time
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any, Callable
+
+import numpy as np
+
+# Exact two-tailed Student-t critical values for alpha = 0.05 (95% CI), df = 1..30
+_T_CRIT_95: dict[int, float] = {
+    1: 12.7062,
+    2: 4.3027,
+    3: 3.1824,
+    4: 2.7764,
+    5: 2.5706,
+    6: 2.4469,
+    7: 2.3646,
+    8: 2.3060,
+    9: 2.2622,
+    10: 2.2281,
+    11: 2.2010,
+    12: 2.1788,
+    13: 2.1604,
+    14: 2.1448,
+    15: 2.1314,
+    16: 2.1199,
+    17: 2.1098,
+    18: 2.1009,
+    19: 2.0930,
+    20: 2.0860,
+    21: 2.0796,
+    22: 2.0739,
+    23: 2.0687,
+    24: 2.0639,
+    25: 2.0595,
+    26: 2.0555,
+    27: 2.0518,
+    28: 2.0484,
+    29: 2.0452,
+    30: 2.0423,
+}
+
+
+def t_critical_95(df: int) -> float:
+    """Two-tailed Student-t critical value at 95% confidence for degrees of freedom df."""
+    if df <= 0:
+        return float("inf")
+    if df in _T_CRIT_95:
+        return _T_CRIT_95[df]
+    # Cornish-Fisher approximation for df > 30 (accurate to <1e-4)
+    z = 1.95996398454
+    return z + (z ** 3 + z) / (4.0 * df) + (5.0 * z ** 5 + 16.0 * z ** 3 + 3.0 * z) / (96.0 * df * df)
+
+
+def required_pairs_for_mde(sigma_pct: float, target_mde_pct: float, max_n: int = 200) -> int:
+    """Compute minimum number of AB/BA pairs N so half-width t_{0.975, N-1} * sigma / sqrt(N) <= target."""
+    if sigma_pct <= 1e-9 or target_mde_pct <= 1e-9:
+        return 3
+    for n in range(3, max_n + 1):
+        hw = t_critical_95(n - 1) * sigma_pct / math.sqrt(n)
+        if hw <= target_mde_pct:
+            return n
+    return max_n
+
+
+def _exact_or_mc_signflip_p(deltas: np.ndarray, seed: int = 42, mc_iters: int = 20000) -> float:
+    """Two-sided paired sign-flip randomization p-value (exact for N <= 14)."""
+    n = int(deltas.size)
+    if n == 0:
+        return 1.0
+    obs = abs(float(np.mean(deltas)))
+    if obs <= 1e-12:
+        return 1.0
+    if n <= 14:
+        # Enumerate all 2^n sign assignments
+        total = 1 << n
+        ge = 0
+        for mask in range(total):
+            s = 0.0
+            for i in range(n):
+                s += float(deltas[i]) if ((mask >> i) & 1) else -float(deltas[i])
+            if abs(s / n) >= obs - 1e-12:
+                ge += 1
+        return ge / float(total)
+    rng = np.random.default_rng(seed)
+    signs = rng.choice([-1.0, 1.0], size=(mc_iters, n))
+    means = np.abs(np.mean(signs * deltas[None, :], axis=1))
+    return float((np.sum(means >= obs - 1e-12) + 1) / (mc_iters + 1))
+
+
+def _linear_drift_pct_per_step(values: np.ndarray) -> float:
+    """Compute linear trend slope across index as % of mean per step."""
+    n = int(values.size)
+    mean_v = float(np.mean(values)) if n > 0 else 0.0
+    if n < 3 or abs(mean_v) <= 1e-12:
+        return 0.0
+    x = np.arange(n, dtype=np.float64)
+    xc = x - np.mean(x)
+    denom = float(np.sum(xc * xc))
+    if denom <= 1e-12:
+        return 0.0
+    slope = float(np.sum(xc * (values - mean_v)) / denom)
+    return (slope / mean_v) * 100.0
+
+
+@dataclass
+class PairedABStats:
+    n_pairs: int
+    higher_is_better: bool
+    mean_off: float
+    mean_on: float
+    std_off: float
+    std_on: float
+    cv_off_pct: float
+    cv_on_pct: float
+    pair_deltas_pct: list[float]
+    wins: int
+    mean_delta_pct: float
+    median_delta_pct: float
+    std_delta_pct: float
+    sem_delta_pct: float
+    t_crit_95: float
+    t_ci95_low_pct: float
+    t_ci95_high_pct: float
+    boot_ci95_low_pct: float
+    boot_ci95_high_pct: float
+    perm_p_two_sided: float
+    observed_mde95_pct: float
+    calibrated_noise_floor_pct: float | None
+    thermal_drift_off_pct_per_pair: float
+    drift_warning: bool
+    required_pairs_for_0p5_pct: int
+    required_pairs_for_1p0_pct: int
+    required_pairs_for_observed_effect: int
+    stat_verdict: str  # STAT_WIN, STAT_REGRESSION, NEUTRAL_OR_UNDERPOWERED, DRIFT_CONTAMINATED
+    summary_line: str
+
+
+@dataclass
+class AANullCalibration:
+    n_runs: int
+    n_pairs: int
+    mean: float
+    std: float
+    cv_pct: float
+    iqr_pct: float
+    paired_diff_std_pct: float
+    p95_abs_pair_diff_pct: float
+    thermal_drift_pct_per_run: float
+    drift_warning: bool
+    mde95_by_pairs: dict[str, float] = field(default_factory=dict)
+
+
+def analyze_paired_ab(
+    off_values: list[float],
+    on_values: list[float],
+    *,
+    higher_is_better: bool = True,
+    noise_floor_pct: float | None = None,
+    n_boot: int = 5000,
+    seed: int = 42,
+) -> PairedABStats:
+    """Compute rigorous uncertainty bounds and verdict for paired alternating AB/BA runs."""
+    if len(off_values) != len(on_values) or len(off_values) < 2:
+        raise ValueError("off_values and on_values must have equal length >= 2")
+
+    off = np.asarray(off_values, dtype=np.float64)
+    on = np.asarray(on_values, dtype=np.float64)
+    if np.any(off <= 0.0):
+        raise ValueError("All baseline off_values must be strictly positive")
+
+    n = int(off.size)
+    if higher_is_better:
+        deltas = ((on - off) / off) * 100.0
+    else:
+        # Lower is better (e.g., ms/ev or us): positive delta means speedup (reduction)
+        deltas = ((off - on) / off) * 100.0
+
+    wins = int(np.sum(deltas > 0.0))
+    mean_off = float(np.mean(off))
+    mean_on = float(np.mean(on))
+    std_off = float(np.std(off, ddof=1))
+    std_on = float(np.std(on, ddof=1))
+    cv_off = (std_off / mean_off) * 100.0
+    cv_on = (std_on / mean_on) * 100.0 if mean_on > 0 else 0.0
+
+    mean_d = float(np.mean(deltas))
+    median_d = float(np.median(deltas))
+    std_d = float(np.std(deltas, ddof=1))
+    sem_d = std_d / math.sqrt(n)
+    t_crit = t_critical_95(n - 1)
+    half_width = t_crit * sem_d
+    t_lo = mean_d - half_width
+    t_hi = mean_d + half_width
+
+    # Deterministic paired bootstrap CI
+    rng = np.random.default_rng(seed)
+    idx = rng.integers(0, n, size=(n_boot, n))
+    boot_means = np.mean(deltas[idx], axis=1)
+    boot_lo = float(np.percentile(boot_means, 2.5))
+    boot_hi = float(np.percentile(boot_means, 97.5))
+
+    perm_p = _exact_or_mc_signflip_p(deltas, seed=seed)
+
+    # Thermal drift across pair index on OFF baseline
+    drift_per_pair = _linear_drift_pct_per_step(off)
+    total_drift = abs(drift_per_pair) * (n - 1)
+    drift_warning = bool(n >= 3 and total_drift >= 1.5 and total_drift > max(1.0, abs(mean_d)))
+
+    effective_mde = max(half_width, float(noise_floor_pct or 0.0))
+    sigma_for_power = max(std_d, (float(noise_floor_pct) * math.sqrt(n) / t_crit) if noise_floor_pct else 0.0)
+    req_0p5 = required_pairs_for_mde(sigma_for_power, 0.5)
+    req_1p0 = required_pairs_for_mde(sigma_for_power, 1.0)
+    req_obs = required_pairs_for_mde(sigma_for_power, max(0.1, abs(mean_d)))
+
+    # Decision classification (thermal drift exceeding signal overrides tiny apparent wins)
+    if drift_warning:
+        verdict = "DRIFT_CONTAMINATED"
+    elif t_lo > 0.0 and (noise_floor_pct is None or mean_d > noise_floor_pct):
+        verdict = "STAT_WIN"
+    elif t_hi < 0.0 and (noise_floor_pct is None or abs(mean_d) > noise_floor_pct):
+        verdict = "STAT_REGRESSION"
+    else:
+        verdict = "NEUTRAL_OR_UNDERPOWERED"
+
+    summary = (
+        f"{mean_d:+.2f}% +/- {half_width:.2f}% (95% t-CI [{t_lo:+.2f}%, {t_hi:+.2f}%], "
+        f"wins {wins}/{n}, MDE95={effective_mde:.2f}%, p_perm={perm_p:.3f}) -> {verdict}"
+    )
+
+    return PairedABStats(
+        n_pairs=n,
+        higher_is_better=higher_is_better,
+        mean_off=round(mean_off, 4),
+        mean_on=round(mean_on, 4),
+        std_off=round(std_off, 4),
+        std_on=round(std_on, 4),
+        cv_off_pct=round(cv_off, 3),
+        cv_on_pct=round(cv_on, 3),
+        pair_deltas_pct=[round(float(x), 3) for x in deltas],
+        wins=wins,
+        mean_delta_pct=round(mean_d, 3),
+        median_delta_pct=round(median_d, 3),
+        std_delta_pct=round(std_d, 3),
+        sem_delta_pct=round(sem_d, 3),
+        t_crit_95=round(t_crit, 4),
+        t_ci95_low_pct=round(t_lo, 3),
+        t_ci95_high_pct=round(t_hi, 3),
+        boot_ci95_low_pct=round(boot_lo, 3),
+        boot_ci95_high_pct=round(boot_hi, 3),
+        perm_p_two_sided=round(perm_p, 4),
+        observed_mde95_pct=round(effective_mde, 3),
+        calibrated_noise_floor_pct=round(noise_floor_pct, 3) if noise_floor_pct is not None else None,
+        thermal_drift_off_pct_per_pair=round(drift_per_pair, 3),
+        drift_warning=drift_warning,
+        required_pairs_for_0p5_pct=req_0p5,
+        required_pairs_for_1p0_pct=req_1p0,
+        required_pairs_for_observed_effect=req_obs,
+        stat_verdict=verdict,
+        summary_line=summary,
+    )
+
+
+def analyze_aa_null(values: list[float]) -> AANullCalibration:
+    """Calibrate true hardware noise floor from >=4 consecutive identical (A/A) runs."""
+    if len(values) < 4:
+        raise ValueError("A/A null calibration requires at least 4 consecutive identical runs")
+    arr = np.asarray(values, dtype=np.float64)
+    if np.any(arr <= 0.0):
+        raise ValueError("All measured values must be strictly positive")
+
+    mean_v = float(np.mean(arr))
+    std_v = float(np.std(arr, ddof=1))
+    cv_pct = (std_v / mean_v) * 100.0
+    q25, q75 = np.percentile(arr, [25.0, 75.0])
+    iqr_pct = ((float(q75) - float(q25)) / mean_v) * 100.0
+
+    # Pair adjacent runs with alternating AB/BA sign cancellation: (1-0), (2-3), (5-4), ...
+    n_pairs = len(arr) // 2
+    pair_diffs: list[float] = []
+    for k in range(n_pairs):
+        a = float(arr[2 * k])
+        b = float(arr[2 * k + 1])
+        if k % 2 == 0:
+            pair_diffs.append(((b - a) / a) * 100.0)
+        else:
+            pair_diffs.append(((a - b) / b) * 100.0)
+    pd = np.asarray(pair_diffs, dtype=np.float64)
+    paired_std = float(np.std(pd, ddof=1)) if n_pairs >= 2 else abs(float(pd[0]))
+    p95_abs = float(np.percentile(np.abs(pd), 95.0))
+
+    drift = _linear_drift_pct_per_step(arr)
+    total_drift = abs(drift) * (len(arr) - 1)
+    drift_warning = bool(total_drift >= 1.5)
+
+    mde_table: dict[str, float] = {}
+    for k_pairs in (3, 5, 7, 10):
+        mde_table[f"N={k_pairs}_pairs"] = round(t_critical_95(k_pairs - 1) * paired_std / math.sqrt(k_pairs), 3)
+
+    return AANullCalibration(
+        n_runs=len(values),
+        n_pairs=n_pairs,
+        mean=round(mean_v, 4),
+        std=round(std_v, 4),
+        cv_pct=round(cv_pct, 3),
+        iqr_pct=round(iqr_pct, 3),
+        paired_diff_std_pct=round(paired_std, 3),
+        p95_abs_pair_diff_pct=round(p95_abs, 3),
+        thermal_drift_pct_per_run=round(drift, 3),
+        drift_warning=drift_warning,
+        mde95_by_pairs=mde_table,
+    )
+
+
+def ab_stats_to_dict(st: PairedABStats) -> dict[str, Any]:
+    return asdict(st)
+
+
+def aa_calibration_to_dict(cal: AANullCalibration) -> dict[str, Any]:
+    return asdict(cal)
+
+
+def ab_stats_to_markdown(st: PairedABStats, label: str = "A/B Gate") -> str:
+    lines = [
+        f"## Uncertainty Report: {label}",
+        "",
+        f"- **Summary:** `{st.summary_line}`",
+        f"- **Baseline (OFF):** `{st.mean_off:.4f}` +/- `{st.std_off:.4f}` (`CV = {st.cv_off_pct:.2f}%`)",
+        f"- **Candidate (ON):** `{st.mean_on:.4f}` +/- `{st.std_on:.4f}` (`CV = {st.cv_on_pct:.2f}%`)",
+        f"- **Per-Pair Deltas:** `{st.pair_deltas_pct}` (wins `{st.wins}/{st.n_pairs}`)",
+        f"- **Student-t 95% CI (df={st.n_pairs - 1}, t={st.t_crit_95:.3f}):** `[{st.t_ci95_low_pct:+.2f}%, {st.t_ci95_high_pct:+.2f}%]`",
+        f"- **Bootstrap 95% CI:** `[{st.boot_ci95_low_pct:+.2f}%, {st.boot_ci95_high_pct:+.2f}%]`",
+        f"- **Exact Sign-Flip p-value:** `{st.perm_p_two_sided:.4f}`",
+        f"- **Thermal Drift (OFF):** `{st.thermal_drift_off_pct_per_pair:+.3f}% / pair` (`drift_warning={st.drift_warning}`)",
+        f"- **Power / Sample Size Guide:** MDE95 = `{st.observed_mde95_pct:.2f}%`; need `N={st.required_pairs_for_1p0_pct}` pairs to resolve `1.0%`, `N={st.required_pairs_for_0p5_pct}` pairs to resolve `0.5%`.",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def sample_telemetry() -> dict[str, Any]:
+    """Zero-load instantaneous snapshot of CPU freq, temperatures, optional RAPL, and GPU clocks/power."""
+    snap: dict[str, Any] = {
+        "cpu_freq_avg_mhz": None,
+        "cpu_freq_min_mhz": None,
+        "cpu_freq_max_mhz": None,
+        "cpu_temp_c": None,
+        "rapl_energy_uj": None,
+        "gpu_clock_sm_mhz": None,
+        "gpu_clock_mem_mhz": None,
+        "gpu_temp_c": None,
+        "gpu_power_w": None,
+        "gpu_vram_used_mib": None,
+    }
+
+    freqs: list[float] = []
+    cpu_dir = Path("/sys/devices/system/cpu")
+    if cpu_dir.exists():
+        for fp in sorted(cpu_dir.glob("cpu[0-9]*/cpufreq/scaling_cur_freq")):
+            try:
+                khz = int(fp.read_text(encoding="utf-8").strip())
+                freqs.append(khz / 1000.0)
+            except Exception:
+                pass
+    if freqs:
+        snap["cpu_freq_avg_mhz"] = round(float(np.mean(freqs)), 1)
+        snap["cpu_freq_min_mhz"] = round(float(np.min(freqs)), 1)
+        snap["cpu_freq_max_mhz"] = round(float(np.max(freqs)), 1)
+
+    # CPU package temp via thermal_zone / hwmon (best-effort, unprivileged)
+    tz_root = Path("/sys/class/thermal")
+    if tz_root.exists():
+        for tz in sorted(tz_root.glob("thermal_zone*")):
+            try:
+                tname = (tz / "type").read_text(encoding="utf-8").strip().lower()
+                if any(k in tname for k in ("x86_pkg_temp", "coretemp", "k10temp", "tctl", "acpitz")):
+                    mc = int((tz / "temp").read_text(encoding="utf-8").strip())
+                    snap["cpu_temp_c"] = round(mc / 1000.0, 1)
+                    if "pkg" in tname or "k10" in tname or "tctl" in tname:
+                        break
+            except Exception:
+                pass
+
+    # Optional Intel/AMD RAPL energy counter (often root-only due to CVE-2020-8694)
+    rapl = Path("/sys/class/powercap/intel-rapl:0/energy_uj")
+    if rapl.exists():
+        try:
+            snap["rapl_energy_uj"] = int(rapl.read_text(encoding="utf-8").strip())
+        except PermissionError:
+            snap["rapl_energy_uj"] = None
+        except Exception:
+            pass
+
+    # NVIDIA GPU telemetry (metadata only, zero CUDA context allocation)
+    if shutil.which("nvidia-smi"):
+        try:
+            res = subprocess.run(
+                [
+                    "nvidia-smi",
+                    "--query-gpu=clocks.current.sm,clocks.current.memory,temperature.gpu,power.draw,memory.used",
+                    "--format=csv,noheader,nounits",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=2,
+                check=False,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                cols = [c.strip() for c in res.stdout.strip().splitlines()[0].split(",")]
+                if len(cols) >= 5:
+                    def _f(s: str) -> float | None:
+                        try:
+                            return round(float(s), 2)
+                        except ValueError:
+                            return None
+
+                    snap["gpu_clock_sm_mhz"] = _f(cols[0])
+                    snap["gpu_clock_mem_mhz"] = _f(cols[1])
+                    snap["gpu_temp_c"] = _f(cols[2])
+                    snap["gpu_power_w"] = _f(cols[3])
+                    snap["gpu_vram_used_mib"] = _f(cols[4])
+        except Exception:
+            pass
+
+    return snap
+
+
+def clock_normalize(
+    values: list[float],
+    clocks_mhz: list[float],
+    *,
+    higher_is_better: bool = True,
+    ref_clock_mhz: float | None = None,
+) -> dict[str, Any]:
+    """Normalize throughput or latency by observed hardware clock to suppress PL1/boost jitter."""
+    if len(values) != len(clocks_mhz) or len(values) < 2:
+        raise ValueError("values and clocks_mhz must have equal length >= 2")
+    v = np.asarray(values, dtype=np.float64)
+    c = np.asarray(clocks_mhz, dtype=np.float64)
+    if np.any(v <= 0.0) or np.any(c <= 0.0):
+        raise ValueError("All values and clocks_mhz must be strictly positive")
+
+    ref = float(ref_clock_mhz) if ref_clock_mhz is not None else float(np.mean(c))
+    if higher_is_better:
+        # Throughput scales ~linearly with clock: normalize up/down to reference clock
+        norm = v * (ref / c)
+    else:
+        # Latency scales inversely with clock: higher clock -> lower ms -> scale by (c / ref)
+        norm = v * (c / ref)
+
+    raw_cv = float(np.std(v, ddof=1) / np.mean(v) * 100.0)
+    norm_cv = float(np.std(norm, ddof=1) / np.mean(norm) * 100.0)
+    reduction = round(raw_cv / norm_cv, 2) if norm_cv > 1e-9 else float("inf")
+    clock_ratio = float(np.min(c) / np.max(c))
+
+    return {
+        "ref_clock_mhz": round(ref, 2),
+        "raw_cv_pct": round(raw_cv, 3),
+        "normalized_cv_pct": round(norm_cv, 3),
+        "cv_reduction_factor": reduction,
+        "clock_stability_min_over_max": round(clock_ratio, 4),
+        "throttling_detected": clock_ratio < 0.92,
+        "normalized_values": [round(float(x), 4) for x in norm],
+    }
+
+
+def adaptive_stop_decision(
+    off_values: list[float],
+    on_values: list[float],
+    *,
+    higher_is_better: bool = True,
+    target_stdrel_pct: float = 0.5,
+    min_pairs: int = 3,
+    max_pairs: int = 10,
+    noise_floor_pct: float | None = None,
+) -> dict[str, Any]:
+    """NVBench-inspired adaptive stopping rule for alternating AB/BA benchmark loops."""
+    st = analyze_paired_ab(
+        off_values,
+        on_values,
+        higher_is_better=higher_is_better,
+        noise_floor_pct=noise_floor_pct,
+    )
+    n = st.n_pairs
+    stdrel_sem = st.sem_delta_pct
+
+    if st.stat_verdict == "DRIFT_CONTAMINATED":
+        action = "STOP_DRIFT_REWARM"
+        reason = "Thermal drift exceeds signal; discard series, re-warm hardware, and restart."
+    elif n < min_pairs:
+        action = "CONTINUE_NEXT_PAIR"
+        reason = f"Below min_pairs ({n} < {min_pairs})."
+    elif st.stat_verdict == "STAT_WIN" and (stdrel_sem <= target_stdrel_pct or st.t_ci95_low_pct >= 1.5):
+        action = "STOP_WIN"
+        reason = f"Statistically resolved win ({st.t_ci95_low_pct:+.2f}%..{st.t_ci95_high_pct:+.2f}%)."
+    elif st.stat_verdict == "STAT_REGRESSION" and (stdrel_sem <= target_stdrel_pct or st.t_ci95_high_pct <= -1.0):
+        action = "STOP_REGRESSION"
+        reason = f"Statistically resolved regression ({st.t_ci95_low_pct:+.2f}%..{st.t_ci95_high_pct:+.2f}%)."
+    elif n >= max_pairs:
+        action = "STOP_NEUTRAL_MAX_PAIRS"
+        reason = f"Reached max_pairs={max_pairs} with CI still straddling 0 ({st.t_ci95_low_pct:+.2f}%..{st.t_ci95_high_pct:+.2f}%)."
+    elif stdrel_sem <= target_stdrel_pct and abs(st.mean_delta_pct) <= max(0.3, float(noise_floor_pct or 0.0)):
+        action = "STOP_NEUTRAL_CONVERGED"
+        reason = f"SEM ({stdrel_sem:.2f}%) <= target ({target_stdrel_pct:.2f}%) and effect is within noise."
+    else:
+        est_total = min(max_pairs, max(n + 1, st.required_pairs_for_observed_effect))
+        action = "CONTINUE_NEXT_PAIR"
+        reason = (
+            f"Underpowered at N={n} (SEM={stdrel_sem:.2f}%, 95% CI [{st.t_ci95_low_pct:+.2f}%, "
+            f"{st.t_ci95_high_pct:+.2f}%]); collect up to N={est_total} pairs."
+        )
+
+    return {
+        "action": action,
+        "reason": reason,
+        "n_pairs": n,
+        "sem_delta_pct": round(stdrel_sem, 3),
+        "target_stdrel_pct": target_stdrel_pct,
+        "stats": ab_stats_to_dict(st),
+    }
+
+
+def wait_for_cooldown(
+    *,
+    max_cpu_temp_c: float = 80.0,
+    max_gpu_temp_c: float = 72.0,
+    max_wait_s: float = 45.0,
+    poll_interval_s: float = 2.0,
+    telemetry_fn: Callable[[], dict[str, Any]] = sample_telemetry,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> dict[str, Any]:
+    """Wait after a build until CPU/GPU temperatures settle to prevent DRIFT_CONTAMINATED runs."""
+    snap = telemetry_fn()
+    start_cpu = snap.get("cpu_temp_c")
+    start_gpu = snap.get("gpu_temp_c")
+    waited = 0.0
+    polls = 0
+
+    def _is_cool(s: dict[str, Any]) -> bool:
+        ct = s.get("cpu_temp_c")
+        gt = s.get("gpu_temp_c")
+        cpu_ok = (ct is None) or (float(ct) <= max_cpu_temp_c)
+        gpu_ok = (gt is None) or (float(gt) <= max_gpu_temp_c)
+        return cpu_ok and gpu_ok
+
+    while not _is_cool(snap) and waited < max_wait_s:
+        step = min(poll_interval_s, max_wait_s - waited)
+        if step <= 0:
+            break
+        sleep_fn(step)
+        waited += step
+        polls += 1
+        snap = telemetry_fn()
+
+    return {
+        "cooled": _is_cool(snap),
+        "waited_s": round(waited, 2),
+        "polls": polls,
+        "max_cpu_temp_c": max_cpu_temp_c,
+        "max_gpu_temp_c": max_gpu_temp_c,
+        "start_cpu_temp_c": start_cpu,
+        "end_cpu_temp_c": snap.get("cpu_temp_c"),
+        "start_gpu_temp_c": start_gpu,
+        "end_gpu_temp_c": snap.get("gpu_temp_c"),
+        "end_cpu_freq_avg_mhz": snap.get("cpu_freq_avg_mhz"),
+        "end_gpu_clock_sm_mhz": snap.get("gpu_clock_sm_mhz"),
+    }
+
+
+def binary_sha256(path: str | Path) -> dict[str, Any]:
+    """Compute streaming SHA-256 of a compiled binary to prevent redundant full test passes."""
+    p = Path(path)
+    h = hashlib.sha256()
+    size = 0
+    with p.open("rb") as f:
+        while True:
+            chunk = f.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+            size += len(chunk)
+    return {"path": str(p), "size_bytes": size, "sha256": h.hexdigest()}
