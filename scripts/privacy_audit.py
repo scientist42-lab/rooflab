@@ -9,7 +9,7 @@ import struct
 import sys
 from pathlib import Path
 
-TEXT_EXTS = {".py", ".md", ".json", ".jsonl", ".toml", ".txt", ".sh", ".yaml", ".yml", ".svg"}
+TEXT_EXTS = {".py", ".md", ".json", ".jsonl", ".toml", ".txt", ".sh", ".yaml", ".yml", ".svg", ".cuh", ".template", ".patch"}
 SKIP_DIRS = {".git", "__pycache__", ".venv", ".pytest_cache"}
 
 CHECKS: list[tuple[str, re.Pattern[str]]] = [

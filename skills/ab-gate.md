@@ -30,9 +30,12 @@ Static `ccache 4.14.3` and `mold 3.0.0` are installed cleanly (without `as`) in 
 
 ```bash
 export PATH=$HOME/.local/opt/build-tools/bin:/usr/bin:/bin:/opt/cuda/bin
+export NVCC_PREPEND_FLAGS="--threads 0"
 cmake --build ./llama.cpp/build \
   --target llama-cli llama-server llama-bench test-backend-ops -j6
 ```
+
+*(Note: `NVCC_PREPEND_FLAGS="--threads 0"` parallelizes `nvcc` internal CUDA codegen per `.cu` translation unit, speeding up heavy CUDA template slices like `mmq.cu` and `fattn-vec.cuh` by `2..4x` alongside `ccache` + `mold`.)*
 
 To enable `ccache` (10 GiB compressed cache) + `mold` on a clean candidate boundary:
 ```bash
@@ -52,15 +55,25 @@ cmake -B ./llama.cpp/build \
 Note: `test-backend-ops -o` matches full op names like `MUL_MAT(...)`, so never anchor with `^(...)$`.
 - During active worker iteration, run ONLY the targeted modified op regex (seconds instead of minutes) and record binary SHA-256 via `orion_opt_lab stats bin-hash <binary>`.
 - Run the full suite ONCE at final independent audit/sign-off on the exact same SHA-256 binary (avoid redundant 11,000-test re-runs across worker/reviewer/auditor).
+- **4..5x Faster Full CPU Audit (`-j 6` native + optional `--mode shard` crash isolation):** Use `orion_opt_lab test-shard` (defaults to native `-j 6` on CPU so 100% of ops AND composite graph tests like `MOE_REDUCE` run in parallel in `~3 min` instead of `~15 min`; pass `--mode shard` for multi-process crash isolation if diagnosing a `SIGABRT`; GPU `CUDA0` stays safely single-worker):
 
 ```bash
 ulimit -c 0
 BIN=./llama.cpp/build/bin
+# Fast parallel crash-isolated full CPU audit (~3 min instead of ~15 min):
+PYTHONPATH=. \
+  python3 -m orion_opt_lab test-shard "$BIN/test-backend-ops" --backend CPU --workers 6
+# Safe single-worker CUDA0 full audit:
+PYTHONPATH=. \
+  python3 -m orion_opt_lab test-shard "$BIN/test-backend-ops" --backend CUDA0
+# Targeted worker inner-loop (<15 s):
 $BIN/test-backend-ops test -b CUDA0 -o 'MUL_MAT$|MUL_MAT_ID|SSM_CONV|RMS_NORM|SOFT_MAX|SUB|CPY|CONCAT|FLASH_ATTN_EXT|SWIGLU|GLU'
 $BIN/test-backend-ops test -b CPU -o 'MUL_MAT$|MUL_MAT_ID|FLASH_ATTN_EXT|GLU|ADD$|MUL$'
 $BIN/test-quantize-fns
 $BIN/test-llama-mmap
 ```
+
+*(For single-command end-to-end verification combining `bin-hash`, targeted pre-test, `wait-cool`, alternating `OFF/ON` pairs via `--kill-switch`, bit-exact parity, VRAM/Swap cap, and `Student-t 95% CI`, use `python3 -m orion_opt_lab gate --binary ... --kill-switch ... --cmd "..." --check-parity --adaptive-max 5 --md`.)*
 
 ## Step 2b: Thermal Cooldown + Fast-Path Micro-Bench Gate (< 5 s before Slow E2E A/B)
 

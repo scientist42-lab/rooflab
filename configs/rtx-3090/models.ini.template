@@ -1,0 +1,50 @@
+# RTX 3090 (24 GiB GDDR6X @ 936 GB/s, sm_86) Ready-to-Run models.ini Template
+# All 24B-35B MoEs fit 100 pct in VRAM -> spec-draft-n-max scales cleanly to 5..8 (120..280+ t/s)
+# 70B-122B models reuse the Orion Hybrid MoE Cache (16-18 GiB hot cache in GDDR6X)
+
+version = 1
+
+[*]
+flash-attn = on
+host = 127.0.0.1
+port = 8081
+cache-type-k = q8_0
+cache-type-v = q8_0
+
+[qwen36-35b-dflash]
+model = /path/to/Qwen3.6-35B-A3B-UD-Q4_K_S.gguf
+model-draft = /path/to/Qwen3.6-35B-A3B-DFlash2-Q4_K_M.gguf
+n-gpu-layers = 99
+n-gpu-layers-draft = 99
+ctx-size = 65536
+ubatch-size = 1024
+spec-type = ngram-suffix,draft-dflash2
+spec-draft-n-max = 6
+
+[gemma4-26b-mtp]
+model = /path/to/gemma-4-26B-A4B-it-qat-Q4_0.gguf
+model-draft = /path/to/mtp-gemma-4-26B-A4B-it-Q8_0.gguf
+n-gpu-layers = 99
+n-gpu-layers-draft = 99
+ctx-size = 65536
+ubatch-size = 1024
+spec-type = ngram-suffix,draft-mtp
+spec-draft-n-max = 5
+
+[lfm24b-dflash]
+model = /path/to/LFM2.5-24B-A2B-QAD-Q4_0.gguf
+model-draft = /path/to/LFM2.5-24B-A2B-DSpark-Q4_0.gguf
+n-gpu-layers = 99
+n-gpu-layers-draft = 99
+ctx-size = 65536
+ubatch-size = 1024
+spec-draft-n-max = 6
+
+[qwen35-122b-hybrid]
+model = /path/to/Qwen3.5-122B-A10B-Q4_K_M.gguf
+n-gpu-layers = 99
+override-tensor = \.ffn_.*_exps=CPU
+moe-cache-mib = 17000
+moe-cache-cpu-share = 0.98
+ctx-size = 32768
+ubatch-size = 1024

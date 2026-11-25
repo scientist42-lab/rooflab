@@ -16,6 +16,11 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from .cuda_microbench import (
+    compute_occupancy,
+    export_nvbench_lite_header,
+    parse_ptxas_output,
+)
 from .doe_tuner import (
     PRESET_FACTOR_SPACES,
     generate_morris_design,
@@ -27,6 +32,13 @@ from .domain_bench import (
     export_prompts_jsonl,
     list_domains,
 )
+from .evolve import (
+    EvolutionCandidate,
+    archive_summary,
+    init_archive,
+    record_candidate,
+    select_diverse_parents,
+)
 from .ledger import (
     LedgerEntry,
     append_entry,
@@ -34,6 +46,7 @@ from .ledger import (
     import_legacy_runs_jsonl,
     verify_ledger,
 )
+from .patch_exporter import export_sanitized_patches
 from .perf_gate import perf_report_to_dict, run_perf_gate
 from .roofline_probe import (
     BUILTIN_PROFILES,
@@ -51,6 +64,12 @@ from .stats_gate import (
     binary_sha256,
     sample_telemetry,
     wait_for_cooldown,
+)
+from .test_runner import (
+    run_oneshot_gate,
+    run_sharded_backend_ops,
+    sharded_report_to_dict,
+    split_shell_cmd,
 )
 from .wsp_inspect import inspect_gguf, report_to_dict, report_to_markdown
 
@@ -273,6 +292,130 @@ def cmd_domain(args: argparse.Namespace) -> int:
     return 2
 
 
+def cmd_test_shard(args: argparse.Namespace) -> int:
+    ops = [x.strip() for x in args.ops.split(",") if x.strip()] if args.ops else None
+    extra = split_shell_cmd(args.extra) if args.extra else []
+    rep = run_sharded_backend_ops(
+        binary=args.binary,
+        backend=args.backend,
+        workers=args.workers,
+        ops_override=ops,
+        mode=args.mode,
+        extra_args=extra,
+        timeout_per_shard_s=args.timeout,
+    )
+    payload = sharded_report_to_dict(rep)
+    if args.json:
+        Path(args.json).write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    print(json.dumps(payload, indent=2))
+    return 0 if rep.all_passed else 1
+
+
+def cmd_gate(args: argparse.Namespace) -> int:
+    if args.cmd:
+        cmd_off = split_shell_cmd(args.cmd)
+        cmd_on = split_shell_cmd(args.cmd)
+    else:
+        if not args.cmd_off or not args.cmd_on:
+            raise SystemExit("Provide either --cmd with --kill-switch, or both --cmd-off and --cmd-on.")
+        cmd_off = split_shell_cmd(args.cmd_off)
+        cmd_on = split_shell_cmd(args.cmd_on)
+
+    test_cmd = split_shell_cmd(args.test_cmd) if args.test_cmd else None
+    rep = run_oneshot_gate(
+        label=args.label,
+        cmd_off=cmd_off,
+        cmd_on=cmd_on,
+        kill_switch=args.kill_switch,
+        binary_path=args.binary,
+        pairs=args.pairs,
+        adaptive_max_pairs=args.adaptive_max,
+        metric_regex=args.metric_regex,
+        lower_is_better=args.lower_is_better,
+        noise_floor_pct=args.noise_floor,
+        check_parity=args.check_parity,
+        parity_regex=args.parity_regex,
+        vram_cap_mib=args.vram_cap,
+        cooldown=not args.no_cooldown,
+        max_cpu_temp=args.max_temp,
+        max_wait_s=args.max_wait,
+        test_cmd=test_cmd,
+        timeout_per_run_s=args.timeout,
+    )
+    if args.json:
+        Path(args.json).write_text(json.dumps(rep, indent=2), encoding="utf-8")
+    if args.md and rep.get("markdown"):
+        print(rep["markdown"])
+    else:
+        print(json.dumps(rep, indent=2))
+    return 0 if rep["gate_passed"] else 2
+
+
+def cmd_cuda_bench(args: argparse.Namespace) -> int:
+    if args.cb_cmd == "export-header":
+        out = export_nvbench_lite_header(args.out)
+        print(json.dumps({"header": str(out), "bytes": out.stat().st_size}, indent=2))
+        return 0
+    if args.cb_cmd == "occ":
+        res = compute_occupancy(args.regs, args.smem, args.threads, arch=args.arch)
+        print(json.dumps(res, indent=2))
+        return 0
+    if args.cb_cmd == "parse-ptxas":
+        txt = Path(args.log).read_text(encoding="utf-8") if args.log != "-" else sys.stdin.read()
+        res = parse_ptxas_output(txt, threads_per_block=args.threads, arch=args.arch)
+        print(json.dumps(res, indent=2))
+        return 0
+    return 1
+
+
+def cmd_evolve(args: argparse.Namespace) -> int:
+    if args.ev_cmd == "init":
+        res = init_archive(args.archive, slice_id=args.slice_id, arch=args.arch, baseline_bw_gbs=args.baseline_bw)
+        print(json.dumps(res, indent=2))
+        return 0
+    if args.ev_cmd == "record":
+        import time as _t
+
+        stages = {k.strip(): True for k in args.stages_passed.split(",") if k.strip()}
+        cand = EvolutionCandidate(
+            cand_id=args.cand_id,
+            slice_id=args.slice_id,
+            parent_id=args.parent_id,
+            timestamp_utc=_t.strftime("%Y-%m-%dT%H:%M:%SZ", _t.gmtime()),
+            arch=args.arch,
+            shape_regime=args.shape,
+            mutation_summary=args.mutation,
+            regs_per_thread=args.regs,
+            spill_bytes=args.spill,
+            occupancy_pct=args.occ,
+            eff_bw_gbs=args.bw,
+            speedup_pct=args.speedup,
+            stages_passed=stages,
+            notes=args.notes,
+        )
+        res = record_candidate(args.archive, cand)
+        print(json.dumps(res, indent=2))
+        return 0 if res["all_stages_passed"] else 2
+    if args.ev_cmd == "select":
+        print(json.dumps(select_diverse_parents(args.archive, k=args.k), indent=2))
+        return 0
+    if args.ev_cmd == "status":
+        print(json.dumps(archive_summary(args.archive), indent=2))
+        return 0
+    return 1
+
+
+def cmd_export_patches(args: argparse.Namespace) -> int:
+    res = export_sanitized_patches(
+        repo_dir=args.repo,
+        out_dir=args.out,
+        base_ref=args.base,
+        include_working_tree=not args.committed_only,
+    )
+    print(json.dumps(res, indent=2))
+    return 0
+
+
 def cmd_wave(args: argparse.Namespace) -> int:
     data = json.loads(Path(args.path).read_text(encoding="utf-8"))
     print(f"# Wave Queue: {data.get('wave_name')} (Status: {data.get('status')})")
@@ -416,6 +559,92 @@ def build_parser() -> argparse.ArgumentParser:
     ddis.add_argument("--max-tokens", type=int, default=256)
     ddis.add_argument("--temperature", type=float, default=0.0)
     pdom.set_defaults(func=cmd_domain)
+
+    pts = sub.add_parser("test-shard", help="Parallel crash-isolated test-backend-ops runner")
+    pts.add_argument("binary", help="Path to test-backend-ops executable")
+    pts.add_argument("--backend", default="CPU", help="Target backend (CPU sharded, GPU forced serial)")
+    pts.add_argument("--workers", type=int, default=6, help="Parallel CPU shards (default 6)")
+    pts.add_argument("--ops", help="Optional comma-separated targeted op list")
+    pts.add_argument("--mode", choices=["auto", "shard", "native"], default="auto")
+    pts.add_argument("--extra", help="Optional extra flags passed to test-backend-ops")
+    pts.add_argument("--timeout", type=float, default=600.0, help="Timeout per shard in seconds")
+    pts.add_argument("--json", help="Write full JSON report")
+    pts.set_defaults(func=cmd_test_shard)
+
+    pg = sub.add_parser("gate", help="All-in-one bin-hash, test, wait-cool, alternating AB/BA, parity, and stats gate")
+    pg.add_argument("--label", default="Slice Gate")
+    pg.add_argument("--binary", help="Optional binary path for SHA-256 provenance")
+    pg.add_argument("--kill-switch", help="Env var toggled 1 (OFF) vs 0 (ON) on --cmd")
+    pg.add_argument("--cmd", help="Single command run with --kill-switch=1 vs 0")
+    pg.add_argument("--cmd-off", help="Explicit baseline OFF command")
+    pg.add_argument("--cmd-on", help="Explicit candidate ON command")
+    pg.add_argument("--test-cmd", help="Optional pre-benchmark unit test command")
+    pg.add_argument("--pairs", type=int, default=3, help="Initial alternating AB/BA pairs")
+    pg.add_argument("--adaptive-max", type=int, default=0, help="Auto-extend up to N pairs if underpowered")
+    pg.add_argument("--metric-regex", help="Regex with capture group extracting numeric metric")
+    pg.add_argument("--lower-is-better", action="store_true")
+    pg.add_argument("--noise-floor", type=float, help="Calibrated A/A noise floor in percent")
+    pg.add_argument("--check-parity", action="store_true", help="Enforce 100 pct bit-exact stdout parity")
+    pg.add_argument("--parity-regex", help="Optional regex extracting token output region for parity hash")
+    pg.add_argument("--vram-cap", type=float, default=3900.0)
+    pg.add_argument("--no-cooldown", action="store_true")
+    pg.add_argument("--max-temp", type=float, default=80.0)
+    pg.add_argument("--max-wait", type=float, default=30.0)
+    pg.add_argument("--timeout", type=float, default=300.0)
+    pg.add_argument("--md", action="store_true")
+    pg.add_argument("--json")
+    pg.set_defaults(func=cmd_gate)
+
+    pcb = sub.add_parser("cuda-bench", help="NVBench-lite L2-flushing CUDA header & multi-arch PTX occupancy")
+    cbsub = pcb.add_subparsers(dest="cb_cmd", required=True)
+    cbe = cbsub.add_parser("export-header", help="Write orion_nvbench_lite.cuh header")
+    cbe.add_argument("out")
+    cbo = cbsub.add_parser("occ", help="Compute exact sm_61 or sm_86 occupancy")
+    cbo.add_argument("--regs", type=int, required=True)
+    cbo.add_argument("--smem", type=int, default=0)
+    cbo.add_argument("--threads", type=int, default=128)
+    cbo.add_argument("--arch", default="sm_61", choices=["sm_61", "sm_86"])
+    cbp = cbsub.add_parser("parse-ptxas", help="Parse nvcc -Xptxas=-v output into JSON")
+    cbp.add_argument("log", help="Log path or '-' for stdin")
+    cbp.add_argument("--threads", type=int, default=128)
+    cbp.add_argument("--arch", default="sm_61", choices=["sm_61", "sm_86"])
+    pcb.set_defaults(func=cmd_cuda_bench)
+
+    pev = sub.add_parser("evolve", help="OpenEvolve/AutoKernel MAP-Elites archive & 5-stage anti-cheat gate")
+    evsub = pev.add_subparsers(dest="ev_cmd", required=True)
+    evi = evsub.add_parser("init")
+    evi.add_argument("archive")
+    evi.add_argument("--slice-id", required=True)
+    evi.add_argument("--arch", default="sm_61")
+    evi.add_argument("--baseline-bw", type=float, default=0.0)
+    evr = evsub.add_parser("record")
+    evr.add_argument("archive")
+    evr.add_argument("--cand-id", required=True)
+    evr.add_argument("--slice-id", required=True)
+    evr.add_argument("--parent-id", default="root")
+    evr.add_argument("--arch", default="sm_61")
+    evr.add_argument("--shape", default="default")
+    evr.add_argument("--mutation", required=True)
+    evr.add_argument("--regs", type=int, required=True)
+    evr.add_argument("--spill", type=int, default=0)
+    evr.add_argument("--occ", type=float, required=True)
+    evr.add_argument("--bw", type=float, required=True)
+    evr.add_argument("--speedup", type=float, required=True)
+    evr.add_argument("--stages-passed", default="ptx_gate,smoke,edge_sweep,parity_kld,l2_cold_bench")
+    evr.add_argument("--notes", default="")
+    evs = evsub.add_parser("select")
+    evs.add_argument("archive")
+    evs.add_argument("-k", type=int, default=3)
+    evst = evsub.add_parser("status")
+    evst.add_argument("archive")
+    pev.set_defaults(func=cmd_evolve)
+
+    pep = sub.add_parser("export-patches", help="Export PII-free grouped llama.cpp patches + kill-switch manifest")
+    pep.add_argument("--repo", required=True)
+    pep.add_argument("--out", required=True)
+    pep.add_argument("--base", default="HEAD")
+    pep.add_argument("--committed-only", action="store_true")
+    pep.set_defaults(func=cmd_export_patches)
 
     return p
 

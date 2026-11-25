@@ -462,6 +462,221 @@ class TestOrionOptLab(unittest.TestCase):
 
         self.assertEqual(cli_main(["domain", "list"]), 0)
 
+    def test_sharded_backend_ops_and_oneshot_gate(self) -> None:
+        from orion_opt_lab.test_runner import (
+            partition_ops_balanced,
+            run_oneshot_gate,
+            run_sharded_backend_ops,
+        )
+
+        # 1) Balanced LPT partitioning puts heavy ops into separate shards
+        ops = ["ADD", "MUL", "MUL_MAT", "MUL_MAT_ID", "FLASH_ATTN_EXT", "CPY", "ABS", "EXP", "RMS_NORM"]
+        shards = partition_ops_balanced(ops, n_shards=3)
+        self.assertEqual(len(shards), 3)
+        heavy = {"MUL_MAT", "MUL_MAT_ID", "FLASH_ATTN_EXT"}
+        for s in shards:
+            self.assertEqual(len(heavy.intersection(s)), 1)
+
+        # 2) Mock test-backend-ops verifying crash isolation across parallel CPU shards
+        with tempfile.TemporaryDirectory() as td:
+            mock_bin = Path(td) / "mock_test_ops.py"
+            mock_bin.write_text(
+                "#!/usr/bin/env python3\n"
+                "import sys\n"
+                "if '--list-ops' in sys.argv:\n"
+                "    print('GGML operations:')\n"
+                "    for op in ['MUL_MAT', 'FLASH_ATTN_EXT', 'ADD', 'SITU', 'MOE_REDUCE', 'EXP']:\n"
+                "        print('  ' + op)\n"
+                "    raise SystemExit(0)\n"
+                "ops_arg = sys.argv[sys.argv.index('-o') + 1] if '-o' in sys.argv else ''\n"
+                "ops = [x for x in ops_arg.split(',') if x]\n"
+                "if 'SITU' in ops and '--fail-situ' in sys.argv:\n"
+                "    print('SITU failed', file=sys.stderr)\n"
+                "    raise SystemExit(134)\n"
+                "print(f'Backend CPU: {len(ops)*10}/{len(ops)*10} tests passed')\n",
+                encoding="utf-8",
+            )
+            mock_bin.chmod(0o755)
+
+            rep_native = run_sharded_backend_ops(mock_bin, backend="CPU", workers=6)
+            self.assertTrue(rep_native.all_passed)
+            self.assertEqual(rep_native.mode, "native")
+            self.assertEqual(rep_native.workers, 6)
+
+            rep_ok = run_sharded_backend_ops(mock_bin, backend="CPU", workers=3, mode="shard")
+            self.assertTrue(rep_ok.all_passed)
+            self.assertEqual(rep_ok.tests_passed, 60)
+            self.assertEqual(rep_ok.tests_total, 60)
+            self.assertEqual(rep_ok.workers, 3)
+
+            # Crash in one shard MUST NOT cancel passing shards
+            rep_fail = run_sharded_backend_ops(mock_bin, backend="CPU", workers=3, mode="shard", extra_args=["--fail-situ"])
+            self.assertFalse(rep_fail.all_passed)
+            self.assertEqual(len(rep_fail.failed_shards), 1)
+            self.assertGreater(rep_fail.tests_passed, 0)
+
+            # GPU backend MUST stay single-worker serial
+            rep_gpu = run_sharded_backend_ops(mock_bin, backend="CUDA0", workers=6, ops_override=["ADD", "MUL_MAT"])
+            self.assertEqual(rep_gpu.workers, 1)
+            self.assertEqual(rep_gpu.mode, "native")
+
+            # 3) One-shot gate: alternating kill-switch + parity + Student-t 95 pct CI
+            bench_py = Path(td) / "mock_bench.py"
+            bench_py.write_text(
+                "import os\n"
+                "off = os.environ.get('ORION_DISABLE_TEST', '0') == '1'\n"
+                "val = 20.00 if off else 23.40\n"
+                "print('OUTPUT: The quick brown fox 42')\n"
+                "print(f'eval time = 100.0 ms ( {val:.2f} tokens per second)')\n",
+                encoding="utf-8",
+            )
+            g_ok = run_oneshot_gate(
+                label="MockSlice",
+                cmd_off=[sys.executable, str(bench_py)],
+                cmd_on=[sys.executable, str(bench_py)],
+                kill_switch="ORION_DISABLE_TEST",
+                binary_path=mock_bin,
+                pairs=3,
+                check_parity=True,
+                parity_regex=r"OUTPUT: ([^\n]+)",
+                cooldown=False,
+            )
+            self.assertTrue(g_ok["gate_passed"])
+            self.assertTrue(g_ok["parity_exact"])
+            self.assertEqual(g_ok["pair_order"], ["OFF/ON", "ON/OFF", "OFF/ON"])
+            self.assertEqual(g_ok["stats"]["stat_verdict"], "STAT_WIN")
+            self.assertGreater(g_ok["stats"]["mean_delta_pct"], 15.0)
+            self.assertIsNotNone(g_ok["binary_provenance"])
+
+            # Parity mismatch MUST fail gate even on big speedup
+            bad_py = Path(td) / "mock_bad_parity.py"
+            bad_py.write_text(
+                "import os\n"
+                "off = os.environ.get('ORION_DISABLE_TEST', '0') == '1'\n"
+                "print('OUTPUT: good' if off else 'OUTPUT: corrupted')\n"
+                "print('25.00 tok/s' if not off else '20.00 tok/s')\n",
+                encoding="utf-8",
+            )
+            g_bad = run_oneshot_gate(
+                label="BadParity",
+                cmd_off=[sys.executable, str(bad_py)],
+                cmd_on=[sys.executable, str(bad_py)],
+                kill_switch="ORION_DISABLE_TEST",
+                pairs=3,
+                check_parity=True,
+                parity_regex=r"OUTPUT: ([^\n]+)",
+                cooldown=False,
+            )
+            self.assertFalse(g_bad["gate_passed"])
+            self.assertIn("PARITY_MISMATCH", g_bad["failure_reasons"])
+
+    def test_cuda_microbench_evolve_and_patch_exporter(self) -> None:
+        from orion_opt_lab.cuda_microbench import compute_occupancy, export_nvbench_lite_header, parse_ptxas_output
+        from orion_opt_lab.evolve import (
+            EvolutionCandidate,
+            archive_summary,
+            init_archive,
+            record_candidate,
+            select_diverse_parents,
+        )
+        from orion_opt_lab.patch_exporter import export_sanitized_patches
+
+        # 1) Multi-arch occupancy & ptxas parser
+        occ61_56 = compute_occupancy(regs_per_thread=56, smem_bytes=4480, threads_per_block=128, arch="sm_61")
+        self.assertEqual(occ61_56["occupancy_pct"], 56.2)
+        occ61_64 = compute_occupancy(regs_per_thread=64, smem_bytes=4480, threads_per_block=128, arch="sm_61")
+        self.assertEqual(occ61_64["occupancy_pct"], 50.0)
+        occ86 = compute_occupancy(regs_per_thread=64, smem_bytes=8192, threads_per_block=128, arch="sm_86")
+        self.assertGreater(occ86["occupancy_pct"], 40.0)
+
+        fake_ptxas = (
+            "ptxas info    : Compiling entry function 'flash_attn_ext_vec_d512' for 'sm_61'\n"
+            "ptxas info    : Function properties for flash_attn_ext_vec_d512\n"
+            "    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\n"
+            "ptxas info    : Used 64 registers, 4480 bytes smem, 400 bytes cmem[0]\n"
+        )
+        parsed = parse_ptxas_output(fake_ptxas, threads_per_block=128, arch="sm_61")
+        self.assertEqual(len(parsed), 1)
+        self.assertEqual(parsed[0]["regs"], 64)
+        self.assertEqual(parsed[0]["spill_total"], 0)
+        self.assertEqual(parsed[0]["occupancy_pct"], 50.0)
+
+        with tempfile.TemporaryDirectory() as td:
+            hdr = export_nvbench_lite_header(Path(td) / "orion_nvbench_lite.cuh")
+            self.assertTrue(hdr.exists())
+            hdr_txt = hdr.read_text(encoding="utf-8")
+            self.assertIn("cudaDevAttrL2CacheSize", hdr_txt)
+            self.assertIn("run_cold_kernel", hdr_txt)
+
+            # 2) MAP-Elites evolution archive + 5-stage anti-cheat rejection
+            arch_p = Path(td) / "archive.jsonl"
+            init_archive(arch_p, slice_id="W3_D512", arch="sm_61", baseline_bw_gbs=40.0)
+            all5 = {s: True for s in ("ptx_gate", "smoke", "edge_sweep", "parity_kld", "l2_cold_bench")}
+
+            r1 = record_candidate(
+                arch_p,
+                EvolutionCandidate(
+                    cand_id="v1", slice_id="W3_D512", parent_id="root", timestamp_utc="2026-11-25T23:00:00Z",
+                    arch="sm_61", shape_regime="d512_q8", mutation_summary="warp-part ncols=4",
+                    regs_per_thread=56, spill_bytes=0, occupancy_pct=50.0, eff_bw_gbs=68.5, speedup_pct=18.2,
+                    stages_passed=all5,
+                ),
+            )
+            self.assertTrue(r1["promoted_to_elite"])
+
+            # Cheating candidate missing edge_sweep OR having spill bytes MUST be rejected
+            r_bad = record_candidate(
+                arch_p,
+                EvolutionCandidate(
+                    cand_id="v_cheat", slice_id="W3_D512", parent_id="v1", timestamp_utc="2026-11-25T23:01:00Z",
+                    arch="sm_61", shape_regime="d512_q8", mutation_summary="unverified shortcut",
+                    regs_per_thread=40, spill_bytes=16, occupancy_pct=75.0, eff_bw_gbs=80.0, speedup_pct=50.0,
+                    stages_passed=all5,
+                ),
+            )
+            self.assertFalse(r_bad["all_stages_passed"])
+            self.assertFalse(r_bad["promoted_to_elite"])
+
+            # Distinct MAP-Elites cell (lower regs, higher occ) enters archive alongside v1
+            r2 = record_candidate(
+                arch_p,
+                EvolutionCandidate(
+                    cand_id="v2", slice_id="W3_D512", parent_id="v1", timestamp_utc="2026-11-25T23:02:00Z",
+                    arch="sm_61", shape_regime="d512_q8", mutation_summary="ncols=2 high occ",
+                    regs_per_thread=44, spill_bytes=0, occupancy_pct=75.0, eff_bw_gbs=65.0, speedup_pct=14.0,
+                    stages_passed=all5,
+                ),
+            )
+            self.assertTrue(r2["promoted_to_elite"])
+            summ = archive_summary(arch_p)
+            self.assertEqual(summ["elite_cells"], 2)
+            self.assertEqual(summ["rejected_anti_cheat"], 1)
+            self.assertEqual(len(select_diverse_parents(arch_p, k=2)), 2)
+
+            # 3) Sanitized patch exporter on temporary synthetic git repo
+            import subprocess
+
+            repo = Path(td) / "mock_llama"
+            (repo / "ggml/src/ggml-cuda").mkdir(parents=True)
+            (repo / "ggml/src/ggml-cuda/fattn-vec.cuh").write_text("// base\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "test"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@users.noreply.github.com"], check=True)
+            subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+            fake_home = "/" + "home/" + "alice"
+            (repo / "ggml/src/ggml-cuda/fattn-vec.cuh").write_text(
+                f"// {fake_home}/ai-stack/inference/llama.cpp ORION_DISABLE_W3_FATTN_VEC_D512\n",
+                encoding="utf-8",
+            )
+            p_out = Path(td) / "patches_out"
+            exp = export_sanitized_patches(repo, p_out)
+            self.assertEqual(exp["kill_switches"], ["ORION_DISABLE_W3_FATTN_VEC_D512"])
+            patch_txt = (p_out / "01_cuda_kernels.patch").read_text(encoding="utf-8")
+            self.assertNotIn(fake_home, patch_txt)
+            self.assertIn("./llama.cpp", patch_txt)
+            self.assertTrue((p_out / "MANIFEST.md").exists())
+
     def test_wave2_manifest_and_repo_zero_dashes(self) -> None:
         root = Path(__file__).resolve().parent.parent
         wave_path = root / "waves" / "wave2_w_phase.json"

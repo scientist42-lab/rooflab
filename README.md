@@ -6,6 +6,10 @@ Built during a systematic, strictly lossless (`0%` quality loss, `0 kB` swap) op
 
 ![Workstation Orion 100% Lossless Optimization Roadmap](assets/orion-optimization-journey.png)
 
+## Multi-Hardware Roofline Scaling (Orion -> RTX 3090 -> AMD Strix Halo 128 GB)
+
+![Multi-Hardware Local LLM Roofline & Scaling Projection](assets/orion-multi-hardware-roofline.png)
+
 ## Highlights (Measured on 2018 4 GiB Mobile GPU + 32 GiB DDR4)
 
 | Model Family | Baseline (`tg` / `pp`) | Current Live (`tg` / `pp`) | Total Gain | Context & Peak VRAM |
@@ -34,6 +38,17 @@ Built during a systematic, strictly lossless (`0%` quality loss, `0 kB` swap) op
   - Replaces slow brute-force grid sweeps with Stage 1 Morris Elementary Effects screening (`mu*`, `mu`, `sigma`) and Stage 2 Taguchi Orthogonal Arrays (`L4`, `L8`, `L9`, `L16`; e.g., `9` runs instead of `81` for `L9`).
 - **`orion_opt_lab/domain_bench.py`** (Application-Adaptive Suites & On-Policy Self-Distillation):
   - Domain prompt suites (`code_edit`, `german_prose`, `json_agent`, `long_rag`), deterministic request classifier, and on-policy `p_target` JSONL collector for training ~10 MiB domain drafter LoRAs (`0%` base-model change).
+- **`orion_opt_lab/test_runner.py`** (Parallel `test-backend-ops` Sharder + One-Shot Slice Gate):
+  - `test-shard`: runs `test-backend-ops -j 6` on CPU (`4..5x` faster full audit including composite graph tests like `MOE_REDUCE`) + optional `--mode shard` multi-process crash isolation; enforces serial GPU safety.
+  - `gate`: single-command `bin-hash`, pre-test, thermal `wait-cool`, alternating `OFF/ON` pairs via `--kill-switch`, `100%` bit-exact parity hash, VRAM/Swap cap, and adaptive Student-`t` 95% CI.
+- **`orion_opt_lab/cuda_microbench.py`** (NVBench-Lite L2-Flushing CUDA Harness & Multi-Arch PTX Gate):
+  - Exports zero-dependency `orion_nvbench_lite.cuh` with automatic `2x L2` cold-cache flushing + `stdrel <= 0.5%` adaptive stopping, plus exact `sm_61` & `sm_86` occupancy/ptxas parsers.
+- **`orion_opt_lab/evolve.py`** (OpenEvolve / AutoKernel MAP-Elites Kernel Evolution Engine):
+  - Quality-diversity MAP-Elites archive bucketed by `(arch, reg_bucket, occ_bucket, shape_regime)` gated by a strict 5-stage anti-cheat harness (`ptx_gate`, `smoke`, `edge_sweep`, `parity_kld`, `l2_cold_bench`).
+- **`orion_opt_lab/patch_exporter.py`** (Sanitized `llama.cpp` Patch & Kill-Switch Manifest Exporter):
+  - Splits diffs into clean PII-free buckets (`01_cuda_kernels.patch` .. `05_tests.patch`) + `MANIFEST.md`.
+- **`configs/rtx-3090/` & `configs/strix-halo-128g/`** (Ready-to-Run Hardware Deployment Kits):
+  - Build scripts (`sm_86` CUDA + `NVCC_PREPEND_FLAGS="--threads 0"` vs. Strix Halo Vulkan RADV + ROCm HIP), Linux GRUB `112 GiB` UMA params, and `models.ini` templates with `--no-mmap` enforced.
 - **`orion_opt_lab/ledger.py`** (SHA-256 Hash-Chained Anti-Cheat Experiment Ledger):
   - Cryptographically chained experiment log ([ledger/LEDGER.md](ledger/LEDGER.md)) enforcing hard invariants (`3/3` wins, `VmSwap == 0`, VRAM cap, parity, zero bad dashes).
 

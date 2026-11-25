@@ -1,0 +1,24 @@
+name: Privacy Audit, Unit Tests & SHA-256 Ledger Gate
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install NumPy
+        run: pip install numpy
+      - name: Run Privacy, Secret, Local-Path & Dash Audit
+        run: python3 -B scripts/privacy_audit.py .
+      - name: Run Full Unit Test Suite
+        run: python3 -B -m unittest discover -s tests -v
+      - name: Verify SHA-256 Hash-Chained Experiment Ledger
+        run: python3 -B -m orion_opt_lab ledger verify ledger/orion_runs.chained.jsonl
