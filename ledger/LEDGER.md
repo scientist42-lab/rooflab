@@ -25,3 +25,6 @@
 | 20 | `V8` | `orion-p52` | `multi-preset` | **KEPT** | 3/3 | n/a | n/a | `BIT_EXACT` | 0 MiB | 0 kB | `bc49fba9ca` |
 | 21 | `Cand1_FRSpec_VocabTrim` | `orion-p52` | `qwen36-35b+gemma4-26b` | **REVERTED** | 0/3 | n/a | -8.30% | `FAIL` | 3840 MiB | 0 kB | `f3d14d008c` |
 | 22 | `Cand2_AVX2_FA_D256_128k_dflash` | `orion-p52` | `qwen36-35b-128k-dflash` | **KEPT** | 3/3 | +93.70% | +54.10% | `BIT_EXACT` | 3778 MiB | 0 kB | `b7751a17fa` |
+| 23 | `Cand3A_DFlash2_ConvFusion` | `orion-p52` | `qwen36-35b-dflash` | **REVERTED** | 0/3 | n/a | +0.00% | `BIT_EXACT` | 3824 MiB | 0 kB | `f5dcd67edd` |
+| 24 | `Cand3C1_Adaptive_DraftLength` | `orion-p52` | `lfm3-dflash+qwen36-35b-dflash` | **KEPT** | 3/3 | n/a | +20.77% | `BIT_EXACT` | 3867 MiB | 0 kB | `e4a2b5b837` |
+| 25 | `Cand3C2_NGramSuffix_HybridSpec` | `orion-p52` | `qwen36-35b-dflash+128k+gemma4-26b-mtp` | **KEPT** | 3/3 | n/a | +12.58% | `BIT_EXACT` | 3871 MiB | 0 kB | `a01d4d4e7e` |

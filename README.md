@@ -10,12 +10,12 @@ Built during a systematic, strictly lossless (`0%` quality loss, `0 kB` swap) op
 
 | Model Family | Baseline (`tg` / `pp`) | Current Live (`tg` / `pp`) | Total Gain | Context & Peak VRAM |
 | :--- | :--- | :--- | :--- | :--- |
-| **Qwen3.6-35B-A3B** (`19.5 GiB`, 256 Exp) | `11.1 t/s` / `~36 t/s` | Plain `19.0 t/s` / `191 t/s`<br>DFlash2 **`26.8 t/s`** (`+142%`)<br>128K (`10K` ctx): `11.9 t/s` / `94 t/s` (`+95.8%` pp)<br>128K-DFlash Tech: **`17.3 t/s`** | Decode **`2.42x`**<br>Prefill **`5.3x`** | `128K`, `< 3,850 MiB`, `0 kB` Swap |
+| **Qwen3.6-35B-A3B** (`19.5 GiB`, 256 Exp) | `11.1 t/s` / `~36 t/s` | Plain `19.0 t/s` / `191 t/s`<br>DFlash2 **`26.8 t/s`** (`+142%`) + Cand 3 (`3C-1` `de_uml +20.8%`, `3C-2` `code_refactor +12.6%`)<br>128K (`10K` ctx): `11.9 t/s` / `94 t/s` (`+95.8%` pp)<br>128K-DFlash Tech: **`17.3 t/s`** (`+9.6%` `3C-2`) | Decode **`2.42x+`**<br>Prefill **`5.3x`** | `128K`, `< 3,875 MiB`, `0 kB` Swap |
 | **LFM2.5-24B-A2B** (`QAD-Q4_0`, 64 Exp) | `19.7 t/s` / `34 t/s` | Plain **`29.0 t/s`** / **`274 t/s`** | Decode **`+51%`**<br>Prefill **`8.1x`** | `48K`, `3,779 MiB`, `0 kB` Swap |
-| **Gemma-4-26B-A4B** (`QAT`, 128 Exp) | `18.7 t/s` / `43 t/s` | Plain `23.7 t/s` (`91%` B=1 bus)<br>MTP **`27.3 t/s`** / `184 t/s` | Decode **`+42%`**<br>Prefill **`4.2x`** | `32K`, `3,829 MiB`, `0 kB` Swap |
+| **Gemma-4-26B-A4B** (`QAT`, 128 Exp) | `18.7 t/s` / `43 t/s` | Plain `23.7 t/s` (`91%` B=1 bus)<br>MTP **`27.3 t/s`** / `184 t/s` + `3C-2` `code_refactor +5.6%` | Decode **`+42%`**<br>Prefill **`4.2x`** | `32K`, `3,855 MiB`, `0 kB` Swap |
 | **Inkling-2-Mini** (`15.5 GiB`, 3-Loop 48L) | `8.5 t/s` / `27 t/s` | Solo **`12.1 t/s`** / `74 t/s`<br>8-Slot **`18.3 t/s`** | Solo **`+42%`**<br>Prefill **`2.7x`** | **`256K`**, `3,818 MiB`, `0 kB` Swap |
 | **Gemma-4-E2B** (`2.4 GiB`, 100% GPU) | `35.0 t/s` / `668 t/s` | Native `f16/f16` KV **`42.1 t/s`** / **`1,440 t/s`**<br>Edits (`ngram`): **`55+ t/s`** | Decode **`+20..57%`**<br>Prefill **`2.15x`** | `128K`, `2,416 MiB`, `0 kB` Swap |
-| **LFM3-1.7B** (`Q8_0`, 100% GPU) | `25.8 t/s` / `640 t/s` | Plain **`37.3 t/s`** (`98%` GDDR5 kernel!)<br>Code (`3C-1`): **`40.5+ t/s`** | Decode **`+45%`** | `160K`, `3,476 MiB`, `0 kB` Swap |
+| **LFM3-1.7B** (`Q8_0`, 100% GPU) | `25.8 t/s` / `640 t/s` | Plain **`37.3 t/s`** (`98%` GDDR5 kernel!)<br>DFlash `3C-1`: `de_uml +61.2%`, `en_tech +6.3%`, `code_cpp +4.1%` | Decode **`+45%+`** | `160K`, `3,476 MiB`, `0 kB` Swap |
 
 ## What Is Inside This Repository
 
@@ -38,7 +38,7 @@ Built during a systematic, strictly lossless (`0%` quality loss, `0 kB` swap) op
   - Cryptographically chained experiment log ([ledger/LEDGER.md](ledger/LEDGER.md)) enforcing hard invariants (`3/3` wins, `VmSwap == 0`, VRAM cap, parity, zero bad dashes).
 
 ### 2. Engineering Playbooks, Research & Methodology
-- **[docs/ORION_LOCAL_AI_MASTER_GUIDE_DE.md](docs/ORION_LOCAL_AI_MASTER_GUIDE_DE.md)** *(German, ~760 lines)*: Complete engineering handbook covering roofline physics, the two walls (`B=1` vs. MoE speculative fan-out), Shannon entropy vs. semantic compression, RTX 3090 + Strix Halo + Direct-NVMe/SSG deep dives, full KEPT & Disproven ledgers, and live experiment log.
+- **[docs/ORION_LOCAL_AI_MASTER_GUIDE_DE.md](docs/ORION_LOCAL_AI_MASTER_GUIDE_DE.md)** *(German, ~795 lines)*: Complete engineering handbook covering roofline physics, the two walls (`B=1` vs. MoE speculative fan-out), Shannon entropy vs. semantic compression, RTX 3090 + Strix Halo + Direct-NVMe/SSG deep dives, full KEPT & Disproven ledgers, and live experiment log.
 - **[docs/PAPER_RESEARCH_2026_EN.md](docs/PAPER_RESEARCH_2026_EN.md)** *(English, 414 lines)*: Live-verified 2024-2026 academic & inference-engine literature survey yielding 13 strictly `0%` lossless backlog slices (`W1..W13`) plus opt-in near-lossless methods.
 - **[waves/wave2_w_phase.json](waves/wave2_w_phase.json)**: Machine-readable queue for Wave 2 (`W1`, `W3`, `W4`, `W7`, `W8`, `W14`).
 - **[skills/](skills/)**: Portable agent playbooks (`ab-gate.md`, `kernel-evolve.md`, `roofline-audit.md`).
