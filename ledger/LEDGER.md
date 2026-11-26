@@ -35,3 +35,4 @@
 | 30 | `Cand7A_LFM_ShortConv_6to1_Fusion` | `orion-p52` | `lfm3+lfm3-dflash+lfm24b+lfm24b-dflash` | **KEPT** | 7/7 | +1.70% | +1.97% | `BIT_EXACT` | 3711 MiB | 0 kB | `0f1bfedcb3` |
 | 31 | `Cand7B_DSpark_Cleanup_32K_Loop` | `orion-p52` | `lfm3-dflash+lfm24b-dflash+inkling2-iq4xs-dflash` | **KEPT** | 7/7 | +1.67% | +2.42% | `BIT_EXACT` | 3711 MiB | 0 kB | `354896de08` |
 | 32 | `Cand8_Gemma4_E2B_77M_MTP_Q4_0` | `orion-p52` | `gemma4-e2b-mtp` | **KEPT** | 3/3 | +0.22% | +67.60% | `BIT_EXACT` | 2759 MiB | 0 kB | `fa204b0dcf` |
+| 33 | `Cand9_ZeroVRAM_Config_SoT_Cache_HTML` | `orion-p52` | `gemma4-e2b-mtp+gemma4-e2b-sot+inkling2-all12` | **KEPT** | 3/3 | +90.88% | +34.46% | `BIT_EXACT` | 3697 MiB | 0 kB | `b05b57f688` |
