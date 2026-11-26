@@ -1,0 +1,3152 @@
+diff --git a/common/arg.cpp b/common/arg.cpp
+index a638237..5e9b2c7 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -2402,6 +2402,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.no_kv_offload = !value;
+         }
+     ).set_env("LLAMA_ARG_KV_OFFLOAD"));
++    add_opt(common_arg(
++        {"--kv-offload-base"},
++        {"--no-kv-offload-base"},
++        string_format("whether to offload non-SWA (full-attention) KV cache layers to GPU (default: %s)", params.no_kv_offload_base ? "disabled" : "enabled"),
++        [](common_params & params, bool value) {
++            params.no_kv_offload_base = !value;
++        }
++    ).set_env("LLAMA_ARG_KV_OFFLOAD_BASE"));
+     add_opt(common_arg(
+         {"--repack"},
+         {"-nr", "--no-repack"},
+@@ -2769,6 +2777,27 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.moe_cache_cpu_share = share;
+         }
+     ).set_env("LLAMA_ARG_MOE_CACHE_CPU_SHARE"));
++    add_opt(common_arg(
++        {"--moe-top-p"}, "F",
++        string_format("dynamic MoE expert top-p pruning threshold during decode, in (0, 1] (default: %.2f, disabled)", (double) params.moe_top_p),
++        [](common_params & params, const std::string & value) {
++            const float tp = std::stof(value);
++            if (tp <= 0.0f || tp > 1.0f) {
++                throw std::invalid_argument("invalid value");
++            }
++            params.moe_top_p = tp;
++        }
++    ).set_env("ORION_MOE_TOP_P"));
++    add_opt(common_arg(
++        {"--moe-min-k"}, "N",
++        string_format("minimum experts kept per token when --moe-top-p < 1.0 (default: %d)", params.moe_min_k),
++        [](common_params & params, int value) {
++            if (value < 1) {
++                throw std::invalid_argument("invalid value");
++            }
++            params.moe_min_k = value;
++        }
++    ).set_env("ORION_MOE_MIN_K"));
+     add_opt(common_arg(
+         {"-ncffn", "--n-cpu-ffn"}, "N",
+         "keep the dense FFN weights of the first N layers in the CPU\n"
+@@ -3873,8 +3902,11 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+         {"--sleep-idle-seconds"}, "SECONDS",
+         string_format("number of seconds of idleness after which the server will sleep (default: %d; -1 = disabled)", params.sleep_idle_seconds),
+         [](common_params & params, int value) {
+-            if (value == 0 || value < -1) {
+-                throw std::invalid_argument("invalid value: cannot be 0 or less than -1");
++            if (value < -1) {
++                throw std::invalid_argument("invalid value: cannot be less than -1");
++            }
++            if (value == 0) {
++                value = -1; // 0 disables idle sleep
+             }
+             params.sleep_idle_seconds = value;
+         }
+@@ -4175,6 +4207,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.speculative.draft.cache_type_v = kv_cache_type_from_str(value);
+         }
+     ).set_env("LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_V"));
++    add_opt(common_arg(
++        {"-kvod", "--kv-offload-draft", "--spec-draft-kv-offload"},
++        {"-nkvod", "--no-kv-offload-draft", "--no-spec-draft-kv-offload"},
++        "whether to enable KV cache offloading for the draft model (default: enabled when n-gpu-layers-draft > 0, else follows target)",
++        [](common_params & params, bool value) {
++            params.speculative.draft.no_kv_offload     = !value;
++            params.speculative.draft.no_kv_offload_set = true;
++        }
++    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_KV_OFFLOAD"));
+     add_opt(common_arg(
+         {"--spec-draft-override-tensor", "-otd", "--override-tensor-draft"}, "<tensor name pattern>=<buffer type>,...",
+         "override tensor buffer type for draft model", [](common_params & params, const std::string & value) {
+diff --git a/common/common.cpp b/common/common.cpp
+index b009d46..50c2ef4 100644
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -1768,6 +1768,7 @@ struct llama_context_params common_context_params_to_llama(const common_params &
+     cparams.cb_eval           = params.cb_eval;
+     cparams.cb_eval_user_data = params.cb_eval_user_data;
+     cparams.offload_kqv       = !params.no_kv_offload;
++    cparams.offload_kqv_base  = !params.no_kv_offload_base;
+     cparams.no_perf           = params.no_perf;
+     cparams.op_offload        = !params.no_op_offload;
+     cparams.swa_full          = params.swa_full;
+@@ -1779,6 +1780,20 @@ struct llama_context_params common_context_params_to_llama(const common_params &
+     cparams.moe_cache_size      = params.moe_cache_size;
+     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
+ 
++    if (params.moe_top_p > 0.0f && params.moe_top_p < 1.0f) {
++        char buf[32];
++        std::snprintf(buf, sizeof(buf), "%.6f", (double) params.moe_top_p);
++        char buf_k[16];
++        std::snprintf(buf_k, sizeof(buf_k), "%d", params.moe_min_k);
++#ifdef _WIN32
++        _putenv_s("ORION_MOE_TOP_P", buf);
++        _putenv_s("ORION_MOE_MIN_K", buf_k);
++#else
++        setenv("ORION_MOE_TOP_P", buf, 1);
++        setenv("ORION_MOE_MIN_K", buf_k, 1);
++#endif
++    }
++
+     return cparams;
+ }
+ 
+diff --git a/common/common.h b/common/common.h
+index a8e89ed..3e1f3ce 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -187,6 +187,7 @@ enum common_speculative_type {
+     COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V,  // self-speculative decoding with n-gram keys and 4 m-gram values
+     COMMON_SPECULATIVE_TYPE_NGRAM_MOD,
+     COMMON_SPECULATIVE_TYPE_NGRAM_CACHE,    // self-speculative decoding with 3-level n-gram cache
++    COMMON_SPECULATIVE_TYPE_NGRAM_SUFFIX,   // lightweight suffix-match self-speculative decoding
+     COMMON_SPECULATIVE_TYPE_COUNT           // number of types, unknown type
+ };
+ 
+@@ -364,6 +365,9 @@ struct common_params_speculative_draft {
+     ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
+     ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
+ 
++    bool no_kv_offload     = false; // disable KV cache offloading for the draft model
++    bool no_kv_offload_set = false; // whether --kv-offload-draft / --no-kv-offload-draft was explicitly set
++
+     common_cpu_params cpuparams;
+     common_cpu_params cpuparams_batch;
+ 
+@@ -603,7 +607,8 @@ struct common_params {
+     bool input_prefix_bos  = false; // prefix BOS to user inputs, preceding input_prefix
+     bool verbose_prompt    = false; // print prompt tokens before generation
+     bool display_prompt    = true;  // print prompt before generation
+-    bool no_kv_offload     = false; // disable KV offloading
++    bool no_kv_offload      = false; // disable KV offloading
++    bool no_kv_offload_base = false; // disable non-SWA (full-attention) KV cache offloading (keep SWA KV on GPU)
+     bool warmup            = true;  // warmup run
+     bool check_tensors     = false; // validate tensor data
+     bool no_op_offload     = false; // globally disable offload host tensor operations to device
+@@ -618,6 +623,8 @@ struct common_params {
+ 
+     size_t moe_cache_size      = 0;    // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
+     float  moe_cache_cpu_share = 0.0f; // share of the MoE cache misses computed on the CPU instead of uploaded
++    float  moe_top_p           = 1.0f; // dynamic MoE expert top-p pruning threshold during decode (1.0 = disabled)
++    int32_t moe_min_k          = 4;    // minimum experts kept per token when moe_top_p < 1.0
+ 
+     common_conversation_mode conversation_mode = COMMON_CONVERSATION_MODE_AUTO;
+ 
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index b40eb55..9862bcc 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -16,8 +16,10 @@
+ #include <cstring>
+ #include <fstream>
+ #include <iomanip>
++#include <locale>
+ #include <map>
+ #include <random>
++#include <sstream>
+ #include <cinttypes>
+ 
+ #define SPC_DBG(fmt, ...) LOG_DBG("spec %12.*s: " fmt, 12, __func__, __VA_ARGS__)
+@@ -69,6 +71,232 @@ static void spec_retune(
+     smpls[seq_id].reset(common_sampler_init(model, sparams));
+ }
+ 
++// Compute exact top-1 probability over cur_p candidates.
++// CPU/backend TOP_K-only sampler chains sort and truncate logits without softmax, leaving cur_p->data[i].p == 0.0f.
++static float orion_top1_prob(const llama_token_data_array * cur_p, float temp = 1.0f) {
++    if (!cur_p || cur_p->size == 0 || !cur_p->data) {
++        return 0.0f;
++    }
++    if (cur_p->data[0].p > 0.0f) {
++        return cur_p->data[0].p;
++    }
++    const float inv_temp = temp > 0.0f ? (1.0f / temp) : 1.0f;
++    float max_logit = cur_p->data[0].logit;
++    for (size_t i = 1; i < cur_p->size; ++i) {
++        max_logit = std::max(max_logit, cur_p->data[i].logit);
++    }
++    if (!std::isfinite(max_logit)) {
++        return 0.0f;
++    }
++    float sum = 0.0f;
++    for (size_t i = 0; i < cur_p->size; ++i) {
++        sum += std::exp((cur_p->data[i].logit - max_logit) * inv_temp);
++    }
++    const float top_exp = std::exp((cur_p->data[0].logit - max_logit) * inv_temp);
++    return sum > 0.0f ? (top_exp / sum) : 0.0f;
++}
++
++// Generalized adaptive draft-length controller with Slice V1 CUDA graph cap=1 hysteresis.
++// Keeps high-acceptance regimes locked at full n_max (zero B_tgt shape changes) and engages
++// P_surv truncation / cooldown only on sustained low-acceptance regimes.
++struct orion_spec_adapt_state {
++    float   ema_acc_len  = 3.0f;
++    int32_t last_n_draft = 0;
++    int32_t cooldown     = 0;
++    int32_t low_streak   = 0;
++    bool    low_regime   = false;
++    int32_t hyst_hold    = 0;
++};
++
++struct orion_spec_adapt_ctrl {
++    std::vector<orion_spec_adapt_state> seq;
++    bool    enabled         = false;
++    int32_t n_max           = 1;
++    float   p_surv_low      = 0.50f;
++    float   p_surv_override = -1.0f;
++    int32_t max_cooldown    = 6;
++    int32_t hyst_min_rounds = 6;
++    float   enter_rate      = 0.32f; // enter low_regime when ema_acc_len < 1 + enter_rate * n_max
++    float   exit_rate       = 0.50f; // exit low_regime when ema_acc_len >= 1 + exit_rate * n_max
++    bool    allow_trunc     = true;  // whether P_surv can truncate intermediate tokens in low_regime
++    int32_t low_n_draft     = 0; // if > 0, cap n_draft in low_regime
++    bool    trace           = false;
++
++    static float parse_env_float_c(const char * s, float fallback) {
++        if (!s || !s[0]) {
++            return fallback;
++        }
++        std::istringstream iss(s);
++        iss.imbue(std::locale::classic());
++        float val = fallback;
++        return (iss >> val) ? val : fallback;
++    }
++
++    void init(uint32_t n_seq, int32_t n_max_in, bool default_on,
++              float default_psurv, int32_t default_cooldown,
++              float default_enter_rate, float default_exit_rate,
++              bool default_allow_trunc, int32_t default_low_n_draft = 0) {
++        n_max           = std::max(1, n_max_in);
++        enabled         = default_on;
++        p_surv_low      = default_psurv;
++        max_cooldown    = default_cooldown;
++        enter_rate      = default_enter_rate;
++        exit_rate       = default_exit_rate;
++        allow_trunc     = default_allow_trunc;
++        low_n_draft     = default_low_n_draft;
++
++        if (const char * env = std::getenv("ORION_SPEC_ADAPT")) {
++            enabled = std::atoi(env) != 0;
++        }
++        if (const char * env = std::getenv("ORION_SPEC_PSURV")) {
++            p_surv_override = parse_env_float_c(env, -1.0f);
++        }
++        if (const char * env = std::getenv("ORION_SPEC_COOLDOWN")) {
++            max_cooldown = std::max(0, std::atoi(env));
++        }
++        if (const char * env = std::getenv("ORION_SPEC_HYST")) {
++            hyst_min_rounds = std::max(1, std::atoi(env));
++        }
++        if (const char * env = std::getenv("ORION_SPEC_ENTER_RATE")) {
++            enter_rate = parse_env_float_c(env, enter_rate);
++        }
++        if (const char * env = std::getenv("ORION_SPEC_EXIT_RATE")) {
++            exit_rate = parse_env_float_c(env, exit_rate);
++        }
++        if (const char * env = std::getenv("ORION_SPEC_ALLOW_TRUNC")) {
++            allow_trunc = std::atoi(env) != 0;
++        }
++        if (const char * env = std::getenv("ORION_SPEC_LOW_NDRAFT")) {
++            low_n_draft = std::max(0, std::atoi(env));
++        }
++        if (const char * env = std::getenv("ORION_SPEC_TRACE")) {
++            trace = std::atoi(env) != 0;
++        }
++
++        seq.resize(n_seq);
++        for (uint32_t s = 0; s < n_seq; ++s) {
++            begin((llama_seq_id) s);
++        }
++    }
++
++    void begin(llama_seq_id seq_id) {
++        if (seq_id < 0 || seq_id >= (llama_seq_id) seq.size()) {
++            return;
++        }
++        auto & st = seq[seq_id];
++        st = {};
++        st.ema_acc_len = 1.0f + 0.55f * (float) n_max;
++    }
++
++    int32_t pre_draft(llama_seq_id seq_id) {
++        if (!enabled || seq_id < 0 || seq_id >= (llama_seq_id) seq.size()) {
++            return n_max;
++        }
++        auto & st = seq[seq_id];
++        if (st.cooldown > 0) {
++            st.cooldown--;
++            st.last_n_draft = 0;
++            return 0;
++        }
++        if (st.low_regime && low_n_draft > 0) {
++            return std::min(n_max, low_n_draft);
++        }
++        return n_max;
++    }
++
++    bool need_psurv(llama_seq_id seq_id) const {
++        if (!enabled || seq_id < 0 || seq_id >= (llama_seq_id) seq.size()) {
++            return false;
++        }
++        return seq[seq_id].low_regime && cur_p_surv(seq_id) > 0.0f;
++    }
++
++    float cur_p_surv(llama_seq_id seq_id) const {
++        (void) seq_id;
++        return p_surv_override >= 0.0f ? p_surv_override : p_surv_low;
++    }
++
++    void on_draft_done(llama_seq_id seq_id, int32_t n_emitted) {
++        if (!enabled || seq_id < 0 || seq_id >= (llama_seq_id) seq.size()) {
++            return;
++        }
++        auto & st = seq[seq_id];
++        st.last_n_draft = n_emitted;
++        if (n_emitted == 0) {
++            st.low_streak++;
++            st.hyst_hold++;
++            st.ema_acc_len = 0.875f * st.ema_acc_len + 0.125f * 1.0f;
++            const float enter_ema = 1.0f + enter_rate * (float) n_max;
++            if (!st.low_regime && ((st.hyst_hold >= hyst_min_rounds && st.ema_acc_len < enter_ema) || st.low_streak >= 4)) {
++                st.low_regime = true;
++                st.hyst_hold  = 0;
++            }
++            if (st.low_regime && st.low_streak >= 2 && max_cooldown > 0) {
++                st.cooldown = std::min(max_cooldown, std::max(hyst_min_rounds, 2 * st.low_streak));
++            }
++        }
++    }
++
++    void on_accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) {
++        if (!enabled || is_other || seq_id < 0 || seq_id >= (llama_seq_id) seq.size()) {
++            return;
++        }
++        auto & st = seq[seq_id];
++        if (st.last_n_draft <= 0) {
++            return;
++        }
++        const float acc_len = 1.0f + (float) n_accepted;
++        st.ema_acc_len = 0.875f * st.ema_acc_len + 0.125f * acc_len;
++        st.hyst_hold++;
++
++        const float enter_ema = 1.0f + enter_rate * (float) n_max;
++        const float exit_ema  = 1.0f + exit_rate  * (float) n_max;
++
++        if (n_accepted == 0) {
++            st.low_streak++;
++        } else if (n_accepted == 1 && st.last_n_draft >= 4) {
++            st.low_streak = std::min(st.low_streak + 1, 2);
++        } else {
++            st.low_streak = 0;
++            st.cooldown   = 0;
++        }
++
++        if (!st.low_regime) {
++            if ((st.hyst_hold >= hyst_min_rounds && st.ema_acc_len < enter_ema) || st.low_streak >= 4) {
++                st.low_regime = true;
++                st.hyst_hold  = 0;
++                if (st.low_streak >= 2 && (n_accepted == 0 || st.ema_acc_len < enter_ema) && max_cooldown > 0) {
++                    st.cooldown = std::min(max_cooldown, std::max(hyst_min_rounds, 2 * st.low_streak));
++                }
++                if (trace) {
++                    fprintf(stderr, "[ORION_SPEC_ADAPT] seq=%d ENTER low_regime acc=%u last=%d ema=%.2f streak=%d cd=%d\n",
++                            (int) seq_id, (unsigned) n_accepted, st.last_n_draft, st.ema_acc_len, st.low_streak, st.cooldown);
++                }
++            }
++        } else {
++            if (st.low_streak >= 2 && (n_accepted == 0 || st.ema_acc_len < enter_ema) && max_cooldown > 0) {
++                st.cooldown = std::min(max_cooldown, std::max(hyst_min_rounds, 2 * st.low_streak));
++            } else if (n_accepted <= 1 && st.last_n_draft >= 3 && st.ema_acc_len < enter_ema && max_cooldown > 0) {
++                st.cooldown = std::min(max_cooldown, hyst_min_rounds);
++            } else if (st.hyst_hold >= hyst_min_rounds && st.ema_acc_len >= exit_ema && st.low_streak == 0) {
++                st.low_regime = false;
++                st.hyst_hold  = 0;
++                st.cooldown   = 0;
++                if (trace) {
++                    fprintf(stderr, "[ORION_SPEC_ADAPT] seq=%d EXIT low_regime acc=%u ema=%.2f\n",
++                            (int) seq_id, (unsigned) n_accepted, st.ema_acc_len);
++                }
++            }
++        }
++        if (trace && (st.low_regime || st.low_streak > 0)) {
++            fprintf(stderr, "[ORION_SPEC_ADAPT] seq=%d accept=%u/%d ema=%.2f low=%d streak=%d cd=%d hold=%d\n",
++                    (int) seq_id, (unsigned) n_accepted, st.last_n_draft, st.ema_acc_len,
++                    (int) st.low_regime, st.low_streak, st.cooldown, st.hyst_hold);
++        }
++        st.last_n_draft = 0;
++    }
++};
++
+ const std::map<std::string, common_speculative_type> common_speculative_type_from_name_map = {
+     {"none",           COMMON_SPECULATIVE_TYPE_NONE},
+     {"draft-simple",   COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE},
+@@ -82,7 +310,8 @@ const std::map<std::string, common_speculative_type> common_speculative_type_fro
+     {"ngram-map-k",    COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K},
+     {"ngram-map-k4v",  COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V},
+     {"ngram-mod",      COMMON_SPECULATIVE_TYPE_NGRAM_MOD},
+-    {"ngram-cache",    COMMON_SPECULATIVE_TYPE_NGRAM_CACHE}
++    {"ngram-cache",    COMMON_SPECULATIVE_TYPE_NGRAM_CACHE},
++    {"ngram-suffix",   COMMON_SPECULATIVE_TYPE_NGRAM_SUFFIX}
+ };
+ 
+ static std::string common_speculative_get_devices_str(const std::vector<ggml_backend_dev_t> & devices) {
+@@ -1140,8 +1369,8 @@ protected:
+         llama_set_causal_attn(ctx_dft, causal_attn); // DFlash needs non-causal attention unless the model says otherwise
+     }
+ 
+-    // only LiliCorr uses this, to keep the context features for its scorer; the other heads only need the KV cache
+-    // called after the host copy injection of a chunk, while h_nextn still holds the context features of batch_inject
++    // LiliCorr and the Inkling2 DSpark keep context features from h_nextn; the other heads only need the KV cache
++    // called after the injection of a chunk, while h_nextn still holds the context features of batch_inject
+     virtual void store_context_features(llama_seq_id /*seq_id*/, int32_t /*n_chunk*/) {}
+ 
+ public:
+@@ -1245,6 +1474,7 @@ public:
+                                 __func__, rc, (int) n_chunk, (int) offset);
+                         return false;
+                     }
++                    store_context_features(seq_id, n_chunk);
+                     continue;
+                 }
+ 
+@@ -1369,11 +1599,66 @@ public:
+     }
+ };
+ 
++// Helper: detects PR #32218 markov-context DSpark OR Unsloth Inkling-2 DSpark exports
++static bool dspark_has_markov_context(const llama_model * model_dft) {
++    char buf[32] = {};
++    if (llama_model_meta_val_str(model_dft, "dflash.has_markov_context", buf, sizeof(buf)) >= 0 && std::strcmp(buf, "true") == 0) {
++        return true;
++    }
++    if (llama_model_meta_val_str(model_dft, "dflash.dspark.markov_rank", buf, sizeof(buf)) >= 0) {
++        char sbuf[32] = {};
++        if (llama_model_meta_val_str(model_dft, "dflash.sample_from_anchor", sbuf, sizeof(sbuf)) >= 0 && std::strcmp(sbuf, "false") == 0) {
++            return true;
++        }
++    }
++    return false;
++}
++
+ // DSpark: a semi-autoregressive Markov head (+ Confidence head) on the block, anchor-first block layout
+ struct common_speculative_impl_draft_dspark final : public common_speculative_impl_draft_dflash {
+     // bonus anchor (SpecForge exports) when false: slot 0 is a bonus token, not a prediction slot
+     bool sample_from_anchor = true;
+ 
++    // the Markov head reads the context state of the last committed token (Inkling2 f_rnn)
++    // it comes back from the injection as h_nextn, kept for the last ctx_rows positions of each sequence
++    bool has_markov_context = false;
++    size_t ctx_rows = 0;
++    std::vector<float>     ctx_embd;
++    std::vector<llama_pos> ctx_pos;
++
++    // per-token state of the block tokens, n_embd_dec wide: the context state on the anchor row, [uniform | 1/temp] on the draft rows, see llama_batch_ext_select_n_embd_state
++    // with probabilistic drafting the graph draws each block token from it and returns [token, k, ids, probs] in h_nextn
++    std::vector<float>        block_state;
++    std::vector<std::mt19937> draw_rng;
++    std::vector<int64_t>      draw_seed; // the seed each generator was last seeded with (-1: reseed)
++
++    // Adaptive lossless drafting state (MoE-aware regime P_surv cutoff + dynamic n_draft + low-acceptance cooldown)
++    struct seq_adapt_state {
++        float   ema_acc_len  = 3.0f;
++        int32_t last_n_draft = 0;
++        int32_t cooldown     = 0;
++        int32_t low_streak   = 0;
++    };
++    std::vector<seq_adapt_state> adapt;
++    bool    adapt_enabled    = true;
++    float   p_surv_code      = 0.38f; // permissive in high-acceptance code regime (ema_acc_len >= 2.8)
++    float   p_surv_prose     = 0.55f; // strict in low-acceptance prose/multilingual regime
++    float   p_surv_override  = -1.0f; // >= 0 overrides both regimes (env ORION_DSPARK_PSURV)
++    int32_t max_cooldown     = 12;
++
++    // Generalized adaptive controller for non-markov DSpark (e.g. lfm24b-dflash, lfm3-dflash)
++    orion_spec_adapt_ctrl adapt_ctrl_nomc;
++
++    static float parse_env_float_c(const char * s, float fallback) {
++        if (!s || !s[0]) {
++            return fallback;
++        }
++        std::istringstream iss(s);
++        iss.imbue(std::locale::classic());
++        float val = fallback;
++        return (iss >> val) ? val : fallback;
++    }
++
+     common_speculative_impl_draft_dspark(const common_params_speculative & params, uint32_t n_seq)
+         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK)
+     {
+@@ -1384,6 +1669,26 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
+             if (llama_model_meta_val_str(model_dft, "dflash.sample_from_anchor", buf, sizeof(buf)) >= 0) {
+                 sample_from_anchor = std::strcmp(buf, "true") == 0;
+             }
++            has_markov_context = dspark_has_markov_context(model_dft);
++        }
++
++        if (has_markov_context) {
++            ctx_rows = (size_t) block_size + 1;
++            ctx_embd.resize((size_t) n_seq * ctx_rows * (size_t) n_embd_dec);
++            ctx_pos.assign((size_t) n_seq * ctx_rows, -1);
++            block_state.reserve((size_t) n_seq * block_size * n_embd_dec);
++            draw_rng.resize(n_seq);
++            draw_seed.assign(n_seq, -1);
++            adapt.resize(n_seq);
++            if (const char * env = std::getenv("ORION_DSPARK_ADAPT")) {
++                adapt_enabled = std::atoi(env) != 0;
++            }
++            if (const char * env = std::getenv("ORION_DSPARK_PSURV")) {
++                p_surv_override = parse_env_float_c(env, -1.0f);
++            }
++            if (const char * env = std::getenv("ORION_DSPARK_COOLDOWN")) {
++                max_cooldown = std::max(0, std::atoi(env));
++            }
+         }
+ 
+         if (this->params.p_min > 0.0f) {
+@@ -1396,15 +1701,99 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
+             }
+         }
+ 
+-        LOG_INF("%s: - sample_from_anchor=%s\n", __func__, sample_from_anchor ? "true" : "false");
++        LOG_INF("%s: - sample_from_anchor=%s, has_markov_context=%s\n", __func__,
++                sample_from_anchor ? "true" : "false", has_markov_context ? "true" : "false");
+ 
+         // anchor-first DSpark yields a full block_size draft tokens
++        // the context state is read back from h_nextn at every injected row
++        // markov-context DSpark performs in-graph sampling into h_nextn, so backend_sampling on logits is redundant
+         init({
+             /* .n_draft_max      = */ sample_from_anchor ? block_size : block_size - 1,
+-            /* .backend_sampling = */ true,
++            /* .backend_sampling = */ !has_markov_context,
+             /* .dev_features     = */ true,
+-            /* .nextn_masked     = */ true,
++            /* .nextn_masked     = */ !has_markov_context,
+         });
++
++        if (!has_markov_context) {
++            adapt_ctrl_nomc.init(n_seq, this->params.n_max, /*default_on=*/true,
++                    /*default_psurv=*/0.55f, /*default_cooldown=*/8,
++                    /*default_enter_rate=*/0.32f, /*default_exit_rate=*/0.50f,
++                    /*default_allow_trunc=*/true,
++                    /*default_low_n_draft=*/this->params.n_max >= 4 ? 3 : 0);
++        }
++    }
++
++protected:
++    void store_context_features(llama_seq_id seq_id, int32_t n_chunk) override {
++        if (!has_markov_context) {
++            return;
++        }
++        const float * state = llama_get_embeddings_nextn(params.ctx_dft);
++        if (!state) {
++            return;
++        }
++        const llama_pos pos_min = std::max(0, batch_inject.tokens.back().pos[0] - block_size);
++        for (int32_t i = 0; i < n_chunk; ++i) {
++            const llama_pos pos = batch_inject.tokens[i].pos[0];
++            if (pos < pos_min) {
++                continue;
++            }
++            const size_t slot = (size_t) seq_id * ctx_rows + (size_t) pos % ctx_rows;
++            std::memcpy(ctx_embd.data() + slot * (size_t) n_embd_dec, state + (size_t) i * n_embd_dec, (size_t) n_embd_dec * sizeof(float));
++            ctx_pos[slot] = pos;
++        }
++    }
++
++    // context state of the token before the block, nullptr if it was not injected
++    const float * get_context_state(llama_seq_id seq_id, llama_pos pos) const {
++        if (pos < 0) {
++            return nullptr;
++        }
++        const size_t slot = (size_t) seq_id * ctx_rows + (size_t) pos % ctx_rows;
++        return ctx_pos[slot] == pos ? ctx_embd.data() + slot * (size_t) n_embd_dec : nullptr;
++    }
++
++public:
++    void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
++        // the markov context draws: reseed per request rather than per round, or two identical requests differ
++        if (has_markov_context && seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
++            draw_seed[seq_id] = -1;
++            adapt[seq_id] = {};
++        } else if (!has_markov_context) {
++            adapt_ctrl_nomc.begin(seq_id);
++        }
++
++        common_speculative_impl_draft_dflash::begin(seq_id, prompt);
++    }
++
++    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
++        if (!has_markov_context) {
++            adapt_ctrl_nomc.on_accept(seq_id, n_accepted, is_other);
++            return;
++        }
++        if (!adapt_enabled || is_other || seq_id < 0 || seq_id >= (llama_seq_id) adapt.size()) {
++            return;
++        }
++        auto & st = adapt[seq_id];
++        if (st.last_n_draft <= 0) {
++            return;
++        }
++        st.ema_acc_len = 0.7f * st.ema_acc_len + 0.3f * (1.0f + (float) n_accepted);
++        if (n_accepted == 0) {
++            st.low_streak++;
++            if (st.low_streak >= 2 && max_cooldown > 0) {
++                st.cooldown = std::min(max_cooldown, 2 * st.low_streak);
++            }
++        } else if (n_accepted == 1 && st.last_n_draft >= 2) {
++            st.low_streak = std::min(st.low_streak + 1, 2);
++            if (st.ema_acc_len < 1.85f && max_cooldown > 0) {
++                st.cooldown = std::min(max_cooldown, 4);
++            }
++        } else {
++            st.low_streak = 0;
++            st.cooldown = 0;
++        }
++        st.last_n_draft = 0;
+     }
+ 
+     void draft(common_speculative_draft_params_vec & dparams) override {
+@@ -1416,6 +1805,10 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
+         // record where each block starts and its size
+         std::vector<int32_t> i_block_beg(n_seq, -1);
+         std::vector<int32_t> n_block    (n_seq,  0);
++        std::vector<int32_t> n_draft_seq(n_seq,  0);
++        std::vector<bool>    sampled    (n_seq,  false);
++
++        block_state.clear();
+ 
+         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+             auto & dp = dparams[seq_id];
+@@ -1423,16 +1816,84 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
+                 continue;
+             }
+ 
++            if (has_markov_context && adapt_enabled && adapt[seq_id].cooldown > 0) {
++                adapt[seq_id].cooldown--;
++                adapt[seq_id].last_n_draft = 0;
++                continue;
++            }
++            int32_t nomc_n_draft = params.n_max;
++            if (!has_markov_context) {
++                nomc_n_draft = adapt_ctrl_nomc.pre_draft(seq_id);
++                if (nomc_n_draft <= 0) {
++                    continue;
++                }
++            }
++
++            // the Markov head reads the context state of the token before the block, no draft without it
++            const float * state = has_markov_context ? get_context_state(seq_id, dp.pos0 - 1) : nullptr;
++            if (has_markov_context && !state) {
++                continue;
++            }
++
++            // the full block of a markov context draft has to fit in the draft context
++            if (has_markov_context && (uint64_t) dp.pos0 + block_size > llama_n_ctx_seq(ctx_dft)) {
++                continue;
++            }
++
++            // the graph draws the block at the target's temperature, the verifier then does rejection sampling with q
++            sampled[seq_id] = has_markov_context && params.probabilistic && dp.result_q && dp.temp > 0.0f;
++            if (sampled[seq_id] && draw_seed[seq_id] != dp.seed) {
++                draw_seed[seq_id] = dp.seed;
++                // the default seed means random; mixed so it differs from the target's, as in spec_retune
++                draw_rng[seq_id].seed(dp.seed == LLAMA_DEFAULT_SEED ? std::random_device{}() : dp.seed ^ 0x85ebca6bu);
++            }
++
+             common_sampler_reset(smpls[seq_id].get());
+ 
+             const int32_t n = (int32_t) dp.pos0;
+ 
+-            const int32_t n_draft = params.n_max;
+-            const int32_t n_block_tokens = n_draft + (sample_from_anchor ? 0 : 1);
++            // the block attention is non-causal: a draft with a markov context decodes the full trained block, then reads n_draft of it
++            int32_t n_draft = has_markov_context ? params.n_max : nomc_n_draft;
++            if (has_markov_context && adapt_enabled) {
++                const auto & st = adapt[seq_id];
++                if (st.low_streak >= 1) {
++                    n_draft = std::min(params.n_max, 2);
++                } else if (st.ema_acc_len >= 3.2f) {
++                    n_draft = params.n_max;
++                } else if (st.ema_acc_len >= 2.2f) {
++                    n_draft = std::min(params.n_max, 3);
++                } else {
++                    n_draft = std::min(params.n_max, 2);
++                }
++            }
++            n_draft_seq[seq_id] = n_draft;
++
++            const int32_t n_block_tokens = has_markov_context ? block_size : n_draft + (sample_from_anchor ? 0 : 1);
++            const int32_t i_draft_beg_seq = sample_from_anchor ? 0 : 1;
++            const int32_t i_draft_end_seq = std::min(n_block_tokens, i_draft_beg_seq + n_draft);
+             i_block_beg[seq_id] = batch.size();
+             n_block    [seq_id] = n_block_tokens;
+             for (int32_t i = 0; i < n_block_tokens; ++i) {
+-                batch.add(i == 0 ? dp.id_last : mask_token_id, n + i, seq_id, true);
++                // Mark only active draft positions as outputs so build_dspark_markov_head stops at n_draft
++                const bool is_out = has_markov_context ? (i >= i_draft_beg_seq && i < i_draft_end_seq) : true;
++                const int32_t idx = batch.add(i == 0 ? dp.id_last : mask_token_id, n + i, seq_id, is_out);
++                if (state) {
++                    // reserved up front, so the views of the earlier tokens stay valid
++                    GGML_ASSERT(block_state.size() + n_embd_dec <= block_state.capacity());
++                    float * row = block_state.data() + block_state.size();
++                    if (i == 0) {
++                        block_state.insert(block_state.end(), state, state + n_embd_dec);
++                    } else {
++                        block_state.resize(block_state.size() + n_embd_dec, 0.0f);
++                        if (sampled[seq_id]) {
++                            // u in [0, 1): a draw in double can round up to 1 in float
++                            const float u = (float) std::uniform_real_distribution<double>(0.0, 1.0)(draw_rng[seq_id]);
++                            row[0] = std::min(u, std::nextafter(1.0f, 0.0f));
++                            row[1] = 1.0f / dp.temp;
++                        }
++                    }
++                    batch.set_embd_state(idx, { row, 1, (size_t) n_embd_dec });
++                }
+             }
+         }
+ 
+@@ -1460,11 +1921,77 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
+ 
+             auto & result = *dp.result;
+ 
+-            // DSpark: read from the first draft slot, truncate below the confidence threshold
+-            const float * conf = params.p_min > 0.0f ? llama_get_embeddings_nextn(ctx_dft) : nullptr;
+             // bonus-anchor drafts read the mask positions only, like DFlash
+             const int32_t i_draft_beg = sample_from_anchor ? 0 : 1;
+-            for (int32_t i = i_draft_beg; i < n_block_tokens; ++i) {
++            const int32_t i_draft_end = std::min(n_block_tokens, i_draft_beg + n_draft_seq[seq_id]);
++
++            if (sampled[seq_id] || has_markov_context) {
++                // the tokens the graph drew (or greedy argmax when inv_temp == 0), and q when probabilistic
++                const float * draws = llama_get_embeddings_nextn(ctx_dft);
++                GGML_ASSERT(draws && "DSpark draws missing from h_nextn");
++                const float cur_p_surv_min = p_surv_override >= 0.0f
++                    ? p_surv_override
++                    : ((adapt[seq_id].ema_acc_len >= 2.8f && adapt[seq_id].low_streak == 0) ? p_surv_code : p_surv_prose);
++                float p_surv = 1.0f;
++                for (int32_t i = i_draft_beg; i < i_draft_end; ++i) {
++                    const float * row = draws + (size_t) (beg + i) * n_embd_dec;
++                    const llama_token tok = (llama_token) row[0];
++                    const int32_t n_cand = (int32_t) row[1];
++
++                    if (adapt_enabled && cur_p_surv_min > 0.0f && n_cand > 0) {
++                        const float p_top1 = row[2 + n_cand + 0];
++                        float p_drawn = p_top1;
++                        if (sampled[seq_id]) {
++                            for (int32_t k = 0; k < n_cand; ++k) {
++                                if ((llama_token) row[2 + k] == tok) {
++                                    p_drawn = row[2 + n_cand + k];
++                                    break;
++                                }
++                            }
++                        }
++                        const float conf = 0.5f * (p_top1 + p_drawn);
++                        p_surv *= conf;
++                        if (p_surv < cur_p_surv_min) {
++                            break;
++                        }
++                    }
++
++                    if (sampled[seq_id]) {
++                        auto & q = dp.result_q->emplace_back();
++                        q.reserve(n_cand);
++                        for (int32_t k = 0; k < n_cand; ++k) {
++                            const float p = row[2 + n_cand + k];
++                            q.push_back({ (llama_token) row[2 + k], std::log(p), p });
++                        }
++                    }
++                    result.push_back(tok);
++                }
++                if (result.size() < (size_t) params.n_min) {
++                    result.clear();
++                    if (dp.result_q) {
++                        dp.result_q->clear();
++                    }
++                }
++                if (adapt_enabled) {
++                    auto & st = adapt[seq_id];
++                    st.last_n_draft = (int32_t) result.size();
++                    if (result.empty()) {
++                        st.low_streak++;
++                        st.ema_acc_len = 0.7f * st.ema_acc_len + 0.3f * 1.0f;
++                        if (st.low_streak >= 2 && max_cooldown > 0) {
++                            st.cooldown = std::min(max_cooldown, 2 * st.low_streak);
++                        }
++                    }
++                }
++                continue;
++            }
++
++            // DSpark: read from the first draft slot, truncate below the confidence threshold
++            const float * conf = params.p_min > 0.0f ? llama_get_embeddings_nextn(ctx_dft) : nullptr;
++            const bool  use_psurv  = adapt_ctrl_nomc.need_psurv(seq_id);
++            const float p_surv_min = adapt_ctrl_nomc.cur_p_surv(seq_id);
++            float p_surv = 1.0f;
++            for (int32_t i = i_draft_beg; i < i_draft_end; ++i) {
+                 const int32_t idx = beg + i;
+ 
+                 if (conf && conf[(size_t) idx * n_embd_dec] < params.p_min) {
+@@ -1481,6 +2008,14 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
+                             common_token_to_piece(ctx_dft, cur_p->data[k].id).c_str());
+                 }
+ 
++                if (use_psurv) {
++                    const float p_top1 = orion_top1_prob(cur_p, 1.0f);
++                    p_surv *= p_top1;
++                    if (p_surv < p_surv_min && (adapt_ctrl_nomc.allow_trunc || result.empty())) {
++                        break;
++                    }
++                }
++
+                 const llama_token id = cur_p->data[0].id;
+ 
+                 common_sampler_accept(smpl, id, true);
+@@ -1491,6 +2026,7 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
+             if (result.size() < (size_t) params.n_min) {
+                 result.clear();
+             }
++            adapt_ctrl_nomc.on_draft_done(seq_id, (int32_t) result.size());
+         }
+     }
+ };
+@@ -1503,6 +2039,8 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+     std::vector<std::mt19937> dflash2_rng;
+     std::vector<int64_t>      dflash2_seed;
+ 
++    orion_spec_adapt_ctrl adapt_ctrl;
++
+     common_speculative_impl_draft_dflash2(const common_params_speculative & params, uint32_t n_seq)
+         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2)
+     {
+@@ -1517,6 +2055,11 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+             /* .dev_features     = */ true,
+             /* .nextn_masked     = */ false,
+         });
++
++        adapt_ctrl.init(n_seq, this->params.n_max, /*default_on=*/true,
++                /*default_psurv=*/0.50f, /*default_cooldown=*/6,
++                /*default_enter_rate=*/0.32f, /*default_exit_rate=*/0.50f,
++                /*default_allow_trunc=*/false);
+     }
+ 
+     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
+@@ -1524,10 +2067,15 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+             // reseed per request rather than per round, or two identical requests differ
+             dflash2_seed[seq_id] = -1;
+         }
++        adapt_ctrl.begin(seq_id);
+ 
+         common_speculative_impl_draft_dflash::begin(seq_id, prompt);
+     }
+ 
++    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
++        adapt_ctrl.on_accept(seq_id, n_accepted, is_other);
++    }
++
+     void draft(common_speculative_draft_params_vec & dparams) override {
+         auto & ctx_dft = params.ctx_dft;
+ 
+@@ -1544,11 +2092,15 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+                 continue;
+             }
+ 
++            const int32_t n_draft = adapt_ctrl.pre_draft(seq_id);
++            if (n_draft <= 0) {
++                continue;
++            }
++
+             common_sampler_reset(smpls[seq_id].get());
+ 
+             const int32_t n = (int32_t) dp.pos0;
+ 
+-            const int32_t n_draft = params.n_max;
+             const int32_t n_block_tokens = n_draft + 1;
+             i_block_beg[seq_id] = batch.size();
+             n_block    [seq_id] = n_block_tokens;
+@@ -1597,6 +2149,10 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+             std::vector<float>   probs;
+             std::vector<int32_t> sorted_idx;
+ 
++            const bool  use_psurv  = adapt_ctrl.need_psurv(seq_id);
++            const float p_surv_min = adapt_ctrl.cur_p_surv(seq_id);
++            float p_surv = 1.0f;
++
+             int32_t predecessor = 0;
+             for (int32_t i = 1; i < n_block_tokens; ++i) {
+                 const float * row = lattice + (size_t) (beg + i) * n_embd_dec;
+@@ -1605,7 +2161,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+ 
+                 predecessor = (int32_t) std::distance(scores,
+                         std::max_element(scores, scores + top_k));
+-                if (params.p_min > 0.0f || sample) {
++                if (params.p_min > 0.0f || sample || use_psurv) {
+                     // softmax(scores / temp) at the argmax, i.e. 1 / sum(exp((s_k - s_max) / temp))
+                     probs.resize(top_k);
+                     float sum = 0.0f;
+@@ -1613,12 +2169,22 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+                         probs[k] = std::exp((scores[k] - scores[predecessor]) / temp);
+                         sum += probs[k];
+                     }
+-                    if (1.0f / sum < params.p_min) {
++                    const float p_top1 = 1.0f / sum;
++                    if (p_top1 < params.p_min) {
+                         break;
+                     }
+                     for (int32_t k = 0; k < top_k; ++k) {
+                         probs[k] /= sum;
+                     }
++                    if (use_psurv && !sample) {
++                        p_surv *= p_top1;
++                        if (p_surv < p_surv_min && (adapt_ctrl.allow_trunc || result.empty())) {
++                            if (!adapt_ctrl.allow_trunc) {
++                                result.clear();
++                            }
++                            break;
++                        }
++                    }
+                 }
+                 if (sample) {
+                     // ggml_top_k leaves candidates unordered, so walk them by token id to keep a seed's draft stable
+@@ -1638,6 +2204,17 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+                         }
+                     }
+ 
++                    if (use_psurv) {
++                        p_surv *= probs[predecessor];
++                        if (p_surv < p_surv_min && (adapt_ctrl.allow_trunc || result.empty())) {
++                            if (!adapt_ctrl.allow_trunc) {
++                                result.clear();
++                                dp.result_q->clear();
++                            }
++                            break;
++                        }
++                    }
++
+                     auto & q = dp.result_q->emplace_back();
+                     q.reserve(top_k);
+                     for (int32_t k = 0; k < top_k; ++k) {
+@@ -1653,6 +2230,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+                     dp.result_q->clear();
+                 }
+             }
++            adapt_ctrl.on_draft_done(seq_id, (int32_t) result.size());
+         }
+     }
+ };
+@@ -1835,6 +2413,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+     int32_t n_batch_tgt = 0;
+     std::vector<int32_t> verify_row0; // [n_seq] device row of the first verify row, see verify_h_rows
+ 
++    orion_spec_adapt_ctrl adapt_ctrl;
++
+     common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq)
+         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_MTP, n_seq, params.draft.n_max)
+         , params(params.draft)
+@@ -1922,6 +2502,19 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+             }
+         }
+         SPC_TRC("- target h rows on the device: %s\n", dev_rows ? "yes" : "no");
++
++        // Per-model keep/disable discipline (Sub-slice 3C-1):
++        // Gemma-4-26B-MTP achieves 66-79% acc across en_tech/de_uml/code_cpp with cap=1 CUDA graphs,
++        // so adaptive truncation/cooldown is disabled by default on MTP (orion_top1_prob still fixes greedy p_min).
++        const char * mtp_adapt_env = std::getenv("ORION_SPEC_MTP_ADAPT");
++        const bool mtp_adapt_on = mtp_adapt_env && std::atoi(mtp_adapt_env) != 0;
++        adapt_ctrl.init(n_seq, this->params.n_max, /*default_on=*/mtp_adapt_on,
++                /*default_psurv=*/0.52f, /*default_cooldown=*/6,
++                /*default_enter_rate=*/0.32f, /*default_exit_rate=*/0.50f,
++                /*default_allow_trunc=*/true);
++        if (!mtp_adapt_on) {
++            adapt_ctrl.enabled = false;
++        }
+     }
+ 
+     ~common_speculative_impl_draft_mtp() override {
+@@ -1945,6 +2538,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
+         // reset here rather than per round, or two identical requests differ
+         common_sampler_reset(smpls[seq_id].get());
++        adapt_ctrl.begin(seq_id);
+ 
+         const int32_t N = (int32_t) prompt.size();
+         if (N <= 0) {
+@@ -2117,7 +2711,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+ 
+         // keep track of which sequences are still drafting
+         int n_drafting = 0;
+-        std::vector<bool> drafting(n_seq);
++        std::vector<bool>    drafting(n_seq, false);
++        std::vector<bool>    ran_draft(n_seq, false);
++        std::vector<int32_t> n_draft_limit(n_seq, params.n_max);
++        std::vector<float>   p_surv(n_seq, 1.0f);
+ 
+         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+             auto & dp = dparams[seq_id];
+@@ -2126,6 +2723,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+                 continue;
+             }
+ 
++            const int32_t n_draft = adapt_ctrl.pre_draft(seq_id);
++            if (n_draft <= 0) {
++                continue;
++            }
++            ran_draft[seq_id] = true;
++            n_draft_limit[seq_id] = n_draft;
++
+             n_drafting++;
+             drafting[seq_id] = true;
+             // greedy drafting leaves no candidates behind, so the verifier falls back to sample-and-match
+@@ -2203,9 +2807,27 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+ 
+                 // add drafted token for each sequence
+                 const llama_token id = dparams.at(seq_id).result_q ? id_sampled : cur_p->data[0].id;
++                const float p_top1 = orion_top1_prob(cur_p, dparams.at(seq_id).result_q ? dparams.at(seq_id).temp : 1.0f);
+ 
+                 // only collect very high-confidence draft tokens
+-                if (cur_p->data[0].p < params.p_min) {
++                bool stop_early = p_top1 < params.p_min;
++                if (!stop_early && adapt_ctrl.need_psurv(seq_id)) {
++                    float p_step = p_top1;
++                    if (dparams.at(seq_id).result_q) {
++                        for (size_t k = 0; k < cur_p->size; ++k) {
++                            if (cur_p->data[k].id == id && cur_p->data[k].p > 0.0f) {
++                                p_step = cur_p->data[k].p;
++                                break;
++                            }
++                        }
++                    }
++                    p_surv[seq_id] *= p_step;
++                    if (p_surv[seq_id] < adapt_ctrl.cur_p_surv(seq_id) &&
++                        (adapt_ctrl.allow_trunc || dparams.at(seq_id).result->empty())) {
++                        stop_early = true;
++                    }
++                }
++                if (stop_early) {
+                     drafting[seq_id] = false;
+                     n_drafting--;
+ 
+@@ -2223,7 +2845,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+                     dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
+                 }
+ 
+-                if (params.n_max <= (int) result.size()) {
++                if (n_draft_limit[seq_id] <= (int) result.size()) {
+                     drafting[seq_id] = false;
+                     n_drafting--;
+                     continue;
+@@ -2272,11 +2894,18 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+ 
+             if (dp.result->size() < (size_t) params.n_min) {
+                 dp.result->clear();
++                if (dp.result_q) {
++                    dp.result_q->clear();
++                }
++            }
++            if (ran_draft[seq_id]) {
++                adapt_ctrl.on_draft_done(seq_id, (int32_t) dp.result->size());
+             }
+         }
+     }
+ 
+-    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool /*is_other*/) override {
++    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
++        adapt_ctrl.on_accept(seq_id, n_accepted, is_other);
+         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+             return;
+         }
+@@ -2745,6 +3374,214 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
+     }
+ };
+ 
++// Lightweight incremental suffix-match self-speculative drafter (0 MiB VRAM, < 5 us CPU lookup)
++struct common_speculative_impl_ngram_suffix : public common_speculative_impl {
++    static constexpr uint32_t HASH_BITS   = 16;
++    static constexpr uint32_t HASH_SIZE   = 1u << HASH_BITS;
++    static constexpr uint32_t INVALID_POS = UINT32_MAX;
++
++    struct seq_state {
++        std::vector<uint32_t> head;
++        std::vector<uint32_t> prev_occ;
++        size_t      indexed_len = 0;
++        llama_token first_tok   = LLAMA_TOKEN_NULL;
++    };
++
++    std::vector<seq_state> states;
++    bool    disabled     = false;
++    bool    has_neural   = false;
++    bool    trace        = false;
++    int32_t k_min        = 8;
++    int32_t k_max        = 32;
++    int32_t max_cands    = 16;
++    int32_t n_max_suffix = 3;
++    int32_t min_emit     = 1;
++
++    static inline uint32_t hash4(llama_token t0, llama_token t1, llama_token t2, llama_token t3) {
++        uint64_t h = (uint64_t) (uint32_t) t0 * 0x9e3779b97f4a7c15ULL;
++        h = (h ^ ((uint64_t) (uint32_t) t1 * 0xbf58476d1ce4e5b9ULL)) * 0x94d049bb133111ebULL;
++        h ^= (uint64_t) (uint32_t) t2 * 0x517cc1b727220a95ULL;
++        h = (h ^ ((uint64_t) (uint32_t) t3 * 0x9e3779b185ebca87ULL)) >> 16;
++        return (uint32_t) (h & (HASH_SIZE - 1u));
++    }
++
++    static int32_t resolve_n_max(const common_params_speculative & params) {
++        const bool neural = params.has_dft() || params.need_n_rs_seq() > 0;
++        int32_t n = std::max(1, params.draft.n_max);
++        if (const char * env = std::getenv("ORION_NGRAM_SUFFIX_NMAX")) {
++            const int32_t v = std::atoi(env);
++            if (v > 0) {
++                n = neural ? std::min(n, v) : v;
++            }
++        }
++        return n;
++    }
++
++    common_speculative_impl_ngram_suffix(const common_params_speculative & params, uint32_t n_seq)
++        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_NGRAM_SUFFIX, n_seq, resolve_n_max(params))
++        , has_neural(params.has_dft() || params.need_n_rs_seq() > 0)
++        , n_max_suffix(resolve_n_max(params))
++    {
++        if (const char * env = std::getenv("ORION_DISABLE_NGRAM_SUFFIX")) {
++            disabled = std::atoi(env) != 0;
++        }
++        if (const char * env = std::getenv("ORION_NGRAM_SUFFIX_KMIN")) {
++            k_min = std::max(4, std::atoi(env));
++        }
++        if (const char * env = std::getenv("ORION_NGRAM_SUFFIX_KMAX")) {
++            k_max = std::max(k_min, std::atoi(env));
++        }
++        if (const char * env = std::getenv("ORION_NGRAM_SUFFIX_MAX_CANDS")) {
++            max_cands = std::max(1, std::atoi(env));
++        }
++        min_emit = has_neural ? n_max_suffix : 1;
++        if (const char * env = std::getenv("ORION_NGRAM_SUFFIX_MIN_EMIT")) {
++            min_emit = std::clamp(std::atoi(env), 1, n_max_suffix);
++        }
++        if (const char * env = std::getenv("ORION_NGRAM_SUFFIX_TRACE")) {
++            trace = std::atoi(env) != 0;
++        }
++        if (k_min > k_max) {
++            k_max = k_min;
++        }
++        states.resize(n_seq);
++        SPC_TRC("adding speculative implementation 'ngram-suffix' (disabled=%d, k_min=%d, k_max=%d, n_max=%d, min_emit=%d, neural=%d)\n",
++                (int) disabled, k_min, k_max, n_max_suffix, min_emit, (int) has_neural);
++    }
++
++    void sync_index(seq_state & st, const llama_tokens & prompt) {
++        const size_t N = prompt.size();
++        if (N == 0) {
++            st.indexed_len = 0;
++            st.first_tok = LLAMA_TOKEN_NULL;
++            return;
++        }
++        if (st.head.empty() || N < st.indexed_len || (st.indexed_len > 0 && prompt[0] != st.first_tok)) {
++            st.head.assign(HASH_SIZE, INVALID_POS);
++            st.prev_occ.clear();
++            st.indexed_len = 0;
++            st.first_tok = prompt[0];
++        }
++        if (st.prev_occ.size() < N) {
++            st.prev_occ.resize(N, INVALID_POS);
++        }
++        for (size_t pos = std::max<size_t>(3, st.indexed_len); pos < N; ++pos) {
++            const uint32_t h = hash4(prompt[pos - 3], prompt[pos - 2], prompt[pos - 1], prompt[pos]);
++            st.prev_occ[pos] = st.head[h];
++            st.head[h] = (uint32_t) pos;
++        }
++        st.indexed_len = N;
++    }
++
++    void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
++        if (disabled || seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
++            return;
++        }
++        auto & st = states[seq_id];
++        st.head.assign(HASH_SIZE, INVALID_POS);
++        st.prev_occ.clear();
++        st.indexed_len = 0;
++        st.first_tok = LLAMA_TOKEN_NULL;
++        sync_index(st, prompt);
++    }
++
++    bool process(const common_batch & /*batch*/) override {
++        return true;
++    }
++
++    void draft(common_speculative_draft_params_vec & dparams) override {
++        if (disabled) {
++            return;
++        }
++        assert(dparams.size() == n_seq);
++
++        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
++            auto & dp = dparams[seq_id];
++            if (!dp.drafting || !dp.prompt) {
++                continue;
++            }
++
++            const auto & prompt = *dp.prompt;
++            const size_t N = prompt.size();
++            if (N < 4) {
++                continue;
++            }
++
++            auto & st = states[seq_id];
++            sync_index(st, prompt);
++
++            int32_t limit = n_max_suffix;
++            if (dp.n_max > 0) {
++                limit = std::min(limit, dp.n_max);
++            }
++            if (limit <= 0) {
++                continue;
++            }
++            const int32_t eff_min_emit = std::min(min_emit, limit);
++
++            const llama_token q0 = prompt[N - 3];
++            const llama_token q1 = prompt[N - 2];
++            const llama_token q2 = prompt[N - 1];
++            const llama_token q3 = dp.id_last;
++
++            const uint32_t h = hash4(q0, q1, q2, q3);
++            uint32_t p = st.head[h];
++
++            int32_t  best_len = 0;
++            uint32_t best_p   = INVALID_POS;
++
++            for (int32_t step = 0; step < max_cands && p != INVALID_POS; ++step, p = st.prev_occ[p]) {
++                if (p < 3 || (size_t) p >= N) {
++                    continue;
++                }
++                if (prompt[p - 3] != q0 || prompt[p - 2] != q1 || prompt[p - 1] != q2 || prompt[p] != q3) {
++                    continue;
++                }
++                const size_t avail = N - (size_t) p;
++                if (avail < (size_t) eff_min_emit) {
++                    continue;
++                }
++
++                int32_t match_len = 4;
++                while (match_len < k_max && (size_t) p >= (size_t) match_len) {
++                    if (prompt[p - (size_t) match_len] != prompt[N - (size_t) match_len]) {
++                        break;
++                    }
++                    match_len++;
++                }
++
++                if (match_len >= k_min && match_len > best_len) {
++                    best_len = match_len;
++                    best_p   = p;
++                    if (best_len >= k_max) {
++                        break;
++                    }
++                }
++            }
++
++            if (best_p == INVALID_POS) {
++                continue;
++            }
++
++            const int32_t n_emit = std::min<int32_t>(limit, (int32_t) (N - (size_t) best_p));
++            dp.result->reserve(n_emit);
++            for (int32_t i = 1; i <= n_emit; ++i) {
++                const size_t idx = (size_t) best_p + (size_t) i;
++                dp.result->push_back(idx < N ? prompt[idx] : dp.id_last);
++            }
++
++            if (trace) {
++                fprintf(stderr, "[ORION_NGRAM_SUFFIX] seq=%d N=%zu best_p=%u match_len=%d n_emit=%d\n",
++                        (int) seq_id, N, best_p, best_len, n_emit);
++            }
++        }
++    }
++
++    void accept(llama_seq_id /*seq_id*/, uint16_t /*n_accepted*/, bool /*is_other*/) override {
++        // noop
++    }
++};
++
+ struct common_speculative {
+     common_speculative_draft_params_vec dparams;
+ 
+@@ -2815,6 +3652,7 @@ std::string common_speculative_type_to_str(common_speculative_type type) {
+         case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:  return "ngram-map-k4v";
+         case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:      return "ngram-mod";
+         case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:    return "ngram-cache";
++        case COMMON_SPECULATIVE_TYPE_NGRAM_SUFFIX:   return "ngram-suffix";
+         default:                                     return "unknown";
+     }
+ }
+@@ -2918,6 +3756,9 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
+             case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
+                 n_max = std::max(n_max, (int32_t) 8);
+                 break;
++            case COMMON_SPECULATIVE_TYPE_NGRAM_SUFFIX:
++                n_max = std::max(n_max, std::max(0, spec->draft.n_max));
++                break;
+             case COMMON_SPECULATIVE_TYPE_NONE:
+             case COMMON_SPECULATIVE_TYPE_COUNT:
+                 break;
+@@ -3056,6 +3897,12 @@ common_params common_base_params_to_speculative(const common_params & params) {
+ 
+     result.cache_type_k  = params_spec.cache_type_k;
+     result.cache_type_v  = params_spec.cache_type_v;
++    result.no_kv_offload = params_spec.no_kv_offload_set
++                               ? params_spec.no_kv_offload
++                               : (params_spec.n_gpu_layers > 0 ? false : params.no_kv_offload);
++    if (!result.no_kv_offload) {
++        result.no_kv_offload_base = false;
++    }
+     result.n_outputs_max = params.n_parallel;
+     result.n_outputs_max_per_seq = 1;
+ 
+@@ -3136,6 +3983,19 @@ common_speculative_init_result::common_speculative_init_result(
+ 
+         pimpl->model.reset(model_dft);
+ 
++        // a draft with a markov context decodes its full trained block, whatever n_max is
++        {
++            char buf[32] = {};
++            if (dspark_has_markov_context(model_dft) &&
++                llama_model_meta_val_str(model_dft, "dflash.block_size", buf, sizeof(buf)) >= 0) {
++                const uint32_t block_size = (uint32_t) std::max(1, std::atoi(buf));
++                cparams.n_outputs_max = std::max(cparams.n_outputs_max, cparams.n_seq_max * block_size);
++                if (cparams.n_outputs_max_per_seq > 1) {
++                    cparams.n_outputs_max_per_seq = std::max(cparams.n_outputs_max_per_seq, block_size);
++                }
++            }
++        }
++
+         llama_context * ctx_dft = llama_init_from_model(model_dft, cparams);
+         if (ctx_dft == nullptr) {
+             LOG_ERR("%s: failed to create MTP context\n", __func__);
+@@ -3206,10 +4066,11 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+         };
+ 
+         // when adding a new type - update here the logic above
+-        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 13);
++        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 14);
+ 
+         // this list here defines the priority of the speculators
+         // the one with highest priority are listed first
++        add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_SUFFIX);
+         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE);
+         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K);
+         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V);
+@@ -3321,6 +4182,11 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+                 impls.push_back(create_state_ngram_cache(config, n_seq));
+                 break;
+             }
++            case COMMON_SPECULATIVE_TYPE_NGRAM_SUFFIX: {
++                impls.push_back(
++                        std::make_unique<common_speculative_impl_ngram_suffix>(config.params, n_seq));
++                break;
++            }
+             default:
+                 break;
+         }
+@@ -3340,6 +4206,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+             case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:
+             case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:
+             case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
++            case COMMON_SPECULATIVE_TYPE_NGRAM_SUFFIX:
+                 return false;
+             default:
+                 return true;
+diff --git a/src/models/dflash.cpp b/src/models/dflash.cpp
+index 98a8d1d..7068474 100644
+--- a/src/models/dflash.cpp
++++ b/src/models/dflash.cpp
+@@ -41,6 +41,8 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
+     const bool has_lilicorr = ml.get_key(LLM_KV_LILICORR_HIDDEN_SIZE, hparams.lilicorr_hidden_size, false);
+     if (has_markov) {
+         variant = VARIANT_DSPARK;
++        hparams.dspark_f_rnn = ml.get_tensor_meta("markov_ctx_norm.weight") != nullptr ||
++                               ml.get_tensor_meta("dspark_norm.weight") != nullptr;
+     } else if (has_selector) {
+         variant = VARIANT_DFLASH2;
+     } else if (has_lilicorr) {
+@@ -73,6 +75,10 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
+     } else if (ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW, hparams.n_swa, false) && hparams.n_swa > 0) {
+         // optional interleaved sliding-window attention with per-layer pattern array.
+         // DFlash has a single rope, so the SWA rope == main rope.
++        if (ml.get_tensor_meta("dspark_fuse.weight") != nullptr) {
++            // Unsloth Inkling2 DSpark stores raw sliding_window_size; llama.cpp SWA needs +1 for block anchor window
++            hparams.n_swa += 1;
++        }
+         hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
+         ml.get_arr(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, hparams.is_swa_impl);
+         hparams.rope_freq_base_train_swa  = hparams.rope_freq_base_train;
+@@ -107,12 +113,19 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader &) {
+         case VARIANT_DFLASH:                                       break;
+     }
+ 
+-    fc              = create_tensor(tn(LLM_TENSOR_FC,              "weight"), { n_embd_inp, n_embd }, 0);
++    // drafts with per-layer context K/V (ctx_mix or dspark_fuse) have no shared fc
++    const int fc_flags = (ml->get_tensor_meta("blk.0.ctx_mix.weight") || ml->get_tensor_meta("dspark_fuse.weight"))
++        ? TENSOR_NOT_REQUIRED : 0;
++
++    fc              = create_tensor(tn(LLM_TENSOR_FC,              "weight"), { n_embd_inp, n_embd }, fc_flags);
+     fc_s            = create_tensor(tn(LLM_TENSOR_FC,              "scale"),  { 1 }, TENSOR_NOT_REQUIRED);
+     fc_in_s         = create_tensor(tn(LLM_TENSOR_FC,              "input_scale"), { 1 }, TENSOR_NOT_REQUIRED);
+-    output_norm_enc = create_tensor(tn(LLM_TENSOR_ENC_OUTPUT_NORM, "weight"), { n_embd }, 0); // encoder hidden_norm (after fc)
++    output_norm_enc = create_tensor(tn(LLM_TENSOR_ENC_OUTPUT_NORM, "weight"), { n_embd }, fc_flags); // encoder hidden_norm (after fc)
+     output_norm     = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM,    "weight"), { n_embd }, 0); // decoder final norm
+ 
++    // optional: norm of the anchor embedding
++    tok_norm        = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD_NORM, "weight", 0), { n_embd }, TENSOR_NOT_REQUIRED);
++
+     // optional: reduced-vocab drafts ship their own lm head, full-vocab drafts can share the target's via ctx_other
+     // a draft with its own embeddings + head references no target tensors and can run on devices the target does not use (e.g. -devd with a tensor-split target)
+     output   = create_tensor(tn(LLM_TENSOR_OUTPUT,     "weight"), { n_embd, n_vocab_draft }, TENSOR_NOT_REQUIRED);
+@@ -129,6 +142,9 @@ uint32_t llama_model_dflash::graph_nodes_per_tensor() const {
+     if (hparams.dsv4_hc_mult > 0) {
+         return 32;
+     }
++    if (hparams.dspark_f_rnn) {
++        return 16;
++    }
+     if (hparams.dflash_selector_rank > 0) {
+         // DFlash2's convolutions and selector are shape work rather than matmuls,
+         // so they cost ~8.6 nodes per tensor against ~5.9 for a plain DFlash draft.
+@@ -167,6 +183,18 @@ void llama_model_dflash::load_tensors_layers_base() {
+         layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", i), { n_embd, n_ff }, 0);
+         layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), { n_ff, n_embd }, 0);
+         layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), { n_embd, n_ff }, 0);
++
++        // optional: context K/V from this layer's own mix of the target features (PR #32218 or Unsloth dspark_fuse)
++        layer.dflash_ctx_mix = create_tensor(tn(LLM_TENSOR_DFLASH_CTX_MIX, "weight", i), { (int64_t) target_layer_ids.size() }, TENSOR_NOT_REQUIRED);
++        if (layer.dflash_ctx_mix || dspark_fuse) {
++            layer.dflash_ctx_norm = create_tensor(tn(LLM_TENSOR_DFLASH_CTX_NORM, "weight", i), { n_embd }, TENSOR_NOT_REQUIRED);
++            if (!layer.dflash_ctx_norm) {
++                layer.dflash_ctx_norm = create_tensor(tn(LLM_TENSOR_DFLASH_DFLARE_NORM, "weight", i), { n_embd }, 0);
++            }
++            layer.dflash_wk_ctx          = create_tensor(tn(LLM_TENSOR_DFLASH_ATTN_K_CTX,      "weight", i), { n_embd, n_embd_k_gqa }, 0);
++            layer.dflash_wv_ctx          = create_tensor(tn(LLM_TENSOR_DFLASH_ATTN_V_CTX,      "weight", i), { n_embd, n_embd_v_gqa }, 0);
++            layer.dflash_attn_k_ctx_norm = create_tensor(tn(LLM_TENSOR_DFLASH_ATTN_K_CTX_NORM, "weight", i), { n_embd_head_k }, 0);
++        }
+     }
+ }
+ 
+@@ -295,8 +323,46 @@ ggml_tensor * llama_model_dflash::graph_base::build_rope(ggml_tensor * cur, ggml
+                 ext_factor, attn_factor, beta_fast, beta_slow);
+ }
+ 
++// write one layer's injected K/V to its (sub-)cache
++void llama_model_dflash::graph_base::store_inject_kv(ggml_tensor * Kcur, ggml_tensor * Vcur, int il) {
++    if (use_iswa) {
++        // route each layer's K/V to its sub-cache: SWA layers -> sliding cache, full -> dense
++        const bool    is_swa = hparams.is_swa(il);
++        const auto  * kv     = is_swa ? inp_attn_iswa->mctx->get_swa() : inp_attn_iswa->mctx->get_base();
++        ggml_tensor * k_idxs = is_swa ? inp_attn_iswa->get_k_idxs_swa() : inp_attn_iswa->get_k_idxs();
++        ggml_tensor * v_idxs = is_swa ? inp_attn_iswa->get_v_idxs_swa() : inp_attn_iswa->get_v_idxs();
++        // rotate K/V into the cache's rotated space
++        ggml_tensor * k_rot  = is_swa ? inp_attn_iswa->self_k_rot_swa[il] : inp_attn_iswa->self_k_rot[il];
++        ggml_tensor * v_rot  = is_swa ? inp_attn_iswa->self_v_rot_swa[il] : inp_attn_iswa->self_v_rot[il];
++        if (k_rot) {
++            Kcur = llama_mul_mat_hadamard(ctx0, Kcur, k_rot);
++        }
++        if (v_rot) {
++            Vcur = llama_mul_mat_hadamard(ctx0, Vcur, v_rot);
++        }
++        ggml_build_forward_expand(gf, kv->cpy_k(ctx0, Kcur, k_idxs, il));
++        ggml_build_forward_expand(gf, kv->cpy_v(ctx0, Vcur, v_idxs, il));
++    } else {
++        // rotate K/V into the cache's rotated space
++        if (inp_attn->self_k_rot[il]) {
++            Kcur = llama_mul_mat_hadamard(ctx0, Kcur, inp_attn->self_k_rot[il]);
++        }
++        if (inp_attn->self_v_rot[il]) {
++            Vcur = llama_mul_mat_hadamard(ctx0, Vcur, inp_attn->self_v_rot[il]);
++        }
++        ggml_build_forward_expand(gf, inp_attn->mctx->cpy_k(ctx0, Kcur, inp_attn->get_k_idxs(), il));
++        ggml_build_forward_expand(gf, inp_attn->mctx->cpy_v(ctx0, Vcur, inp_attn->get_v_idxs(), il));
++    }
++}
++
+ // KV cache injection
+ ggml_tensor * llama_model_dflash::graph_base::build_inject() {
++    // drafts without fc: each layer mixes the raw target features itself
++    if (!model.fc) {
++        build_inject_ctx_mix();
++        return nullptr;
++    }
++
+     ggml_tensor * inp_g = build_inject_inp(*this, model);
+     cb(inp_g, "inp_g_embeddings", -1);
+ 
+@@ -318,34 +384,7 @@ ggml_tensor * llama_model_dflash::graph_base::build_inject() {
+         cb(Kcur, "Kcur_injected", il);
+         cb(Vcur, "Vcur_injected", il);
+ 
+-        if (use_iswa) {
+-            // route each layer's K/V to its sub-cache: SWA layers -> sliding cache, full -> dense
+-            const bool    is_swa = hparams.is_swa(il);
+-            const auto  * kv     = is_swa ? inp_attn_iswa->mctx->get_swa() : inp_attn_iswa->mctx->get_base();
+-            ggml_tensor * k_idxs = is_swa ? inp_attn_iswa->get_k_idxs_swa() : inp_attn_iswa->get_k_idxs();
+-            ggml_tensor * v_idxs = is_swa ? inp_attn_iswa->get_v_idxs_swa() : inp_attn_iswa->get_v_idxs();
+-            // rotate K/V into the cache's rotated space
+-            ggml_tensor * k_rot  = is_swa ? inp_attn_iswa->self_k_rot_swa[il] : inp_attn_iswa->self_k_rot[il];
+-            ggml_tensor * v_rot  = is_swa ? inp_attn_iswa->self_v_rot_swa[il] : inp_attn_iswa->self_v_rot[il];
+-            if (k_rot) {
+-                Kcur = llama_mul_mat_hadamard(ctx0, Kcur, k_rot);
+-            }
+-            if (v_rot) {
+-                Vcur = llama_mul_mat_hadamard(ctx0, Vcur, v_rot);
+-            }
+-            ggml_build_forward_expand(gf, kv->cpy_k(ctx0, Kcur, k_idxs, il));
+-            ggml_build_forward_expand(gf, kv->cpy_v(ctx0, Vcur, v_idxs, il));
+-        } else {
+-            // rotate K/V into the cache's rotated space
+-            if (inp_attn->self_k_rot[il]) {
+-                Kcur = llama_mul_mat_hadamard(ctx0, Kcur, inp_attn->self_k_rot[il]);
+-            }
+-            if (inp_attn->self_v_rot[il]) {
+-                Vcur = llama_mul_mat_hadamard(ctx0, Vcur, inp_attn->self_v_rot[il]);
+-            }
+-            ggml_build_forward_expand(gf, inp_attn->mctx->cpy_k(ctx0, Kcur, inp_attn->get_k_idxs(), il));
+-            ggml_build_forward_expand(gf, inp_attn->mctx->cpy_v(ctx0, Vcur, inp_attn->get_v_idxs(), il));
+-        }
++        store_inject_kv(Kcur, Vcur, il);
+     }
+ 
+     res->t_embd = inp_g;
+@@ -355,6 +394,58 @@ ggml_tensor * llama_model_dflash::graph_base::build_inject() {
+     return inp_g;
+ }
+ 
++// KV cache injection with per-layer context K/V (Inkling2 DSpark): rms_norm(sum_i ctx_mix[i] * target_i) * ctx_norm -> k_ctx / v_ctx
++// also outputs f_rnn (the same mix for the markov head) as h_nextn
++void llama_model_dflash::graph_base::build_inject_ctx_mix() {
++    const int64_t n_embd_inp = hparams.n_embd_inp_enc();
++    const int64_t n_target   = n_embd_inp / n_embd;
++
++    auto inp = std::make_unique<llm_graph_input_embd>(n_embd_inp);
++    ggml_tensor * feats = build_inp_target_features(*this, *inp, n_embd_inp);
++    res->add_input(std::move(inp));
++
++    // [n_target, n_embd, n_tokens]: the mix is a matmul over the target taps
++    feats = ggml_cont(ctx0, ggml_permute(ctx0, ggml_reshape_3d(ctx0, feats, n_embd, n_target, n_tokens), 1, 0, 2, 3));
++    cb(feats, "inp_target_features", -1);
++
++    ggml_tensor * fuse_alpha = model.dspark_fuse ? ggml_soft_max(ctx0, model.dspark_fuse) : nullptr;
++
++    const auto build_mix = [&](ggml_tensor * mix, ggml_tensor * norm, int il) {
++        ggml_tensor * cur = ggml_reshape_2d(ctx0, ggml_mul_mat(ctx0, mix, feats), n_embd, n_tokens);
++        return build_norm(cur, norm, nullptr, LLM_NORM_RMS, il);
++    };
++
++    // the driver keeps the f_rnn rows of the context positions
++    ggml_tensor * markov_mix = model.dspark_markov_ctx_mix
++        ? model.dspark_markov_ctx_mix
++        : (fuse_alpha ? ggml_view_1d(ctx0, fuse_alpha, n_target, (size_t) n_layer * fuse_alpha->nb[1]) : nullptr);
++    if (markov_mix && model.dspark_markov_ctx_norm) {
++        res->t_h_nextn = build_mix(markov_mix, model.dspark_markov_ctx_norm, -1);
++        cb(res->t_h_nextn, "f_rnn", -1);
++        ggml_build_forward_expand(gf, res->t_h_nextn);
++    }
++
++    for (int il = 0; il < n_layer; ++il) {
++        const auto & layer = model.layers[il];
++        ggml_tensor * layer_mix = layer.dflash_ctx_mix
++            ? layer.dflash_ctx_mix
++            : (fuse_alpha ? ggml_view_1d(ctx0, fuse_alpha, n_target, (size_t) il * fuse_alpha->nb[1]) : nullptr);
++        GGML_ASSERT(layer_mix && "DFlash draft without fc requires per-layer ctx_mix or dspark_fuse");
++
++        ggml_tensor * cur = build_mix(layer_mix, layer.dflash_ctx_norm, il);
++
++        ggml_tensor * Kcur = ggml_reshape_3d(ctx0, build_lora_mm(layer.dflash_wk_ctx, cur), n_embd_head, n_head_kv, n_tokens);
++        ggml_tensor * Vcur = ggml_reshape_3d(ctx0, build_lora_mm(layer.dflash_wv_ctx, cur), n_embd_head, n_head_kv, n_tokens);
++
++        Kcur = build_norm(Kcur, layer.dflash_attn_k_ctx_norm, NULL, LLM_NORM_RMS, il);
++        Kcur = build_rope(Kcur, inp_pos, il);
++        cb(Kcur, "Kcur_injected", il);
++        cb(Vcur, "Vcur_injected", il);
++
++        store_inject_kv(Kcur, Vcur, il);
++    }
++}
++
+ ggml_tensor * llama_model_dflash::graph_base::build_inp_tokens() {
+     ggml_tensor * inp_tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
+     ggml_set_input(inp_tokens);
+@@ -367,10 +458,52 @@ ggml_tensor * llama_model_dflash::graph_base::build_inp_tokens() {
+     return inp_tokens;
+ }
+ 
++// DSpark block [anchor, mask_1, ..., mask_k] per sequence: slot k > 0 uses mask row k - 1, the anchor uses its (normed) token embedding
++ggml_tensor * llama_model_dflash::graph_base::build_inp_block(ggml_tensor * inp_tokens) {
++    ggml_tensor * tok_embd = get_tok_embd(*this, model);
++
++    const int64_t n_blocks     = ubatch.n_seqs_unq;
++    const int64_t block_drafts = n_blocks > 0 ? n_tokens / n_blocks : 0;
++
++    if (block_drafts == 0 || n_tokens % n_blocks != 0 || block_drafts > (int64_t) hparams.dflash_block_size) {
++        // not a draft block (e.g. graph reserve)
++        return ggml_get_rows(ctx0, tok_embd, inp_tokens);
++    }
++
++    ggml_tensor * anchors = ggml_view_2d(ctx0, inp_tokens, 1, n_blocks, (size_t) block_drafts * inp_tokens->nb[0], 0);
++    anchors = ggml_get_rows(ctx0, tok_embd, ggml_cont_1d(ctx0, anchors, n_blocks));
++    ggml_tensor * tn_w = model.tok_norm;
++    if (!tn_w && cparams.ctx_other != nullptr) {
++        tn_w = llama_get_model(cparams.ctx_other)->tok_norm;
++    }
++    if (tn_w) {
++        anchors = build_norm(anchors, tn_w, nullptr, LLM_NORM_RMS, -1);
++    }
++
++    ggml_tensor * cur = ggml_reshape_3d(ctx0, anchors, n_embd, 1, n_blocks);
++    if (block_drafts > 1) {
++        ggml_tensor * masks = nullptr;
++        if (model.dspark_mask_embd->ne[1] == 1) {
++            // Unsloth 1D mask_embd [n_embd]: broadcast to all mask slots and blocks
++            masks = ggml_reshape_3d(ctx0, ggml_cast(ctx0, model.dspark_mask_embd, GGML_TYPE_F32), n_embd, 1, 1);
++            masks = ggml_repeat_4d(ctx0, masks, n_embd, block_drafts - 1, n_blocks, 1);
++        } else {
++            masks = ggml_view_3d(ctx0, model.dspark_mask_embd, n_embd, block_drafts - 1, 1,
++                    model.dspark_mask_embd->nb[1], model.dspark_mask_embd->nb[2], 0);
++            masks = ggml_repeat_4d(ctx0, ggml_cast(ctx0, masks, GGML_TYPE_F32), n_embd, block_drafts - 1, n_blocks, 1);
++        }
++        cur = ggml_concat(ctx0, cur, masks, 1);
++    }
++
++    return ggml_reshape_2d(ctx0, cur, n_embd, n_tokens);
++}
++
+ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tokens) {
+     const float kq_scale = hparams.f_attention_scale != 0.0f ? hparams.f_attention_scale : 1.0f/sqrtf(float(n_embd_head));
+ 
+-    ggml_tensor * inpL = ggml_get_rows(ctx0, get_tok_embd(*this, model), inp_tokens);
++    ggml_tensor * inpL = model.dspark_mask_embd
++        ? build_inp_block(inp_tokens)
++        : ggml_get_rows(ctx0, get_tok_embd(*this, model), inp_tokens);
+     if (hparams.f_embedding_scale != 0.0f) {
+         inpL = ggml_scale(ctx0, inpL, hparams.f_embedding_scale);
+     }
+@@ -478,10 +611,15 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
+     return cur;
+ }
+ 
+-ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
++ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur, bool scatter_d2t) {
+     const auto [output, output_s] = get_lm_head(*this, model);
+     cur = build_lora_mm(output, cur, output_s);
+ 
++    // a padded lm head (e.g. shared from the target): drop the rows past the vocabulary
++    if (!model.d2t && cur->ne[0] > (int64_t) model.vocab.n_tokens()) {
++        cur = ggml_cont(ctx0, ggml_view_2d(ctx0, cur, model.vocab.n_tokens(), cur->ne[1], cur->nb[1], 0));
++    }
++
+     // DFlash2 feeds these logits to the selector, so they need the target's output
+     // transforms; DFlash1 and DSpark read them through the sampler instead
+     if (model.dflash_selector_hidden) {
+@@ -496,7 +634,7 @@ ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
+     }
+ 
+     // reduced-draft-vocab exports: scatter the draft logits to the target vocabulary via d2t
+-    if (model.d2t) {
++    if (model.d2t && scatter_d2t) {
+         const int64_t n_draft_vocab = cur->ne[0];
+         const int64_t n_outputs     = cur->ne[1];
+         const int64_t n_vocab       = (int64_t) model.vocab.n_tokens();
+diff --git a/src/models/dspark.cpp b/src/models/dspark.cpp
+index b92c897..d0baadc 100644
+--- a/src/models/dspark.cpp
++++ b/src/models/dspark.cpp
+@@ -4,6 +4,17 @@
+ #include "llama-kv-cache.h"
+ #include "llama-kv-cache-iswa.h"
+ 
++#include <cstdlib>
++#include <vector>
++
++static bool orion_c7_dspark_cleanup_disabled() {
++    static const bool disabled = [] {
++        const char * env = std::getenv("ORION_DISABLE_C7_DSPARK_CLEANUP");
++        return env != nullptr && env[0] != '\0' && env[0] != '0';
++    }();
++    return disabled;
++}
++
+ // DeepSeek-V4 DSpark backbone: stages are full DSV4 blocks, uniform sliding window (the draft KV ring)
+ void llama_model_dflash::load_hparams_dsv4(llama_model_loader & ml) {
+     ml.get_key(LLM_KV_ATTENTION_Q_LORA_RANK,                hparams.n_lora_q);
+@@ -79,19 +90,54 @@ void llama_model_dflash::load_hparams_mistral_large4(llama_model_loader & ml) {
+ void llama_model_dflash::load_tensors_dspark(int64_t n_vocab_draft) {
+     LLAMA_LOAD_LOCALS;
+ 
+-    const int64_t dspark_markov_rank = ml->get_tensor_meta("markov_w1.weight")->ne[0];
++    const auto * w1_meta = ml->get_tensor_meta("markov_w1.weight");
++    const int64_t dspark_markov_rank = w1_meta->ne[0];
++    const int64_t markov_w1_ne1      = w1_meta->ne[1];
++    const bool has_hidden_out        = ml->get_tensor_meta("dspark_hidden_out.weight") != nullptr;
+ 
+-    dspark_markov_w1   = create_tensor(tn(LLM_TENSOR_DSPARK_MARKOV_W1, "weight"), { dspark_markov_rank, n_vocab }, 0);
+-    dspark_markov_w2   = create_tensor(tn(LLM_TENSOR_DSPARK_MARKOV_W2, "weight"), { dspark_markov_rank, n_vocab_draft }, 0);
++    dspark_markov_w1   = create_tensor(tn(LLM_TENSOR_DSPARK_MARKOV_W1, "weight"), { dspark_markov_rank, markov_w1_ne1 }, 0);
++    if (has_hidden_out) {
++        dspark_hidden_out   = create_tensor(tn(LLM_TENSOR_DSPARK_HIDDEN_OUT, "weight"), { dspark_markov_rank, n_embd }, 0);
++        dspark_hidden_out_b = create_tensor(tn(LLM_TENSOR_DSPARK_HIDDEN_OUT, "bias"),   { n_embd }, TENSOR_NOT_REQUIRED);
++        dspark_markov_w2    = create_tensor(tn(LLM_TENSOR_DSPARK_MARKOV_W2,  "weight"), { dspark_markov_rank, n_vocab_draft }, TENSOR_NOT_REQUIRED);
++    } else {
++        dspark_markov_w2    = create_tensor(tn(LLM_TENSOR_DSPARK_MARKOV_W2,  "weight"), { dspark_markov_rank, n_vocab_draft }, 0);
++    }
+     dspark_markov_w2_s = create_tensor(tn(LLM_TENSOR_DSPARK_MARKOV_W2, "scale"),  { 1 }, TENSOR_NOT_REQUIRED);
++    dspark_markov_w2_b = create_tensor(tn(LLM_TENSOR_DSPARK_MARKOV_W2, "bias"),   { n_vocab_draft }, TENSOR_NOT_REQUIRED);
+ 
+     dspark_conf_proj   = create_tensor(tn(LLM_TENSOR_DSPARK_CONF_PROJ, "weight"), { n_embd + dspark_markov_rank, 1 }, TENSOR_NOT_REQUIRED);
+     dspark_conf_proj_b = create_tensor(tn(LLM_TENSOR_DSPARK_CONF_PROJ, "bias"),   { 1 },             TENSOR_NOT_REQUIRED);
+ 
+-    dspark_joint_proj   = create_tensor(tn(LLM_TENSOR_DSPARK_JOINT_PROJ, "weight"), { n_embd + 2*dspark_markov_rank, 3*dspark_markov_rank }, TENSOR_NOT_REQUIRED);
++    // f_rnn: the rnn head also reads a mix of the target features of the last committed token
++    const int64_t n_joint = (hparams.dspark_f_rnn ? 2*n_embd : n_embd) + 2*dspark_markov_rank;
++
++    dspark_joint_proj   = create_tensor(tn(LLM_TENSOR_DSPARK_JOINT_PROJ, "weight"), { n_joint, 3*dspark_markov_rank }, TENSOR_NOT_REQUIRED);
+     dspark_joint_proj_b = create_tensor(tn(LLM_TENSOR_DSPARK_JOINT_PROJ, "bias"),   { 3*dspark_markov_rank }, dspark_joint_proj ? 0 : TENSOR_NOT_REQUIRED);
+ 
+-    LLAMA_LOG_INFO("%s: DFlash with DSpark markov head (rank = %lld)\n", __func__, (long long) dspark_markov_rank);
++    if (hparams.dspark_f_rnn) {
++        dspark_fuse = create_tensor(tn(LLM_TENSOR_DSPARK_FUSE, "weight"), { (int64_t) target_layer_ids.size(), n_layer + 1 }, TENSOR_NOT_REQUIRED);
++        if (!dspark_fuse) {
++            dspark_markov_ctx_mix = create_tensor(tn(LLM_TENSOR_DSPARK_MARKOV_CTX_MIX, "weight"), { (int64_t) target_layer_ids.size() }, 0);
++        }
++        dspark_markov_ctx_norm = create_tensor(tn(LLM_TENSOR_DSPARK_MARKOV_CTX_NORM, "weight"), { n_embd }, TENSOR_NOT_REQUIRED);
++        if (!dspark_markov_ctx_norm) {
++            dspark_markov_ctx_norm = create_tensor(tn(LLM_TENSOR_DSPARK_NORM, "weight"), { n_embd }, 0);
++        }
++    }
++
++    // the ML4 backbone loads its own mask_embd
++    if (backbone == BACKBONE_BASE) {
++        const auto * mask_meta = ml->get_tensor_meta("mask_embd.weight");
++        if (mask_meta && mask_meta->ne[1] == 1) {
++            dspark_mask_embd = create_tensor(tn(LLM_TENSOR_DSPARK_MASK_EMBD, "weight"), { n_embd }, 0);
++        } else {
++            dspark_mask_embd = create_tensor(tn(LLM_TENSOR_DSPARK_MASK_EMBD, "weight"), { n_embd, hparams.dflash_block_size - 1 }, TENSOR_NOT_REQUIRED);
++        }
++    }
++
++    LLAMA_LOG_INFO("%s: DFlash with DSpark markov head (rank = %lld, hidden_out = %s)\n",
++            __func__, (long long) dspark_markov_rank, has_hidden_out ? "true" : "false");
+ }
+ 
+ void llama_model_dflash::load_tensors_layers_dsv4() {
+@@ -177,13 +223,19 @@ void llama_model_dflash::load_tensors_layers_mistral_large4() {
+ }
+ 
+ // DSpark (DFlash + Markov & Confidence head): Markov bias on the draft logits, chained per block position
+-static void build_dspark_markov_head(llm_graph_context & g, const llama_model & model, ggml_tensor * tokens, ggml_tensor * hidden = nullptr) {
++// rnn_state: [n_embd, n_tokens] per-token state of the Inkling2 rnn head (see llama_batch_ext_select_n_embd_state)
++//   anchor row: f_rnn, an extra rnn input; draft row i: [uniform | 1/temp | 0...] of its draw
++//   each step draws its token at 1/temp (0: argmax) and packs [token, k, ids, probs] into h_nextn
++// softcap_after_bias: softcap(base + bias) instead of leaving the logits uncapped
++static void build_dspark_markov_head(llm_graph_context & g, const llama_model & model, ggml_tensor * tokens, ggml_tensor * hidden = nullptr,
++        ggml_tensor * rnn_state = nullptr, bool softcap_after_bias = false) {
+     ggml_context * ctx0 = g.ctx0;
+     auto         & res  = g.res;
+ 
+     ggml_tensor * w1 = model.dspark_markov_w1;
+     ggml_tensor * w2 = model.dspark_markov_w2;
+-    GGML_ASSERT(w1 && w2 && "DSpark markov weights not loaded");
++    const bool use_hidden_out = (w2 == nullptr && model.dspark_hidden_out != nullptr);
++    GGML_ASSERT(w1 && (w2 || use_hidden_out) && "DSpark markov weights not loaded");
+ 
+     // confidence head is optional
+     const bool has_conf = model.dspark_conf_proj != nullptr;
+@@ -192,9 +244,20 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model &
+     const bool is_rnn = model.dspark_joint_proj != nullptr;
+     GGML_ASSERT(!is_rnn || hidden != nullptr);
+ 
+-    ggml_tensor * base = res->t_logits; // [n_vocab, n_tokens]
+-    const int64_t n_vocab = base->ne[0];
+-    const int64_t n_tok   = base->ne[1];
++    const bool cleanup_enabled = !orion_c7_dspark_cleanup_disabled();
++
++    ggml_tensor * base = res->t_logits; // [n_vocab, n_tokens] (may be null when use_hidden_out)
++    const int64_t n_vocab_target = (int64_t) model.vocab.n_tokens();
++    const bool loop_in_draft_vocab = cleanup_enabled &&
++                                     !use_hidden_out &&
++                                     base != nullptr &&
++                                     model.d2t != nullptr &&
++                                     model.d2t_i32 != nullptr &&
++                                     model.d2t_is_strictly_sorted &&
++                                     base->ne[0] == model.d2t->ne[0] &&
++                                     base->ne[0] < n_vocab_target;
++    const int64_t n_vocab = base ? base->ne[0] : n_vocab_target;
++    const int64_t n_tok   = base ? base->ne[1] : g.n_tokens;
+ 
+     const auto it = model.gguf_kv.find("dflash.block_size");
+     GGML_ASSERT(it != model.gguf_kv.end() && "DSpark draft requires 'dflash.block_size' in GGUF metadata");
+@@ -216,29 +279,182 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model &
+ 
+     // anchor (committed last) token of every block: token 0 of each block, i.e. a strided view
+     const size_t token_stride = (size_t) block_drafts * tokens->nb[0];
+-    const size_t base_stride = (size_t) block_drafts * base->nb[1];
++    const size_t base_stride  = base ? (size_t) block_drafts * base->nb[1] : 0;
+ 
+     ggml_tensor * prev = ggml_view_2d(ctx0, tokens, 1, n_blocks, token_stride, 0);
+     prev = ggml_cont_1d(ctx0, prev, n_blocks);
+ 
+-    ggml_tensor * cat      = nullptr;
+-    ggml_tensor * cat_conf = nullptr;
++    const int64_t n_embd = g.hparams.n_embd;
++
++    // n_rows values from offset off of the state at block position i, [n_rows, n_blocks]
++    const auto state_rows = [&](int64_t n_rows, int64_t off, int64_t i) {
++        return ggml_cont(ctx0, ggml_view_2d(ctx0, rnn_state, n_rows, n_blocks, (size_t) block_drafts * rnn_state->nb[1],
++                i*rnn_state->nb[1] + off*ggml_element_size(rnn_state)));
++    };
++
++    ggml_tensor * f_rnn     = nullptr; // [n_embd, n_blocks]
++    ggml_tensor * inv_temp  = nullptr; // [1, n_blocks]
++    ggml_tensor * is_greedy = nullptr; // [1, n_blocks], 1 when inv_temp is 0
++    if (rnn_state) {
++        // the anchor row holds f_rnn, so it cannot be a draft row
++        GGML_ASSERT(!has_conf && !sample_from_anchor && rnn_state->ne[0] == n_embd);
++        f_rnn = state_rows(n_embd, 0, 0);
++        if (block_drafts > i_draft_beg) {
++            inv_temp  = state_rows(1, 1, i_draft_beg);
++            is_greedy = ggml_scale_bias(ctx0, ggml_step(ctx0, inv_temp), -1.0f, 1.0f);
++        }
++    }
++
++    // the draws keep the top n_cand candidates, q of the verifier is their distribution
++    const int64_t n_cand = std::min<int64_t>(64, n_vocab);
++    GGML_ASSERT(!rnn_state || 2 + 2*n_cand <= n_embd);
++
++    const float softcap = softcap_after_bias ? g.hparams.f_final_logit_softcapping : 0.0f;
++    // When use_hidden_out && rnn_state != nullptr, common/speculative.cpp reads sampled/greedy draws
++    // exclusively from h_nextn and never reads res->t_logits. Skip materializing [n_vocab, block_drafts]
++    // logits and apply monotonic softcap only to the top-k candidates inside draw().
++    const bool skip_logits = (use_hidden_out && rnn_state != nullptr);
++
++    // draw the token of block position i from softmax(top_k(col) * inv_temp), like the backend dist sampler
++    // returns [n_embd, n_blocks] packed rows [token, n_cand, ids, probs] and sets the next prev
++    const auto draw = [&](ggml_tensor * col, int64_t i, ggml_tensor *& next) {
++        ggml_tensor * ids   = ggml_top_k(ctx0, col, n_cand); // [n_cand, n_blocks], unordered
++        ggml_tensor * vals  = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, col, 1, n_vocab, n_blocks), ids), n_cand, n_blocks);
++
++        // the top-k order can change between runs, sort by logit so a seed draws the same tokens
++        ggml_tensor * order = ggml_argsort(ctx0, vals, GGML_SORT_ORDER_DESC);
++        ids  = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, ids,  1, n_cand, n_blocks), order), n_cand, n_blocks);
++        vals = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, vals, 1, n_cand, n_blocks), order), n_cand, n_blocks);
++
++        if (skip_logits && softcap > 0.0f) {
++            // softcap(x) = s * tanh(x / s) is strictly monotonic, so applying it post-top-k is equivalent
++            vals = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, vals, 1.0f/softcap)), softcap);
++        }
++
++        // For greedy mode (inv_temp == 0, is_greedy == 1), compute probs at T=1.0 so h_nextn
++        // still carries real top-1 confidence probabilities while tok selects exact argmax.
++        ggml_tensor * prob_inv_temp = ggml_add(ctx0, inv_temp, is_greedy);
++        ggml_tensor * probs = ggml_soft_max(ctx0, ggml_mul(ctx0, vals, prob_inv_temp));
++
++        // index of the first candidate whose cumulative probability passes the uniform
++        ggml_tensor * n_over = ggml_sum_rows(ctx0, ggml_step(ctx0, ggml_sub(ctx0, ggml_cumsum(ctx0, probs), state_rows(1, 0, i))));
++        ggml_tensor * idx    = ggml_cast(ctx0, ggml_scale_bias(ctx0, ggml_clamp(ctx0, n_over, 1.0f, (float) n_cand), -1.0f, (float) n_cand), GGML_TYPE_I32);
++
++        ggml_tensor * ids_f  = ggml_cast(ctx0, ids, GGML_TYPE_F32);
++        ggml_tensor * drawn  = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, ids_f, 1, n_cand, n_blocks), idx), 1, n_blocks);
++        // ids is already sorted descending by vals, so ids_f[0] is the exact argmax without a second 201k scan
++        ggml_tensor * argmax = ggml_cont(ctx0, ggml_view_2d(ctx0, ids_f, 1, n_blocks, ids_f->nb[1], 0));
++
++        // greedy keeps the exact argmax
++        ggml_tensor * tok = ggml_add(ctx0, drawn, ggml_mul(ctx0, is_greedy, ggml_sub(ctx0, argmax, drawn)));
++        next = ggml_cast(ctx0, ggml_reshape_1d(ctx0, tok, n_blocks), GGML_TYPE_I32);
++
++        ggml_tensor * k_col = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, n_blocks), (float) n_cand);
++        ggml_tensor * row   = ggml_concat(ctx0, ggml_concat(ctx0, ggml_concat(ctx0, tok, k_col, 0), ids_f, 0), probs, 0);
++        return ggml_pad(ctx0, row, n_embd - row->ne[0], 0, 0, 0);
++    };
++
++    int64_t i_draft_active_end = block_drafts;
++    if (use_hidden_out) {
++        if (rnn_state != nullptr && g.ubatch.output != nullptr) {
++            int64_t max_out_pos = i_draft_beg;
++            for (int64_t b = 0; b < n_blocks; ++b) {
++                for (int64_t i = i_draft_beg; i < block_drafts; ++i) {
++                    if (g.ubatch.output[b * block_drafts + i]) {
++                        max_out_pos = std::max(max_out_pos, i + 1);
++                    }
++                }
++            }
++            if (max_out_pos > i_draft_beg) {
++                i_draft_active_end = max_out_pos;
++            }
++        }
++        static const int max_steps_env = [] {
++            const char * env = std::getenv("ORION_DSPARK_MAX_STEPS");
++            return (env && env[0]) ? std::atoi(env) : 0;
++        }();
++        if (max_steps_env > 0) {
++            i_draft_active_end = std::min<int64_t>(block_drafts, i_draft_beg + max_steps_env);
++        }
++    }
++
++    const bool inplace_on_base = cleanup_enabled &&
++                                 !use_hidden_out &&
++                                 !skip_logits &&
++                                 n_blocks == 1 &&
++                                 softcap == 0.0f &&
++                                 base != nullptr &&
++                                 ggml_is_contiguous(base);
++
++    ggml_tensor * d2t_rows = nullptr;
++    if (loop_in_draft_vocab && block_drafts > i_draft_beg + 1) {
++        d2t_rows = ggml_reshape_2d(ctx0, model.d2t_i32, 1, n_vocab);
++    }
++
++    std::vector<ggml_tensor *> cat_cols;
++    std::vector<ggml_tensor *> cat_conf_cols;
++    std::vector<ggml_tensor *> cat_draw_cols;
++    const auto concat_list = [&](std::vector<ggml_tensor *> & parts, int dim) -> ggml_tensor * {
++        if (parts.empty()) {
++            return nullptr;
++        }
++        if (!cleanup_enabled) {
++            ggml_tensor * acc = parts[0];
++            for (size_t k = 1; k < parts.size(); ++k) {
++                acc = ggml_concat(ctx0, acc, parts[k], dim);
++            }
++            return acc;
++        }
++        while (parts.size() > 1) {
++            std::vector<ggml_tensor *> next;
++            next.reserve((parts.size() + 1) / 2);
++            for (size_t k = 0; k + 1 < parts.size(); k += 2) {
++                next.push_back(ggml_concat(ctx0, parts[k], parts[k + 1], dim));
++            }
++            if (parts.size() % 2 == 1) {
++                next.push_back(parts.back());
++            }
++            parts.swap(next);
++        }
++        return parts[0];
++    };
+ 
+     if (!sample_from_anchor) {
+-        // bonus anchor slot: pass the logits through unbiased, pad the (unread) confidence column
+-        cat = ggml_cont(ctx0, ggml_view_2d(ctx0, base, n_vocab, n_blocks, base_stride, 0));
++        // bonus anchor slot: pass the logits through unbiased, pad the (unread) confidence/draw column
++        if (!skip_logits && !inplace_on_base) {
++            if (base) {
++                cat_cols.push_back(ggml_cont(ctx0, ggml_view_2d(ctx0, base, n_vocab, n_blocks, base_stride, 0)));
++            } else {
++                cat_cols.push_back(ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_vocab, n_blocks), 0.0f));
++            }
++        }
+         if (has_conf) {
+-            cat_conf = ggml_sigmoid(ctx0, ggml_view_2d(ctx0, base, 1, n_blocks, base_stride, 0));
++            cat_conf_cols.push_back(ggml_sigmoid(ctx0, ggml_view_2d(ctx0, base, 1, n_blocks, base_stride, 0)));
++        }
++        if (rnn_state) {
++            cat_draw_cols.push_back(ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_blocks), 0.0f));
+         }
+     }
+ 
+     ggml_tensor * state = nullptr; // [R, n_blocks]
+ 
+-    // TODO: the in-graph chain is greedy (argmax); sampling params affect only the final
++    // TODO: without rnn_state the in-graph chain is greedy (argmax); sampling params affect only the final
+     //       token pick, not the Markov conditioning path
+-    for (int64_t i = i_draft_beg; i < block_drafts; ++i) {
++    const int64_t loop_end = skip_logits ? i_draft_active_end : block_drafts;
++    for (int64_t i = i_draft_beg; i < loop_end; ++i) {
++        if (i >= i_draft_active_end) {
++            if (!inplace_on_base) {
++                cat_cols.push_back(ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_vocab, n_blocks), 0.0f));
++            }
++            if (rnn_state) {
++                cat_draw_cols.push_back(ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_blocks), 0.0f));
++            }
++            continue;
++        }
++
+         ggml_tensor * w1_prev = ggml_get_rows(ctx0, w1, prev); // [R, n_blocks]
+         ggml_tensor * markov  = w1_prev;
++        ggml_tensor * hidden_i_cont = nullptr;
+ 
+         if (is_rnn) {
+             const int64_t rank = w1_prev->ne[0];
+@@ -248,7 +464,11 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model &
+ 
+             ggml_tensor * hidden_i = ggml_view_2d(ctx0, hidden, hidden->ne[0], n_blocks,
+                                                   (size_t) block_drafts * hidden->nb[1], i*hidden->nb[1]);
+-            ggml_tensor * joint = ggml_concat(ctx0, ggml_concat(ctx0, state, w1_prev, 0), ggml_cont(ctx0, hidden_i), 0);
++            hidden_i_cont = ggml_cont(ctx0, hidden_i);
++            ggml_tensor * joint = ggml_concat(ctx0, ggml_concat(ctx0, state, w1_prev, 0), hidden_i_cont, 0);
++            if (f_rnn) {
++                joint = ggml_concat(ctx0, joint, f_rnn, 0);
++            }
+             joint = ggml_add(ctx0, ggml_mul_mat(ctx0, model.dspark_joint_proj, joint), model.dspark_joint_proj_b); // [3R, n_blocks]
+ 
+             const auto chunk = [&](int64_t k) {
+@@ -262,22 +482,56 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model &
+             markov = ggml_tanh(ctx0, chunk(2));
+         }
+ 
+-        ggml_tensor * bias = g.build_lora_mm(w2, markov, model.dspark_markov_w2_s); // [n_vocab_draft, n_blocks]
+-        if (model.d2t) {
+-            // reduced draft vocab: scatter the bias to the target rows (base is -inf on the others)
+-            const int64_t n_draft_vocab = bias->ne[0];
+-            ggml_tensor * full = ggml_fill(ctx0, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, n_vocab, n_blocks), 0.0f);
+-            bias = ggml_set_rows(ctx0, full,
+-                    ggml_reshape_3d(ctx0, bias,      1,             n_draft_vocab, n_blocks),
+-                    ggml_reshape_3d(ctx0, model.d2t, n_draft_vocab, 1,             1));
+-            bias = ggml_reshape_2d(ctx0, bias, n_vocab, n_blocks);
++        ggml_tensor * col = nullptr;
++        if (use_hidden_out) {
++            // Unsloth unfolded hidden_out: output @ (hidden_i + hidden_out @ markov + hidden_out_b)
++            ggml_tensor * delta_h = g.build_lora_mm(model.dspark_hidden_out, markov);
++            if (model.dspark_hidden_out_b) {
++                delta_h = ggml_add(ctx0, delta_h, model.dspark_hidden_out_b);
++            }
++            if (!hidden_i_cont) {
++                ggml_tensor * hidden_i = ggml_view_2d(ctx0, hidden, hidden->ne[0], n_blocks,
++                                                      (size_t) block_drafts * hidden->nb[1], i*hidden->nb[1]);
++                hidden_i_cont = ggml_cont(ctx0, hidden_i);
++            }
++            ggml_tensor * h_i = ggml_add(ctx0, hidden_i_cont, delta_h);
++            const auto [lm_head, lm_head_s] = llama_model_dflash::get_lm_head(g, model);
++            col = g.build_lora_mm(lm_head, h_i, lm_head_s);
++            if (!model.d2t && col->ne[0] > n_vocab) {
++                col = ggml_cont(ctx0, ggml_view_2d(ctx0, col, n_vocab, n_blocks, col->nb[1], 0));
++            }
++        } else {
++            ggml_tensor * bias = g.build_lora_mm(w2, markov, model.dspark_markov_w2_s); // [n_vocab_draft, n_blocks]
++            if (model.dspark_markov_w2_b) {
++                bias = ggml_add(ctx0, bias, model.dspark_markov_w2_b);
++            }
++            if (model.d2t && !loop_in_draft_vocab) {
++                // reduced draft vocab: scatter the bias to the target rows (base is -inf on the others)
++                const int64_t n_draft_vocab = bias->ne[0];
++                ggml_tensor * full = ggml_fill(ctx0, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, n_vocab, n_blocks), 0.0f);
++                bias = ggml_set_rows(ctx0, full,
++                        ggml_reshape_3d(ctx0, bias,      1,             n_draft_vocab, n_blocks),
++                        ggml_reshape_3d(ctx0, model.d2t, n_draft_vocab, 1,             1));
++                bias = ggml_reshape_2d(ctx0, bias, n_vocab, n_blocks);
++            }
++
++            // position i of every block: strided view [n_vocab, n_blocks]
++            ggml_tensor * base_i = ggml_view_2d(ctx0, base, n_vocab, n_blocks, base_stride, i*base->nb[1]);
++            if (inplace_on_base) {
++                col = ggml_add_inplace(ctx0, base_i, bias);
++                ggml_build_forward_expand(g.gf, col);
++            } else {
++                col = ggml_add(ctx0, base_i, bias);
++            }
+         }
+ 
+-        // position i of every block: strided view [n_vocab, n_blocks]
+-        ggml_tensor * base_i = ggml_view_2d(ctx0, base, n_vocab, n_blocks, base_stride, i*base->nb[1]);
+-        ggml_tensor * col    = ggml_add(ctx0, base_i, bias);
++        if (!skip_logits && softcap > 0.0f) {
++            col = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, col, 1.0f/softcap)), softcap);
++        }
+ 
+-        cat = cat ? ggml_concat(ctx0, cat, col, 1) : col;
++        if (!skip_logits && !inplace_on_base) {
++            cat_cols.push_back(col);
++        }
+ 
+         if (has_conf) {
+             // confidence head input: predicts per-position acceptance
+@@ -292,32 +546,86 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model &
+             }
+             conf = ggml_sigmoid(ctx0, conf);
+ 
+-            cat_conf = cat_conf ? ggml_concat(ctx0, cat_conf, conf, 1) : conf;
++            cat_conf_cols.push_back(conf);
+         }
+ 
+-        if (i + 1 < block_drafts) {
++        if (rnn_state) {
++            ggml_tensor * packed = draw(col, i, prev);
++            cat_draw_cols.push_back(packed);
++        } else if (i + 1 < block_drafts) {
+             prev = ggml_argmax(ctx0, col);
++            if (loop_in_draft_vocab) {
++                prev = ggml_reshape_1d(ctx0, ggml_get_rows(ctx0, d2t_rows, prev), n_blocks);
++            }
+         }
+     }
+ 
+-    // cat is position-major; restore ubatch block-major order
+-    ggml_tensor * out = ggml_reshape_3d(ctx0, cat, n_vocab, n_blocks, block_drafts);
+-    out = ggml_cont(ctx0, ggml_permute(ctx0, out, 0, 2, 1, 3)); // [n_vocab, block_drafts, n_blocks]
+-    out = ggml_reshape_2d(ctx0, out, n_vocab, n_tok);
++    if (skip_logits && !cat_draw_cols.empty() && i_draft_active_end < block_drafts) {
++        const int64_t n_pad_pos = block_drafts - i_draft_active_end;
++        ggml_tensor * zero_pad = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_blocks * n_pad_pos), 0.0f);
++        cat_draw_cols.push_back(zero_pad);
++    }
++
++    if (!cat_draw_cols.empty()) {
++        ggml_tensor * cat_draw = concat_list(cat_draw_cols, 1);
++        if (cleanup_enabled && n_blocks == 1) {
++            res->t_h_nextn = ggml_reshape_2d(ctx0, cat_draw, n_embd, n_tok);
++        } else {
++            // position-major like cat; restore ubatch block-major order
++            ggml_tensor * draws = ggml_reshape_3d(ctx0, cat_draw, n_embd, n_blocks, block_drafts);
++            draws = ggml_cont(ctx0, ggml_permute(ctx0, draws, 0, 2, 1, 3));
++            res->t_h_nextn = ggml_reshape_2d(ctx0, draws, n_embd, n_tok);
++        }
++        ggml_build_forward_expand(g.gf, res->t_h_nextn);
++    }
++
++    if (!skip_logits) {
++        ggml_tensor * out = nullptr;
++        if (inplace_on_base) {
++            out = base;
++        } else {
++            ggml_tensor * cat = concat_list(cat_cols, 1);
++            if (cleanup_enabled && n_blocks == 1) {
++                out = ggml_reshape_2d(ctx0, cat, n_vocab, n_tok);
++            } else {
++                // cat is position-major; restore ubatch block-major order
++                out = ggml_reshape_3d(ctx0, cat, n_vocab, n_blocks, block_drafts);
++                out = ggml_cont(ctx0, ggml_permute(ctx0, out, 0, 2, 1, 3)); // [n_vocab, block_drafts, n_blocks]
++                out = ggml_reshape_2d(ctx0, out, n_vocab, n_tok);
++            }
++        }
++
++        if (loop_in_draft_vocab) {
++            ggml_tensor * full = ggml_fill(ctx0, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, n_vocab_target, n_tok), -INFINITY);
++            out = ggml_set_rows(ctx0, full,
++                    ggml_reshape_3d(ctx0, out,       1,       n_vocab, n_tok),
++                    ggml_reshape_3d(ctx0, model.d2t, n_vocab, 1,       1));
++            out = ggml_reshape_2d(ctx0, out, n_vocab_target, n_tok);
++        }
++
++        if (inplace_on_base && !loop_in_draft_vocab) {
++            ggml_set_output(out);
++        }
++        res->t_logits = out;
++        ggml_build_forward_expand(g.gf, out);
++    }
+ 
+     if (has_conf) {
+-        ggml_tensor * conf = ggml_reshape_3d(ctx0, cat_conf, 1, n_blocks, block_drafts);
+-        conf = ggml_cont(ctx0, ggml_permute(ctx0, conf, 0, 2, 1, 3));
+-        conf = ggml_reshape_2d(ctx0, conf, 1, n_tok);
++        ggml_tensor * cat_conf = concat_list(cat_conf_cols, 1);
++        ggml_tensor * conf = nullptr;
++        if (cleanup_enabled && n_blocks == 1) {
++            conf = ggml_reshape_2d(ctx0, cat_conf, 1, n_tok);
++        } else {
++            conf = ggml_reshape_3d(ctx0, cat_conf, 1, n_blocks, block_drafts);
++            conf = ggml_cont(ctx0, ggml_permute(ctx0, conf, 0, 2, 1, 3));
++            conf = ggml_reshape_2d(ctx0, conf, 1, n_tok);
++        }
+ 
+         // note: broadcast the [1, n_tok] confidences to n_embd-wide rows to be able to reuse `llama_get_embeddings_nextn`
+         conf = ggml_repeat(ctx0, conf, res->t_embd);
+         res->t_h_nextn = conf;
+         ggml_build_forward_expand(g.gf, conf);
+     }
+-
+-    res->t_logits = out;
+-    ggml_build_forward_expand(g.gf, out);
+ }
+ 
+ llama_model_dflash::graph_dspark::graph_dspark(const llm_graph_params & params) : graph_base(params) {
+@@ -327,13 +635,63 @@ llama_model_dflash::graph_dspark::graph_dspark(const llm_graph_params & params)
+         return;
+     }
+ 
+-    ggml_tensor * inp_tokens = build_inp_tokens();
+-    ggml_tensor * cur        = build_layers(inp_tokens);
++    // the Inkling2 rnn head state arrives as the state embedding of the block tokens
++    ggml_tensor * inp_tokens = nullptr;
++    ggml_tensor * rnn_state  = nullptr;
++    if (hparams.dspark_f_rnn && ubatch.embd_state) {
++        inp_tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
++        ggml_set_input(inp_tokens);
++        res->t_inp_tokens = inp_tokens;
++
++        auto inp = std::make_unique<llm_graph_input_embd_h>(n_embd, n_embd);
++        inp->tokens = inp_tokens;
++        inp->h = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_tokens);
++        ggml_set_input(inp->h);
++        rnn_state = inp->h;
++        res->add_input(std::move(inp));
++    } else {
++        inp_tokens = build_inp_tokens();
++    }
++
++    // the whole block shares the mask row of its first query (the anchor)
++    if (model.dspark_mask_embd && use_iswa) {
++        inp_attn_iswa->self_attn_mask_swa.block_uniform = true;
++    }
+ 
+-    build_logits(cur);
++    ggml_tensor * cur = build_layers(inp_tokens);
++
++    const bool cleanup_enabled = !orion_c7_dspark_cleanup_disabled();
++    const bool use_hidden_out = (model.dspark_hidden_out != nullptr && model.dspark_markov_w2 == nullptr);
++    const int64_t n_blocks_d = ubatch.n_seqs_unq;
++    const int64_t block_drafts_d = (n_blocks_d > 0 && n_tokens % n_blocks_d == 0) ? (n_tokens / n_blocks_d) : 0;
++    const bool can_loop_in_draft_vocab = cleanup_enabled &&
++                                         !use_hidden_out &&
++                                         !hparams.dspark_f_rnn &&
++                                         model.d2t != nullptr &&
++                                         model.d2t_i32 != nullptr &&
++                                         model.d2t_is_strictly_sorted &&
++                                         block_drafts_d > 0 &&
++                                         block_drafts_d <= (int64_t) hparams.dflash_block_size;
++    if (!use_hidden_out) {
++        build_logits(cur, /*scatter_d2t=*/ !can_loop_in_draft_vocab);
++    }
+ 
+     // bias the draft logits with the Markov head
+-    build_dspark_markov_head(*this, model, inp_tokens);
++    if (!hparams.dspark_f_rnn) {
++        build_dspark_markov_head(*this, model, inp_tokens);
++    } else if (rnn_state) {
++        build_dspark_markov_head(*this, model, inp_tokens, cur, rnn_state, true);
++    } else if (use_hidden_out) {
++        // Reserve-time graph (no rnn_state): reserve 1-row lm_head + top_k working set (~20 MiB)
++        // instead of materializing [n_vocab, 128] logits (~295 MiB) that use_hidden_out never builds.
++        ggml_tensor * h_probe = ggml_cont(ctx0, ggml_view_2d(ctx0, cur, n_embd, 1, cur->nb[1], 0));
++        const auto [lm_head, lm_head_s] = llama_model_dflash::get_lm_head(*this, model);
++        ggml_tensor * col = build_lora_mm(lm_head, h_probe, lm_head_s);
++        ggml_tensor * ids = ggml_top_k(ctx0, col, std::min<int64_t>(64, col->ne[0]));
++        ggml_build_forward_expand(gf, ids);
++        res->t_h_nextn = cur;
++        ggml_build_forward_expand(gf, cur);
++    }
+ }
+ 
+ // DSV4 DSpark decoder, dual-mode by batch type (see graph_base):
+diff --git a/src/models/gemma4.cpp b/src/models/gemma4.cpp
+index 491ef12..fd6a4bf 100644
+--- a/src/models/gemma4.cpp
++++ b/src/models/gemma4.cpp
+@@ -406,7 +406,9 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
+                     1.0f,
+                     LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX,
+                     il, logits,
+-                    model.layers[il].ffn_gate_up_exps);
++                    model.layers[il].ffn_gate_up_exps,
++                    nullptr, nullptr, 1e-5f,
++                    cur_mlp);
+             cur_moe = build_norm(cur_moe,
+                     model.layers[il].ffn_post_norm_2, nullptr,
+                     LLM_NORM_RMS, il);
+diff --git a/src/models/inkling2-loop.cpp b/src/models/inkling2-loop.cpp
+index 8366a11..e3fa3d2 100644
+--- a/src/models/inkling2-loop.cpp
++++ b/src/models/inkling2-loop.cpp
+@@ -1,4 +1,7 @@
+ #include "models.h"
++#include "../llama-impl.h"
++
++#include <cstdlib>
+ 
+ int llama_model_inkling2_loop::layer_phys(int il) const {
+     return il < n_phys ? il : core_start + (il - n_phys) % (core_end - core_start);
+@@ -49,15 +52,47 @@ void llama_model_inkling2_loop::load_arch_tensors(llama_model_loader & ml) {
+     const llm_tensor gain[LOOP_CTRL_COUNT]   = { LLM_TENSOR_LOOP_Q_CTRL_GAIN,   LLM_TENSOR_LOOP_K_CTRL_GAIN,   LLM_TENSOR_LOOP_V_CTRL_GAIN,   LLM_TENSOR_LOOP_FFN_CTRL_GAIN   };
+     const llm_tensor forget[LOOP_CTRL_COUNT] = { LLM_TENSOR_LOOP_Q_CTRL_FORGET, LLM_TENSOR_LOOP_K_CTRL_FORGET, LLM_TENSOR_LOOP_V_CTRL_FORGET, LLM_TENSOR_LOOP_FFN_CTRL_FORGET };
+ 
++    const char * disable_q8 = std::getenv("ORION_DISABLE_LOOP_CTRL_Q8");
++    bool can_q8 = (disable_q8 == nullptr || disable_q8[0] == '\0' || disable_q8[0] == '0') &&
++                  !ml.files.empty() && (2 * n_embd) % 32 == 0 && rank % 32 == 0;
++    if (can_q8) {
++        for (uint32_t il = core_start; il < core_end && can_q8; ++il) {
++            for (int c = 0; c < LOOP_CTRL_COUNT; ++c) {
++                const auto * wd = ml.get_weight(tn(down[c],   "weight", il).str().c_str());
++                const auto * wg = ml.get_weight(tn(gain[c],   "weight", il).str().c_str());
++                const auto * wf = ml.get_weight(tn(forget[c], "weight", il).str().c_str());
++                if (!wd || !wg || !wf ||
++                    wd->tensor->type != GGML_TYPE_F32 ||
++                    wg->tensor->type != GGML_TYPE_F32 ||
++                    wf->tensor->type != GGML_TYPE_F32) {
++                    can_q8 = false;
++                    break;
++                }
++            }
++        }
++    }
++    q8_loop_ctrl = can_q8;
++
+     loop_layers.resize(core_end - core_start);
+     for (uint32_t il = core_start; il < core_end; ++il) {
+         auto & l = loop_layers[il - core_start];
+         // the q, k, v and ffn message queries
+         l.msg_query = create_tensor(tn(LLM_TENSOR_LOOP_MSG_QUERY, "weight", il), {n_embd, LOOP_CTRL_COUNT}, 0);
+         for (int c = 0; c < LOOP_CTRL_COUNT; ++c) {
+-            l.ctrl_down[c]   = create_tensor(tn(down[c],   "weight", il), {2*n_embd, rank}, 0);
+-            l.ctrl_gain[c]   = create_tensor(tn(gain[c],   "weight", il), {rank, n_embd}, 0);
+-            l.ctrl_forget[c] = create_tensor(tn(forget[c], "weight", il), {rank, n_embd}, 0);
++            if (q8_loop_ctrl) {
++                const auto * wd = ml.get_weight(tn(down[c],   "weight", il).str().c_str());
++                const auto * wg = ml.get_weight(tn(gain[c],   "weight", il).str().c_str());
++                const auto * wf = ml.get_weight(tn(forget[c], "weight", il).str().c_str());
++                ml.check_tensor_dims(tn(down[c],   "weight", il).str(), {2*n_embd, rank}, true, false);
++                ml.check_tensor_dims(tn(gain[c],   "weight", il).str(), {rank, n_embd},   true, false);
++                ml.check_tensor_dims(tn(forget[c], "weight", il).str(), {rank, n_embd},   true, false);
++                ml.size_data -= ggml_nbytes(wd->tensor) + ggml_nbytes(wg->tensor) + ggml_nbytes(wf->tensor);
++                ml.n_created += 3;
++            } else {
++                l.ctrl_down[c]   = create_tensor(tn(down[c],   "weight", il), {2*n_embd, rank}, 0);
++                l.ctrl_gain[c]   = create_tensor(tn(gain[c],   "weight", il), {rank, n_embd}, 0);
++                l.ctrl_forget[c] = create_tensor(tn(forget[c], "weight", il), {rank, n_embd}, 0);
++            }
+         }
+     }
+ }
+@@ -69,6 +104,119 @@ void llama_model_inkling2_loop::post_arch_tensors(llama_model_loader &) {
+     }
+ }
+ 
++void llama_model_inkling2_loop::post_load_tensors(llama_model_loader & ml) {
++    llama_model_inkling2::post_load_tensors(ml);
++
++    if (!q8_loop_ctrl) {
++        return;
++    }
++
++    const int64_t n_embd = hparams.n_embd;
++    const int64_t rank   = gate_rank;
++    const llm_tensor down[LOOP_CTRL_COUNT]   = { LLM_TENSOR_LOOP_Q_CTRL_DOWN,   LLM_TENSOR_LOOP_K_CTRL_DOWN,   LLM_TENSOR_LOOP_V_CTRL_DOWN,   LLM_TENSOR_LOOP_FFN_CTRL_DOWN   };
++    const llm_tensor gain[LOOP_CTRL_COUNT]   = { LLM_TENSOR_LOOP_Q_CTRL_GAIN,   LLM_TENSOR_LOOP_K_CTRL_GAIN,   LLM_TENSOR_LOOP_V_CTRL_GAIN,   LLM_TENSOR_LOOP_FFN_CTRL_GAIN   };
++    const llm_tensor forget[LOOP_CTRL_COUNT] = { LLM_TENSOR_LOOP_Q_CTRL_FORGET, LLM_TENSOR_LOOP_K_CTRL_FORGET, LLM_TENSOR_LOOP_V_CTRL_FORGET, LLM_TENSOR_LOOP_FFN_CTRL_FORGET };
++
++    // group looped layers by their device default buffer type
++    std::map<ggml_backend_buffer_type_t, std::vector<uint32_t>> layers_by_buft;
++    for (uint32_t il = core_start; il < core_end; ++il) {
++        ggml_backend_dev_t dev = dev_layer(il);
++        ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(dev);
++        layers_by_buft[buft].push_back(il);
++    }
++
++    const size_t f32_elems_max = (size_t) (2 * n_embd * rank);
++    std::vector<float>   f32_buf;
++    std::vector<uint8_t> q8_buf;
++    if (!ml.no_alloc) {
++        f32_buf.resize(f32_elems_max);
++        const size_t q8_max = std::max(
++            ggml_row_size(GGML_TYPE_Q8_0, 2 * n_embd) * (size_t) rank,
++            ggml_row_size(GGML_TYPE_Q8_0, rank)       * (size_t) (2 * n_embd));
++        q8_buf.resize(q8_max);
++    }
++
++    size_t total_q8_bytes = 0;
++    for (const auto & [buft, ils] : layers_by_buft) {
++        const size_t n_tensors = ils.size() * LOOP_CTRL_COUNT * 2;
++        ggml_init_params init_p = {
++            /*.mem_size   =*/ n_tensors * ggml_tensor_overhead(),
++            /*.mem_buffer =*/ nullptr,
++            /*.no_alloc   =*/ true,
++        };
++        ggml_context_ptr ctx { ggml_init(init_p) };
++        if (!ctx) {
++            throw std::runtime_error("inkling2_loop: failed to create Q8_0 loop_ctrl context");
++        }
++
++        for (uint32_t il : ils) {
++            auto & l = loop_layers[il - core_start];
++            for (int c = 0; c < LOOP_CTRL_COUNT; ++c) {
++                l.ctrl_down[c] = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_Q8_0, 2 * n_embd, rank);
++                ggml_format_name(l.ctrl_down[c], "%s.q8", tn(down[c], "weight", il).str().c_str());
++                tensors_by_name.emplace_back(ggml_get_name(l.ctrl_down[c]), l.ctrl_down[c]);
++
++                l.ctrl_gf[c] = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_Q8_0, rank, 2 * n_embd);
++                ggml_format_name(l.ctrl_gf[c], "blk.%u.loop_ctrl_gf.%d.q8", il, c);
++                tensors_by_name.emplace_back(ggml_get_name(l.ctrl_gf[c]), l.ctrl_gf[c]);
++
++                total_q8_bytes += ggml_nbytes(l.ctrl_down[c]) + ggml_nbytes(l.ctrl_gf[c]);
++            }
++        }
++
++        ggml_backend_buffer_ptr buf;
++        if (ml.no_alloc) {
++            buf.reset(ggml_backend_buft_alloc_buffer(buft, 0));
++            for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t != nullptr; t = ggml_get_next_tensor(ctx.get(), t)) {
++                t->buffer = buf.get();
++            }
++        } else {
++            buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft));
++        }
++        if (!buf) {
++            throw std::runtime_error("inkling2_loop: unable to allocate Q8_0 loop_ctrl buffer");
++        }
++        ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++
++        if (!ml.no_alloc) {
++            for (uint32_t il : ils) {
++                auto & l = loop_layers[il - core_start];
++                for (int c = 0; c < LOOP_CTRL_COUNT; ++c) {
++                    const auto * wd = ml.get_weight(tn(down[c],   "weight", il).str().c_str());
++                    const auto * wg = ml.get_weight(tn(gain[c],   "weight", il).str().c_str());
++                    const auto * wf = ml.get_weight(tn(forget[c], "weight", il).str().c_str());
++
++                    ml.files.at(wd->idx)->seek(wd->offs, SEEK_SET);
++                    ml.files.at(wd->idx)->read_raw(f32_buf.data(), ggml_nbytes(wd->tensor));
++                    const size_t qd_bytes = ggml_quantize_chunk(GGML_TYPE_Q8_0, f32_buf.data(), q8_buf.data(), 0, rank, 2 * n_embd, nullptr);
++                    GGML_ASSERT(qd_bytes == ggml_nbytes(l.ctrl_down[c]));
++                    ggml_backend_tensor_set(l.ctrl_down[c], q8_buf.data(), 0, qd_bytes);
++
++                    const size_t half_bytes = ggml_nbytes(wg->tensor);
++                    GGML_ASSERT(half_bytes == (size_t) (rank * n_embd) * sizeof(float));
++                    ml.files.at(wg->idx)->seek(wg->offs, SEEK_SET);
++                    ml.files.at(wg->idx)->read_raw(f32_buf.data(), half_bytes);
++                    ml.files.at(wf->idx)->seek(wf->offs, SEEK_SET);
++                    ml.files.at(wf->idx)->read_raw(f32_buf.data() + (size_t) (rank * n_embd), half_bytes);
++                    const size_t qgf_bytes = ggml_quantize_chunk(GGML_TYPE_Q8_0, f32_buf.data(), q8_buf.data(), 0, 2 * n_embd, rank, nullptr);
++                    GGML_ASSERT(qgf_bytes == ggml_nbytes(l.ctrl_gf[c]));
++                    ggml_backend_tensor_set(l.ctrl_gf[c], q8_buf.data(), 0, qgf_bytes);
++                }
++            }
++        }
++
++        add_owned_ctx_buf(std::move(ctx), std::move(buf));
++    }
++
++    ml.size_data += total_q8_bytes;
++    if (!ml.no_alloc) {
++        const double f32_mib = (double) (core_end - core_start) * (int) LOOP_CTRL_COUNT * 4.0 * n_embd * rank * sizeof(float) / (1024.0 * 1024.0);
++        const double q8_mib  = (double) total_q8_bytes / (1024.0 * 1024.0);
++        LLAMA_LOG_INFO("%s: quantized & fused loop_ctrl F32 (%.2f MiB) -> Q8_0 (%.2f MiB, saved %.2f MiB VRAM)\n",
++                __func__, f32_mib, q8_mib, f32_mib - q8_mib);
++    }
++}
++
+ std::unique_ptr<llm_graph_context> llama_model_inkling2_loop::build_arch_graph(const llm_graph_params & params) const {
+     return std::make_unique<graph>(params);
+ }
+@@ -80,7 +228,12 @@ llama_model_inkling2_loop::graph::graph(const llm_graph_params & params) : llama
+ 
+     auto * cur = build_inputs();
+     std::vector<ggml_tensor *> blocks;
++
++    // DSpark target features are indexed by layer visit, not by cache slot
++    int visit = 0;
++
+     for (int il = 0; il < start; ++il) {
++        res->t_layer_inp[visit++] = cur;
+         cur = build_layer(il, il, cur, blocks);
+     }
+ 
+@@ -91,25 +244,30 @@ llama_model_inkling2_loop::graph::graph(const llm_graph_params & params) : llama
+         // the bank of the previous pass: its blocks after the first core block, and its output
+         std::vector<ggml_tensor *> bank;
+         ggml_tensor * bank_out = nullptr;
++        prepared_mix bank_mix;
+         if (pass > 0) {
+             bank.assign(blocks.begin() + prelude_blocks.size() + 1, blocks.end());
+             bank_out = cur;
++            bank_mix = prepare_mix(bank, bank_out);
+             cur = prelude;
+             blocks = prelude_blocks;
+         }
+         for (int ip = start; ip < end; ++ip) {
+             const int il = pass == 0 ? ip : m.n_phys + (pass - 1)*(end - start) + (ip - start);
++            res->t_layer_inp[visit++] = cur;
+             if (pass == 0) {
+                 cur = build_layer(il, ip, cur, blocks);
+                 continue;
+             }
+             const auto & loop = m.loop_layers[ip - start];
+-            cur = build_layer(il, ip, cur, blocks, mix(bank, bank_out, loop.msg_query), &loop);
++            cur = build_layer(il, ip, cur, blocks, mix_prepared(bank_mix, loop.msg_query), &loop);
+         }
+     }
+ 
+     for (int il = end; il < m.n_phys; ++il) {
++        res->t_layer_inp[visit++] = cur;
+         cur = build_layer(il, il, cur, blocks);
+     }
++    GGML_ASSERT(visit == n_layer);
+     build_output(cur, blocks);
+ }
+diff --git a/src/models/inkling2.cpp b/src/models/inkling2.cpp
+index 45477a6..35d4feb 100644
+--- a/src/models/inkling2.cpp
++++ b/src/models/inkling2.cpp
+@@ -1,6 +1,10 @@
+ #include "models.h"
++#include "../llama-impl.h"
+ #include "../llama-memory-hybrid-iswa.h"
+ 
++#include <cstdlib>
++#include <cstring>
++
+ void llama_model_inkling2::load_arch_hparams(llama_model_loader & ml) {
+     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+     ml.get_key(LLM_KV_ATTENTION_QK_CLIP,           hparams.f_qk_clip);
+@@ -81,7 +85,7 @@ void llama_model_inkling2::load_arch_hparams(llama_model_loader & ml) {
+     type = LLM_TYPE_UNKNOWN;
+ }
+ 
+-void llama_model_inkling2::load_arch_tensors(llama_model_loader &) {
++void llama_model_inkling2::load_arch_tensors(llama_model_loader & ml) {
+     LLAMA_LOAD_LOCALS;
+ 
+     if (hparams.n_vocab_unpadded != vocab.n_tokens()) {
+@@ -101,6 +105,13 @@ void llama_model_inkling2::load_arch_tensors(llama_model_loader &) {
+     output_norm      = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM,      "weight"), {n_embd}, 0);
+     output_res_query = create_tensor(tn(LLM_TENSOR_OUTPUT_RES_QUERY, "weight"), {n_embd}, 0);
+ 
++    const char * disable_qgr = std::getenv("ORION_DISABLE_QGR_FUSE");
++    const bool allow_qgr = (disable_qgr == nullptr || disable_qgr[0] == '\0' || disable_qgr[0] == '0') && !ml.files.empty();
++    attn_qgr.assign(n_layer_phys(), nullptr);
++    attn_qgr_enabled.assign(n_layer_phys(), false);
++    attn_rel_bias_pad.assign(n_layer_phys(), nullptr);
++    attn_rel_bias_pad_enabled.assign(n_layer_phys(), false);
++
+     for (int i = 0; i < n_layer_phys(); ++i) {
+         auto & layer = layers[i];
+ 
+@@ -111,18 +122,43 @@ void llama_model_inkling2::load_arch_tensors(llama_model_loader &) {
+         const int64_t n_extent    = hparams.is_swa(i) ? hparams.n_swa : hparams.n_relative_extent;
+ 
+         // attention
+-        layer.wq        = create_tensor(tn(LLM_TENSOR_ATTN_Q,    "weight", i), {n_embd, n_embd_head*n_head}, 0);
+-        layer.wk        = create_tensor(tn(LLM_TENSOR_ATTN_K,    "weight", i), {n_embd, n_embd_head*n_head_kv}, 0);
+-        layer.wv        = create_tensor(tn(LLM_TENSOR_ATTN_V,    "weight", i), {n_embd, n_embd_head*n_head_kv}, 0);
+-        layer.wo        = create_tensor(tn(LLM_TENSOR_ATTN_OUT,  "weight", i), {n_embd_head*n_head, n_embd}, 0);
+-        layer.wqkv_gate = create_tensor(tn(LLM_TENSOR_ATTN_GATE, "weight", i), {n_embd, n_embd_head*n_head}, 0);
++        const auto * wq_w = allow_qgr ? ml.get_weight(tn(LLM_TENSOR_ATTN_Q,    "weight", i).str().c_str()) : nullptr;
++        const auto * wg_w = allow_qgr ? ml.get_weight(tn(LLM_TENSOR_ATTN_GATE, "weight", i).str().c_str()) : nullptr;
++        const auto * wr_w = allow_qgr ? ml.get_weight(tn(LLM_TENSOR_ATTN_REL,  "weight", i).str().c_str()) : nullptr;
++        const bool fuse_qgr = wq_w && wg_w && wr_w &&
++                              wq_w->tensor->type == wg_w->tensor->type &&
++                              wq_w->tensor->type == wr_w->tensor->type;
++
++        if (fuse_qgr) {
++            ml.check_tensor_dims(tn(LLM_TENSOR_ATTN_Q,    "weight", i).str(), {n_embd, n_embd_head*n_head}, true, false);
++            ml.check_tensor_dims(tn(LLM_TENSOR_ATTN_GATE, "weight", i).str(), {n_embd, n_embd_head*n_head}, true, false);
++            ml.check_tensor_dims(tn(LLM_TENSOR_ATTN_REL,  "weight", i).str(), {n_embd, n_rel*n_head},       true, false);
++            ml.size_data -= ggml_nbytes(wq_w->tensor) + ggml_nbytes(wg_w->tensor) + ggml_nbytes(wr_w->tensor);
++            ml.n_created += 3;
++            attn_qgr_enabled[i] = true;
++        } else {
++            layer.wq        = create_tensor(tn(LLM_TENSOR_ATTN_Q,    "weight", i), {n_embd, n_embd_head*n_head}, 0);
++            layer.wqkv_gate = create_tensor(tn(LLM_TENSOR_ATTN_GATE, "weight", i), {n_embd, n_embd_head*n_head}, 0);
++            layer.attn_rel  = create_tensor(tn(LLM_TENSOR_ATTN_REL,  "weight", i), {n_embd, n_rel*n_head}, 0);
++        }
++
++        layer.wk = create_tensor(tn(LLM_TENSOR_ATTN_K,   "weight", i), {n_embd, n_embd_head*n_head_kv}, 0);
++        layer.wv = create_tensor(tn(LLM_TENSOR_ATTN_V,   "weight", i), {n_embd, n_embd_head*n_head_kv}, 0);
++        layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), {n_embd_head*n_head, n_embd}, 0);
+ 
+         layer.attn_q_clip    = create_tensor(tn(LLM_TENSOR_ATTN_Q_CLIP,    "weight", i), {n_embd_head, n_head}, 0);
+         layer.attn_sink_proj = create_tensor(tn(LLM_TENSOR_ATTN_SINK_PROJ, "weight", i), {n_embd, n_head}, 0);
+ 
+-        // relative-position bias
+-        layer.attn_rel      = create_tensor(tn(LLM_TENSOR_ATTN_REL,      "weight", i), {n_embd, n_rel*n_head}, 0);
+-        layer.attn_rel_bias = create_tensor(tn(LLM_TENSOR_ATTN_REL_BIAS, "weight", i), {n_rel, n_extent}, 0);
++        // relative-position bias (pre-pad with 1 zero row at load time to avoid per-token ggml_pad launches)
++        const auto * wb_w = allow_qgr ? ml.get_weight(tn(LLM_TENSOR_ATTN_REL_BIAS, "weight", i).str().c_str()) : nullptr;
++        if (wb_w && wb_w->tensor->type == GGML_TYPE_F32) {
++            ml.check_tensor_dims(tn(LLM_TENSOR_ATTN_REL_BIAS, "weight", i).str(), {n_rel, n_extent}, true, false);
++            ml.size_data -= ggml_nbytes(wb_w->tensor);
++            ml.n_created += 1;
++            attn_rel_bias_pad_enabled[i] = true;
++        } else {
++            layer.attn_rel_bias = create_tensor(tn(LLM_TENSOR_ATTN_REL_BIAS, "weight", i), {n_rel, n_extent}, 0);
++        }
+         layer.attn_rel_clip = create_tensor(tn(LLM_TENSOR_ATTN_REL_CLIP, "weight", i), {n_rel, n_head}, 0);
+ 
+         // short convolutions
+@@ -157,6 +193,127 @@ void llama_model_inkling2::load_arch_tensors(llama_model_loader &) {
+     }
+ }
+ 
++void llama_model_inkling2::post_load_tensors(llama_model_loader & ml) {
++    const int n_phys = n_layer_phys();
++    const int64_t n_embd = hparams.n_embd;
++    const int64_t n_rel  = hparams.n_relative;
++
++    std::map<ggml_backend_buffer_type_t, std::vector<int>> layers_by_buft;
++    int n_qgr = 0;
++    int n_bias = 0;
++    for (int i = 0; i < n_phys; ++i) {
++        if (!attn_qgr_enabled[i] && !attn_rel_bias_pad_enabled[i]) {
++            continue;
++        }
++        ggml_backend_dev_t dev = dev_layer(i);
++        ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(dev);
++        layers_by_buft[buft].push_back(i);
++        if (attn_qgr_enabled[i])          { n_qgr++;  }
++        if (attn_rel_bias_pad_enabled[i]) { n_bias++; }
++    }
++    if (layers_by_buft.empty()) {
++        return;
++    }
++
++    std::vector<uint8_t> raw_buf;
++    size_t total_bytes = 0;
++
++    for (const auto & [buft, ils] : layers_by_buft) {
++        size_t n_tensors = 0;
++        for (int i : ils) {
++            n_tensors += (attn_qgr_enabled[i] ? 1 : 0) + (attn_rel_bias_pad_enabled[i] ? 1 : 0);
++        }
++        ggml_init_params init_p = {
++            /*.mem_size   =*/ n_tensors * ggml_tensor_overhead(),
++            /*.mem_buffer =*/ nullptr,
++            /*.no_alloc   =*/ true,
++        };
++        ggml_context_ptr ctx { ggml_init(init_p) };
++        if (!ctx) {
++            throw std::runtime_error("inkling2: failed to create fused QGR context");
++        }
++
++        for (int i : ils) {
++            const int64_t n_head      = hparams.n_head(i);
++            const int64_t n_embd_head = hparams.n_embd_head_k(i);
++            const int64_t n_extent    = hparams.is_swa(i) ? hparams.n_swa : hparams.n_relative_extent;
++            if (attn_qgr_enabled[i]) {
++                const auto * wq_w = ml.get_weight(tn(LLM_TENSOR_ATTN_Q, "weight", i).str().c_str());
++                const int64_t n_out = 2 * n_embd_head * n_head + n_rel * n_head;
++                attn_qgr[i] = ggml_new_tensor_2d(ctx.get(), wq_w->tensor->type, n_embd, n_out);
++                ggml_format_name(attn_qgr[i], "blk.%d.attn_qgr.weight", i);
++                tensors_by_name.emplace_back(ggml_get_name(attn_qgr[i]), attn_qgr[i]);
++                total_bytes += ggml_nbytes(attn_qgr[i]);
++            }
++            if (attn_rel_bias_pad_enabled[i]) {
++                attn_rel_bias_pad[i] = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, n_rel, n_extent + 1);
++                ggml_format_name(attn_rel_bias_pad[i], "blk.%d.attn_rel_bias_pad.weight", i);
++                tensors_by_name.emplace_back(ggml_get_name(attn_rel_bias_pad[i]), attn_rel_bias_pad[i]);
++                total_bytes += ggml_nbytes(attn_rel_bias_pad[i]);
++            }
++        }
++
++        ggml_backend_buffer_ptr buf;
++        if (ml.no_alloc) {
++            buf.reset(ggml_backend_buft_alloc_buffer(buft, 0));
++            for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t != nullptr; t = ggml_get_next_tensor(ctx.get(), t)) {
++                t->buffer = buf.get();
++            }
++        } else {
++            buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft));
++        }
++        if (!buf) {
++            throw std::runtime_error("inkling2: unable to allocate fused QGR buffer");
++        }
++        ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++
++        if (!ml.no_alloc) {
++            for (int i : ils) {
++                if (attn_qgr_enabled[i]) {
++                    const auto * wq_w = ml.get_weight(tn(LLM_TENSOR_ATTN_Q,    "weight", i).str().c_str());
++                    const auto * wg_w = ml.get_weight(tn(LLM_TENSOR_ATTN_GATE, "weight", i).str().c_str());
++                    const auto * wr_w = ml.get_weight(tn(LLM_TENSOR_ATTN_REL,  "weight", i).str().c_str());
++                    const size_t bq = ggml_nbytes(wq_w->tensor);
++                    const size_t bg = ggml_nbytes(wg_w->tensor);
++                    const size_t br = ggml_nbytes(wr_w->tensor);
++                    GGML_ASSERT(bq + bg + br == ggml_nbytes(attn_qgr[i]));
++                    if (raw_buf.size() < bq + bg + br) {
++                        raw_buf.resize(bq + bg + br);
++                    }
++                    ml.files.at(wq_w->idx)->seek(wq_w->offs, SEEK_SET);
++                    ml.files.at(wq_w->idx)->read_raw(raw_buf.data(), bq);
++                    ml.files.at(wg_w->idx)->seek(wg_w->offs, SEEK_SET);
++                    ml.files.at(wg_w->idx)->read_raw(raw_buf.data() + bq, bg);
++                    ml.files.at(wr_w->idx)->seek(wr_w->offs, SEEK_SET);
++                    ml.files.at(wr_w->idx)->read_raw(raw_buf.data() + bq + bg, br);
++                    ggml_backend_tensor_set(attn_qgr[i], raw_buf.data(), 0, bq + bg + br);
++                }
++                if (attn_rel_bias_pad_enabled[i]) {
++                    const auto * wb_w = ml.get_weight(tn(LLM_TENSOR_ATTN_REL_BIAS, "weight", i).str().c_str());
++                    const size_t b_orig = ggml_nbytes(wb_w->tensor);
++                    const size_t b_pad  = ggml_nbytes(attn_rel_bias_pad[i]);
++                    GGML_ASSERT(b_pad == b_orig + (size_t) n_rel * sizeof(float));
++                    if (raw_buf.size() < b_pad) {
++                        raw_buf.resize(b_pad);
++                    }
++                    ml.files.at(wb_w->idx)->seek(wb_w->offs, SEEK_SET);
++                    ml.files.at(wb_w->idx)->read_raw(raw_buf.data(), b_orig);
++                    std::memset(raw_buf.data() + b_orig, 0, b_pad - b_orig);
++                    ggml_backend_tensor_set(attn_rel_bias_pad[i], raw_buf.data(), 0, b_pad);
++                }
++            }
++        }
++
++        add_owned_ctx_buf(std::move(ctx), std::move(buf));
++    }
++
++    ml.size_data += total_bytes;
++    if (!ml.no_alloc) {
++        LLAMA_LOG_INFO("%s: fused attn (wq+gate+rel) on %d/%d layers & pre-padded rel_bias on %d/%d layers (%.2f MiB)\n",
++                __func__, n_qgr, n_phys, n_bias, n_phys, (double) total_bytes / (1024.0 * 1024.0));
++    }
++}
++
+ std::unique_ptr<llm_graph_context> llama_model_inkling2::build_arch_graph(const llm_graph_params & params) const {
+     return std::make_unique<graph>(params);
+ }
+@@ -176,19 +333,63 @@ ggml_tensor * llama_model_inkling2::graph::clip(ggml_tensor * cur, ggml_tensor *
+ }
+ 
+ // attention over the depth: mix the earlier block outputs and cur with learned queries
+-ggml_tensor * llama_model_inkling2::graph::mix(const std::vector<ggml_tensor *> & blocks, ggml_tensor * cur, ggml_tensor * query) {
+-    ggml_tensor * states = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
+-    for (ggml_tensor * block : blocks) {
+-        states = ggml_concat(ctx0, ggml_reshape_3d(ctx0, block, n_embd, 1, n_tokens), states, 1);
++llama_model_inkling2::graph::prepared_mix llama_model_inkling2::graph::prepare_mix(const std::vector<ggml_tensor *> & blocks, ggml_tensor * cur) {
++    auto norm_block = [&](ggml_tensor * block) -> ggml_tensor * {
++        auto it = block_norm_cache.find(block);
++        if (it != block_norm_cache.end()) {
++            return it->second;
++        }
++        ggml_tensor * n = ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, block, n_embd, 1, n_tokens), 1e-6f);
++        block_norm_cache.emplace(block, n);
++        return n;
++    };
++
++    ggml_tensor * bcat = nullptr;
++    if (!blocks.empty()) {
++        for (const auto & entry : blocks_cat_cache) {
++            if (entry.first == blocks) {
++                bcat = entry.second;
++                break;
++            }
++        }
++        if (bcat == nullptr) {
++            for (const auto & entry : blocks_cat_cache) {
++                if (entry.first.size() + 1 == blocks.size() &&
++                    std::equal(entry.first.begin(), entry.first.end(), blocks.begin())) {
++                    bcat = ggml_concat(ctx0, norm_block(blocks.back()), entry.second, 1);
++                    blocks_cat_cache.emplace_back(blocks, bcat);
++                    break;
++                }
++            }
++        }
++        if (bcat == nullptr) {
++            bcat = norm_block(blocks[0]);
++            for (size_t i = 1; i < blocks.size(); ++i) {
++                bcat = ggml_concat(ctx0, norm_block(blocks[i]), bcat, 1);
++            }
++            blocks_cat_cache.emplace_back(blocks, bcat);
++        }
+     }
+-    states = ggml_rms_norm(ctx0, states, 1e-6f);
+ 
+-    ggml_tensor * queries = ggml_repeat(ctx0, query, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, n_embd, query->ne[1], n_tokens));
++    ggml_tensor * cur_norm = ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens), 1e-6f);
++    ggml_tensor * states   = bcat ? ggml_concat(ctx0, bcat, cur_norm, 1) : cur_norm;
++    ggml_tensor * states_T = ggml_cont(ctx0, ggml_transpose(ctx0, states));
++    return { states, states_T };
++}
++
++ggml_tensor * llama_model_inkling2::graph::mix_prepared(const prepared_mix & pm, ggml_tensor * query) {
++    ggml_tensor * queries = (n_tokens == 1 && query->type == GGML_TYPE_F32)
++        ? ggml_reshape_3d(ctx0, query, n_embd, query->ne[1], 1)
++        : ggml_repeat(ctx0, query, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, n_embd, query->ne[1], n_tokens));
+ 
+-    ggml_tensor * scores = ggml_mul_mat(ctx0, states, queries);
++    ggml_tensor * scores = ggml_mul_mat(ctx0, pm.states, queries);
+     scores = ggml_soft_max_ext(ctx0, scores, nullptr, 1.0f/sqrtf(n_embd), 0.0f);
+ 
+-    return ggml_mul_mat(ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, states)), scores);
++    return ggml_mul_mat(ctx0, pm.states_T, scores);
++}
++
++ggml_tensor * llama_model_inkling2::graph::mix(const std::vector<ggml_tensor *> & blocks, ggml_tensor * cur, ggml_tensor * query) {
++    return mix_prepared(prepare_mix(blocks, cur), query);
+ }
+ 
+ // causal short convolution with a residual; dynamic adds input-dependent taps per head
+@@ -211,12 +412,11 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
+     ggml_tensor * x = ggml_transpose(ctx0, ggml_reshape_3d(ctx0, cur, n_channels, n_seq_tokens, n_seqs));
+     x = ggml_concat(ctx0, past, x, 0);
+ 
+-    build_conv_state_store(inp, state, x, n_conv - 1, offset*(n_conv - 1)*ggml_element_size(state));
+-
+     ggml_tensor * out = ggml_ssm_conv(ctx0, x, weight);
+     out = ggml_reshape_2d(ctx0, out, n_channels, n_tokens);
+ 
+     if (dynamic) {
++        ggml_build_forward_expand(gf, dynamic);
+         const int64_t n_heads = dynamic->ne[0]/n_conv;
+ 
+         dynamic = ggml_reshape_3d(ctx0, dynamic, n_conv, n_heads, n_tokens);
+@@ -234,16 +434,34 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
+         }
+     }
+ 
+-    return ggml_scale(ctx0, ggml_add(ctx0, cur, out), 1.0f/sqrtf((dynamic ? 2 : 1)*n_conv + 1));
++    ggml_tensor * res_out = ggml_scale(ctx0, ggml_add(ctx0, cur, out), 1.0f/sqrtf((dynamic ? 2 : 1)*n_conv + 1));
++    ggml_build_forward_expand(gf, res_out);
++    build_conv_state_store(inp, state, x, n_conv - 1, offset*(n_conv - 1)*ggml_element_size(state));
++
++    return res_out;
+ }
+ 
+ // mix a cross-pass message into a looped layer input: (1 - forget)*cur + gain*message, both gated on cur and message
+-ggml_tensor * llama_model_inkling2::graph::control(ggml_tensor * cur, ggml_tensor * message, const loop_layer & loop, int ctrl) {
+-    ggml_tensor * gate = ggml_concat(ctx0, ggml_rms_norm(ctx0, cur, 1e-6f), ggml_rms_norm(ctx0, message, 1e-6f), 0);
++ggml_tensor * llama_model_inkling2::graph::control(ggml_tensor * cur, ggml_tensor * message, const loop_layer & loop, int ctrl, ggml_tensor * cur_norm) {
++    ggml_tensor * cn = cur_norm ? cur_norm : ggml_rms_norm(ctx0, cur, 1e-6f);
++    ggml_tensor * gate = ggml_concat(ctx0, cn, ggml_rms_norm(ctx0, message, 1e-6f), 0);
+     gate = build_lora_mm(loop.ctrl_down[ctrl], gate);
+ 
+-    ggml_tensor * gain   = ggml_tanh(ctx0, build_lora_mm(loop.ctrl_gain[ctrl],   gate));
+-    ggml_tensor * forget = ggml_tanh(ctx0, build_lora_mm(loop.ctrl_forget[ctrl], gate));
++    ggml_tensor * gain   = nullptr;
++    ggml_tensor * forget = nullptr;
++    if (loop.ctrl_gf[ctrl] != nullptr) {
++        ggml_tensor * gf = ggml_tanh(ctx0, build_lora_mm(loop.ctrl_gf[ctrl], gate));
++        if (n_tokens == 1) {
++            gain   = ggml_view_2d(ctx0, gf, n_embd, 1, n_embd * gf->nb[0], 0);
++            forget = ggml_view_2d(ctx0, gf, n_embd, 1, n_embd * gf->nb[0], n_embd * gf->nb[0]);
++        } else {
++            gain   = ggml_cont(ctx0, ggml_view_2d(ctx0, gf, n_embd, n_tokens, gf->nb[1], 0));
++            forget = ggml_cont(ctx0, ggml_view_2d(ctx0, gf, n_embd, n_tokens, gf->nb[1], n_embd * gf->nb[0]));
++        }
++    } else {
++        gain   = ggml_tanh(ctx0, build_lora_mm(loop.ctrl_gain[ctrl],   gate));
++        forget = ggml_tanh(ctx0, build_lora_mm(loop.ctrl_forget[ctrl], gate));
++    }
+ 
+     return ggml_add(ctx0, ggml_sub(ctx0, cur, ggml_mul(ctx0, forget, cur)), ggml_mul(ctx0, gain, message));
+ }
+@@ -285,6 +503,9 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
+ 
+     // the message of controller ctrl, [n_embd, n_tokens]
+     auto message = [&](int ctrl) {
++        if (n_tokens == 1) {
++            return ggml_view_2d(ctx0, messages, n_embd, 1, messages->nb[1], ctrl*messages->nb[1]);
++        }
+         return ggml_cont(ctx0, ggml_view_2d(ctx0, messages, n_embd, n_tokens, messages->nb[2], ctrl*messages->nb[1]));
+     };
+ 
+@@ -298,15 +519,25 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
+     ggml_tensor * inputs[3] = {cur, cur, cur};
+     if (layer.attn_res_query) {
+         ggml_tensor * mixed = mix(blocks, cur, layer.attn_res_query);
+-        for (int j = 0; j < 3; ++j) {
+-            inputs[j] = ggml_cont(ctx0, ggml_view_2d(ctx0, mixed, n_embd, n_tokens, mixed->nb[2], (is_swa ? 0 : j)*mixed->nb[1]));
++        if (is_swa) {
++            ggml_tensor * m0 = ggml_reshape_2d(ctx0, mixed, n_embd, n_tokens);
++            inputs[0] = inputs[1] = inputs[2] = m0;
++        } else {
++            for (int j = 0; j < 3; ++j) {
++                if (n_tokens == 1) {
++                    inputs[j] = ggml_view_2d(ctx0, mixed, n_embd, 1, mixed->nb[1], j*mixed->nb[1]);
++                } else {
++                    inputs[j] = ggml_cont(ctx0, ggml_view_2d(ctx0, mixed, n_embd, n_tokens, mixed->nb[2], j*mixed->nb[1]));
++                }
++            }
+         }
+     }
+ 
+     if (messages) {
+         // the messages make the Q, K and V inputs of a SWA layer differ
++        ggml_tensor * shared_cur_norm = is_swa ? ggml_rms_norm(ctx0, inputs[0], 1e-6f) : nullptr;
+         for (int j = 0; j < 3; ++j) {
+-            inputs[j] = control(inputs[j], message(LOOP_CTRL_Q + j), *loop, LOOP_CTRL_Q + j);
++            inputs[j] = control(inputs[j], message(LOOP_CTRL_Q + j), *loop, LOOP_CTRL_Q + j, shared_cur_norm);
+         }
+     }
+ 
+@@ -325,12 +556,32 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
+ 
+     // self-attention
+     {
+-        ggml_tensor * Qcur = build_lora_mm(layer.wq, inputs[0]);
++        const auto & m_ink = static_cast<const llama_model_inkling2 &>(model);
++        ggml_tensor * Qcur = nullptr;
++        ggml_tensor * Gcur = nullptr;
++        ggml_tensor * Rcur = nullptr;
++        if (ip >= 0 && ip < (int) m_ink.attn_qgr.size() && m_ink.attn_qgr[ip] != nullptr) {
++            const int64_t n_q = n_embd_head * n_head;
++            const int64_t n_g = n_embd_head * n_head;
++            const int64_t n_r = hparams.n_relative * n_head;
++            ggml_tensor * QGR = build_lora_mm(m_ink.attn_qgr[ip], inputs[0]);
++            if (n_tokens == 1) {
++                Qcur = ggml_view_2d(ctx0, QGR, n_q, 1, n_q * QGR->nb[0], 0);
++                Gcur = ggml_view_2d(ctx0, QGR, n_g, 1, n_g * QGR->nb[0], n_q * QGR->nb[0]);
++                Rcur = ggml_view_2d(ctx0, QGR, n_r, 1, n_r * QGR->nb[0], (n_q + n_g) * QGR->nb[0]);
++            } else {
++                Qcur = ggml_cont(ctx0, ggml_view_2d(ctx0, QGR, n_q, n_tokens, QGR->nb[1], 0));
++                Gcur = ggml_cont(ctx0, ggml_view_2d(ctx0, QGR, n_g, n_tokens, QGR->nb[1], n_q * QGR->nb[0]));
++                Rcur = ggml_cont(ctx0, ggml_view_2d(ctx0, QGR, n_r, n_tokens, QGR->nb[1], (n_q + n_g) * QGR->nb[0]));
++            }
++        } else {
++            Qcur = build_lora_mm(layer.wq, inputs[0]);
++            Rcur = build_lora_mm(layer.attn_rel, inputs[0]);
++        }
+         ggml_tensor * Kcur = convolve(build_lora_mm(layer.wk, inputs[1]), layer.attn_k_conv,
+                 is_swa ? nullptr : build_lora_mm(layer.attn_k_conv_proj, inputs[1]), state, history, recr, 0);
+         ggml_tensor * Vcur = convolve(build_lora_mm(layer.wv, inputs[2]), layer.attn_v_conv,
+                 is_swa ? nullptr : build_lora_mm(layer.attn_v_conv_proj, inputs[2]), state, history, recr, n_embd_k_gqa);
+-        ggml_tensor * Rcur = build_lora_mm(layer.attn_rel, inputs[0]);
+ 
+         Qcur = clip(ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head,    n_tokens), layer.attn_q_clip, hparams.f_qk_clip);
+         Kcur = clip(ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens), nullptr,           hparams.f_qk_clip);
+@@ -349,30 +600,36 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
+ 
+         ggml_tensor * rel_pos = is_swa ? inp->self_rel_pos_swa : inp->self_rel_pos;
+ 
+-        const int64_t n_stream = (is_swa ? attn->self_attn_mask_swa.raw : attn->self_attn_mask.raw)->ne[3];
+-        const int64_t n_kv     = rel_pos->ne[0];
+-
+         ggml_tensor * sinks = build_lora_mm(layer.attn_sink_proj, inputs[0]);
+ 
+-        // project r on the bias table first, then gather by distance: only the gathered bias is n_kv x n_tokens x n_head
+-        ggml_tensor * table = ggml_mul_mat(ctx0, ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0), Rcur);
++        // project r on the bias table first; fused FlashAttention reads table [n_extent+1, n_head, n_tokens] directly via rel_pos
++        ggml_tensor * rel_bias_padded = (ip >= 0 && ip < (int) m_ink.attn_rel_bias_pad.size() && m_ink.attn_rel_bias_pad[ip] != nullptr)
++            ? m_ink.attn_rel_bias_pad[ip]
++            : ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0);
++        ggml_tensor * table = ggml_mul_mat(ctx0, rel_bias_padded, Rcur);
+ 
+         // the sink logit t is per query: exp(s - t)/(1 + sum(exp(s - t))) = exp(s)/(exp(t) + sum(exp(s))), with a zero sink
+         table = ggml_sub(ctx0, table, ggml_reshape_3d(ctx0, sinks, 1, n_head, n_tokens));
+-        table = ggml_cont(ctx0, ggml_permute(ctx0, table, 1, 0, 2, 3));
+ 
+-        ggml_tensor * kq_b = ggml_get_rows(ctx0, table, rel_pos);
+-        kq_b = ggml_reshape_4d(ctx0, kq_b, n_head, n_kv, n_tokens/n_stream, n_stream);
+-        kq_b = ggml_cont(ctx0, ggml_permute(ctx0, kq_b, 2, 0, 1, 3));
+-        cb(kq_b, "kq_b", il);
++        // Expand `table` before `build_attn_rel` (which inserts CPU SET_ROWS for K/V on offloaded global layers)
++        // so GPU completes Q/K/V/R/table in ONE split and CPU executes SET_ROWS(K,V)+FLASH_ATTN_EXT in ONE split (-16 splits/tok).
++        if (!is_swa) {
++            ggml_build_forward_expand(gf, table);
++        }
+ 
+-        sinks = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_head), 0.0f);
++        auto it_sink = zero_sinks_cache.find(n_head);
++        if (it_sink != zero_sinks_cache.end()) {
++            sinks = it_sink->second;
++        } else {
++            sinks = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_head), 0.0f);
++            zero_sinks_cache.emplace(n_head, sinks);
++        }
+ 
+-        cur = build_attn(inp,
++        cur = build_attn_rel(inp,
+                 nullptr, nullptr, nullptr,
+-                Qcur, Kcur, Vcur, kq_b, sinks, 1.0f/sqrtf(n_embd_head), il);
++                Qcur, Kcur, Vcur, table, rel_pos, sinks, 1.0f/sqrtf(n_embd_head), il);
+ 
+-        cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, build_lora_mm(layer.wqkv_gate, inputs[0])));
++        cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, Gcur ? Gcur : build_lora_mm(layer.wqkv_gate, inputs[0])));
+         cur = convolve(build_lora_mm(layer.wo, cur), layer.attn_post_conv, nullptr, state, history, recr, 2*n_embd_k_gqa);
+         cb(cur, "attn_out", il);
+     }
+@@ -422,6 +679,9 @@ void llama_model_inkling2::graph::build_output(ggml_tensor * cur, const std::vec
+     cur = ggml_reshape_2d(ctx0, mix(blocks, cur, model.output_res_query), n_embd, n_tokens);
+     cur = build_norm(cur, model.output_norm, nullptr, LLM_NORM_RMS, -1);
+ 
++    // DSpark target features: the last one is the final norm output of every token
++    res->t_layer_inp[n_layer] = cur;
++
+     if (inp_out_ids) {
+         cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+     }
+@@ -450,6 +710,8 @@ llama_model_inkling2::graph::graph(const llm_graph_params & params) : llm_graph_
+ 
+     std::vector<ggml_tensor *> blocks;
+     for (int il = 0; il < n_layer; ++il) {
++        // DSpark target features: the partial block at the layer input
++        res->t_layer_inp[il] = cur;
+         cur = build_layer(il, il, cur, blocks);
+     }
+ 
+diff --git a/src/models/lfm-base.cpp b/src/models/lfm-base.cpp
+index 03e59bd..70f4a90 100644
+--- a/src/models/lfm-base.cpp
++++ b/src/models/lfm-base.cpp
+@@ -51,13 +51,13 @@ ggml_tensor * llm_build_lfm_base::build_lfm_shortconv(const llama_memory_recurre
+     }
+     GGML_ASSERT(bx->ne[0] > conv->ne[0]);
+ 
+-    build_conv_state_store(inp_recr, conv_state, bx, d_conv, 0);
+-
+     auto * conv_kernel = model.layers[il].shortconv.conv;
+     auto * conv_out    = ggml_ssm_conv(ctx0, bx, conv_kernel);
+     cb(conv_out, "model.layers.{}.conv.conv", il);
+ 
+     auto * y = ggml_mul(ctx0, c, conv_out);
++    ggml_build_forward_expand(gf, y);
++    build_conv_state_store(inp_recr, conv_state, bx, d_conv, 0);
+     // {n_embd, n_seq_tokens, n_seqs} => {n_embd, n_tokens}
+     y = ggml_reshape_2d(ctx0, y, y->ne[0], n_seq_tokens * n_seqs);
+     y = build_lora_mm(model.layers[il].shortconv.out_proj, y);
+diff --git a/src/models/models.h b/src/models/models.h
+index b12642f..077bf17 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -1643,9 +1643,12 @@ struct llama_model_dflash : public llama_model_base {
+         graph_base(const llm_graph_params & params);
+ 
+         ggml_tensor * build_inject();
++        void          build_inject_ctx_mix();
++        void          store_inject_kv(ggml_tensor * Kcur, ggml_tensor * Vcur, int il);
+         ggml_tensor * build_inp_tokens();
++        ggml_tensor * build_inp_block(ggml_tensor * inp_tokens);
+         ggml_tensor * build_layers(ggml_tensor * inp_tokens);
+-        ggml_tensor * build_logits(ggml_tensor * cur);
++        ggml_tensor * build_logits(ggml_tensor * cur, bool scatter_d2t = true);
+         ggml_tensor * build_rope(ggml_tensor * cur, ggml_tensor * pos, int il);
+     };
+ 
+@@ -2502,11 +2505,18 @@ struct llama_model_inkling2 : public llama_model_base {
+     llama_model_inkling2(const struct llama_model_params & params) : llama_model_base(params) {}
+     void load_arch_hparams(llama_model_loader & ml) override;
+     void load_arch_tensors(llama_model_loader & ml) override;
++    void post_load_tensors(llama_model_loader & ml) override;
+     uint32_t graph_nodes_per_tensor() const override { return 32; }
+ 
+     // the layers stored in the file
+     virtual int n_layer_phys() const { return hparams.n_layer(); }
+ 
++    // load-time fused [n_embd, n_q + n_g + n_r] (wq + wqkv_gate + attn_rel) and pre-padded attn_rel_bias, indexed by physical layer
++    std::vector<ggml_tensor *> attn_qgr;
++    std::vector<bool>          attn_qgr_enabled;
++    std::vector<ggml_tensor *> attn_rel_bias_pad;
++    std::vector<bool>          attn_rel_bias_pad_enabled;
++
+     // message controllers of the q, k, v and ffn inputs of a looped layer (inkling2_loop)
+     enum { LOOP_CTRL_Q, LOOP_CTRL_K, LOOP_CTRL_V, LOOP_CTRL_FFN, LOOP_CTRL_COUNT };
+ 
+@@ -2515,10 +2525,18 @@ struct llama_model_inkling2 : public llama_model_base {
+         ggml_tensor * ctrl_down[LOOP_CTRL_COUNT]   = {};
+         ggml_tensor * ctrl_gain[LOOP_CTRL_COUNT]   = {};
+         ggml_tensor * ctrl_forget[LOOP_CTRL_COUNT] = {};
++        ggml_tensor * ctrl_gf[LOOP_CTRL_COUNT]     = {}; // optional fused [rank, 2*n_embd] Q8_0 (gain stacked over forget)
+     };
+ 
+     struct graph : public llm_graph_context {
++        struct prepared_mix {
++            ggml_tensor * states   = nullptr;
++            ggml_tensor * states_T = nullptr;
++        };
++
+         graph(const llm_graph_params & params);
++        prepared_mix  prepare_mix(const std::vector<ggml_tensor *> & blocks, ggml_tensor * cur);
++        ggml_tensor * mix_prepared(const prepared_mix & pm, ggml_tensor * query);
+         ggml_tensor * mix(const std::vector<ggml_tensor *> & blocks, ggml_tensor * cur, ggml_tensor * query);
+         ggml_tensor * clip(ggml_tensor * cur, ggml_tensor * scale, float threshold);
+         ggml_tensor * convolve(
+@@ -2529,7 +2547,7 @@ struct llama_model_inkling2 : public llama_model_base {
+                 ggml_tensor * history,
+                 llm_graph_input_rs * inp,
+                 int64_t offset);
+-        ggml_tensor * control(ggml_tensor * cur, ggml_tensor * message, const loop_layer & loop, int ctrl);
++        ggml_tensor * control(ggml_tensor * cur, ggml_tensor * message, const loop_layer & loop, int ctrl, ggml_tensor * cur_norm = nullptr);
+ 
+     protected:
+         // the helpers alone, a derived graph builds its own body
+@@ -2549,6 +2567,10 @@ struct llama_model_inkling2 : public llama_model_base {
+ 
+         ggml_tensor * inp_out_ids = nullptr;
+         ggml_tensor * tau         = nullptr; // log-scaled positions
++
++        std::unordered_map<const ggml_tensor *, ggml_tensor *> block_norm_cache;
++        std::vector<std::pair<std::vector<ggml_tensor *>, ggml_tensor *>> blocks_cat_cache;
++        std::unordered_map<int64_t, ggml_tensor *> zero_sinks_cache;
+     };
+ 
+     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+@@ -2560,16 +2582,18 @@ struct llama_model_inkling2_loop : public llama_model_inkling2 {
+     void load_arch_hparams(llama_model_loader & ml) override;
+     void load_arch_tensors(llama_model_loader & ml) override;
+     void post_arch_tensors(llama_model_loader & ml) override;
++    void post_load_tensors(llama_model_loader & ml) override;
+ 
+     int n_layer_phys() const override { return n_phys; }
+     int layer_phys(int il) const;
+ 
+-    int      n_phys     = 0;
+-    uint32_t core_start = 0;
+-    uint32_t core_end   = 0;
+-    uint32_t n_passes   = 0;
+-    uint32_t gate_rank  = 0;
+-    bool     varying    = false; // trained for a varying number of passes
++    int      n_phys       = 0;
++    uint32_t core_start   = 0;
++    uint32_t core_end     = 0;
++    uint32_t n_passes     = 0;
++    uint32_t gate_rank    = 0;
++    bool     varying      = false; // trained for a varying number of passes
++    bool     q8_loop_ctrl = false; // load-time F32->Q8_0 quantization & gain+forget fusion for loop controllers
+ 
+     // indexed by physical layer - core_start
+     std::vector<loop_layer> loop_layers;
+diff --git a/src/models/qwen35moe.cpp b/src/models/qwen35moe.cpp
+index c92b84d..26456ed 100644
+--- a/src/models/qwen35moe.cpp
++++ b/src/models/qwen35moe.cpp
+@@ -468,23 +468,11 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_ffn(ggml_tensor * cur, c
+     // Check if this is an MoE layer
+     GGML_ASSERT(model.layers[il].ffn_gate_inp != nullptr);
+ 
+-    ggml_tensor * moe_out =
+-        build_moe_ffn(cur,
+-            model.layers[il].ffn_gate_inp,
+-            model.layers[il].ffn_up_exps,
+-            model.layers[il].ffn_gate_exps,
+-            model.layers[il].ffn_down_exps,
+-            nullptr,
+-            n_expert, n_expert_used,
+-            LLM_FFN_SILU, true,
+-            hparams.expert_weights_scale,
+-            LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
+-            nullptr, model.layers[il].ffn_gate_up_exps);
+-    cb(moe_out, "ffn_moe_out", il);
+-
+-    // Add shared experts if present - following Qwen3Next reference implementation
++    // Build shared expert tensor lazily BEFORE build_moe_ffn so Slice P1 can expand it in the
++    // async GPU split right alongside GPU MoE cache hits while CPU computes the missed experts.
++    ggml_tensor * ffn_shexp = nullptr;
+     if (model.layers[il].ffn_up_shexp != nullptr) {
+-        ggml_tensor * ffn_shexp =
++        ffn_shexp =
+             build_ffn(cur,
+                 model.layers[il].ffn_up_shexp, NULL, model.layers[il].ffn_up_shexp_s,
+                 model.layers[il].ffn_gate_shexp, NULL, model.layers[il].ffn_gate_shexp_s,
+@@ -503,11 +491,28 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_ffn(ggml_tensor * cur, c
+         shared_gate = ggml_sigmoid(ctx0, shared_gate);
+         cb(shared_gate, "shared_expert_gate_sigmoid", il);
+ 
+-
+         // Apply the gate to the shared expert output
+         ffn_shexp = ggml_mul(ctx0, ffn_shexp, shared_gate);
+         cb(ffn_shexp, "ffn_shexp_gated", il);
++    }
++
++    ggml_tensor * moe_out =
++        build_moe_ffn(cur,
++            model.layers[il].ffn_gate_inp,
++            model.layers[il].ffn_up_exps,
++            model.layers[il].ffn_gate_exps,
++            model.layers[il].ffn_down_exps,
++            nullptr,
++            n_expert, n_expert_used,
++            LLM_FFN_SILU, true,
++            hparams.expert_weights_scale,
++            LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
++            nullptr, model.layers[il].ffn_gate_up_exps,
++            nullptr, nullptr, 1e-5f,
++            ffn_shexp);
++    cb(moe_out, "ffn_moe_out", il);
+ 
++    if (ffn_shexp != nullptr) {
+         cur = ggml_add(ctx0, moe_out, ffn_shexp);
+         cb(cur, "ffn_out", il);
+     } else {

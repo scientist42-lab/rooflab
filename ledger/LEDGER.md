@@ -28,3 +28,10 @@
 | 23 | `Cand3A_DFlash2_ConvFusion` | `orion-p52` | `qwen36-35b-dflash` | **REVERTED** | 0/3 | n/a | +0.00% | `BIT_EXACT` | 3824 MiB | 0 kB | `f5dcd67edd` |
 | 24 | `Cand3C1_Adaptive_DraftLength` | `orion-p52` | `lfm3-dflash+qwen36-35b-dflash` | **KEPT** | 3/3 | n/a | +20.77% | `BIT_EXACT` | 3867 MiB | 0 kB | `e4a2b5b837` |
 | 25 | `Cand3C2_NGramSuffix_HybridSpec` | `orion-p52` | `qwen36-35b-dflash+128k+gemma4-26b-mtp` | **KEPT** | 3/3 | n/a | +12.58% | `BIT_EXACT` | 3871 MiB | 0 kB | `a01d4d4e7e` |
+| 26 | `Cand4_AVX2_Q4K_Q6K_2x4_GEMM` | `orion-p52` | `qwen36-35b-pp128+dflash+inkling2` | **KEPT** | 3/3 | +8.58% | +0.00% | `BIT_EXACT` | 3856 MiB | 0 kB | `e825045167` |
+| 27 | `Cand5_V7_Pascal_SM61_MMQ` | `orion-p52` | `gemma4-26b-mtp+qwen36-35b-dflash` | **KEPT** | 3/3 | +1.70% | +2.31% | `BIT_EXACT` | 3749 MiB | 0 kB | `0221bf24fe` |
+| 28 | `Cand6A_SetRows_Q8_0_Warp` | `orion-p52` | `gemma4-26b-mtp+lfm3+qwen36-35b-dflash` | **KEPT** | 7/7 | +0.59% | +0.63% | `BIT_EXACT` | 3733 MiB | 0 kB | `23bf925b27` |
+| 29 | `Cand6B_Rope_QKNorm_SetRows_Fusion` | `orion-p52` | `gemma4-26b-mtp+lfm24b-dflash+qwen36-35b-dflash+lfm3` | **REVERTED** | 2/7 | +0.23% | -0.02% | `BIT_EXACT` | 3733 MiB | 0 kB | `9941cf3064` |
+| 30 | `Cand7A_LFM_ShortConv_6to1_Fusion` | `orion-p52` | `lfm3+lfm3-dflash+lfm24b+lfm24b-dflash` | **KEPT** | 7/7 | +1.70% | +1.97% | `BIT_EXACT` | 3711 MiB | 0 kB | `0f1bfedcb3` |
+| 31 | `Cand7B_DSpark_Cleanup_32K_Loop` | `orion-p52` | `lfm3-dflash+lfm24b-dflash+inkling2-iq4xs-dflash` | **KEPT** | 7/7 | +1.67% | +2.42% | `BIT_EXACT` | 3711 MiB | 0 kB | `354896de08` |
+| 32 | `Cand8_Gemma4_E2B_77M_MTP_Q4_0` | `orion-p52` | `gemma4-e2b-mtp` | **KEPT** | 3/3 | +0.22% | +67.60% | `BIT_EXACT` | 2759 MiB | 0 kB | `fa204b0dcf` |

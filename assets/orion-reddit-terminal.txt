@@ -1,0 +1,35 @@
+$ orion-opt-lab status --hardware thinkpad-p52 --audited-cand1-to-8 --2026-11-26
+
+host   ThinkPad P52 (2018) | i7-8850H 6C AVX2 | 32 GiB DDR4 (36.71 GB/s)
+gpu    Quadro P1000 Mobile (sm_61, 4 SMs, no Tensor Cores) | 4 GiB GDDR5 (82.39 GB/s)
+caps   vram < 3900 MiB | vmswap = 0 kB | parity = 100% bit-exact | kld = 0.000000
+
+model                    size   ctx   base tg   live tg    gain     pp / latest   vram    b=1 bus          │ >100%
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Gemma-4-E2B (100% gpu)   2.4G   128k  35.0 t/s  71.5 t/s*  2.04x*   Cand8 CLEAN   2685M   [████████████████│██░░] 119%
+  └─ Cand8 77M MTP Q4_0 (CLEAN)       41.8 t/s  71.5 t/s*  +70.8%   kld 0.000000  2685M   0M dft-kv | 100.0% top-p
+Qwen3.6-35B-A3B          19.5G  128k  11.1 t/s  30.4 t/s*  2.74x*   5.8x (C4+C5)  3856M   [████████████████│███░] 127%
+  └─ 128k-dflash / Cand4+5+6A         8.1 t/s   17.3 t/s   2.14x    pp +8.6/+1.7% 3778M   3C-1/2 +12.6..20.8%
+Gemma-4-26B-A4B          13.3G  32k   18.7 t/s  29.6 t/s*  +58.3%*  4.2x + C5/6A  3733M   [████████████████│█░░░] 114%
+  └─ Cand5 V7 + Cand6A Q8 set_rows    27.3 t/s  29.6 t/s*  +2.9%    pp +0.59%     3733M   0 spill | 100% bit-exact
+LFM2.5-24B-A2B           12.7G  48k   19.7 t/s  29.7 t/s   +50.8%   8.1x + C7     3711M   [████████████░░░░│░░░░]  77%
+  └─ Cand7A+7B ShortConv + DSpark     29.0 t/s  29.7 t/s   +2.4%    pp +1.67%     3711M   -4 MiB vram | 7/7 win
+LFM3-1.7B Q8 (100% gpu)  1.8G   160k  25.8 t/s  41.5 t/s*  +60.9%*  Cand7A+7B     3472M   [███████████████░│░░░░]  92%
+  └─ Cand7A+7B + Cand6A + 3C-1        40.5 t/s  41.5 t/s*  +2.4%    pp +0.47%     3472M   7/7 p=0.0156 | -4 MiB
+Inkling-2-Mini (3-loop)  15.5G  256k  8.5 t/s   12.1 t/s   +42.4%   2.7x (74)     3682M   [█████████████░░░│░░░░]  81%
+  └─ 8-slot parallel batch (W7 next)  8.5 t/s   18.3 t/s*  2.15x*   C4/C7 exact   3682M   122% b=1 | W7 LoopSpec
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  * breaks b=1 memory wall via lossless speculation (dflash2 / mtp / ngram-suffix)   │ 100% b=1 bus ceiling
+
+overnight audited clean (#26..#32)                           remaining autonomous /goal queue
+─────────────────────────────────────────────────────────    ─────────────────────────────────────────────────────────
+Cand4  KEPT  avx2 2x4 q4_k/q6_k gemm (+8.6% pp128)           Cand9   LIVE  zero-vram config (inkling2 CoT, SoT cache)
+Cand5  KEPT  sm_61 mmq % I + q4_k occ=3 (+2.31% tg)          W1      NEXT  ReplaySSM ring (-183M vram qwen36, -65% bw)
+Cand6A KEPT  warp set_rows q8_0 (+303% ubench/+0.6% e2e)     W3/W4   QUEUE sm_61 DKQ=512 fattn-vec + S3-FIFO moe guard
+Cand7  KEPT  7A shortconv 6->1 + 7B dspark (+2.4%, -4M)      W7      QUEUE LoopSpec + LoopSkim + FlashLoop (inkling2)
+Cand8  KEPT  gemma4-e2b 77M mtp (+70.8%, kld 0.000000)       W8/W14  QUEUE PipeSpec async gpu/cpu + --lora-draft
+
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+tests   24948 cpu + 20883 cuda = 45831/45831 unfiltered test-shard PASS (~3.8 min) | mmap 489/489 | 0 em/en-dashes
+build   ccache 4.14 + mold 3.0 (3.89s rebuild) | nvbench-lite 2x-l2 cold | ptx_gate 0 B spill | student-t 95% ci
+ledger  33 sha256-chained runs (#0..32, ok=true, head 519d0ff665) | Cand 1..8 CLEAN | Cand 9 -> Wave 2 active

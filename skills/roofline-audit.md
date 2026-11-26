@@ -28,7 +28,10 @@ Before writing any code for a candidate optimization, calculate and verify:
 2. **Achieved Bandwidth vs Ceiling:**
    - `achieved_GB_s = actual_bytes / measured_time_s`
    - If a GPU `Q8_0` kernel already reaches `>= 70 GB/s` (`>= 85%` of `82.39 GB/s`) or a CPU `mmap` MoE kernel already reaches `>= 29..32 GB/s` (`>= 80..88%` of `36.71 GB/s`), micro-unrolling alone yields `< 0.2 ms/eval` unless it changes memory layout (SoA / offline repacking / 2 MiB THP) or reduces total bytes moved.
-3. **Critical-Path Attribution:** Always profile with `ORION_SPLIT_PROFILE=1` (and `ORION_SPLIT_PROFILE=2` for MoE copy breakdown, `ORION_CPU_PROFILE=1` for per-op CPU time + barrier wait).
+3. **Critical-Path Attribution & Fast Pre-Filter (32-Run Structural Law):** Always profile with `ORION_SPLIT_PROFILE=1` (and `ORION_SPLIT_PROFILE=2` for MoE copy breakdown, `ORION_CPU_PROFILE=1` for per-op CPU time + barrier wait).
+   - **Byte-Reduction > Launch-Fusion Rule:** Behind `V1` CUDA Graphs, pure kernel-launch fusions on `< 1.5%` profile ops (`Cand 3A`, `Cand 6B`) vanish into noise even when microbenchmarks show `+150%`. Only write kernel code if it eliminates **`>= 2%` real GDDR5/DDR4 bytes/tok**, cuts `>= 1.5%` total profile ms, or unlocks speculative/cache amortization (`Wall 1` break).
+   - **Zero-Spill Rule:** Require `ptx_gate` `0 B` `.local` spill / `0` YMM spill via `objdump` and `occ >= 50%` before E2E benchmarking.
+   - **2-to-5-Min Pre-Probes:** Validate uncertain algorithmic bets (`W4` offline trace sim, `W7` pass agreement + redundancy probe, `W8` `ORION_SPLIT_PROFILE=1` GPU idle shadow) before writing full C++ implementations.
    - `copy_wgt` = `48x ggml_backend_synchronize(CUDA0)` waiting on GPU dense + `lru.plan` (`pcie_upload = 0.0 ms` steady-state under deferred Copy Engine).
    - `copy_inp` = `ggml_backend_synchronize(CUDA0)` before the 8 Global CPU FA splits (`~7.8 ms` after Slice L1 async pinned H2D staging eliminated all `57` blocking CPU->GPU syncs and hid GPU MoE tail overlap); PCIe wire time is only `~0.29 ms` at `B=1` (but `24 MiB/step` at `B=8` and `384 MiB/ubatch` at `ub=128`).
 

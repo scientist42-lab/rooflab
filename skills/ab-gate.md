@@ -50,12 +50,16 @@ cmake -B ./llama.cpp/build \
 
 (If running sandboxed and Ninja reports read-only `.ninja_lock`, retry the exact command with `BypassSandbox: true`.)
 
-## Step 2: Unit Tests (Targeted at Worker, Full Once at Audit)
+## Step 2: Diff-Aware Audit Matrix & Unit Tests (2x-Turbo Protocol)
 
 Note: `test-backend-ops -o` matches full op names like `MUL_MAT(...)`, so never anchor with `^(...)$`.
+- **Diff-Aware Audit Matrix (0% Safety Loss, cuts ~10..12 min/slice):**
+  - **Config / Python / GGUF-Only Slices (`0` changes in `ggml/` or `src/`):** Do NOT re-run `45,831` `ggml` backend tests. Verify `13/13` binary SHA-256 unchanged, GGUF SHA-256 & schema, config dry-run (`diff=0`), `0` em/en-dashes, A/B + parity/KLD, VRAM `< 3,900 MiB`, `VmSwap = 0 kB`, and router hot-reload.
+  - **CUDA-Only Kernel Slices (`0` changes in `ggml-cpu/`):** Run `ptx_gate` (`0 B` spill), targeted op ON/OFF, and full `CUDA0` (`20,883`); skip redundant `CPU 24,948`.
+  - **Host / C++ / Speculation Slices (`0` changes in `ggml-cpu/` or `ggml-cuda/`):** Run targeted op tests + `test-llama-mmap` + `test-speculative-rejection-sampling` + `test-arg-parser` + full runtime parity/KLD per slice.
+  - **Mandatory Campaign Final Gate:** Run ONE full unfiltered cumulative audit (`CPU 24,948/24,948` via `test-shard --workers 6` + `CUDA0 20,883/20,883` + aux tests) after the final slice lands.
 - During active worker iteration, run ONLY the targeted modified op regex (seconds instead of minutes) and record binary SHA-256 via `orion_opt_lab stats bin-hash <binary>`.
-- Run the full suite ONCE at final independent audit/sign-off on the exact same SHA-256 binary (avoid redundant 11,000-test re-runs across worker/reviewer/auditor).
-- **4..5x Faster Full CPU Audit (`-j 6` native + optional `--mode shard` crash isolation):** Use `orion_opt_lab test-shard` (defaults to native `-j 6` on CPU so 100% of ops AND composite graph tests like `MOE_REDUCE` run in parallel in `~3 min` instead of `~15 min`; pass `--mode shard` for multi-process crash isolation if diagnosing a `SIGABRT`; GPU `CUDA0` stays safely single-worker):
+- **4..5x Faster Full CPU Audit (`-j 6` native + optional `--mode shard` crash isolation):** Use `orion_opt_lab test-shard` (defaults to native `-j 6` on CPU so 100% of ops AND composite graph tests like `MOE_REDUCE` run in parallel in `~3.8 min` instead of `~15 min`; pass `--mode shard` for multi-process crash isolation if diagnosing a `SIGABRT`; GPU `CUDA0` stays safely single-worker):
 
 ```bash
 ulimit -c 0
@@ -101,9 +105,11 @@ PYTHONPATH=. \
   python3 -m orion_opt_lab stats ab --off "<v1,v2,v3>" --on "<v1,v2,v3>" --md
 ```
 
-- **Adaptive Pair-Count Rule (Anti-Rauschraten):**
-  - Unmistakable `STAT_WIN` (`t_ci95_low_pct > 0`, no `DRIFT_CONTAMINATED`, clear speedup above noise): `N = 3` suffices.
-  - Grey-zone effects (`0.3%..2.0%` where `N = 3` with `t=4.303` reports `NEUTRAL_OR_UNDERPOWERED`): MUST expand to **`N = 5..7` warmed pairs** (`t=2.776` / `2.447`) until 95% CI clears `0`, or revert honestly as `NEUTRAL_WITHIN_NOISE` with exact CI logged.
+- **Adaptive Pair-Count Rule (2x-Turbo Early-Stop & Lean Reviewer):**
+  - Always discard 1 pre-warm run to prevent cold-`mmap` Pair-1 drift.
+  - **Worker:** Start with `N = 3`. If `3/3` wins AND `t_ci95_low_pct > +0.8%` (clearly above `tg CV 0.53%` noise floor, no `DRIFT_CONTAMINATED`), trigger **`EARLY_STOP STAT_WIN` at `N = 3`**! Only expand to `N = 5..7` warmed pairs for borderline effects (`+0.2%..+0.8%` or `2/3`).
+  - **Reviewer:** Run lean independent confirmation with `N = 3` on the primary target preset(s) + full `BIT-EXACT`/KLD parity + VRAM/Swap check instead of duplicating the full 4-model `N = 7` worker matrix.
+  - **Single-Load Multi-Prompt A/B:** On `13..20 GiB` MoE models, run all prompt suites (`en_tech`, `de_uml`, `code`, `pp512`) inside ONE model load per `OFF`/`ON` half-pair to eliminate cold-`mmap` reloads.
   - `DRIFT_CONTAMINATED`: discard run, warm hardware longer, and repeat (log CPU/GPU clocks via `orion_opt_lab stats telemetry`).
   - Calibrate host noise floor via `orion_opt_lab stats aa --values "<6..8 identical runs>"` before campaigns and pass `--noise-floor`.
 - **Mandatory Multilingual Prompt Coverage:** Any speculative/vocab/drafter/routing change MUST be verified across English (`en_tech`), German umlauts (`de_uml`), and Code (`code_cpp` / `code_refactor`) to catch OOV regressions (e.g. Cand 1).
