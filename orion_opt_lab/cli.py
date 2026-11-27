@@ -4,6 +4,7 @@ Commands:
   inspect <model.gguf> [--json PATH] [--md PATH] [--max-tensors N] [--sample-bytes N]
   probe [--profile NAME] [--detect-only] [--bench-mem] [--json PATH]
   predict --inspect REPORT.json [--profiles orion-p52,rtx-3090,strix-halo-128g]
+  auto-plan <model.gguf> [--profile auto|orion-p52|rtx-3090|strix-halo-128g] [--draft DRAFT.gguf] [--ini]
   ledger verify|export-md|import-legacy ...
   wave show <wave.json>
 """
@@ -16,10 +17,32 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from .auto_plan import (
+    build_auto_plan,
+    plan_to_dict,
+    plan_to_ini,
+    plan_to_markdown,
+    write_sidecar_plan,
+)
+from .bubble_trace import (
+    analyze_trace,
+    bubble_report_to_ascii,
+    bubble_report_to_dict,
+    load_trace_jsonl,
+)
 from .cuda_microbench import (
     compute_occupancy,
     export_nvbench_lite_header,
     parse_ptxas_output,
+)
+from .dag_solver import (
+    SiliconModel,
+    dag_report_to_ascii,
+    predict_hybrid_step,
+)
+from .diagnose import (
+    diagnose_report_to_ascii,
+    diagnose_session,
 )
 from .doe_tuner import (
     PRESET_FACTOR_SPACES,
@@ -39,12 +62,30 @@ from .evolve import (
     record_candidate,
     select_diverse_parents,
 )
+from .hw_probe import (
+    compile_hw_probe,
+    fit_silicon_parameters,
+    profile_from_silicon_json,
+    run_hw_probe,
+    silicon_profile_to_ascii,
+    validate_silicon_profile,
+)
+from .hysteresis_cache import (
+    build_domain_heatmap,
+    compute_r_min,
+    load_expert_trace_jsonl,
+    replay_moe_trace,
+)
 from .ledger import (
     LedgerEntry,
     append_entry,
     export_ledger_markdown,
     import_legacy_runs_jsonl,
     verify_ledger,
+)
+from .optimize import (
+    optimize_report_to_ascii,
+    solve_coupled_optimum,
 )
 from .patch_exporter import export_sanitized_patches
 from .perf_gate import perf_report_to_dict, run_perf_gate
@@ -53,6 +94,11 @@ from .roofline_probe import (
     detect_host_hardware,
     predict_roofline,
     profile_to_dict,
+)
+from .spec_control import (
+    make_moe_verify_cost_fn,
+    solve_optimal_k,
+    spec_result_to_dict,
 )
 from .stats_gate import (
     aa_calibration_to_dict,
@@ -70,6 +116,15 @@ from .test_runner import (
     run_sharded_backend_ops,
     sharded_report_to_dict,
     split_shell_cmd,
+)
+from .vn_framework import (
+    REFERENCE_WORKLOADS,
+    VN_PROFILES,
+    WorkloadSpec,
+    framework_plan_to_ascii,
+    framework_plan_to_dict,
+    optimize_placement,
+    resolve_vn_profile,
 )
 from .wsp_inspect import inspect_gguf, report_to_dict, report_to_markdown
 
@@ -432,6 +487,327 @@ def cmd_wave(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_auto_plan(args: argparse.Namespace) -> int:
+    plan = build_auto_plan(
+        args.model,
+        profile=args.profile,
+        draft_path=args.draft,
+        ctx_size=args.ctx,
+        parallel=args.parallel,
+        preset_name=args.name,
+        vram_headroom_mib=args.vram_headroom,
+    )
+    if args.write_sidecar or args.out:
+        written = write_sidecar_plan(plan, out_path=args.out)
+        if not args.quiet and not args.json and not args.ini:
+            print(f"Sidecar written: {written}")
+    if args.ini:
+        print(plan_to_ini(plan), end="")
+    elif args.json:
+        payload = plan_to_dict(plan)
+        payload["models_ini_stanza"] = plan_to_ini(plan)
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+    elif not args.quiet:
+        print(plan_to_markdown(plan), end="")
+    return 0 if plan.safety_proof["fits_vram_cap"] and plan.safety_proof["fits_host_ram"] else 2
+
+
+def cmd_vn_plan(args: argparse.Namespace) -> int:
+    if args.model:
+        wl = WorkloadSpec.from_gguf_file(
+            args.model,
+            ctx_size=args.ctx or 32768,
+            parallel_slots=args.parallel,
+            domain=args.domain or "general",
+            draft_kind=args.draft_kind,
+            draft_weight_mib=args.draft_mib,
+        )
+    elif args.total_mib is not None:
+        total_mib = float(args.total_mib)
+        exp_mib = float(args.expert_mib) if args.expert_mib is not None else (total_mib * 0.85 if args.experts > 1 else 0.0)
+        shared_mib = float(args.shared_mib) if args.shared_mib is not None else max(0.0, total_mib - exp_mib)
+        wl = WorkloadSpec(
+            model_name=args.name or "custom-workload",
+            architecture=args.arch,
+            total_weight_mib=total_mib,
+            shared_weight_mib=shared_mib,
+            expert_weight_mib=exp_mib,
+            weight_dtype=args.dtype,
+            expert_count=args.experts,
+            experts_active=args.active_experts if args.experts > 1 else 0,
+            ctx_size=args.ctx or 32768,
+            parallel_slots=args.parallel,
+            draft_kind=args.draft_kind,
+            draft_weight_mib=args.draft_mib,
+            domain=args.domain or "general",
+        )
+    else:
+        wl_key = args.workload or "qwen36-35b-a3b"
+        if wl_key not in REFERENCE_WORKLOADS:
+            avail = ", ".join(sorted(REFERENCE_WORKLOADS.keys()))
+            print(f"Unknown workload preset {wl_key!r}. Available: {avail}", file=sys.stderr)
+            return 2
+        base_wl = REFERENCE_WORKLOADS[wl_key]
+        wl = WorkloadSpec(
+            **{
+                **base_wl.__dict__,
+                "ctx_size": args.ctx if args.ctx is not None else base_wl.ctx_size,
+                "parallel_slots": args.parallel if args.parallel is not None else base_wl.parallel_slots,
+                "domain": args.domain if args.domain is not None else base_wl.domain,
+            }
+        )
+
+    if args.silicon:
+        profiles = [profile_from_silicon_json(args.silicon)]
+    else:
+        profile_ids = list(VN_PROFILES.keys()) if args.profile == "all" else [args.profile]
+        profiles = [resolve_vn_profile(pid) for pid in profile_ids]
+    plans = [
+        optimize_placement(
+            prof,
+            wl,
+            ctx_size=args.ctx,
+            parallel_slots=args.parallel,
+            extra_vram_headroom_mib=args.vram_headroom,
+            kv_dtype_override=args.kv_type,
+            observed_alpha=args.alpha,
+        )
+        for prof in profiles
+    ]
+
+    if args.json or args.out:
+        payload: Any = (
+            {"model_name": wl.model_name, "plans": [framework_plan_to_dict(pl) for pl in plans]}
+            if len(plans) > 1
+            else framework_plan_to_dict(plans[0])
+        )
+        rendered_json = json.dumps(payload, indent=2, ensure_ascii=False)
+        if args.out:
+            Path(args.out).write_text(rendered_json + "\n", encoding="utf-8")
+        if args.json:
+            print(rendered_json)
+            return 0
+
+    for idx, pl in enumerate(plans):
+        if idx > 0:
+            print("")
+        print(framework_plan_to_ascii(pl, max_width=74), end="")
+    return 0
+
+
+def cmd_hw_probe(args: argparse.Namespace) -> int:
+    if args.compile_only:
+        meta = compile_hw_probe(
+            cpu_only=args.cpu_only,
+            arch=args.arch,
+            cache_dir=args.cache_dir,
+            force_rebuild=args.force_rebuild,
+        )
+        print(json.dumps(meta, indent=2, ensure_ascii=False))
+        return 0
+
+    if args.from_json:
+        data = json.loads(Path(args.from_json).read_text(encoding="utf-8"))
+        data["derived"] = fit_silicon_parameters(data)
+        errs = validate_silicon_profile(data)
+        if errs:
+            print("Invalid silicon profile: " + "; ".join(errs), file=sys.stderr)
+            return 2
+    else:
+        data = run_hw_probe(
+            cpu_only=args.cpu_only,
+            arch=args.arch,
+            warmup=args.warmup,
+            trials=args.trials,
+            quick=args.quick,
+            max_vram_frac=args.max_vram_frac,
+            thermal_sec=0.0 if args.no_thermal else args.thermal_sec,
+            prewarm_sec=args.prewarm_sec,
+            cooldown_sec=args.cooldown_sec,
+            no_pmu=args.no_pmu,
+            cache_dir=args.cache_dir,
+            force_rebuild=args.force_rebuild,
+        )
+
+    if args.emit_vn_profile:
+        vn_prof = profile_from_silicon_json(data, profile_id=args.profile_id)
+        data["vn_profile"] = vn_prof.to_dict()
+
+    rendered_json = json.dumps(data, indent=2, ensure_ascii=False)
+    if args.out:
+        out_p = Path(args.out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(rendered_json + "\n", encoding="utf-8")
+
+    if args.json:
+        print(rendered_json)
+    else:
+        print(silicon_profile_to_ascii(data, max_width=74), end="")
+    return 0
+
+
+def cmd_bubble_trace(args: argparse.Namespace) -> int:
+    events = load_trace_jsonl(args.trace)
+    rep = analyze_trace(events, top_k=args.top_k)
+    payload = bubble_report_to_dict(rep)
+    rendered = json.dumps(payload, indent=2, ensure_ascii=False)
+    if args.out:
+        Path(args.out).write_text(rendered + "\n", encoding="utf-8")
+    if args.json:
+        print(rendered)
+    else:
+        print(bubble_report_to_ascii(rep, max_width=74), end="")
+    return 0
+
+
+def cmd_dag_solve(args: argparse.Namespace) -> int:
+    model = SiliconModel.from_silicon_json(args.silicon) if args.silicon else SiliconModel()
+    res = predict_hybrid_step(
+        model,
+        gpu_bytes=args.gpu_mib * 1024.0 * 1024.0,
+        cpu_bytes=args.cpu_mib * 1024.0 * 1024.0,
+        pcie_act_bytes=args.pcie_kib * 1024.0,
+        n_pcie_xfers=args.pcie_xfers,
+        dma_upload_bytes=args.dma_mib * 1024.0 * 1024.0,
+        n_dma_uploads=args.dma_uploads,
+        n_gpu_launches=args.launches,
+        use_cuda_graph=not args.no_graph,
+        overlap_gpu_cpu=not args.serial,
+        defer_dma_after_cpu=not args.concurrent_dma,
+    )
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        print(dag_report_to_ascii(res, title=f"LAWS 2-3 DAG SOLVER [{model.profile_id}]"), end="")
+    return 0
+
+
+def cmd_cache_replay(args: argparse.Namespace) -> int:
+    model = SiliconModel.from_silicon_json(args.silicon) if args.silicon else SiliconModel()
+    rmin = compute_r_min(
+        expert_mib=args.expert_mib,
+        bw_cpu_gbps=model.bw_cpu_gbps,
+        bw_gpu_gbps=model.bw_gpu_gbps,
+        alpha_us=model.alpha_us,
+        beta_h2d_gbps=model.beta_h2d_gbps,
+        k_cpu_dma=model.k_cpu_dma,
+        k_dma_cpu=model.k_dma_cpu,
+        async_hide_frac=args.async_hide,
+    )
+    out: dict[str, Any] = {
+        "r_min": {
+            "delta_t_hit_us": rmin.delta_t_hit_us,
+            "t_up_sync_us": rmin.t_up_sync_us,
+            "c_up_eff_us": rmin.c_up_eff_us,
+            "imc_contention_tax_us": rmin.imc_contention_tax_us,
+            "r_min_sync": rmin.r_min_sync,
+            "r_min_eff": rmin.r_min_eff,
+            "recommended_min_hits": rmin.recommended_min_hits,
+        }
+    }
+    if args.trace:
+        tr = load_expert_trace_jsonl(args.trace)
+        hm = build_domain_heatmap(tr, top_k=args.slots)
+        preload = [(h["layer_id"], h["expert_id"]) for h in hm] if args.preload else ()
+        out["replay"] = {
+            pol: replay_moe_trace(tr, capacity_slots=args.slots, policy=pol, preload=preload, r_min_result=rmin)
+            for pol in ("lru", "static_guard", "cusum_guard")
+        }
+    print(json.dumps(out, indent=2))
+    return 0
+
+
+def cmd_spec_control(args: argparse.Namespace) -> int:
+    v_fn = make_moe_verify_cost_fn(
+        t_verify_base_ms=args.t_verify_base,
+        expert_count=args.experts,
+        experts_active=args.active_experts,
+        expert_time_share=args.expert_share,
+    )
+    sol = solve_optimal_k(
+        t_verify_base_ms=args.t_verify_base,
+        t_draft_step_ms=args.t_draft_step,
+        k_max=args.k_max,
+        alpha=args.alpha,
+        t_verify_fn=v_fn,
+        overlap_frac=args.overlap,
+        rollback_ms=args.rollback_ms,
+    )
+    print(json.dumps(spec_result_to_dict(sol), indent=2))
+    return 0
+
+
+def cmd_diagnose(args: argparse.Namespace) -> int:
+    try:
+        report = diagnose_session(
+            silicon_path=args.silicon,
+            trace_path=args.trace,
+            metrics_src=args.metrics,
+            moe_log_path=args.moe_log,
+            mct1_path=args.mct1,
+            health_json_path=args.health_json,
+            live_health=bool(args.live_health),
+            skip_warmup_evals=args.skip_warmup_evals,
+            eval_kind=args.eval_kind,
+            expert_mib=args.expert_mib,
+            moe_slots=args.moe_slots,
+            top_levers=args.top_levers,
+        )
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    payload = json.dumps(report, indent=2, allow_nan=False)
+    if args.out:
+        out_p = Path(args.out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(payload + "\n", encoding="utf-8")
+    if args.json:
+        print(payload)
+    else:
+        print(diagnose_report_to_ascii(report, max_width=args.width), end="")
+    if args.strict_nis and report["gray_box_residual"]["status"] == "UNMODELED_FAULT":
+        return 3
+    return 0
+
+
+def cmd_optimize(args: argparse.Namespace) -> int:
+    if not args.model and not args.workload:
+        print("ERROR: provide either --model <model.gguf> or --workload <preset_key>", file=sys.stderr)
+        return 2
+    try:
+        plan = solve_coupled_optimum(
+            silicon_path=args.silicon,
+            model_path=args.model,
+            workload_preset=args.workload,
+            mrc_path=args.mrc,
+            trace_path=args.trace,
+            alpha_curve_arg=args.alpha_curve,
+            alpha_scalar=args.alpha,
+            kld_audit_path=args.kld_audit,
+            vram_budget_mib=args.vram_budget_mib,
+            ctx_override=args.ctx,
+            parallel_slots=args.parallel,
+            horizon_sec=args.horizon_sec,
+            draft_kind=args.draft_kind,
+            shared_expert=args.shared_expert,
+        )
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    payload = json.dumps(plan, indent=2, allow_nan=False)
+    if args.out:
+        out_p = Path(args.out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(payload + "\n", encoding="utf-8")
+    if args.json:
+        print(payload)
+    else:
+        print(optimize_report_to_ascii(plan, max_width=args.width), end="")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="orion-opt-lab", description="Portable Multi-Hardware Roofline & GGUF WSP Lab")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -457,6 +833,26 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--profiles", default="orion-p52,rtx-3090,strix-halo-128g")
     pr.add_argument("--json", help="Write prediction JSON")
     pr.set_defaults(func=cmd_predict)
+
+    pap = sub.add_parser("auto-plan", help="Self-adapting hardware-aware GGUF sidecar & models.ini planner")
+    pap.add_argument("model", help="Path to target .gguf model")
+    pap.add_argument(
+        "--profile",
+        default="auto",
+        choices=["auto", *sorted(BUILTIN_PROFILES.keys())],
+        help="Target hardware profile (default: auto-detect host)",
+    )
+    pap.add_argument("--draft", help="Optional neural draft .gguf (MTP, DFlash2, DSpark)")
+    pap.add_argument("--ctx", type=int, help="Explicit context window size (tokens)")
+    pap.add_argument("--parallel", type=int, default=1, help="Parallel slots for SoT/Sakana mode (default: 1)")
+    pap.add_argument("--name", help="Custom models.ini preset name")
+    pap.add_argument("--vram-headroom", type=int, default=0, help="Extra VRAM reserve in MiB (e.g. 200 for desktop GUI)")
+    pap.add_argument("--write-sidecar", action="store_true", help="Write <model>.<hw-hash>.orionplan.json next to model")
+    pap.add_argument("--out", help="Write sidecar JSON to explicit path")
+    pap.add_argument("--ini", action="store_true", help="Print ready-to-use models.ini stanza")
+    pap.add_argument("--json", action="store_true", help="Print full plan as JSON")
+    pap.add_argument("--quiet", action="store_true")
+    pap.set_defaults(func=cmd_auto_plan)
 
     pl = sub.add_parser("ledger", help="Manage hash-chained experiment ledger")
     lsub = pl.add_subparsers(dest="ledger_cmd", required=True)
@@ -645,6 +1041,171 @@ def build_parser() -> argparse.ArgumentParser:
     pep.add_argument("--base", default="HEAD")
     pep.add_argument("--committed-only", action="store_true")
     pep.set_defaults(func=cmd_export_patches)
+
+    pvn = sub.add_parser(
+        "vn-plan",
+        aliases=["framework-plan"],
+        help="Universal Von-Neumann & Unified-Memory roofline, regime, and placement planner",
+    )
+    pvn.add_argument("--model", help="Optional path to .gguf model (read-only 0 MiB VRAM inspection)")
+    pvn.add_argument(
+        "--workload",
+        choices=sorted(REFERENCE_WORKLOADS.keys()),
+        help="Built-in reference workload preset (default: qwen36-35b-a3b)",
+    )
+    pvn.add_argument(
+        "--profile",
+        default="orion-p52-p1000",
+        choices=["all", *sorted(set(VN_PROFILES.keys()) | set(BUILTIN_PROFILES.keys()))],
+        help="Target Von-Neumann hardware profile or 'all' (default: orion-p52-p1000)",
+    )
+    pvn.add_argument("--total-mib", type=float, help="Custom workload total weight size in MiB")
+    pvn.add_argument("--shared-mib", type=float, help="Custom workload shared weight size in MiB")
+    pvn.add_argument("--expert-mib", type=float, help="Custom workload MoE expert weight size in MiB")
+    pvn.add_argument("--experts", type=int, default=0, help="Custom MoE total expert count")
+    pvn.add_argument("--active-experts", type=int, default=0, help="Custom MoE active experts per token")
+    pvn.add_argument("--dtype", default="Q4_K", help="Custom weight quant dtype (default: Q4_K)")
+    pvn.add_argument("--arch", default="generic", help="Custom model architecture label")
+    pvn.add_argument("--name", help="Custom model name")
+    pvn.add_argument("--ctx", type=int, help="Context window size override")
+    pvn.add_argument("--parallel", type=int, default=1, help="Parallel slots for SoT/Sakana (default: 1)")
+    pvn.add_argument(
+        "--domain",
+        default=None,
+        choices=["code_edit", "german_prose", "json_agent", "long_rag", "general", "low_acceptance"],
+        help="Workload semantic domain",
+    )
+    pvn.add_argument(
+        "--draft-kind",
+        default="none",
+        choices=["none", "draft-mtp", "draft-dflash2", "draft-dspark", "ngram-suffix"],
+        help="Drafter type for custom/GGUF workloads",
+    )
+    pvn.add_argument("--draft-mib", type=float, default=0.0, help="Drafter weight MiB for custom/GGUF workloads")
+    pvn.add_argument("--kv-type", choices=["f16", "q8_0"], help="Explicit lossless KV cache dtype override")
+    pvn.add_argument("--vram-headroom", type=float, default=0.0, help="Extra Tier-0 headroom reserve in MiB")
+    pvn.add_argument("--silicon", help="Optional Layer-0 silicon_profile.json overriding --profile")
+    pvn.add_argument("--alpha", type=float, help="Measured EWMA draft acceptance rate alpha (0..1)")
+    pvn.add_argument("--json", action="store_true", help="Emit structured JSON instead of <=74-col ASCII box")
+    pvn.add_argument("--out", help="Optional path to write JSON plan")
+    pvn.set_defaults(func=cmd_vn_plan)
+
+    pbt = sub.add_parser("bubble-trace", help="Law 1: parse ORION_CUDA_PROFILE=2 JSONL trace into 7-class bubbles")
+    pbt.add_argument("trace", help="Path to ORION_CUDA_PROFILE=2 JSONL file")
+    pbt.add_argument("--top-k", type=int, default=5)
+    pbt.add_argument("--out", help="Write JSON report to path")
+    pbt.add_argument("--json", action="store_true")
+    pbt.set_defaults(func=cmd_bubble_trace)
+
+    pdg = sub.add_parser("dag-solve", help="Laws 2-3: coupled IMC/PCIe/TDP hybrid step and overlap solver")
+    pdg.add_argument("--silicon", help="Layer-0 silicon_profile.json path")
+    pdg.add_argument("--gpu-mib", type=float, default=1800.0)
+    pdg.add_argument("--cpu-mib", type=float, default=900.0)
+    pdg.add_argument("--pcie-kib", type=float, default=640.0)
+    pdg.add_argument("--pcie-xfers", type=int, default=80)
+    pdg.add_argument("--dma-mib", type=float, default=0.0)
+    pdg.add_argument("--dma-uploads", type=int, default=0)
+    pdg.add_argument("--launches", type=int, default=400)
+    pdg.add_argument("--no-graph", action="store_true")
+    pdg.add_argument("--serial", action="store_true")
+    pdg.add_argument("--concurrent-dma", action="store_true")
+    pdg.add_argument("--json", action="store_true")
+    pdg.set_defaults(func=cmd_dag_solve)
+
+    pcr = sub.add_parser("cache-replay", help="Law 4: R_min^eff and Ghost-Hit-CUSUM MoE cache trace replay")
+    pcr.add_argument("--silicon", help="Layer-0 silicon_profile.json path")
+    pcr.add_argument("--expert-mib", type=float, default=4.27)
+    pcr.add_argument("--async-hide", type=float, default=0.90)
+    pcr.add_argument("--trace", help="Optional (layer_id, expert_id) JSONL trace for replay")
+    pcr.add_argument("--slots", type=int, default=64)
+    pcr.add_argument("--preload", action="store_true")
+    pcr.set_defaults(func=cmd_cache_replay)
+
+    psc = sub.add_parser("spec-control", help="Law 5: exact Renewal-Reward optimal draft depth K*")
+    psc.add_argument("--alpha", type=float, required=True, help="Measured EWMA acceptance rate (0..1)")
+    psc.add_argument("--t-verify-base", type=float, required=True, help="Plain B=1 verify latency (ms)")
+    psc.add_argument("--t-draft-step", type=float, required=True, help="Per-token draft latency (ms)")
+    psc.add_argument("--k-max", type=int, default=8)
+    psc.add_argument("--overlap", type=float, default=0.0, help="Async draft overlap fraction (0..1)")
+    psc.add_argument("--rollback-ms", type=float, default=0.0)
+    psc.add_argument("--experts", type=int, default=0)
+    psc.add_argument("--active-experts", type=int, default=0)
+    psc.add_argument("--expert-share", type=float, default=0.0)
+    psc.set_defaults(func=cmd_spec_control)
+
+    phw = sub.add_parser(
+        "hw-probe",
+        help="Layer 0 Portable Silicon System Identification (IMC, PCIe alpha/beta, contention, GPU bubbles)",
+    )
+    phw.add_argument("--out", help="Write full silicon_profile.json to this path")
+    phw.add_argument("--json", action="store_true", help="Print full JSON to stdout instead of <=74-col ASCII table")
+    phw.add_argument("--cpu-only", action="store_true", help="Compile and run CPU-only mode without CUDA")
+    phw.add_argument("--arch", help="Explicit CUDA arch override (e.g. sm_61, sm_75, sm_89)")
+    phw.add_argument("--warmup", type=int, default=3, help="Warmup iterations per probe (default: 3)")
+    phw.add_argument("--trials", type=int, default=11, help="Measured trials per probe (default: 11 for binomial median CI)")
+    phw.add_argument("--quick", action="store_true", help="Fast reduced-count pass (~10-15s)")
+    phw.add_argument("--max-vram-frac", type=float, default=0.25, help="Cap Probe 5 VRAM to fraction of free VRAM (default: 0.25)")
+    phw.add_argument("--no-thermal", action="store_true", help="Skip Probe 6 sustained thermal/power load phases")
+    phw.add_argument("--thermal-sec", type=float, default=10.0, help="Seconds per Probe 6 thermal load phase (0=skip, default: 10)")
+    phw.add_argument("--prewarm-sec", type=float, default=3.0, help="Mandatory GPU P0 pre-warm seconds before Probe 6 (default: 3)")
+    phw.add_argument("--cooldown-sec", type=float, default=3.0, help="Inter-phase cooldown seconds in Probe 6 (default: 3)")
+    phw.add_argument("--no-pmu", action="store_true", help="Skip Linux perf_event_open CPU PMU sidecar")
+    phw.add_argument("--from-json", help="Load, re-fit, validate, and display an existing silicon_profile.json")
+    phw.add_argument("--emit-vn-profile", action="store_true", help="Include adapted VonNeumannProfile under vn_profile key")
+    phw.add_argument("--profile-id", help="Optional profile_id override for adapted VonNeumannProfile")
+    phw.add_argument("--compile-only", action="store_true", help="Compile and cache probe binary without executing")
+    phw.add_argument("--force-rebuild", action="store_true", help="Ignore cached probe binary and recompile")
+    phw.add_argument("--cache-dir", help="Optional override directory for compiled probe binaries")
+    phw.set_defaults(func=cmd_hw_probe)
+
+    pdi = sub.add_parser(
+        "diagnose",
+        help="Top-Down L4 -> L0 MECE Triage & Gray-Box Residual/NIS Anomaly Detector",
+    )
+    pdi.add_argument("--silicon", required=True, help="Layer-0 silicon_profile.json (v1 or v2)")
+    pdi.add_argument("--trace", required=True, help="ORION_CUDA_PROFILE=2 JSONL trace")
+    pdi.add_argument("--metrics", help="Optional Prometheus metrics file or http:// URL")
+    pdi.add_argument("--moe-log", help="Optional llama-server stderr log with llama_moe_cache stats")
+    pdi.add_argument("--mct1", help="Optional binary MCT1 MoE cache trace")
+    pdi.add_argument("--health-json", help="Optional host health snapshot JSON")
+    pdi.add_argument("--live-health", action="store_true", help="Opt-in live host hygiene probe")
+    pdi.add_argument("--skip-warmup-evals", type=int, default=2, help="Warmup target evals to skip (default: 2)")
+    pdi.add_argument("--eval-kind", choices=["auto", "decode", "prefill", "all"], default="auto")
+    pdi.add_argument("--expert-mib", type=float, default=4.27, help="Fallback single-expert weight size in MiB")
+    pdi.add_argument("--moe-slots", type=int, default=0, help="Override slot capacity for MCT1 replay")
+    pdi.add_argument("--top-levers", type=int, default=3, help="Max ROI levers to emit (default: 3)")
+    pdi.add_argument("--width", type=int, default=74, help="ASCII output column width (max 74)")
+    pdi.add_argument("--strict-nis", action="store_true", help="Exit 3 on UNMODELED_FAULT NIS verdict")
+    pdi.add_argument("--json", action="store_true", help="Print strict RFC 8259 JSON to stdout")
+    pdi.add_argument("--out", help="Write strict JSON report to path")
+    pdi.set_defaults(func=cmd_diagnose)
+
+    pop = sub.add_parser(
+        "optimize",
+        help="Coupled 5-Layer Offline Config + Online K*(H_sem) Policy Optimizer",
+    )
+    pop.add_argument("--silicon", required=True, help="Layer-0 silicon_profile.json (v1 or v2)")
+    pop.add_argument("--model", help="Path to .gguf model (pure-stdlib full tensor-table inspection)")
+    pop.add_argument("--workload", choices=sorted(REFERENCE_WORKLOADS.keys()), help="Built-in reference workload preset")
+    pop.add_argument("--mrc", help="Optional mrc_curves.json, binary .mct1 trace, or heatmap_v1.json")
+    pop.add_argument("--trace", help="Optional ORION_CUDA_PROFILE=2 trace for Stage 3 5%% residual guard")
+    pop.add_argument("--alpha-curve", help="Optional Exp 3A JSON path or inline 'beta0,beta1'")
+    pop.add_argument("--alpha", type=float, help="Optional scalar draft acceptance rate (0..1)")
+    pop.add_argument("--kld-audit", help="Optional Exp 4 KLD audit JSON")
+    pop.add_argument("--vram-budget-mib", type=float, help="Explicit Tier-0 VRAM cap in MiB")
+    pop.add_argument("--ctx", type=int, help="Context window override")
+    pop.add_argument("--parallel", type=int, default=1, help="Parallel slots (default: 1)")
+    pop.add_argument("--horizon-sec", type=float, default=60.0, help="Sustained run horizon seconds (default: 60)")
+    pop.add_argument(
+        "--draft-kind",
+        choices=["auto", "none", "draft-dflash2", "draft-dspark", "draft-mtp", "ngram-suffix"],
+        default="auto",
+    )
+    pop.add_argument("--shared-expert", choices=["auto", "yes", "no"], default="auto")
+    pop.add_argument("--width", type=int, default=74, help="ASCII output column width (max 74)")
+    pop.add_argument("--json", action="store_true", help="Print strict RFC 8259 JSON to stdout")
+    pop.add_argument("--out", help="Write strict JSON plan to path")
+    pop.set_defaults(func=cmd_optimize)
 
     return p
 

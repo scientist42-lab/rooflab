@@ -1,5 +1,5 @@
 diff --git a/common/arg.cpp b/common/arg.cpp
-index a638237..5e9b2c7 100644
+index a638237..891fbad 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
 @@ -2402,6 +2402,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
@@ -17,10 +17,17 @@ index a638237..5e9b2c7 100644
      add_opt(common_arg(
          {"--repack"},
          {"-nr", "--no-repack"},
-@@ -2769,6 +2777,27 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -2769,6 +2777,34 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
              params.moe_cache_cpu_share = share;
          }
      ).set_env("LLAMA_ARG_MOE_CACHE_CPU_SHARE"));
++    add_opt(common_arg(
++        {"--moe-cache-profile"}, "FNAME",
++        "path to JSON v1 MoE expert heatmap profile to preload into the MoE cache at startup (default: unused)",
++        [](common_params & params, const std::string & value) {
++            params.moe_cache_profile = value;
++        }
++    ).set_env("ORION_MOE_CACHE_PROFILE"));
 +    add_opt(common_arg(
 +        {"--moe-top-p"}, "F",
 +        string_format("dynamic MoE expert top-p pruning threshold during decode, in (0, 1] (default: %.2f, disabled)", (double) params.moe_top_p),
@@ -45,7 +52,7 @@ index a638237..5e9b2c7 100644
      add_opt(common_arg(
          {"-ncffn", "--n-cpu-ffn"}, "N",
          "keep the dense FFN weights of the first N layers in the CPU\n"
-@@ -3873,8 +3902,11 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -3873,8 +3909,11 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
          {"--sleep-idle-seconds"}, "SECONDS",
          string_format("number of seconds of idleness after which the server will sleep (default: %d; -1 = disabled)", params.sleep_idle_seconds),
          [](common_params & params, int value) {
@@ -59,7 +66,7 @@ index a638237..5e9b2c7 100644
              }
              params.sleep_idle_seconds = value;
          }
-@@ -4175,6 +4207,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -4175,6 +4214,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
              params.speculative.draft.cache_type_v = kv_cache_type_from_str(value);
          }
      ).set_env("LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_V"));
@@ -75,11 +82,72 @@ index a638237..5e9b2c7 100644
      add_opt(common_arg(
          {"--spec-draft-override-tensor", "-otd", "--override-tensor-draft"}, "<tensor name pattern>=<buffer type>,...",
          "override tensor buffer type for draft model", [](common_params & params, const std::string & value) {
+@@ -4333,6 +4381,36 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.speculative.draft.mparams.hf_file = value; // will be used if --spec-draft-hf is set
+         }
+     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_IMATRIX}).set_env("LLAMA_ARG_SPEC_DRAFT_MODEL"));
++    add_opt(common_arg(
++        {"--lora-draft", "--spec-draft-lora"}, "FNAME",
++        "path to LoRA adapter for the draft model (comma-separated for multiple adapters)",
++        [](common_params & params, const std::string & value) {
++            for (const auto & item : parse_csv_row(value)) {
++                params.speculative.draft.lora_adapters.push_back({ item, 1.0f, "", "", nullptr });
++            }
++        }
++    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_LORA"));
++    add_opt(common_arg(
++        {"--lora-draft-scaled", "--spec-draft-lora-scaled"}, "FNAME:SCALE,...",
++        "path to draft LoRA adapter with user defined scaling (format: FNAME:SCALE,...)\n"
++        "note: use comma-separated values",
++        [](common_params & params, const std::string & value) {
++            for (const auto & item : parse_csv_row(value)) {
++                auto parts = string_split<std::string>(item, ':');
++                if (parts.size() != 2) {
++                    throw std::invalid_argument("lora-draft-scaled format: FNAME:SCALE");
++                }
++                params.speculative.draft.lora_adapters.push_back({ parts[0], std::stof(parts[1]), "", "", nullptr });
++            }
++        }
++    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_LORA_SCALED"));
++    add_opt(common_arg(
++        {"--lora-draft-init-without-apply", "--spec-draft-lora-init-without-apply"},
++        "load draft LoRA adapters without applying them (apply later via POST /lora-adapters-draft)",
++        [](common_params & params) {
++            params.speculative.draft.lora_init_without_apply = true;
++        }
++    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SPEC_DRAFT_LORA_INIT_WITHOUT_APPLY"));
+     add_opt(common_arg(
+         {"--spec-type"}, common_speculative_all_types_str(),
+         string_format("comma-separated list of types of speculative decoding to use (default: %s)\n",
 diff --git a/common/common.cpp b/common/common.cpp
-index b009d46..50c2ef4 100644
+index b009d46..11d45cb 100644
 --- a/common/common.cpp
 +++ b/common/common.cpp
-@@ -1768,6 +1768,7 @@ struct llama_context_params common_context_params_to_llama(const common_params &
+@@ -1746,6 +1746,23 @@ struct llama_context_params common_context_params_to_llama(const common_params &
+     cparams.n_ctx             = params.n_ctx;
+     cparams.n_seq_max         = params.n_parallel;
+     cparams.n_rs_seq          = params.speculative.need_n_rs_seq();
++    if (params.no_kv_offload && cparams.n_rs_seq > 0) {
++        const bool only_ngram_rs = std::all_of(
++            params.speculative.types.begin(),
++            params.speculative.types.end(),
++            [](enum common_speculative_type t) {
++                return t == COMMON_SPECULATIVE_TYPE_NONE ||
++                       t == COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE ||
++                       t == COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K ||
++                       t == COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V ||
++                       t == COMMON_SPECULATIVE_TYPE_NGRAM_MOD ||
++                       t == COMMON_SPECULATIVE_TYPE_NGRAM_CACHE ||
++                       t == COMMON_SPECULATIVE_TYPE_NGRAM_SUFFIX;
++            });
++        if (only_ngram_rs) {
++            cparams.n_rs_seq = 0;
++        }
++    }
+     cparams.n_outputs_max     = std::max(params.n_outputs_max, 0);
+     cparams.n_outputs_max_per_seq = std::max(params.n_outputs_max_per_seq, 0);
+     cparams.n_batch           = params.n_batch;
+@@ -1768,6 +1785,7 @@ struct llama_context_params common_context_params_to_llama(const common_params &
      cparams.cb_eval           = params.cb_eval;
      cparams.cb_eval_user_data = params.cb_eval_user_data;
      cparams.offload_kqv       = !params.no_kv_offload;
@@ -87,10 +155,12 @@ index b009d46..50c2ef4 100644
      cparams.no_perf           = params.no_perf;
      cparams.op_offload        = !params.no_op_offload;
      cparams.swa_full          = params.swa_full;
-@@ -1779,6 +1780,20 @@ struct llama_context_params common_context_params_to_llama(const common_params &
+@@ -1778,6 +1796,21 @@ struct llama_context_params common_context_params_to_llama(const common_params &
+ 
      cparams.moe_cache_size      = params.moe_cache_size;
      cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
- 
++    cparams.moe_cache_profile   = params.moe_cache_profile.empty() ? nullptr : params.moe_cache_profile.c_str();
++
 +    if (params.moe_top_p > 0.0f && params.moe_top_p < 1.0f) {
 +        char buf[32];
 +        std::snprintf(buf, sizeof(buf), "%.6f", (double) params.moe_top_p);
@@ -104,15 +174,22 @@ index b009d46..50c2ef4 100644
 +        setenv("ORION_MOE_MIN_K", buf_k, 1);
 +#endif
 +    }
-+
+ 
      return cparams;
  }
- 
 diff --git a/common/common.h b/common/common.h
-index a8e89ed..3e1f3ce 100644
+index a8e89ed..e9e55af 100644
 --- a/common/common.h
 +++ b/common/common.h
-@@ -187,6 +187,7 @@ enum common_speculative_type {
+@@ -9,6 +9,7 @@
+ #include "llama.h"
+ 
+ #include <array>
++#include <cstdlib>
+ #include <list>
+ #include <set>
+ #include <sstream>
+@@ -187,6 +188,7 @@ enum common_speculative_type {
      COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V,  // self-speculative decoding with n-gram keys and 4 m-gram values
      COMMON_SPECULATIVE_TYPE_NGRAM_MOD,
      COMMON_SPECULATIVE_TYPE_NGRAM_CACHE,    // self-speculative decoding with 3-level n-gram cache
@@ -120,7 +197,7 @@ index a8e89ed..3e1f3ce 100644
      COMMON_SPECULATIVE_TYPE_COUNT           // number of types, unknown type
  };
  
-@@ -364,6 +365,9 @@ struct common_params_speculative_draft {
+@@ -364,12 +366,18 @@ struct common_params_speculative_draft {
      ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
      ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
  
@@ -130,7 +207,79 @@ index a8e89ed..3e1f3ce 100644
      common_cpu_params cpuparams;
      common_cpu_params cpuparams_batch;
  
-@@ -603,7 +607,8 @@ struct common_params {
+     std::vector<ggml_backend_dev_t> devices; // devices to use for offloading
+ 
+     std::vector<llama_model_tensor_buft_override> tensor_buft_overrides;
++
++    bool lora_init_without_apply = false; // load draft LoRA adapters without applying at startup
++    std::vector<common_adapter_lora_info> lora_adapters; // LoRA adapters bound exclusively to model_dft/ctx_dft
+ };
+ 
+ struct common_params_speculative_ngram_mod {
+@@ -414,8 +422,8 @@ struct common_params_speculative {
+         return synth_len != -1.0 || !synth_rates.empty();
+     }
+ 
+-    uint32_t need_n_rs_seq() const {
+-        bool needs_rs_seq = std::any_of(types.begin(), types.end(), [&](auto t) {
++    bool has_neural_drafter() const {
++        return std::any_of(types.begin(), types.end(), [&](auto t) {
+             return t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP     ||
+                    t == COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3  ||
+                    t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH  ||
+@@ -423,8 +431,50 @@ struct common_params_speculative {
+                    t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
+                    t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
+         });
++    }
++
++    uint32_t need_n_rs_seq() const {
++        const char * env_disable = std::getenv("ORION_DISABLE_W1_NGRAM_RS_ROLLBACK");
++        const bool disable_w1_ngram = env_disable != nullptr && env_disable[0] != '\0' && env_disable[0] != '0';
++        if (disable_w1_ngram) {
++            return has_neural_drafter() ? (uint32_t) std::max(0, draft.n_max) : 0u;
++        }
++
++        uint32_t n_rs = 0u;
++        for (const auto t : types) {
++            switch (t) {
++                case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:
++                case COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3:
++                case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:
++                case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:
++                case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:
++                case COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR:
++                case COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE:
++                case COMMON_SPECULATIVE_TYPE_NGRAM_SUFFIX:
++                    n_rs = std::max<uint32_t>(n_rs, (uint32_t) std::max(0, draft.n_max));
++                    break;
++                case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:
++                    n_rs = std::max<uint32_t>(n_rs, (uint32_t) std::min<uint16_t>(ngram_simple.size_m, 8u));
++                    break;
++                case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K:
++                    n_rs = std::max<uint32_t>(n_rs, (uint32_t) std::min<uint16_t>(ngram_map_k.size_m, 8u));
++                    break;
++                case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:
++                    n_rs = std::max<uint32_t>(n_rs, (uint32_t) std::min<uint16_t>(ngram_map_k4v.size_m, 8u));
++                    break;
++                case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:
++                    n_rs = std::max<uint32_t>(n_rs, (uint32_t) std::min<int32_t>(std::max(0, ngram_mod.n_max), 8));
++                    break;
++                case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
++                    n_rs = std::max<uint32_t>(n_rs, 8u);
++                    break;
++                case COMMON_SPECULATIVE_TYPE_NONE:
++                case COMMON_SPECULATIVE_TYPE_COUNT:
++                    break;
++            }
++        }
+ 
+-        return needs_rs_seq ? draft.n_max : 0u;
++        return n_rs;
+     }
+ };
+ 
+@@ -603,7 +653,8 @@ struct common_params {
      bool input_prefix_bos  = false; // prefix BOS to user inputs, preceding input_prefix
      bool verbose_prompt    = false; // print prompt tokens before generation
      bool display_prompt    = true;  // print prompt before generation
@@ -140,31 +289,48 @@ index a8e89ed..3e1f3ce 100644
      bool warmup            = true;  // warmup run
      bool check_tensors     = false; // validate tensor data
      bool no_op_offload     = false; // globally disable offload host tensor operations to device
-@@ -618,6 +623,8 @@ struct common_params {
+@@ -616,8 +667,11 @@ struct common_params {
+     ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
+     ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
  
-     size_t moe_cache_size      = 0;    // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
-     float  moe_cache_cpu_share = 0.0f; // share of the MoE cache misses computed on the CPU instead of uploaded
-+    float  moe_top_p           = 1.0f; // dynamic MoE expert top-p pruning threshold during decode (1.0 = disabled)
-+    int32_t moe_min_k          = 4;    // minimum experts kept per token when moe_top_p < 1.0
+-    size_t moe_cache_size      = 0;    // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
+-    float  moe_cache_cpu_share = 0.0f; // share of the MoE cache misses computed on the CPU instead of uploaded
++    size_t      moe_cache_size      = 0;    // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
++    float       moe_cache_cpu_share = 0.0f; // share of the MoE cache misses computed on the CPU instead of uploaded
++    std::string moe_cache_profile   = "";   // optional JSON v1 domain expert heatmap profile for MoE cache preload
++    float       moe_top_p           = 1.0f; // dynamic MoE expert top-p pruning threshold during decode (1.0 = disabled)
++    int32_t     moe_min_k           = 4;    // minimum experts kept per token when moe_top_p < 1.0
  
      common_conversation_mode conversation_mode = COMMON_CONVERSATION_MODE_AUTO;
  
 diff --git a/common/speculative.cpp b/common/speculative.cpp
-index b40eb55..9862bcc 100644
+index b40eb55..40802ce 100644
 --- a/common/speculative.cpp
 +++ b/common/speculative.cpp
-@@ -16,8 +16,10 @@
+@@ -11,13 +11,22 @@
+ #include "sampling.h"
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <cassert>
+ #include <cmath>
++#include <condition_variable>
++#include <cstdlib>
  #include <cstring>
  #include <fstream>
  #include <iomanip>
++#include <limits>
 +#include <locale>
  #include <map>
++#include <mutex>
  #include <random>
 +#include <sstream>
++#include <thread>
++#include <unordered_map>
  #include <cinttypes>
  
  #define SPC_DBG(fmt, ...) LOG_DBG("spec %12.*s: " fmt, 12, __func__, __VA_ARGS__)
-@@ -69,6 +71,232 @@ static void spec_retune(
+@@ -69,6 +78,246 @@ static void spec_retune(
      smpls[seq_id].reset(common_sampler_init(model, sparams));
  }
  
@@ -301,6 +467,20 @@ index b40eb55..9862bcc 100644
 +        return n_max;
 +    }
 +
++    int32_t peek_pre_draft(llama_seq_id seq_id) const {
++        if (!enabled || seq_id < 0 || seq_id >= (llama_seq_id) seq.size()) {
++            return n_max;
++        }
++        const auto & st = seq[seq_id];
++        if (st.cooldown > 0) {
++            return 0;
++        }
++        if (st.low_regime && low_n_draft > 0) {
++            return std::min(n_max, low_n_draft);
++        }
++        return n_max;
++    }
++
 +    bool need_psurv(llama_seq_id seq_id) const {
 +        if (!enabled || seq_id < 0 || seq_id >= (llama_seq_id) seq.size()) {
 +            return false;
@@ -397,7 +577,7 @@ index b40eb55..9862bcc 100644
  const std::map<std::string, common_speculative_type> common_speculative_type_from_name_map = {
      {"none",           COMMON_SPECULATIVE_TYPE_NONE},
      {"draft-simple",   COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE},
-@@ -82,7 +310,8 @@ const std::map<std::string, common_speculative_type> common_speculative_type_fro
+@@ -82,7 +331,8 @@ const std::map<std::string, common_speculative_type> common_speculative_type_fro
      {"ngram-map-k",    COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K},
      {"ngram-map-k4v",  COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V},
      {"ngram-mod",      COMMON_SPECULATIVE_TYPE_NGRAM_MOD},
@@ -407,8 +587,260 @@ index b40eb55..9862bcc 100644
  };
  
  static std::string common_speculative_get_devices_str(const std::vector<ggml_backend_dev_t> & devices) {
-@@ -1140,8 +1369,8 @@ protected:
+@@ -208,6 +458,10 @@ struct common_speculative_impl {
+ 
+     virtual bool process(const common_batch & batch) = 0;
+ 
++    // Orion W8: optional async mid-graph arm/cancel hooks around target decode
++    virtual void arm_async(const common_batch & /*batch*/) {}
++    virtual void cancel_async() {}
++
+     virtual void draft(common_speculative_draft_params_vec & dparams) = 0;
+ 
+     virtual void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) = 0;
+@@ -1010,6 +1264,179 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
+     // inject target features from the target's device buffer instead of host copies (env LLAMA_DFLASH_DEV=0 disables)
+     bool use_dev_features = false;
+ 
++    // Orion W8 Async PipeSpec: persistent background worker overlapping ctx_dft batch_inject (+ optional Stage-2 predraft)
++    // with ctx_tgt's final CPU-MoE layers on CUDA0.
++    struct w8_row_pos {
++        int32_t   row;
++        llama_pos pos;
++    };
++    enum w8_state_t {
++        W8_IDLE     = 0,
++        W8_ARMED    = 1,
++        W8_RUNNING  = 2,
++        W8_DONE     = 3,
++        W8_SHUTDOWN = 4,
++    };
++    struct w8_async_state {
++        std::mutex              mtx;
++        std::condition_variable cv_work;
++        std::condition_variable cv_done;
++        std::thread             thr;
++        w8_state_t              state      = W8_IDLE;
++        bool                    started    = false;
++        bool                    worker_rc  = true;
++
++        // Stage-1 inject metadata snapshotted on main thread at arm_async()
++        llama_seq_id            inj_seq_id = 0;
++        std::vector<w8_row_pos> inj_rows;
++
++        // Stage-2 optional read-only predraft snapshot (ORION_W8_PREDRAFT=1; default OFF)
++        bool         pred_armed          = false;
++        llama_seq_id pred_seq_id         = 0;
++        llama_pos    pred_pos0           = 0;
++        llama_token  pred_bonus_tok      = 0;
++        int32_t      pred_n_draft        = 0;
++        bool         pred_use_psurv      = false;
++        float        pred_psurv_min      = 0.0f;
++        bool         pred_allow_trunc    = false;
++        bool         pred_ran            = false;
++        llama_tokens pred_tokens;
++        bool         pred_next_bonus_ok  = false;
++        llama_token  pred_next_bonus_tok = 0;
++    };
++    w8_async_state                          w8;
++    common_batch                            w8_predraft_batch;
++    std::unordered_map<int32_t, uint32_t>   w8_sync_warmup;
++    bool                                    w8_enabled          = false;
++    bool                                    w8_predraft_enabled = false;
++    int32_t                                 w8_max_tap_il       = -1;
++
++    // Main-thread-only Stage-2 bonus state
++    bool         w8_bonus_valid   = false;
++    llama_seq_id w8_bonus_seq_id  = 0;
++    llama_pos    w8_bonus_pos0    = 0;
++    llama_token  w8_bonus_tok     = 0;
++    int32_t      w8_bonus_k       = 0;
++    int32_t      w8_bonus_n_draft = 0;
++    uint16_t     w8_last_accepted = 0;
++
++    static bool w8_env_on(const char * name) {
++        const char * e = std::getenv(name);
++        return e != nullptr && e[0] != '\0' && e[0] != '0';
++    }
++
++    static void w8_on_mid_graph_trigger(void * user_data) {
++        auto * self = static_cast<common_speculative_impl_draft_dflash *>(user_data);
++        std::lock_guard<std::mutex> lk(self->w8.mtx);
++        if (self->w8.state == W8_ARMED) {
++            // Set quiet-window flag BEFORE waking worker and BEFORE scheduler post_split fires Fix 1A MoE DMA
++            llama_w8_set_draft_inflight(self->params.ctx_tgt, true);
++            self->w8.state = W8_RUNNING;
++            self->w8.cv_work.notify_one();
++        }
++    }
++
++    virtual bool w8_run_predraft_readonly(
++            llama_seq_id /*seq_id*/,
++            llama_pos    /*pos0*/,
++            llama_token  /*bonus_tok*/,
++            int32_t      /*n_draft*/,
++            bool         /*use_psurv*/,
++            float        /*psurv_min*/,
++            bool         /*allow_trunc*/,
++            llama_tokens & /*out_tokens*/,
++            bool         & /*out_next_bonus_ok*/,
++            llama_token  & /*out_next_bonus_tok*/) {
++        return false;
++    }
++
++    virtual int32_t w8_peek_predraft_n_draft(
++            llama_seq_id /*seq_id*/,
++            bool       & out_use_psurv,
++            float      & out_psurv_min,
++            bool       & out_allow_trunc) const {
++        out_use_psurv   = false;
++        out_psurv_min   = 0.0f;
++        out_allow_trunc = false;
++        return 0;
++    }
++
++    void w8_worker_loop() {
++        auto * ctx_tgt = this->params.ctx_tgt;
++        auto * ctx_dft = this->params.ctx_dft;
++        for (;;) {
++            {
++                std::unique_lock<std::mutex> lk(w8.mtx);
++                w8.cv_work.wait(lk, [&]() { return w8.state == W8_RUNNING || w8.state == W8_SHUTDOWN; });
++                if (w8.state == W8_SHUTDOWN) {
++                    return;
++                }
++            }
++
++            // Stage 1: device-buffer KV injection on ctx_dft low-priority CUDA stream
++            batch_inject.clear();
++            const int32_t n_chunk = (int32_t) w8.inj_rows.size();
++            for (int32_t i = 0; i < n_chunk; ++i) {
++                const llama_pos p          = w8.inj_rows[i].pos;
++                const llama_pos pos_arr[4] = { p, p, p, 0 };
++                batch_inject.add_embd_row(w8.inj_rows[i].row, pos_arr, w8.inj_seq_id, false);
++            }
++
++            int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get());
++            if (rc == 0) {
++                store_context_features(w8.inj_seq_id, n_chunk);
++            }
++
++            w8.pred_ran = false;
++            w8.pred_tokens.clear();
++            w8.pred_next_bonus_ok = false;
++            if (rc == 0 && w8.pred_armed) {
++                w8.pred_ran = w8_run_predraft_readonly(
++                    w8.pred_seq_id, w8.pred_pos0, w8.pred_bonus_tok, w8.pred_n_draft,
++                    w8.pred_use_psurv, w8.pred_psurv_min, w8.pred_allow_trunc,
++                    w8.pred_tokens, w8.pred_next_bonus_ok, w8.pred_next_bonus_tok);
++            }
++
++            // Ensure ctx_dft GPU stream completes before releasing Fix 1A PCIe quiet-window and signaling main thread
++            if (rc == 0) {
++                llama_synchronize(ctx_dft);
++            }
++            llama_w8_set_draft_inflight(ctx_tgt, false);
++
++            {
++                std::lock_guard<std::mutex> lk(w8.mtx);
++                w8.worker_rc = (rc == 0);
++                if (w8.state == W8_RUNNING) {
++                    w8.state = W8_DONE;
++                }
++                w8.cv_done.notify_one();
++            }
++        }
++    }
++
++    void w8_shutdown() {
++        auto * ctx_tgt = this->params.ctx_tgt;
++        if (ctx_tgt) {
++            llama_w8_configure_async(ctx_tgt, nullptr, nullptr);
++            llama_w8_set_draft_inflight(ctx_tgt, false);
++        }
++        if (w8.started) {
++            {
++                std::unique_lock<std::mutex> lk(w8.mtx);
++                if (w8.state == W8_RUNNING) {
++                    w8.cv_done.wait(lk, [&]() { return w8.state == W8_DONE; });
++                }
++                w8.state = W8_SHUTDOWN;
++                w8.cv_work.notify_one();
++            }
++            if (w8.thr.joinable()) {
++                w8.thr.join();
++            }
++            w8.started = false;
++        }
++        w8_enabled = false;
++    }
++
+     common_speculative_impl_draft_dflash(const common_params_speculative & params, uint32_t n_seq)
+         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH)
+     {
+@@ -1138,14 +1565,74 @@ protected:
+ 
+         llama_set_embeddings_nextn(ctx_dft, true, opt.nextn_masked);
          llama_set_causal_attn(ctx_dft, causal_attn); // DFlash needs non-causal attention unless the model says otherwise
++
++        // Orion W8 Async PipeSpec eligibility & worker initialization
++        {
++            const llama_model * model_tgt = llama_get_model(ctx_tgt);
++            const bool env_disabled = w8_env_on("ORION_DISABLE_W8_ASYNC_PIPESPEC");
++            const bool prof_active  = w8_env_on("ORION_SPLIT_PROFILE") || w8_env_on("ORION_CUDA_PROFILE");
++            w8_predraft_enabled     = w8_env_on("ORION_W8_PREDRAFT");
++
++            int32_t max_tap = -1;
++            for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
++                max_tap = std::max(max_tap, target_layer_ids[k]);
++            }
++            w8_max_tap_il = max_tap;
++
++            const int32_t n_layer_tgt = llama_model_n_layer(model_tgt);
++            const auto dflash_var     = llama_model_dflash_variant(model_dft);
++            const auto mem_tgt        = llama_get_memory(ctx_tgt);
++            const auto mem_dft        = llama_get_memory(ctx_dft);
++            const bool mem_shared     = (mem_dft == mem_tgt) || llama_memory_shares_with(mem_dft, mem_tgt);
++            const bool has_tail       = (max_tap >= 0 && max_tap < n_layer_tgt) && llama_has_cpu_moe_tail(ctx_tgt, max_tap);
++
++            const char * bypass_reason = nullptr;
++            if (env_disabled) {
++                bypass_reason = "ORION_DISABLE_W8_ASYNC_PIPESPEC=1";
++            } else if (prof_active) {
++                bypass_reason = "profiler active (ORION_SPLIT_PROFILE/ORION_CUDA_PROFILE)";
++            } else if (dflash_var == LLAMA_DFLASH_VARIANT_NONE) {
++                bypass_reason = "non-dflash drafter";
++            } else if (mem_shared) {
++                bypass_reason = "is_mem_shared";
++            } else if (!use_dev_features) {
++                bypass_reason = "dev_features disabled";
++            } else if (max_tap < 0 || max_tap >= n_layer_tgt) {
++                bypass_reason = "max_tap_il >= n_layer";
++            } else if (!has_tail) {
++                bypass_reason = "dense 100% GPU, cpu_moe_tail=0L";
++            }
++
++            if (bypass_reason != nullptr) {
++                w8_enabled = false;
++                LOG_INF("[ORION_W8] BYPASS (%s, max_tap_il=%d, n_layer=%d)\n",
++                        bypass_reason, (int) max_tap, (int) n_layer_tgt);
++            } else {
++                w8_enabled = true;
++                // Avoid OpenMP oversubscription against ctx_tgt 6-thread CPU MoE (e.g. DSpark markov_w1 on CPU)
++                llama_set_n_threads(ctx_dft, 1, 1);
++                // Set low-priority CUDA stream on ctx_dft and eagerly prewarm CUDA/cuBLAS handles on both contexts
++                llama_w8_prepare_draft_backend(ctx_tgt, ctx_dft);
++                if (w8_predraft_enabled) {
++                    w8_predraft_batch = common_batch(ctx_dft);
++                }
++                w8.started = true;
++                w8.thr = std::thread([this]() { this->w8_worker_loop(); });
++                LOG_INF("[ORION_W8] ENABLED (%s, max_tap_il=%d, cpu_moe_tail=%dL, dft_threads=1, predraft=%d)\n",
++                        common_speculative_type_to_str(type).c_str(),
++                        (int) max_tap, (int) (n_layer_tgt - max_tap),
++                        w8_predraft_enabled ? 1 : 0);
++            }
++        }
      }
  
 -    // only LiliCorr uses this, to keep the context features for its scorer; the other heads only need the KV cache
@@ -418,7 +850,183 @@ index b40eb55..9862bcc 100644
      virtual void store_context_features(llama_seq_id /*seq_id*/, int32_t /*n_chunk*/) {}
  
  public:
-@@ -1245,6 +1474,7 @@ public:
+     ~common_speculative_impl_draft_dflash() override {
++        w8_shutdown();
+         auto * ctx_dft = this->params.ctx_dft;
+         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) backend_chains.size(); ++seq_id) {
+             if (backend_chains[seq_id] == nullptr) {
+@@ -1160,6 +1647,9 @@ public:
+     }
+ 
+     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
++        cancel_async();
++        w8_bonus_valid   = false;
++        w8_last_accepted = 0;
+         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+             return;
+         }
+@@ -1177,7 +1667,160 @@ public:
+         }
+     }
+ 
++    void arm_async(const common_batch & batch_in) override {
++        auto * ctx_tgt = this->params.ctx_tgt;
++        if (!w8_enabled || !use_dev_features || !w8.started) {
++            return;
++        }
++        llama_w8_configure_async(ctx_tgt, nullptr, nullptr);
++
++        const int32_t n_tokens = batch_in.size();
++        const int32_t n_ubatch_dft = (int32_t) llama_n_ubatch(this->params.ctx_dft);
++        if (n_tokens <= 0 || n_tokens > 8 || n_tokens > n_ubatch_dft || !batch_in.has_token() || batch_in.has_embd()) {
++            return;
++        }
++
++        // Require single valid sequence and contiguous single-ubatch decode/verify
++        const llama_seq_id seq0 = batch_in.tokens[0].seq_id;
++        if (seq0 < 0 || seq0 >= (llama_seq_id) n_seq) {
++            return;
++        }
++        for (int32_t k = 1; k < n_tokens; ++k) {
++            if (batch_in.tokens[k].seq_id != seq0) {
++                return;
++            }
++        }
++
++        // 3-step synchronous warmup per batch shape so CUDA graphs capture strictly serially
++        if (w8_sync_warmup[n_tokens] < 3u) {
++            return;
++        }
++
++        bool had_stale_pred = false;
++        llama_seq_id stale_pred_seq = 0;
++        llama_pos    stale_pred_pos = 0;
++        {
++            std::unique_lock<std::mutex> lk(w8.mtx);
++            if (w8.state == W8_RUNNING) {
++                w8.cv_done.wait(lk, [&]() { return w8.state == W8_DONE; });
++            }
++            if (w8.pred_ran) {
++                had_stale_pred = true;
++                stale_pred_seq = w8.pred_seq_id;
++                stale_pred_pos = w8.pred_pos0;
++                w8.pred_ran    = false;
++                w8.pred_tokens.clear();
++            }
++            w8.inj_seq_id = seq0;
++            w8.inj_rows.resize(n_tokens);
++            for (int32_t k = 0; k < n_tokens; ++k) {
++                w8.inj_rows[k] = { k, batch_in.tokens[k].pos[0] };
++            }
++
++            // Optional Stage-2 read-only predraft snapshot (ORION_W8_PREDRAFT=1, single seq)
++            w8.pred_armed       = false;
++            w8.pred_use_psurv   = false;
++            w8.pred_psurv_min   = 0.0f;
++            w8.pred_allow_trunc = false;
++            if (w8_predraft_enabled && w8_bonus_valid && seq0 == w8_bonus_seq_id && n_tokens == w8_bonus_k + 1) {
++                const llama_pos expected_last_pos = w8_bonus_pos0 - 1;
++                if (batch_in.tokens[n_tokens - 1].pos[0] == expected_last_pos) {
++                    bool  snap_use_psurv   = false;
++                    float snap_psurv_min   = 0.0f;
++                    bool  snap_allow_trunc = false;
++                    const int32_t peek_nd = w8_peek_predraft_n_draft(seq0, snap_use_psurv, snap_psurv_min, snap_allow_trunc);
++                    if (peek_nd > 0) {
++                        w8.pred_armed       = true;
++                        w8.pred_seq_id      = seq0;
++                        w8.pred_pos0        = w8_bonus_pos0;
++                        w8.pred_bonus_tok   = w8_bonus_tok;
++                        w8.pred_n_draft     = peek_nd;
++                        w8.pred_use_psurv   = snap_use_psurv;
++                        w8.pred_psurv_min   = snap_psurv_min;
++                        w8.pred_allow_trunc = snap_allow_trunc;
++                    }
++                }
++            }
++
++            w8.worker_rc = true;
++            w8.state     = W8_ARMED;
++        }
++        if (had_stale_pred && this->params.ctx_dft != nullptr) {
++            llama_memory_seq_rm(llama_get_memory(this->params.ctx_dft), stale_pred_seq, stale_pred_pos, -1);
++        }
++        llama_w8_configure_async(ctx_tgt, &w8_on_mid_graph_trigger, this);
++    }
++
++    void cancel_async() override {
++        auto * ctx_tgt = this->params.ctx_tgt;
++        if (ctx_tgt) {
++            llama_w8_configure_async(ctx_tgt, nullptr, nullptr);
++        }
++        bool         rollback_kv = false;
++        llama_seq_id rb_seq      = 0;
++        llama_pos    rb_pos      = std::numeric_limits<llama_pos>::max();
++        if (w8.started) {
++            std::unique_lock<std::mutex> lk(w8.mtx);
++            const bool worker_ran = (w8.state == W8_RUNNING || w8.state == W8_DONE);
++            if (w8.state == W8_RUNNING) {
++                w8.cv_done.wait(lk, [&]() { return w8.state == W8_DONE; });
++            }
++            if (worker_ran && !w8.inj_rows.empty()) {
++                rb_seq = w8.inj_seq_id;
++                for (const auto & r : w8.inj_rows) {
++                    rb_pos = std::min(rb_pos, r.pos);
++                }
++                rollback_kv = true;
++            }
++            if (w8.pred_ran) {
++                if (!rollback_kv) {
++                    rb_seq      = w8.pred_seq_id;
++                    rb_pos      = w8.pred_pos0;
++                    rollback_kv = true;
++                } else if (w8.pred_seq_id == rb_seq) {
++                    rb_pos = std::min(rb_pos, w8.pred_pos0);
++                }
++            }
++            if (w8.state != W8_SHUTDOWN) {
++                w8.state = W8_IDLE;
++            }
++            w8.inj_rows.clear();
++            w8.pred_armed = false;
++            w8.pred_ran   = false;
++            w8.pred_tokens.clear();
++        }
++        if (rollback_kv && this->params.ctx_dft != nullptr) {
++            llama_memory_seq_rm(llama_get_memory(this->params.ctx_dft), rb_seq, rb_pos, -1);
++        }
++        if (ctx_tgt) {
++            llama_w8_set_draft_inflight(ctx_tgt, false);
++        }
++    }
++
+     bool process(const common_batch & batch_in) override {
++        if (w8_enabled && w8.started) {
++            llama_w8_configure_async(this->params.ctx_tgt, nullptr, nullptr);
++            bool ran_async = false;
++            bool ok_async  = true;
++            {
++                std::unique_lock<std::mutex> lk(w8.mtx);
++                if (w8.state == W8_RUNNING || w8.state == W8_DONE) {
++                    w8.cv_done.wait(lk, [&]() { return w8.state == W8_DONE; });
++                    ok_async  = w8.worker_rc;
++                    w8.state  = W8_IDLE;
++                    ran_async = true;
++                } else if (w8.state == W8_ARMED) {
++                    // Mid-graph trigger did not fire (e.g. multi-ubatch or skipped); fall through to sync path
++                    w8.state      = W8_IDLE;
++                    w8.pred_armed = false;
++                    w8.pred_ran   = false;
++                }
++            }
++            if (ran_async) {
++                return ok_async;
++            }
++        }
++
+         if (batch_in.size() <= 0) {
+             return true;
+         }
+@@ -1245,6 +1888,7 @@ public:
                                  __func__, rc, (int) n_chunk, (int) offset);
                          return false;
                      }
@@ -426,7 +1034,26 @@ index b40eb55..9862bcc 100644
                      continue;
                  }
  
-@@ -1369,11 +1599,66 @@ public:
+@@ -1279,6 +1923,18 @@ public:
+             }
+         }
+ 
++        if (w8_enabled && use_dev_features && n_tokens > 0 && n_tokens <= 8 && has_tokens && !has_embeddings) {
++            int32_t active_seqs = 0;
++            for (llama_seq_id s = 0; s < (llama_seq_id) n_seq; ++s) {
++                if (i_batch_beg[s] >= 0) {
++                    active_seqs++;
++                }
++            }
++            if (active_seqs == 1 && w8_sync_warmup[n_tokens] < 3u) {
++                w8_sync_warmup[n_tokens]++;
++            }
++        }
++
+         return true;
+     }
+ 
+@@ -1369,11 +2025,67 @@ public:
      }
  };
  
@@ -460,6 +1087,7 @@ index b40eb55..9862bcc 100644
 +    // per-token state of the block tokens, n_embd_dec wide: the context state on the anchor row, [uniform | 1/temp] on the draft rows, see llama_batch_ext_select_n_embd_state
 +    // with probabilistic drafting the graph draws each block token from it and returns [token, k, ids, probs] in h_nextn
 +    std::vector<float>        block_state;
++    std::vector<float>        w8_predraft_block_state;
 +    std::vector<std::mt19937> draw_rng;
 +    std::vector<int64_t>      draw_seed; // the seed each generator was last seeded with (-1: reseed)
 +
@@ -493,7 +1121,7 @@ index b40eb55..9862bcc 100644
      common_speculative_impl_draft_dspark(const common_params_speculative & params, uint32_t n_seq)
          : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK)
      {
-@@ -1384,6 +1669,26 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
+@@ -1384,6 +2096,26 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
              if (llama_model_meta_val_str(model_dft, "dflash.sample_from_anchor", buf, sizeof(buf)) >= 0) {
                  sample_from_anchor = std::strcmp(buf, "true") == 0;
              }
@@ -520,7 +1148,7 @@ index b40eb55..9862bcc 100644
          }
  
          if (this->params.p_min > 0.0f) {
-@@ -1396,15 +1701,99 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
+@@ -1396,43 +2128,376 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
              }
          }
  
@@ -540,6 +1168,10 @@ index b40eb55..9862bcc 100644
 +            /* .nextn_masked     = */ !has_markov_context,
          });
 +
++        if (has_markov_context && w8_predraft_enabled) {
++            w8_predraft_block_state.reserve((size_t) block_size * (size_t) n_embd_dec);
++        }
++
 +        if (!has_markov_context) {
 +            adapt_ctrl_nomc.init(n_seq, this->params.n_max, /*default_on=*/true,
 +                    /*default_psurv=*/0.55f, /*default_cooldown=*/8,
@@ -550,6 +1182,121 @@ index b40eb55..9862bcc 100644
 +    }
 +
 +protected:
++    int32_t w8_peek_predraft_n_draft(
++            llama_seq_id seq_id,
++            bool       & out_use_psurv,
++            float      & out_psurv_min,
++            bool       & out_allow_trunc) const override {
++        out_use_psurv   = false;
++        out_psurv_min   = 0.0f;
++        out_allow_trunc = true;
++        if (!has_markov_context || params.probabilistic || seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
++            return 0;
++        }
++        if (adapt_enabled) {
++            const auto & st = adapt[seq_id];
++            if (st.cooldown > 0) {
++                return 0;
++            }
++            out_psurv_min = p_surv_override >= 0.0f
++                ? p_surv_override
++                : ((st.ema_acc_len >= 2.8f && st.low_streak == 0) ? p_surv_code : p_surv_prose);
++            out_use_psurv = (out_psurv_min > 0.0f);
++            if (st.low_streak >= 1) {
++                return std::min(params.n_max, 2);
++            } else if (st.ema_acc_len >= 3.2f) {
++                return params.n_max;
++            } else if (st.ema_acc_len >= 2.2f) {
++                return std::min(params.n_max, 3);
++            } else {
++                return std::min(params.n_max, 2);
++            }
++        }
++        return params.n_max;
++    }
++
++    bool w8_run_predraft_readonly(
++            llama_seq_id   seq_id,
++            llama_pos      pos0,
++            llama_token    bonus_tok,
++            int32_t        n_draft,
++            bool           use_psurv,
++            float          psurv_min,
++            bool           /*allow_trunc*/,
++            llama_tokens & out_tokens,
++            bool         & out_next_bonus_ok,
++            llama_token  & out_next_bonus_tok) override {
++        out_tokens.clear();
++        out_next_bonus_ok = false;
++        if (!has_markov_context || params.probabilistic || n_draft <= 0) {
++            return false;
++        }
++        auto * ctx_dft = params.ctx_dft;
++        if ((uint64_t) pos0 + (uint64_t) block_size > llama_n_ctx_seq(ctx_dft)) {
++            return false;
++        }
++        const float * state = get_context_state(seq_id, pos0 - 1);
++        if (!state) {
++            return false;
++        }
++        w8_predraft_batch.clear();
++        w8_predraft_block_state.clear();
++
++        const int32_t n_block_tokens  = block_size;
++        const int32_t i_draft_beg_seq = sample_from_anchor ? 0 : 1;
++        const int32_t i_draft_end_seq = std::min(n_block_tokens, i_draft_beg_seq + n_draft);
++        const bool    want_next_bonus = (i_draft_end_seq < n_block_tokens);
++        const int32_t i_out_end       = want_next_bonus ? (i_draft_end_seq + 1) : i_draft_end_seq;
++
++        for (int32_t i = 0; i < n_block_tokens; ++i) {
++            const bool is_out = (i >= i_draft_beg_seq && i < i_out_end);
++            const int32_t idx = w8_predraft_batch.add(i == 0 ? bonus_tok : mask_token_id, pos0 + i, seq_id, is_out);
++            GGML_ASSERT(w8_predraft_block_state.size() + (size_t) n_embd_dec <= w8_predraft_block_state.capacity());
++            float * row = w8_predraft_block_state.data() + w8_predraft_block_state.size();
++            if (i == 0) {
++                w8_predraft_block_state.insert(w8_predraft_block_state.end(), state, state + n_embd_dec);
++            } else {
++                w8_predraft_block_state.resize(w8_predraft_block_state.size() + (size_t) n_embd_dec, 0.0f);
++            }
++            w8_predraft_batch.set_embd_state(idx, { row, 1, (size_t) n_embd_dec });
++        }
++
++        if (llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, w8_predraft_batch.get()) != 0) {
++            return false;
++        }
++        const float * draws = llama_get_embeddings_nextn(ctx_dft);
++        if (!draws) {
++            llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, pos0, -1);
++            return false;
++        }
++        float p_surv = 1.0f;
++        bool truncated = false;
++        for (int32_t i = i_draft_beg_seq; i < i_draft_end_seq; ++i) {
++            const float * row    = draws + (size_t) i * (size_t) n_embd_dec;
++            const llama_token tok = (llama_token) row[0];
++            const int32_t n_cand  = (int32_t) row[1];
++            if (use_psurv && psurv_min > 0.0f && n_cand > 0) {
++                const float p_top1 = row[2 + n_cand + 0];
++                p_surv *= p_top1;
++                if (p_surv < psurv_min) {
++                    truncated = true;
++                    break;
++                }
++            }
++            out_tokens.push_back(tok);
++        }
++        if (out_tokens.size() < (size_t) params.n_min) {
++            out_tokens.clear();
++            truncated = true;
++        }
++        if (!truncated && want_next_bonus && !out_tokens.empty()) {
++            const float * row_b = draws + (size_t) i_draft_end_seq * (size_t) n_embd_dec;
++            out_next_bonus_tok  = (llama_token) row_b[0];
++            out_next_bonus_ok   = true;
++        }
++        return true;
++    }
++
 +    void store_context_features(llama_seq_id seq_id, int32_t n_chunk) override {
 +        if (!has_markov_context) {
 +            return;
@@ -593,6 +1340,9 @@ index b40eb55..9862bcc 100644
 +    }
 +
 +    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
++        if (!is_other && seq_id == w8_bonus_seq_id) {
++            w8_last_accepted = n_accepted;
++        }
 +        if (!has_markov_context) {
 +            adapt_ctrl_nomc.on_accept(seq_id, n_accepted, is_other);
 +            return;
@@ -623,7 +1373,64 @@ index b40eb55..9862bcc 100644
      }
  
      void draft(common_speculative_draft_params_vec & dparams) override {
-@@ -1416,6 +1805,10 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
+         auto & ctx_dft = params.ctx_dft;
+ 
++        // Stage-2 W8 predraft commit or clean rollback (active only when ORION_W8_PREDRAFT=1)
++        if (w8_predraft_enabled && w8.pred_ran) {
++            w8.pred_ran = false;
++            int32_t n_active = 0;
++            llama_seq_id active_seq = -1;
++            for (llama_seq_id s = 0; s < (llama_seq_id) n_seq; ++s) {
++                if (dparams[s].drafting) {
++                    n_active++;
++                    active_seq = s;
++                }
++            }
++            bool hit = false;
++            if (has_markov_context && n_active == 1 && active_seq == w8.pred_seq_id) {
++                auto & dp = dparams[active_seq];
++                const bool is_sampled = params.probabilistic && dp.result_q && dp.temp > 0.0f;
++                if (!is_sampled && w8_bonus_valid && (int32_t) w8_last_accepted == w8_bonus_k &&
++                    dp.pos0 == w8.pred_pos0 && dp.id_last == w8.pred_bonus_tok && !w8.pred_tokens.empty()) {
++                    bool  main_use_psurv   = false;
++                    float main_psurv_min   = 0.0f;
++                    bool  main_allow_trunc = false;
++                    const int32_t main_nd = w8_peek_predraft_n_draft(active_seq, main_use_psurv, main_psurv_min, main_allow_trunc);
++                    if (main_nd == w8.pred_n_draft &&
++                        main_use_psurv == w8.pred_use_psurv &&
++                        main_psurv_min == w8.pred_psurv_min &&
++                        main_allow_trunc == w8.pred_allow_trunc) {
++                        *dp.result = std::move(w8.pred_tokens);
++                        if (adapt_enabled) {
++                            adapt[active_seq].last_n_draft = (int32_t) dp.result->size();
++                        }
++                        if (w8.pred_next_bonus_ok) {
++                            w8_bonus_valid   = true;
++                            w8_bonus_seq_id  = active_seq;
++                            w8_bonus_k       = (int32_t) dp.result->size();
++                            w8_bonus_pos0    = dp.pos0 + w8_bonus_k + 1;
++                            w8_bonus_tok     = w8.pred_next_bonus_tok;
++                            w8_bonus_n_draft = main_nd;
++                        } else {
++                            w8_bonus_valid = false;
++                        }
++                        hit = true;
++                    }
++                }
++            }
++            if (hit) {
++                w8.pred_tokens.clear();
++                return;
++            }
++            // MISS: discard speculative predraft KV rows from pred_pos0 onward before synchronous fallback
++            llama_memory_seq_rm(llama_get_memory(ctx_dft), w8.pred_seq_id, w8.pred_pos0, -1);
++            w8.pred_tokens.clear();
++        }
++        w8_bonus_valid = false;
++
+         batch.clear();
+ 
+         // build one batch holding every drafting sequence's noise block into a single decode
          // record where each block starts and its size
          std::vector<int32_t> i_block_beg(n_seq, -1);
          std::vector<int32_t> n_block    (n_seq,  0);
@@ -631,13 +1438,13 @@ index b40eb55..9862bcc 100644
 +        std::vector<bool>    sampled    (n_seq,  false);
 +
 +        block_state.clear();
- 
-         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
-             auto & dp = dparams[seq_id];
-@@ -1423,16 +1816,84 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
-                 continue;
-             }
- 
++
++        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
++            auto & dp = dparams[seq_id];
++            if (!dp.drafting) {
++                continue;
++            }
++
 +            if (has_markov_context && adapt_enabled && adapt[seq_id].cooldown > 0) {
 +                adapt[seq_id].cooldown--;
 +                adapt[seq_id].last_n_draft = 0;
@@ -656,12 +1463,15 @@ index b40eb55..9862bcc 100644
 +            if (has_markov_context && !state) {
 +                continue;
 +            }
-+
+ 
+-        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+-            auto & dp = dparams[seq_id];
+-            if (!dp.drafting) {
 +            // the full block of a markov context draft has to fit in the draft context
 +            if (has_markov_context && (uint64_t) dp.pos0 + block_size > llama_n_ctx_seq(ctx_dft)) {
-+                continue;
-+            }
-+
+                 continue;
+             }
+ 
 +            // the graph draws the block at the target's temperature, the verifier then does rejection sampling with q
 +            sampled[seq_id] = has_markov_context && params.probabilistic && dp.result_q && dp.temp > 0.0f;
 +            if (sampled[seq_id] && draw_seed[seq_id] != dp.seed) {
@@ -695,12 +1505,14 @@ index b40eb55..9862bcc 100644
 +            const int32_t n_block_tokens = has_markov_context ? block_size : n_draft + (sample_from_anchor ? 0 : 1);
 +            const int32_t i_draft_beg_seq = sample_from_anchor ? 0 : 1;
 +            const int32_t i_draft_end_seq = std::min(n_block_tokens, i_draft_beg_seq + n_draft);
++            const bool    want_bonus_seq  = w8_predraft_enabled && has_markov_context && !sampled[seq_id] && seq_id == 0 && i_draft_end_seq < n_block_tokens;
++            const int32_t i_out_end_seq   = want_bonus_seq ? (i_draft_end_seq + 1) : i_draft_end_seq;
              i_block_beg[seq_id] = batch.size();
              n_block    [seq_id] = n_block_tokens;
              for (int32_t i = 0; i < n_block_tokens; ++i) {
 -                batch.add(i == 0 ? dp.id_last : mask_token_id, n + i, seq_id, true);
-+                // Mark only active draft positions as outputs so build_dspark_markov_head stops at n_draft
-+                const bool is_out = has_markov_context ? (i >= i_draft_beg_seq && i < i_draft_end_seq) : true;
++                // Mark only active draft positions (+1 bonus slot when ORION_W8_PREDRAFT=1) as outputs
++                const bool is_out = has_markov_context ? (i >= i_draft_beg_seq && i < i_out_end_seq) : true;
 +                const int32_t idx = batch.add(i == 0 ? dp.id_last : mask_token_id, n + i, seq_id, is_out);
 +                if (state) {
 +                    // reserved up front, so the views of the earlier tokens stay valid
@@ -722,7 +1534,7 @@ index b40eb55..9862bcc 100644
              }
          }
  
-@@ -1460,11 +1921,77 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
+@@ -1460,11 +2525,87 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
  
              auto & result = *dp.result;
  
@@ -780,6 +1592,16 @@ index b40eb55..9862bcc 100644
 +                        dp.result_q->clear();
 +                    }
 +                }
++                if (w8_predraft_enabled && has_markov_context && !sampled[seq_id] && seq_id == 0 &&
++                    i_draft_end < n_block_tokens && (int32_t) result.size() == n_draft_seq[seq_id] && !result.empty()) {
++                    const float * row_b = draws + (size_t) (beg + i_draft_end) * (size_t) n_embd_dec;
++                    w8_bonus_valid   = true;
++                    w8_bonus_seq_id  = seq_id;
++                    w8_bonus_k       = (int32_t) result.size();
++                    w8_bonus_pos0    = dp.pos0 + w8_bonus_k + 1;
++                    w8_bonus_tok     = (llama_token) row_b[0];
++                    w8_bonus_n_draft = n_draft_seq[seq_id];
++                }
 +                if (adapt_enabled) {
 +                    auto & st = adapt[seq_id];
 +                    st.last_n_draft = (int32_t) result.size();
@@ -803,7 +1625,7 @@ index b40eb55..9862bcc 100644
                  const int32_t idx = beg + i;
  
                  if (conf && conf[(size_t) idx * n_embd_dec] < params.p_min) {
-@@ -1481,6 +2008,14 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
+@@ -1481,6 +2622,14 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
                              common_token_to_piece(ctx_dft, cur_p->data[k].id).c_str());
                  }
  
@@ -818,7 +1640,7 @@ index b40eb55..9862bcc 100644
                  const llama_token id = cur_p->data[0].id;
  
                  common_sampler_accept(smpl, id, true);
-@@ -1491,6 +2026,7 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
+@@ -1491,6 +2640,7 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
              if (result.size() < (size_t) params.n_min) {
                  result.clear();
              }
@@ -826,7 +1648,7 @@ index b40eb55..9862bcc 100644
          }
      }
  };
-@@ -1503,6 +2039,8 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+@@ -1503,6 +2653,8 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
      std::vector<std::mt19937> dflash2_rng;
      std::vector<int64_t>      dflash2_seed;
  
@@ -835,7 +1657,7 @@ index b40eb55..9862bcc 100644
      common_speculative_impl_draft_dflash2(const common_params_speculative & params, uint32_t n_seq)
          : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2)
      {
-@@ -1517,6 +2055,11 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+@@ -1517,26 +2669,195 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
              /* .dev_features     = */ true,
              /* .nextn_masked     = */ false,
          });
@@ -844,10 +1666,110 @@ index b40eb55..9862bcc 100644
 +                /*default_psurv=*/0.50f, /*default_cooldown=*/6,
 +                /*default_enter_rate=*/0.32f, /*default_exit_rate=*/0.50f,
 +                /*default_allow_trunc=*/false);
++    }
++
++protected:
++    int32_t w8_peek_predraft_n_draft(
++            llama_seq_id seq_id,
++            bool       & out_use_psurv,
++            float      & out_psurv_min,
++            bool       & out_allow_trunc) const override {
++        out_use_psurv   = false;
++        out_psurv_min   = 0.0f;
++        out_allow_trunc = false;
++        if (params.probabilistic || seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
++            return 0;
++        }
++        out_use_psurv   = adapt_ctrl.need_psurv(seq_id);
++        out_psurv_min   = adapt_ctrl.cur_p_surv(seq_id);
++        out_allow_trunc = adapt_ctrl.allow_trunc;
++        return adapt_ctrl.peek_pre_draft(seq_id);
++    }
++
++    bool w8_run_predraft_readonly(
++            llama_seq_id   seq_id,
++            llama_pos      pos0,
++            llama_token    bonus_tok,
++            int32_t        n_draft,
++            bool           use_psurv,
++            float          psurv_min,
++            bool           allow_trunc,
++            llama_tokens & out_tokens,
++            bool         & out_next_bonus_ok,
++            llama_token  & out_next_bonus_tok) override {
++        out_tokens.clear();
++        out_next_bonus_ok = false;
++        if (params.probabilistic || n_draft <= 0 || n_draft + 1 > block_size) {
++            return false;
++        }
++        auto * ctx_dft = params.ctx_dft;
++        const bool    want_next_bonus = (n_draft + 2 <= block_size && n_draft + 2 <= 8);
++        const int32_t n_block_tokens  = want_next_bonus ? (n_draft + 2) : (n_draft + 1);
++        if ((uint64_t) pos0 + (uint64_t) n_block_tokens > llama_n_ctx_seq(ctx_dft)) {
++            return false;
++        }
++
++        w8_predraft_batch.clear();
++        for (int32_t i = 0; i < n_block_tokens; ++i) {
++            w8_predraft_batch.add(i == 0 ? bonus_tok : mask_token_id, pos0 + i, seq_id, false);
++        }
++        if (llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, w8_predraft_batch.get()) != 0) {
++            return false;
++        }
++        const float * lattice = llama_get_embeddings_nextn(ctx_dft);
++        if (!lattice) {
++            llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, pos0, -1);
++            return false;
++        }
++
++        const int32_t top_k = selector_top_k;
++        float p_surv = 1.0f;
++        int32_t predecessor = 0;
++        bool truncated = false;
++        for (int32_t i = 1; i <= n_draft; ++i) {
++            const float * row    = lattice + (size_t) i * (size_t) n_embd_dec;
++            const float * scores = row + top_k + (size_t) predecessor * (size_t) top_k;
++            predecessor = (int32_t) std::distance(scores, std::max_element(scores, scores + top_k));
++            if (params.p_min > 0.0f || use_psurv) {
++                float sum = 0.0f;
++                for (int32_t k = 0; k < top_k; ++k) {
++                    sum += std::exp(scores[k] - scores[predecessor]);
++                }
++                const float p_top1 = 1.0f / sum;
++                if (p_top1 < params.p_min) {
++                    truncated = true;
++                    break;
++                }
++                if (use_psurv) {
++                    p_surv *= p_top1;
++                    if (p_surv < psurv_min && (allow_trunc || out_tokens.empty())) {
++                        if (!allow_trunc) {
++                            out_tokens.clear();
++                        }
++                        truncated = true;
++                        break;
++                    }
++                }
++            }
++            out_tokens.push_back((llama_token) row[predecessor]);
++        }
++        if (out_tokens.size() < (size_t) params.n_min) {
++            out_tokens.clear();
++            truncated = true;
++        }
++        if (!truncated && want_next_bonus && (int32_t) out_tokens.size() == n_draft) {
++            const float * row_b    = lattice + (size_t) (n_draft + 1) * (size_t) n_embd_dec;
++            const float * scores_b = row_b + top_k + (size_t) predecessor * (size_t) top_k;
++            const int32_t pred_b   = (int32_t) std::distance(scores_b, std::max_element(scores_b, scores_b + top_k));
++            out_next_bonus_tok     = (llama_token) row_b[pred_b];
++            out_next_bonus_ok      = true;
++        }
++        return true;
      }
  
++public:
      void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
-@@ -1524,10 +2067,15 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+         if (seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
              // reseed per request rather than per round, or two identical requests differ
              dflash2_seed[seq_id] = -1;
          }
@@ -857,17 +1779,85 @@ index b40eb55..9862bcc 100644
      }
  
 +    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
++        if (!is_other && seq_id == w8_bonus_seq_id) {
++            w8_last_accepted = n_accepted;
++        }
 +        adapt_ctrl.on_accept(seq_id, n_accepted, is_other);
 +    }
 +
      void draft(common_speculative_draft_params_vec & dparams) override {
          auto & ctx_dft = params.ctx_dft;
  
-@@ -1544,11 +2092,15 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
++        // Cache pre_draft result if Stage-2 HIT/MISS check evaluates adapt_ctrl.pre_draft() once
++        std::vector<int32_t> cached_n_draft(n_seq, -1);
++
++        if (w8_predraft_enabled && w8.pred_ran) {
++            w8.pred_ran = false;
++            int32_t n_active = 0;
++            llama_seq_id active_seq = -1;
++            for (llama_seq_id s = 0; s < (llama_seq_id) n_seq; ++s) {
++                if (dparams[s].drafting) {
++                    n_active++;
++                    active_seq = s;
++                }
++            }
++            bool hit = false;
++            if (n_active == 1 && active_seq == w8.pred_seq_id) {
++                auto & dp = dparams[active_seq];
++                const bool  is_sample        = params.probabilistic && dp.result_q;
++                const int32_t main_nd        = adapt_ctrl.pre_draft(active_seq);
++                const bool  main_use_psurv   = adapt_ctrl.need_psurv(active_seq);
++                const float main_psurv_min   = adapt_ctrl.cur_p_surv(active_seq);
++                const bool  main_allow_trunc = adapt_ctrl.allow_trunc;
++                cached_n_draft[active_seq]   = main_nd;
++                if (!is_sample && w8_bonus_valid && (int32_t) w8_last_accepted == w8_bonus_k &&
++                    main_nd == w8.pred_n_draft &&
++                    main_use_psurv == w8.pred_use_psurv &&
++                    main_psurv_min == w8.pred_psurv_min &&
++                    main_allow_trunc == w8.pred_allow_trunc &&
++                    dp.pos0 == w8.pred_pos0 &&
++                    dp.id_last == w8.pred_bonus_tok && !w8.pred_tokens.empty()) {
++                    *dp.result = std::move(w8.pred_tokens);
++                    adapt_ctrl.on_draft_done(active_seq, (int32_t) dp.result->size());
++                    if (w8.pred_next_bonus_ok) {
++                        w8_bonus_valid   = true;
++                        w8_bonus_seq_id  = active_seq;
++                        w8_bonus_k       = (int32_t) dp.result->size();
++                        w8_bonus_pos0    = dp.pos0 + w8_bonus_k + 1;
++                        w8_bonus_tok     = w8.pred_next_bonus_tok;
++                        w8_bonus_n_draft = main_nd;
++                    } else {
++                        w8_bonus_valid = false;
++                    }
++                    hit = true;
++                }
++            }
++            if (hit) {
++                w8.pred_tokens.clear();
++                return;
++            }
++            // MISS: discard speculative predraft KV rows from pred_pos0 onward before synchronous fallback
++            llama_memory_seq_rm(llama_get_memory(ctx_dft), w8.pred_seq_id, w8.pred_pos0, -1);
++            w8.pred_tokens.clear();
++        }
++        w8_bonus_valid = false;
++
+         batch.clear();
+ 
+         // build one batch holding every drafting sequence's noise block into a single decode
+         // record where each block starts and its size
+         std::vector<int32_t> i_block_beg(n_seq, -1);
+         std::vector<int32_t> n_block    (n_seq,  0);
++        std::vector<int32_t> n_draft_seq(n_seq,  0);
++        std::vector<bool>    want_bonus (n_seq,  false);
+ 
+         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+             auto & dp = dparams[seq_id];
+@@ -1544,14 +2865,24 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                  continue;
              }
  
-+            const int32_t n_draft = adapt_ctrl.pre_draft(seq_id);
++            const int32_t n_draft = cached_n_draft[seq_id] >= 0 ? cached_n_draft[seq_id] : adapt_ctrl.pre_draft(seq_id);
 +            if (n_draft <= 0) {
 +                continue;
 +            }
@@ -875,12 +1865,33 @@ index b40eb55..9862bcc 100644
              common_sampler_reset(smpls[seq_id].get());
  
              const int32_t n = (int32_t) dp.pos0;
++            const bool is_sample = params.probabilistic && dp.result_q;
++            const bool wb = w8_predraft_enabled && !is_sample && seq_id == 0 &&
++                            n_draft + 2 <= block_size && n_draft + 2 <= 8 &&
++                            (uint64_t) dp.pos0 + (uint64_t) (n_draft + 2) <= llama_n_ctx_seq(ctx_dft);
  
 -            const int32_t n_draft = params.n_max;
-             const int32_t n_block_tokens = n_draft + 1;
+-            const int32_t n_block_tokens = n_draft + 1;
++            const int32_t n_block_tokens = wb ? (n_draft + 2) : (n_draft + 1);
              i_block_beg[seq_id] = batch.size();
              n_block    [seq_id] = n_block_tokens;
-@@ -1597,6 +2149,10 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
++            n_draft_seq[seq_id] = n_draft;
++            want_bonus [seq_id] = wb;
+             for (int32_t i = 0; i < n_block_tokens; ++i) {
+                 batch.add(i == 0 ? dp.id_last : mask_token_id, n + i, seq_id, false);
+             }
+@@ -1574,8 +2905,8 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+             }
+             auto & dp = dparams[seq_id];
+ 
+-            const int32_t beg            = i_block_beg[seq_id];
+-            const int32_t n_block_tokens = n_block[seq_id];
++            const int32_t beg     = i_block_beg[seq_id];
++            const int32_t n_draft = n_draft_seq[seq_id];
+ 
+             auto & result = *dp.result;
+ 
+@@ -1597,15 +2928,20 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
              std::vector<float>   probs;
              std::vector<int32_t> sorted_idx;
  
@@ -889,9 +1900,12 @@ index b40eb55..9862bcc 100644
 +            float p_surv = 1.0f;
 +
              int32_t predecessor = 0;
-             for (int32_t i = 1; i < n_block_tokens; ++i) {
+-            for (int32_t i = 1; i < n_block_tokens; ++i) {
++            bool truncated = false;
++            for (int32_t i = 1; i <= n_draft; ++i) {
                  const float * row = lattice + (size_t) (beg + i) * n_embd_dec;
-@@ -1605,7 +2161,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+                 const int32_t top_k = selector_top_k;
+                 const float * scores = row + top_k + (size_t) predecessor * top_k;
  
                  predecessor = (int32_t) std::distance(scores,
                          std::max_element(scores, scores + top_k));
@@ -900,13 +1914,14 @@ index b40eb55..9862bcc 100644
                      // softmax(scores / temp) at the argmax, i.e. 1 / sum(exp((s_k - s_max) / temp))
                      probs.resize(top_k);
                      float sum = 0.0f;
-@@ -1613,12 +2169,22 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+@@ -1613,12 +2949,24 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                          probs[k] = std::exp((scores[k] - scores[predecessor]) / temp);
                          sum += probs[k];
                      }
 -                    if (1.0f / sum < params.p_min) {
 +                    const float p_top1 = 1.0f / sum;
 +                    if (p_top1 < params.p_min) {
++                        truncated = true;
                          break;
                      }
                      for (int32_t k = 0; k < top_k; ++k) {
@@ -918,13 +1933,14 @@ index b40eb55..9862bcc 100644
 +                            if (!adapt_ctrl.allow_trunc) {
 +                                result.clear();
 +                            }
++                            truncated = true;
 +                            break;
 +                        }
 +                    }
                  }
                  if (sample) {
                      // ggml_top_k leaves candidates unordered, so walk them by token id to keep a seed's draft stable
-@@ -1638,6 +2204,17 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+@@ -1638,6 +2986,18 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                          }
                      }
  
@@ -935,6 +1951,7 @@ index b40eb55..9862bcc 100644
 +                                result.clear();
 +                                dp.result_q->clear();
 +                            }
++                            truncated = true;
 +                            break;
 +                        }
 +                    }
@@ -942,15 +1959,32 @@ index b40eb55..9862bcc 100644
                      auto & q = dp.result_q->emplace_back();
                      q.reserve(top_k);
                      for (int32_t k = 0; k < top_k; ++k) {
-@@ -1653,6 +2230,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+@@ -1649,10 +3009,24 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+ 
+             if (result.size() < (size_t) params.n_min) {
+                 result.clear();
++                truncated = true;
+                 if (sample) {
                      dp.result_q->clear();
                  }
              }
++            if (!truncated && want_bonus[seq_id] && (int32_t) result.size() == n_draft && !result.empty()) {
++                const float * row_b    = lattice + (size_t) (beg + n_draft + 1) * n_embd_dec;
++                const int32_t top_k    = selector_top_k;
++                const float * scores_b = row_b + top_k + (size_t) predecessor * top_k;
++                const int32_t pred_b   = (int32_t) std::distance(scores_b, std::max_element(scores_b, scores_b + top_k));
++                w8_bonus_valid   = true;
++                w8_bonus_seq_id  = seq_id;
++                w8_bonus_k       = (int32_t) result.size();
++                w8_bonus_pos0    = dp.pos0 + w8_bonus_k + 1;
++                w8_bonus_tok     = (llama_token) row_b[pred_b];
++                w8_bonus_n_draft = n_draft;
++            }
 +            adapt_ctrl.on_draft_done(seq_id, (int32_t) result.size());
          }
      }
  };
-@@ -1835,6 +2413,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -1835,6 +3209,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
      int32_t n_batch_tgt = 0;
      std::vector<int32_t> verify_row0; // [n_seq] device row of the first verify row, see verify_h_rows
  
@@ -959,7 +1993,15 @@ index b40eb55..9862bcc 100644
      common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq)
          : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_MTP, n_seq, params.draft.n_max)
          , params(params.draft)
-@@ -1922,6 +2502,19 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -1887,6 +3263,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+ 
+         is_mem_shared = llama_get_ctx_other(ctx_dft) == ctx_tgt;
+         chain_heads   = n_mtp_layers > 1 && !is_mem_shared;
++        LOG_INF("[ORION_W8] BYPASS (draft-mtp / is_mem_shared=%d)\n", is_mem_shared ? 1 : 0);
+ 
+         llama_set_embeddings_nextn(ctx_tgt, true, /*masked*/ is_mem_shared);
+         llama_set_embeddings_nextn(ctx_dft, true, /*masked*/ true);
+@@ -1922,6 +3299,19 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
              }
          }
          SPC_TRC("- target h rows on the device: %s\n", dev_rows ? "yes" : "no");
@@ -979,7 +2021,7 @@ index b40eb55..9862bcc 100644
      }
  
      ~common_speculative_impl_draft_mtp() override {
-@@ -1945,6 +2538,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -1945,6 +3335,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
      void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
          // reset here rather than per round, or two identical requests differ
          common_sampler_reset(smpls[seq_id].get());
@@ -987,7 +2029,7 @@ index b40eb55..9862bcc 100644
  
          const int32_t N = (int32_t) prompt.size();
          if (N <= 0) {
-@@ -2117,7 +2711,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2117,7 +3508,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
  
          // keep track of which sequences are still drafting
          int n_drafting = 0;
@@ -999,7 +2041,7 @@ index b40eb55..9862bcc 100644
  
          for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
              auto & dp = dparams[seq_id];
-@@ -2126,6 +2723,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2126,6 +3520,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                  continue;
              }
  
@@ -1013,7 +2055,7 @@ index b40eb55..9862bcc 100644
              n_drafting++;
              drafting[seq_id] = true;
              // greedy drafting leaves no candidates behind, so the verifier falls back to sample-and-match
-@@ -2203,9 +2807,27 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2203,9 +3604,27 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
  
                  // add drafted token for each sequence
                  const llama_token id = dparams.at(seq_id).result_q ? id_sampled : cur_p->data[0].id;
@@ -1042,7 +2084,7 @@ index b40eb55..9862bcc 100644
                      drafting[seq_id] = false;
                      n_drafting--;
  
-@@ -2223,7 +2845,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2223,7 +3642,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                      dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
                  }
  
@@ -1051,7 +2093,7 @@ index b40eb55..9862bcc 100644
                      drafting[seq_id] = false;
                      n_drafting--;
                      continue;
-@@ -2272,11 +2894,18 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2272,11 +3691,18 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
  
              if (dp.result->size() < (size_t) params.n_min) {
                  dp.result->clear();
@@ -1071,7 +2113,7 @@ index b40eb55..9862bcc 100644
          if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
              return;
          }
-@@ -2745,6 +3374,214 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
+@@ -2745,6 +4171,214 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
      }
  };
  
@@ -1107,7 +2149,7 @@ index b40eb55..9862bcc 100644
 +    }
 +
 +    static int32_t resolve_n_max(const common_params_speculative & params) {
-+        const bool neural = params.has_dft() || params.need_n_rs_seq() > 0;
++        const bool neural = params.has_dft() || params.has_neural_drafter();
 +        int32_t n = std::max(1, params.draft.n_max);
 +        if (const char * env = std::getenv("ORION_NGRAM_SUFFIX_NMAX")) {
 +            const int32_t v = std::atoi(env);
@@ -1120,7 +2162,7 @@ index b40eb55..9862bcc 100644
 +
 +    common_speculative_impl_ngram_suffix(const common_params_speculative & params, uint32_t n_seq)
 +        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_NGRAM_SUFFIX, n_seq, resolve_n_max(params))
-+        , has_neural(params.has_dft() || params.need_n_rs_seq() > 0)
++        , has_neural(params.has_dft() || params.has_neural_drafter())
 +        , n_max_suffix(resolve_n_max(params))
 +    {
 +        if (const char * env = std::getenv("ORION_DISABLE_NGRAM_SUFFIX")) {
@@ -1286,7 +2328,7 @@ index b40eb55..9862bcc 100644
  struct common_speculative {
      common_speculative_draft_params_vec dparams;
  
-@@ -2815,6 +3652,7 @@ std::string common_speculative_type_to_str(common_speculative_type type) {
+@@ -2815,6 +4449,7 @@ std::string common_speculative_type_to_str(common_speculative_type type) {
          case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:  return "ngram-map-k4v";
          case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:      return "ngram-mod";
          case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:    return "ngram-cache";
@@ -1294,7 +2336,7 @@ index b40eb55..9862bcc 100644
          default:                                     return "unknown";
      }
  }
-@@ -2918,6 +3756,9 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
+@@ -2918,6 +4553,9 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
              case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
                  n_max = std::max(n_max, (int32_t) 8);
                  break;
@@ -1304,7 +2346,43 @@ index b40eb55..9862bcc 100644
              case COMMON_SPECULATIVE_TYPE_NONE:
              case COMMON_SPECULATIVE_TYPE_COUNT:
                  break;
-@@ -3056,6 +3897,12 @@ common_params common_base_params_to_speculative(const common_params & params) {
+@@ -3022,6 +4660,11 @@ const std::vector<double> & common_speculative_get_synth_probs(const common_spec
+     return spec->synth_probs;
+ }
+ 
++bool common_speculative_w14_lora_draft_disabled() {
++    const char * e = std::getenv("ORION_DISABLE_W14_LORA_DRAFT");
++    return e != nullptr && e[0] != '\0' && e[0] != '0';
++}
++
+ common_params common_base_params_to_speculative(const common_params & params) {
+     const bool has_draft = params.speculative.has_dft();
+ 
+@@ -3031,6 +4674,23 @@ common_params common_base_params_to_speculative(const common_params & params) {
+     result.embedding    = false;
+     result.pooling_type = LLAMA_POOLING_TYPE_UNSPECIFIED;
+ 
++    // Slice W14: strictly isolate draft LoRAs from target params.lora_adapters
++    result.lora_adapters.clear();
++    result.lora_init_without_apply = params_spec.lora_init_without_apply;
++    if (!params_spec.lora_adapters.empty()) {
++        if (common_speculative_w14_lora_draft_disabled()) {
++            LOG_WRN("%s: ignoring %zu --lora-draft adapter(s) because ORION_DISABLE_W14_LORA_DRAFT=1\n",
++                    __func__, params_spec.lora_adapters.size());
++        } else if (has_draft) {
++            result.lora_adapters = params_spec.lora_adapters;
++            for (auto & la : result.lora_adapters) {
++                la.ptr = nullptr;
++            }
++        } else {
++            LOG_WRN("%s: --lora-draft requires an external draft model (-md / --spec-draft-model); ignoring\n", __func__);
++        }
++    }
++
+     if (has_draft) {
+         // default to global devices value
+         if (!params_spec.devices.empty()) {
+@@ -3056,6 +4716,12 @@ common_params common_base_params_to_speculative(const common_params & params) {
  
      result.cache_type_k  = params_spec.cache_type_k;
      result.cache_type_v  = params_spec.cache_type_v;
@@ -1317,10 +2395,50 @@ index b40eb55..9862bcc 100644
      result.n_outputs_max = params.n_parallel;
      result.n_outputs_max_per_seq = 1;
  
-@@ -3136,6 +3983,19 @@ common_speculative_init_result::common_speculative_init_result(
+@@ -3093,9 +4759,11 @@ struct common_speculative_init_result::impl {
+     impl() = default;
+     ~impl() = default;
+ 
+-    // note: the order in which model, context, etc. are declared matters because their destructors will be called bottom-to-top
+-    llama_model_ptr   model;
+-    llama_context_ptr context;
++    // note: the order in which model, lora, context are declared matters because destructors run bottom-to-top:
++    //       context is freed first, then lora adapters erase themselves from model->loras, then model is freed.
++    llama_model_ptr                     model;
++    std::vector<llama_adapter_lora_ptr> lora;
++    llama_context_ptr                   context;
+ };
+ 
+ common_speculative_init_result::common_speculative_init_result(
+@@ -3136,6 +4804,44 @@ common_speculative_init_result::common_speculative_init_result(
  
          pimpl->model.reset(model_dft);
  
++        // Slice W14: load draft LoRAs BEFORE llama_init_from_model so graph_max_nodes() budgets lora->get_n_nodes()
++        if (!common_speculative_w14_lora_draft_disabled()) {
++            for (auto & la : params.lora_adapters) {
++                llama_adapter_lora_ptr lora;
++                lora.reset(llama_adapter_lora_init(model_dft, la.path.c_str()));
++                if (lora == nullptr) {
++                    LOG_ERR("%s: failed to load draft lora adapter '%s'\n", __func__, la.path.c_str());
++                    return;
++                }
++                char buf[1024] = {};
++                la.ptr = lora.get();
++                if (llama_adapter_meta_val_str(la.ptr, "adapter.lora.task_name", buf, sizeof(buf)) >= 0) {
++                    la.task_name = buf;
++                }
++                buf[0] = '\0';
++                if (llama_adapter_meta_val_str(la.ptr, "adapter.lora.prompt_prefix", buf, sizeof(buf)) >= 0) {
++                    la.prompt_prefix = buf;
++                }
++                if (params.lora_init_without_apply) {
++                    la.scale = 0.0f;
++                }
++                pimpl->lora.emplace_back(std::move(lora));
++            }
++        }
++
 +        // a draft with a markov context decodes its full trained block, whatever n_max is
 +        {
 +            char buf[32] = {};
@@ -1337,7 +2455,29 @@ index b40eb55..9862bcc 100644
          llama_context * ctx_dft = llama_init_from_model(model_dft, cparams);
          if (ctx_dft == nullptr) {
              LOG_ERR("%s: failed to create MTP context\n", __func__);
-@@ -3206,10 +4066,11 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+@@ -3143,6 +4849,10 @@ common_speculative_init_result::common_speculative_init_result(
+         }
+ 
+         pimpl->context.reset(ctx_dft);
++
++        if (!params.lora_init_without_apply && !params.lora_adapters.empty() && !common_speculative_w14_lora_draft_disabled()) {
++            common_set_adapter_lora(ctx_dft, params.lora_adapters);
++        }
+     } else if (spec_mtp) {
+         model_path = params.model.path;
+ 
+@@ -3168,6 +4878,10 @@ llama_context * common_speculative_init_result::context() {
+     return pimpl->context.get();
+ }
+ 
++std::vector<llama_adapter_lora_ptr> & common_speculative_init_result::lora() {
++    return pimpl->lora;
++}
++
+ common_speculative_init_result_ptr common_speculative_init_from_params(common_params & params, llama_model * model_tgt, llama_context * ctx_tgt) {
+     return std::make_unique<common_speculative_init_result>(params, model_tgt, ctx_tgt);
+ }
+@@ -3206,10 +4920,11 @@ common_speculative * common_speculative_init(common_params_speculative & params,
          };
  
          // when adding a new type - update here the logic above
@@ -1350,7 +2490,7 @@ index b40eb55..9862bcc 100644
          add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE);
          add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K);
          add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V);
-@@ -3321,6 +4182,11 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+@@ -3321,6 +5036,11 @@ common_speculative * common_speculative_init(common_params_speculative & params,
                  impls.push_back(create_state_ngram_cache(config, n_seq));
                  break;
              }
@@ -1362,7 +2502,7 @@ index b40eb55..9862bcc 100644
              default:
                  break;
          }
-@@ -3340,6 +4206,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+@@ -3340,6 +5060,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
              case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:
              case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:
              case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
@@ -1370,6 +2510,111 @@ index b40eb55..9862bcc 100644
                  return false;
              default:
                  return true;
+@@ -3429,6 +5150,26 @@ bool common_speculative_process(common_speculative * spec, const common_batch &
+     return result;
+ }
+ 
++void common_speculative_arm_async(common_speculative * spec, const common_batch & batch) {
++    if (spec == nullptr) {
++        return;
++    }
++
++    for (auto & impl : spec->impls) {
++        impl->arm_async(batch);
++    }
++}
++
++void common_speculative_cancel_async(common_speculative * spec) {
++    if (spec == nullptr) {
++        return;
++    }
++
++    for (auto & impl : spec->impls) {
++        impl->cancel_async();
++    }
++}
++
+ void common_speculative_draft(common_speculative * spec) {
+     if (spec == nullptr) {
+         return;
+diff --git a/common/speculative.h b/common/speculative.h
+index 949114f..20a004a 100644
+--- a/common/speculative.h
++++ b/common/speculative.h
+@@ -89,6 +89,10 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
+ // process the batch and update the internal state of the speculative context
+ bool common_speculative_process(common_speculative * spec, const common_batch & batch);
+ 
++// Orion W8: arm/cancel async mid-graph speculative injection around target decode
++void common_speculative_arm_async(common_speculative * spec, const common_batch & batch);
++void common_speculative_cancel_async(common_speculative * spec);
++
+ // generate drafts for the sequences specified with `common_speculative_get_draft_params`
+ void common_speculative_draft(common_speculative * spec);
+ 
+@@ -114,12 +118,15 @@ struct common_speculative_init_result {
+ 
+     llama_model   * model();
+     llama_context * context();
++    std::vector<llama_adapter_lora_ptr> & lora();
+ 
+ private:
+     struct impl;
+     std::unique_ptr<impl> pimpl;
+ };
+ 
++bool common_speculative_w14_lora_draft_disabled();
++
+ using common_speculative_init_result_ptr = std::unique_ptr<common_speculative_init_result>;
+ 
+ common_speculative_init_result_ptr common_speculative_init_from_params(common_params & params, llama_model * model_tgt, llama_context * ctx_tgt);
+diff --git a/src/models/delta-net-base.cpp b/src/models/delta-net-base.cpp
+index 45b2de4..3df3fb9 100644
+--- a/src/models/delta-net-base.cpp
++++ b/src/models/delta-net-base.cpp
+@@ -97,6 +97,42 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
+ 
+     const bool keep = cparams.n_rs_seq > 0;
+ 
++    if (keep && mctx_cur->has_replay_ssm() && mctx_cur->get_ring_l(il) != nullptr && inp->replay_meta != nullptr) {
++        const int64_t D      = S_v * S_v * H_v;
++        const int32_t K_ring = (int32_t) mctx_cur->get_ring_k_max();
++
++        ggml_tensor * gdn_out = ggml_gated_delta_net_replay(
++            ctx0, q, k, v, g, b, s, mctx_cur->get_ring_l(il), inp->replay_meta, K_ring, false);
++        const int64_t attn_score_elems = S_v * H_v * n_seq_tokens * n_seqs;
++
++        ggml_tensor * output = ggml_view_4d(ctx0, gdn_out,
++            S_v, H_v, n_seq_tokens, n_seqs,
++            ggml_row_size(gdn_out->type, S_v),
++            ggml_row_size(gdn_out->type, S_v * H_v),
++            ggml_row_size(gdn_out->type, S_v * H_v * n_seq_tokens),
++            0);
++        cb(output, "attn_output", il);
++
++        const size_t row_size = hparams.n_embd_s() * ggml_element_size(ssm_states_all);
++
++        ggml_tensor * src = ggml_view_3d(ctx0, gdn_out,
++            D, n_seqs, 1,
++            ggml_row_size(gdn_out->type, D),
++            ggml_row_size(gdn_out->type, D * n_seqs),
++            ggml_row_size(gdn_out->type, attn_score_elems));
++
++        ggml_tensor * dst = ggml_view_3d(ctx0, ssm_states_all,
++            D, n_seqs, 1,
++            ssm_states_all->nb[1],
++            (size_t) mem_size * row_size,
++            (size_t) kv_head * row_size);
++
++        ggml_build_forward_expand(gf, ggml_cpy(ctx0, src, dst));
++        build_rs_ring_extra(inp, mctx_cur->get_ring_l(il), (int32_t) n_seqs);
++
++        return output;
++    }
++
+     if (!keep) {
+         auto attn_out = build_delta_net(q, k, v, g, b, s);
+         ggml_tensor * output    = attn_out.first;
 diff --git a/src/models/dflash.cpp b/src/models/dflash.cpp
 index 98a8d1d..7068474 100644
 --- a/src/models/dflash.cpp
@@ -2236,6 +3481,28 @@ index b92c897..d0baadc 100644
  }
  
  // DSV4 DSpark decoder, dual-mode by batch type (see graph_base):
+diff --git a/src/models/gemma4-assistant.cpp b/src/models/gemma4-assistant.cpp
+index 48b7aa8..ebcb5ae 100644
+--- a/src/models/gemma4-assistant.cpp
++++ b/src/models/gemma4-assistant.cpp
+@@ -120,7 +120,7 @@ llama_model_gemma4_assistant::graph::graph(const llm_graph_params & params) :
+     ggml_tensor * xh = ggml_concat(ctx0, x, inp_h, 0);
+     cb(xh, "inp_xh", -1);
+ 
+-    ggml_tensor * cur = ggml_mul_mat(ctx0, model.nextn_proj_pre, xh);
++    ggml_tensor * cur = build_lora_mm(model.nextn_proj_pre, xh);
+     cb(cur, "pre_proj", -1);
+ 
+     auto *        inp_attn    = build_attn_inp_kv_iswa();
+@@ -189,7 +189,7 @@ llama_model_gemma4_assistant::graph::graph(const llm_graph_params & params) :
+     cb(logits, "result_output", -1);
+     res->t_logits = logits;
+ 
+-    ggml_tensor * h_next = ggml_mul_mat(ctx0, model.nextn_proj_post, cur);
++    ggml_tensor * h_next = build_lora_mm(model.nextn_proj_post, cur);
+     cb(h_next, "h_nextn", -1);
+     res->t_h_nextn = h_next;
+ 
 diff --git a/src/models/gemma4.cpp b/src/models/gemma4.cpp
 index 491ef12..fd6a4bf 100644
 --- a/src/models/gemma4.cpp
@@ -2987,6 +4254,18 @@ index 03e59bd..70f4a90 100644
      // {n_embd, n_seq_tokens, n_seqs} => {n_embd, n_tokens}
      y = ggml_reshape_2d(ctx0, y, y->ne[0], n_seq_tokens * n_seqs);
      y = build_lora_mm(model.layers[il].shortconv.out_proj, y);
+diff --git a/src/models/lfm2.cpp b/src/models/lfm2.cpp
+index 86b948c..7dfad14 100644
+--- a/src/models/lfm2.cpp
++++ b/src/models/lfm2.cpp
+@@ -209,6 +209,7 @@ llama_model_lfm2::graph<iswa>::graph(const llm_graph_params & params) :
+ 
+     for (int il = 0; il < n_layer; ++il) {
+         res->t_layer_inp[il] = cur;
++        emit_layer_inp_dev_tap(il, cur);
+ 
+         const bool is_moe_layer = il >= static_cast<int>(hparams.n_layer_dense_lead);
+ 
 diff --git a/src/models/models.h b/src/models/models.h
 index b12642f..077bf17 100644
 --- a/src/models/models.h
@@ -3089,10 +4368,18 @@ index b12642f..077bf17 100644
      // indexed by physical layer - core_start
      std::vector<loop_layer> loop_layers;
 diff --git a/src/models/qwen35moe.cpp b/src/models/qwen35moe.cpp
-index c92b84d..26456ed 100644
+index c92b84d..50389df 100644
 --- a/src/models/qwen35moe.cpp
 +++ b/src/models/qwen35moe.cpp
-@@ -468,23 +468,11 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_ffn(ggml_tensor * cur, c
+@@ -174,6 +174,7 @@ llama_model_qwen35moe::graph::graph(const llm_graph_params & params) :
+     // MTP/NextN layers are loaded as extra decoder blocks but not executed in the main pass.
+     for (int il = 0; il < n_layer; ++il) {
+         res->t_layer_inp[il] = inpL;
++        emit_layer_inp_dev_tap(il, inpL);
+ 
+         ggml_tensor * inpSA = inpL;
+ 
+@@ -468,23 +469,11 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_ffn(ggml_tensor * cur, c
      // Check if this is an MoE layer
      GGML_ASSERT(model.layers[il].ffn_gate_inp != nullptr);
  
@@ -3120,7 +4407,7 @@ index c92b84d..26456ed 100644
              build_ffn(cur,
                  model.layers[il].ffn_up_shexp, NULL, model.layers[il].ffn_up_shexp_s,
                  model.layers[il].ffn_gate_shexp, NULL, model.layers[il].ffn_gate_shexp_s,
-@@ -503,11 +491,28 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_ffn(ggml_tensor * cur, c
+@@ -503,11 +492,28 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_ffn(ggml_tensor * cur, c
          shared_gate = ggml_sigmoid(ctx0, shared_gate);
          cb(shared_gate, "shared_expert_gate_sigmoid", il);
  
@@ -3150,3 +4437,57 @@ index c92b84d..26456ed 100644
          cur = ggml_add(ctx0, moe_out, ffn_shexp);
          cb(cur, "ffn_out", il);
      } else {
+@@ -636,23 +642,11 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llm_graph_params & params)
+     cur = build_norm(cur, layer.attn_post_norm, nullptr, LLM_NORM_RMS, il);
+     cb(cur, "mtp_attn_post_norm", il);
+ 
+-    // MoE FFN  -  routed experts plus gated shared expert (mirrors qwen35moe).
+-    ggml_tensor * moe_out =
+-        build_moe_ffn(cur,
+-            layer.ffn_gate_inp,
+-            layer.ffn_up_exps,
+-            layer.ffn_gate_exps,
+-            layer.ffn_down_exps,
+-            nullptr,
+-            n_expert, n_expert_used,
+-            LLM_FFN_SILU, true,
+-            hparams.expert_weights_scale,
+-            LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
+-            nullptr, layer.ffn_gate_up_exps);
+-    cb(moe_out, "mtp_ffn_moe_out", il);
+-
++    // MoE FFN - build shared expert lazily before build_moe_ffn so Slice P1/L2 can overlap it on GPU
++    // concurrently with CPU routed experts (mirrors build_layer_ffn).
++    ggml_tensor * ffn_shexp = nullptr;
+     if (layer.ffn_up_shexp != nullptr) {
+-        ggml_tensor * ffn_shexp =
++        ffn_shexp =
+             build_ffn(cur,
+                 layer.ffn_up_shexp,   nullptr, layer.ffn_up_shexp_s,
+                 layer.ffn_gate_shexp, nullptr, layer.ffn_gate_shexp_s,
+@@ -667,7 +661,25 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llm_graph_params & params)
+ 
+         ffn_shexp = ggml_mul(ctx0, ffn_shexp, shared_gate);
+         cb(ffn_shexp, "mtp_ffn_shexp_gated", il);
++    }
++
++    ggml_tensor * moe_out =
++        build_moe_ffn(cur,
++            layer.ffn_gate_inp,
++            layer.ffn_up_exps,
++            layer.ffn_gate_exps,
++            layer.ffn_down_exps,
++            nullptr,
++            n_expert, n_expert_used,
++            LLM_FFN_SILU, true,
++            hparams.expert_weights_scale,
++            LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
++            nullptr, layer.ffn_gate_up_exps,
++            nullptr, nullptr, 1e-5f,
++            ffn_shexp);
++    cb(moe_out, "mtp_ffn_moe_out", il);
+ 
++    if (ffn_shexp != nullptr) {
+         cur = ggml_add(ctx0, moe_out, ffn_shexp);
+     } else {
+         cur = moe_out;

@@ -1,5 +1,510 @@
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 5b997e9..6c51723 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -192,6 +192,8 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
+     llama_build_and_test(test-batch-alloc.cpp  LABEL behavior  LINK llama)
+     llama_build_and_test(test-kv-cache.cpp LABEL behavior)
+     target_include_directories(test-kv-cache PRIVATE ${PROJECT_SOURCE_DIR}/src)
++    llama_build_and_test(test-moe-cache-w4.cpp LABEL behavior LINK ggml)
++    target_include_directories(test-moe-cache-w4 PRIVATE ${PROJECT_SOURCE_DIR}/src)
+     llama_build_and_test(test-chat.cpp  LABEL behavior  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+     target_include_directories(test-chat PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+     target_link_libraries(test-chat PRIVATE server-context)
+diff --git a/tests/llama-context/cases-rs.cpp b/tests/llama-context/cases-rs.cpp
+index a26322b..e90b94c 100644
+--- a/tests/llama-context/cases-rs.cpp
++++ b/tests/llama-context/cases-rs.cpp
+@@ -11,6 +11,7 @@
+ 
+ #include <algorithm>
+ #include <cmath>
++#include <cstdlib>
+ #include <string>
+ #include <vector>
+ 
+@@ -487,6 +488,470 @@ struct case_shared_seq_reserve : ctx_test {
+     }
+ };
+ 
++namespace {
++
++// RAII guard for temporarily overriding an environment variable (restored on scope exit)
++struct scoped_env_var {
++    std::string name;
++    bool        had_prev = false;
++    std::string prev_val;
++
++    scoped_env_var(const char * var_name, const char * value) : name(var_name) {
++        const char * cur = std::getenv(name.c_str());
++        if (cur != nullptr) {
++            had_prev = true;
++            prev_val = cur;
++        }
++        set(value);
++    }
++
++    ~scoped_env_var() {
++        if (had_prev) {
++            set(prev_val.c_str());
++        } else {
++            unset();
++        }
++    }
++
++    scoped_env_var(const scoped_env_var &) = delete;
++    scoped_env_var & operator=(const scoped_env_var &) = delete;
++
++private:
++    void set(const char * value) {
++#ifdef _WIN32
++        _putenv_s(name.c_str(), value != nullptr ? value : "");
++#else
++        if (value != nullptr) {
++            setenv(name.c_str(), value, 1);
++        } else {
++            unsetenv(name.c_str());
++        }
++#endif
++    }
++
++    void unset() {
++#ifdef _WIN32
++        _putenv_s(name.c_str(), "");
++#else
++        unsetenv(name.c_str());
++#endif
++    }
++};
++
++} // namespace
++
++// ReplaySSM single-seq cycles: bank ping-pong, partial accept, full reject, and non-mutating state_get_size
++struct case_replay_ssm_single : ctx_test {
++    test_group group() const override { return TEST_GROUP_RS; }
++
++    const char * name() const override { return "replay_ssm_single"; }
++
++    const char * description() const override {
++        return "bank ping-pong, full reject, partial accept, and non-mutating state_get_size match no-replay and clean refs";
++    }
++
++    case_result run(model_run & mr) const override {
++        const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(mr.model));
++
++        const auto make_ctx_single = [&]() {
++            ctx_opts opts;
++            opts.n_ctx     = 256;
++            opts.n_batch   = 64;
++            opts.n_ubatch  = 64;
++            opts.n_seq_max = 1;
++            opts.n_rs_seq  = 4;
++            return mr.ctx(opts);
++        };
++
++        const auto run_cycles = [&](llama_context * ctx, std::vector<float> & out_logits, std::string & err) -> bool {
++            // Prefix longer than n_rs_seq + 1 commits cleanly to base state
++            if (!decode_gen(ctx, n_vocab, 0, 0, 16)) {
++                err = "prefix decode failed";
++                return false;
++            }
++
++            // Cycle 0 (bank 0 -> 1): partial accept (decode 4, rollback 2)
++            if (!decode_gen(ctx, n_vocab, 0, 16, 20) ||
++                !llama_memory_seq_rm(llama_get_memory(ctx), 0, 18, -1)) {
++                err = "cycle 0 partial accept failed";
++                return false;
++            }
++
++            // Cycle 1 (bank 1 -> 0): full reject of all 3 draft tokens (decode 4, rollback 3)
++            if (!decode_gen(ctx, n_vocab, 0, 18, 22) ||
++                !llama_memory_seq_rm(llama_get_memory(ctx), 0, 19, -1)) {
++                err = "cycle 1 full reject failed";
++                return false;
++            }
++
++            // Cycle 2 (bank 0 -> 1): partial accept (decode 4, rollback 1)
++            if (!decode_gen(ctx, n_vocab, 0, 19, 23) ||
++                !llama_memory_seq_rm(llama_get_memory(ctx), 0, 22, -1)) {
++                err = "cycle 2 partial accept failed";
++                return false;
++            }
++
++            // Cycle 3 (bank 1 -> 0): query state_get_size and state_seq_get_size before rolling back
++            if (!decode_gen(ctx, n_vocab, 0, 22, 26)) {
++                err = "cycle 3 decode failed";
++                return false;
++            }
++
++            const size_t sz_all = llama_state_get_size(ctx);
++            const size_t sz_seq = llama_state_seq_get_size_ext(ctx, 0, 0);
++            if (sz_all == 0 || sz_seq == 0) {
++                err = "state size queries returned 0";
++                return false;
++            }
++
++            // Size queries must not flush replay or wipe rs_max
++            if (!llama_memory_seq_rm(llama_get_memory(ctx), 0, 23, -1)) {
++                err = "rollback failed after state_get_size / state_seq_get_size";
++                return false;
++            }
++
++            // Continuation decode at pos 23
++            if (!decode_one(ctx, gen_token(n_vocab, 0, 23), 23, 0)) {
++                err = "verification decode failed";
++                return false;
++            }
++
++            const float * logits = llama_get_logits_ith(ctx, 0);
++            if (logits == nullptr) {
++                err = "missing verification logits";
++                return false;
++            }
++            out_logits.assign(logits, logits + n_vocab);
++            return true;
++        };
++
++        constexpr float nmse_eps_replay = 1e-6f;
++        constexpr float nmse_eps_clean  = 1e-2f;
++
++        std::vector<float> logits_test;
++        std::vector<float> logits_no_replay;
++        std::vector<float> logits_clean;
++        std::string err;
++
++        // 1. ReplaySSM ON (default)
++        {
++            llama_context_ptr ctx_test = make_ctx_single();
++            if (!ctx_test) {
++                return case_result::fail();
++            }
++            if (llama_n_rs_seq(ctx_test.get()) < 4) {
++                return case_result::skip("n_rs_seq is too small");
++            }
++            CTX_REQUIRE(run_cycles(ctx_test.get(), logits_test, err), "ReplaySSM ON: " + err);
++        }
++
++        // 2. ReplaySSM OFF reference executing the exact same batches and rollbacks
++        {
++            llama_context_ptr ctx_ref_no_replay;
++            {
++                scoped_env_var disable_replay("ORION_DISABLE_W1_REPLAYSSM", "1");
++                ctx_ref_no_replay = make_ctx_single();
++            }
++            if (!ctx_ref_no_replay) {
++                return case_result::fail();
++            }
++            CTX_REQUIRE(run_cycles(ctx_ref_no_replay.get(), logits_no_replay, err), "ReplaySSM OFF: " + err);
++        }
++
++        const logits_diff diff_replay = compare_logits(logits_test.data(), logits_no_replay.data(), n_vocab);
++        CTX_REQUIRE(diff_replay.nmse() <= nmse_eps_replay,
++                "ReplaySSM ON vs OFF mismatch (max diff " + std::to_string(diff_replay.diff_max) +
++                ", nmse " + std::to_string(diff_replay.nmse()) + ")");
++
++        // 3. Clean no-rollback reference (different batch sizes may differ on quantized models)
++        {
++            llama_context_ptr ctx_clean = make_ctx_single();
++            if (!ctx_clean) {
++                return case_result::fail();
++            }
++            CTX_REQUIRE(decode_gen(ctx_clean.get(), n_vocab, 0, 0, 16) &&
++                        decode_gen(ctx_clean.get(), n_vocab, 0, 16, 18) &&
++                        decode_one(ctx_clean.get(), gen_token(n_vocab, 0, 18), 18, 0) &&
++                        decode_gen(ctx_clean.get(), n_vocab, 0, 19, 22) &&
++                        decode_one(ctx_clean.get(), gen_token(n_vocab, 0, 22), 22, 0) &&
++                        decode_one(ctx_clean.get(), gen_token(n_vocab, 0, 23), 23, 0),
++                    "clean reference decode failed");
++            const float * l_clean = llama_get_logits_ith(ctx_clean.get(), 0);
++            CTX_REQUIRE(l_clean != nullptr, "missing clean reference logits");
++            logits_clean.assign(l_clean, l_clean + n_vocab);
++        }
++
++        const logits_diff diff_clean = compare_logits(logits_test.data(), logits_clean.data(), n_vocab);
++        CTX_REQUIRE(diff_clean.nmse() <= nmse_eps_clean,
++                "ReplaySSM vs clean ref mismatch (max diff " + std::to_string(diff_clean.diff_max) +
++                ", nmse " + std::to_string(diff_clean.nmse()) + ")");
++
++        TLOG_INF("%s: ReplaySSM single-seq matched (vs OFF max diff %g, nmse %g; vs clean max diff %g, nmse %g)\n",
++                __func__,
++                (double) diff_replay.diff_max, diff_replay.nmse(),
++                (double) diff_clean.diff_max,  diff_clean.nmse());
++
++        return case_result::pass();
++    }
++};
++
++// ReplaySSM multi-seq: seq_cp + rollback, seq_keep rs_idx reset, and multi-seq cell swap preserving bystander ring_l
++struct case_replay_ssm_multi : ctx_test {
++    test_group group() const override { return TEST_GROUP_RS; }
++
++    const char * name() const override { return "replay_ssm_multi"; }
++
++    const char * description() const override {
++        return "seq_cp with pending rollback, seq_keep rs_idx reset, and multi-seq cell swaps preserve bystander ReplaySSM state";
++    }
++
++    std::string skip_reason(model_run & mr) const override {
++        if (arch_reserves_single_seq(mr.model)) {
++            return "multi-seq swap batch requires a multi-seq graph";
++        }
++
++        return ctx_test::skip_reason(mr);
++    }
++
++    case_result run(model_run & mr) const override {
++        const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(mr.model));
++
++        const auto make_ctx_multi = [&](uint32_t n_seq_max) {
++            ctx_opts opts;
++            opts.n_ctx      = 512;
++            opts.n_batch    = 128;
++            opts.n_ubatch   = 64;
++            opts.n_seq_max  = n_seq_max;
++            opts.n_rs_seq   = 4;
++            opts.kv_unified = 1;
++            return mr.ctx(opts);
++        };
++
++        constexpr float nmse_eps_replay = 1e-6f;
++        constexpr float nmse_eps_clean  = 1e-2f;
++        constexpr float nmse_eps_keep   = 1e-3f;
++        constexpr float nmse_eps_strict = 1e-4f;
++
++        // Part 1: seq_cp while seq 0 has a pending rollback, followed by seq_keep rs_idx reset
++        {
++            const auto run_part1 = [&](llama_context * ctx,
++                                       std::vector<float> (&out_cp)[2],
++                                       std::vector<float> & out_keep,
++                                       std::string & err) -> bool {
++                if (!decode_gen(ctx, n_vocab, 0, 0, 12) ||
++                    !decode_gen(ctx, n_vocab, 0, 12, 16) ||
++                    !llama_memory_seq_rm(llama_get_memory(ctx), 0, 14, -1)) {
++                    err = "seq_cp setup rollback failed";
++                    return false;
++                }
++
++                // Copy rolled-back seq 0 into seq 1; both must inherit rs_idx and replay_len
++                llama_memory_seq_cp(llama_get_memory(ctx), 0, 1, -1, -1);
++
++                for (llama_seq_id s : { 0, 1 }) {
++                    const llama_token tok = gen_token(n_vocab, s, 14);
++                    if (!decode_one(ctx, tok, 14, s)) {
++                        err = "post-seq_cp decode failed for seq " + std::to_string(s);
++                        return false;
++                    }
++                    const float * l = llama_get_logits_ith(ctx, 0);
++                    if (l == nullptr) {
++                        err = "missing post-seq_cp logits for seq " + std::to_string(s);
++                        return false;
++                    }
++                    out_cp[s].assign(l, l + n_vocab);
++                }
++
++                // Pending rollback on seq 0 dropped by seq_keep(1) must reset rs_idx[0]
++                if (!decode_gen(ctx, n_vocab, 0, 15, 19) ||
++                    !llama_memory_seq_rm(llama_get_memory(ctx), 0, 17, -1)) {
++                    err = "seq_keep setup rollback failed";
++                    return false;
++                }
++                llama_memory_seq_keep(llama_get_memory(ctx), 1);
++
++                if (!decode_gen(ctx, n_vocab, 0, 0, 8) ||
++                    !decode_one(ctx, gen_token(n_vocab, 0, 8), 8, 0)) {
++                    err = "post-seq_keep reuse decode failed";
++                    return false;
++                }
++                const float * lk = llama_get_logits_ith(ctx, 0);
++                if (lk == nullptr) {
++                    err = "missing post-seq_keep logits";
++                    return false;
++                }
++                out_keep.assign(lk, lk + n_vocab);
++                return true;
++            };
++
++            std::vector<float> logits_test[2];
++            std::vector<float> logits_no_replay[2];
++            std::vector<float> logits_clean[2];
++            std::vector<float> logits_keep;
++            std::vector<float> logits_keep_no_replay;
++            std::vector<float> logits_fresh;
++            std::string err;
++
++            // 1a. ReplaySSM ON: seq_cp rollback + seq_keep rs_idx reset
++            {
++                llama_context_ptr ctx_test = make_ctx_multi(2);
++                if (!ctx_test) {
++                    return case_result::fail();
++                }
++                if (llama_n_rs_seq(ctx_test.get()) < 4) {
++                    return case_result::skip("n_rs_seq is too small");
++                }
++                CTX_REQUIRE(run_part1(ctx_test.get(), logits_test, logits_keep, err), "ReplaySSM ON: " + err);
++            }
++
++            // 1b. ReplaySSM OFF reference executing the exact same batches, rollbacks, and seq_keep
++            {
++                llama_context_ptr ctx_ref_no_replay;
++                {
++                    scoped_env_var disable_replay("ORION_DISABLE_W1_REPLAYSSM", "1");
++                    ctx_ref_no_replay = make_ctx_multi(2);
++                }
++                if (!ctx_ref_no_replay) {
++                    return case_result::fail();
++                }
++                CTX_REQUIRE(run_part1(ctx_ref_no_replay.get(), logits_no_replay, logits_keep_no_replay, err),
++                        "ReplaySSM OFF: " + err);
++            }
++
++            for (llama_seq_id s : { 0, 1 }) {
++                const logits_diff d = compare_logits(logits_test[s].data(), logits_no_replay[s].data(), n_vocab);
++                CTX_REQUIRE(d.nmse() <= nmse_eps_replay,
++                        "post-seq_cp ReplaySSM ON vs OFF mismatch for seq " + std::to_string(s) +
++                        " (max diff " + std::to_string(d.diff_max) + ", nmse " + std::to_string(d.nmse()) + ")");
++            }
++
++            {
++                const logits_diff d_keep_off = compare_logits(logits_keep.data(), logits_keep_no_replay.data(), n_vocab);
++                CTX_REQUIRE(d_keep_off.nmse() <= nmse_eps_replay,
++                        "post-seq_keep ReplaySSM ON vs OFF mismatch (max diff " + std::to_string(d_keep_off.diff_max) +
++                        ", nmse " + std::to_string(d_keep_off.nmse()) + ")");
++            }
++
++            // 1c. Clean no-rollback reference
++            {
++                llama_context_ptr ctx_clean = make_ctx_multi(2);
++                if (!ctx_clean) {
++                    return case_result::fail();
++                }
++                CTX_REQUIRE(decode_gen(ctx_clean.get(), n_vocab, 0, 0, 14), "seq_cp clean ref setup failed");
++                llama_memory_seq_cp(llama_get_memory(ctx_clean.get()), 0, 1, -1, -1);
++
++                for (llama_seq_id s : { 0, 1 }) {
++                    const llama_token tok = gen_token(n_vocab, s, 14);
++                    CTX_REQUIRE(decode_one(ctx_clean.get(), tok, 14, s),
++                            "post-seq_cp clean ref decode failed for seq " + std::to_string(s));
++                    const float * lc = llama_get_logits_ith(ctx_clean.get(), 0);
++                    CTX_REQUIRE(lc != nullptr, "missing post-seq_cp clean ref logits");
++                    logits_clean[s].assign(lc, lc + n_vocab);
++                }
++            }
++
++            for (llama_seq_id s : { 0, 1 }) {
++                const logits_diff d = compare_logits(logits_test[s].data(), logits_clean[s].data(), n_vocab);
++                CTX_REQUIRE(d.nmse() <= nmse_eps_clean,
++                        "post-seq_cp vs clean ref mismatch for seq " + std::to_string(s) +
++                        " (max diff " + std::to_string(d.diff_max) + ", nmse " + std::to_string(d.nmse()) + ")");
++            }
++
++            // 1d. Fresh reference for post-seq_keep reuse (seq 1 still occupies unified KV slots in ctx_test)
++            {
++                llama_context_ptr ctx_fresh = make_ctx_multi(2);
++                if (!ctx_fresh) {
++                    return case_result::fail();
++                }
++                CTX_REQUIRE(decode_gen(ctx_fresh.get(), n_vocab, 0, 0, 8) &&
++                            decode_one(ctx_fresh.get(), gen_token(n_vocab, 0, 8), 8, 0),
++                        "post-seq_keep fresh ref decode failed");
++                const float * lf = llama_get_logits_ith(ctx_fresh.get(), 0);
++                CTX_REQUIRE(lf != nullptr, "missing post-seq_keep fresh ref logits");
++                logits_fresh.assign(lf, lf + n_vocab);
++            }
++
++            const logits_diff d_keep = compare_logits(logits_keep.data(), logits_fresh.data(), n_vocab);
++            CTX_REQUIRE(d_keep.nmse() <= nmse_eps_keep,
++                    "post-seq_keep seq 0 vs fresh ref logits mismatch (max diff " + std::to_string(d_keep.diff_max) +
++                    ", nmse " + std::to_string(d_keep.nmse()) + ")");
++        }
++
++        // Part 2: multi-seq swap displacing inactive bystander seq 1 (both full pending and pre-rolled-back)
++        for (const bool rollback_bystander : { false, true }) {
++            const llama_pos next_pos = rollback_bystander ? 10 : 12;
++            const llama_token tok_b  = gen_token(n_vocab, 1, next_pos);
++            std::vector<float> logits_swap;
++            std::vector<float> logits_ref;
++
++            // 2a. Swapped context: decode {seq 0, seq 2} displaces bystander seq 1 from cell 1 to cell 2
++            {
++                llama_context_ptr ctx_swap = make_ctx_multi(3);
++                if (!ctx_swap) {
++                    return case_result::fail();
++                }
++                for (llama_seq_id s = 0; s < 3; ++s) {
++                    CTX_REQUIRE(decode_gen(ctx_swap.get(), n_vocab, s, 0, 8) &&
++                                decode_gen(ctx_swap.get(), n_vocab, s, 8, 12),
++                            "swap setup decode failed for seq " + std::to_string(s));
++                }
++                if (rollback_bystander) {
++                    CTX_REQUIRE(llama_memory_seq_rm(llama_get_memory(ctx_swap.get()), 1, 10, -1),
++                            "bystander rollback failed");
++                }
++                {
++                    common_batch batch(ctx_swap.get());
++                    batch.add(gen_token(n_vocab, 0, 12), 12, 0, false);
++                    batch.add(gen_token(n_vocab, 2, 12), 12, 2, false);
++                    CTX_REQUIRE(llama_process(ctx_swap.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0,
++                            "multi-seq swap batch failed");
++                }
++                CTX_REQUIRE(decode_one(ctx_swap.get(), tok_b, next_pos, 1),
++                        "bystander continuation decode failed");
++                const float * l_swap = llama_get_logits_ith(ctx_swap.get(), 0);
++                CTX_REQUIRE(l_swap != nullptr, "missing bystander swap logits");
++                logits_swap.assign(l_swap, l_swap + n_vocab);
++            }
++
++            // 2b. Unswapped reference context: advance seq 0 and seq 2 separately (same n_kv, never swaps cell 1)
++            {
++                llama_context_ptr ctx_ref = make_ctx_multi(3);
++                if (!ctx_ref) {
++                    return case_result::fail();
++                }
++                for (llama_seq_id s = 0; s < 3; ++s) {
++                    CTX_REQUIRE(decode_gen(ctx_ref.get(), n_vocab, s, 0, 8) &&
++                                decode_gen(ctx_ref.get(), n_vocab, s, 8, 12),
++                            "swap ref setup decode failed for seq " + std::to_string(s));
++                }
++                if (rollback_bystander) {
++                    CTX_REQUIRE(llama_memory_seq_rm(llama_get_memory(ctx_ref.get()), 1, 10, -1),
++                            "bystander ref rollback failed");
++                }
++                CTX_REQUIRE(decode_one(ctx_ref.get(), gen_token(n_vocab, 0, 12), 12, 0) &&
++                            decode_one(ctx_ref.get(), gen_token(n_vocab, 2, 12), 12, 2),
++                        "swap ref seq 0/2 advance failed");
++                CTX_REQUIRE(decode_one(ctx_ref.get(), tok_b, next_pos, 1),
++                        "bystander ref continuation decode failed");
++                const float * l_ref = llama_get_logits_ith(ctx_ref.get(), 0);
++                CTX_REQUIRE(l_ref != nullptr, "missing bystander ref logits");
++                logits_ref.assign(l_ref, l_ref + n_vocab);
++            }
++
++            const logits_diff diff = compare_logits(logits_swap.data(), logits_ref.data(), n_vocab);
++            CTX_REQUIRE(diff.nmse() <= nmse_eps_strict,
++                    "bystander logits mismatch after multi-seq swap (rollback=" +
++                    std::to_string((int) rollback_bystander) + ", max diff " +
++                    std::to_string(diff.diff_max) + ", nmse " + std::to_string(diff.nmse()) + ")");
++        }
++
++        TLOG_INF("%s: ReplaySSM multi-seq seq_cp, seq_keep, and bystander swap passed\n", __func__);
++
++        return case_result::pass();
++    }
++};
++
+ std::vector<ctx_test_ptr> make_rs_cases() {
+     std::vector<ctx_test_ptr> cases;
+ 
+@@ -494,6 +959,8 @@ std::vector<ctx_test_ptr> make_rs_cases() {
+     cases.push_back(std::make_unique<case_rollback_bound>());
+     cases.push_back(std::make_unique<case_multi_seq_split_replay>());
+     cases.push_back(std::make_unique<case_shared_seq_reserve>());
++    cases.push_back(std::make_unique<case_replay_ssm_single>());
++    cases.push_back(std::make_unique<case_replay_ssm_multi>());
+ 
+     return cases;
+ }
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index 9b8d701..dd49288 100644
+index 9b8d701..4f7a6c8 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
 @@ -2495,6 +2495,69 @@ struct test_swiglu_clamp : public test_case {
@@ -72,7 +577,200 @@ index 9b8d701..dd49288 100644
  // GGML_OP_GET_ROWS
  struct test_get_rows : public test_case {
      const ggml_type type;
-@@ -10907,7 +10970,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -5520,6 +5583,192 @@ struct test_gated_delta_net_cache_fusion : public test_case {
+     }
+ };
+ 
++// GGML_OP_GATED_DELTA_NET (ReplaySSM ring-buffer replay, flush_only, and same_state_buf cache fusion)
++struct test_gated_delta_net_replay : public test_case {
++    const ggml_type type;
++    const int64_t head_count; // H_k (neqk1)
++    const int64_t head_size;  // S_v
++    const int64_t n_seq_tokens;
++    const int64_t n_seqs;
++    const int     v_repeat;   // H = head_count * v_repeat
++    const int64_t K_ring;
++    const int32_t d_tau;
++    const bool    write_pending;
++    const bool    flush_only;
++    const bool    same_state_buf;
++
++    std::string vars() override {
++        return VARS_TO_STR11(type, head_count, head_size, n_seq_tokens, n_seqs, v_repeat, K_ring, d_tau, write_pending, flush_only, same_state_buf);
++    }
++
++    std::string op_desc(ggml_tensor * t) override {
++        GGML_UNUSED(t);
++        return "GATED_DELTA_NET_REPLAY";
++    }
++
++    bool run_whole_graph() override { return true; }
++
++    double max_nmse_err() override { return 1e-6; }
++
++    test_gated_delta_net_replay(
++            ggml_type type = GGML_TYPE_F32,
++            int64_t head_count = 4, int64_t head_size = 128, int64_t n_seq_tokens = 4, int64_t n_seqs = 1,
++            int v_repeat = 2, int64_t K_ring = 4, int32_t d_tau = 2,
++            bool write_pending = true, bool flush_only = false, bool same_state_buf = false)
++        : type(type), head_count(head_count), head_size(head_size), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs),
++          v_repeat(v_repeat), K_ring(K_ring), d_tau(d_tau),
++          write_pending(write_pending), flush_only(flush_only), same_state_buf(same_state_buf) {}
++
++    int64_t ring_tok_floats() const {
++        const int64_t H_k = head_count;
++        const int64_t H_v = head_count * v_repeat;
++        return ((H_k * head_size + H_v * head_size + 2 * H_v + 3) / 4) * 4;
++    }
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        const int64_t S_v      = head_size;
++        const int64_t H_k      = head_count;
++        const int64_t H_v      = head_count * v_repeat;
++        const int64_t D        = S_v * S_v * H_v;
++        const int64_t mem_size = n_seqs + 1;
++        const int64_t rtok     = ring_tok_floats();
++        const int64_t attn_score_elems = S_v * H_v * n_seq_tokens * n_seqs;
++
++        ggml_tensor * q    = ggml_new_tensor_4d(ctx, type, S_v, H_k, n_seq_tokens, n_seqs);
++        ggml_tensor * k    = ggml_new_tensor_4d(ctx, type, S_v, H_k, n_seq_tokens, n_seqs);
++        ggml_tensor * v    = ggml_new_tensor_4d(ctx, type, S_v, H_v, n_seq_tokens, n_seqs);
++        ggml_tensor * g    = ggml_new_tensor_4d(ctx, type, 1,   H_v, n_seq_tokens, n_seqs);
++        ggml_tensor * beta = ggml_new_tensor_4d(ctx, type, 1,   H_v, n_seq_tokens, n_seqs);
++        ggml_tensor * ring = ggml_new_tensor_2d(ctx, type, rtok * K_ring, mem_size * 2);
++        ggml_tensor * meta = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 6, n_seqs);
++        ggml_set_name(q,    "q");
++        ggml_set_name(k,    "k");
++        ggml_set_name(v,    "v");
++        ggml_set_name(g,    "g");
++        ggml_set_name(beta, "beta");
++        ggml_set_name(ring, "ring");
++        ggml_set_name(meta, "replay_meta");
++
++        q = ggml_l2_norm(ctx, q, 1e-6f);
++        k = ggml_l2_norm(ctx, k, 1e-6f);
++
++        ggml_tensor * cache = nullptr;
++        ggml_tensor * state = nullptr;
++        if (same_state_buf) {
++            cache = ggml_new_tensor_2d(ctx, type, D, mem_size);
++            ggml_set_name(cache, "state");
++            state = ggml_view_4d(ctx, cache, S_v, S_v, H_v, n_seqs,
++                    ggml_row_size(type, S_v), ggml_row_size(type, S_v * S_v), cache->nb[1], 0);
++        } else {
++            state = ggml_new_tensor_4d(ctx, type, S_v, S_v, H_v, n_seqs);
++            ggml_set_name(state, "state");
++        }
++
++        ggml_tensor * gdn_out = ggml_gated_delta_net_replay(
++            ctx, q, k, v, g, beta, state, ring, meta, K_ring, flush_only);
++        ggml_set_name(gdn_out, "gdn_replay_out");
++
++        ggml_tensor * state_out = nullptr;
++        if (same_state_buf) {
++            ggml_tensor * src = ggml_view_3d(ctx, gdn_out, D, n_seqs, 1,
++                    ggml_row_size(gdn_out->type, D),
++                    ggml_row_size(gdn_out->type, D * n_seqs),
++                    ggml_row_size(gdn_out->type, attn_score_elems));
++            ggml_tensor * dst = ggml_view_3d(ctx, cache, D, n_seqs, 1,
++                    cache->nb[1], mem_size * cache->nb[1], 0);
++            ggml_tensor * cpy = ggml_cpy(ctx, src, dst);
++            ggml_set_name(cpy, "gdn_replay_cache_cpy");
++            state_out = ggml_reshape_1d(ctx, ggml_cont(ctx, cpy), D * n_seqs);
++        } else {
++            ggml_tensor * src = ggml_view_1d(ctx, gdn_out, D * n_seqs,
++                    ggml_row_size(gdn_out->type, attn_score_elems));
++            state_out = ggml_cont(ctx, src);
++        }
++
++        if (flush_only) {
++            ggml_set_name(state_out, "out");
++            return state_out;
++        }
++
++        // keep state_out as src[0] so gdn_out -> cpy stay adjacent for CUDA cache fusion
++        ggml_tensor * attn = ggml_view_1d(ctx, gdn_out, attn_score_elems, 0);
++        ggml_tensor * out  = ggml_concat(ctx, state_out, attn, 0);
++
++        if (write_pending) {
++            const int64_t n_ring_tok = std::min<int64_t>(n_seq_tokens, K_ring);
++            ggml_tensor * ring_b1 = ggml_view_2d(ctx, ring, rtok * n_ring_tok, n_seqs,
++                    ring->nb[1], (size_t) mem_size * ring->nb[1]);
++            ggml_tensor * ring_flat = ggml_reshape_1d(ctx, ggml_cont(ctx, ring_b1), rtok * n_ring_tok * n_seqs);
++            out = ggml_concat(ctx, out, ring_flat, 0);
++        }
++
++        ggml_set_name(out, "out");
++        return out;
++    }
++
++    void initialize_tensors(ggml_context * ctx) override {
++        const int64_t S_v      = head_size;
++        const int64_t H_k      = head_count;
++        const int64_t H_v      = head_count * v_repeat;
++        const int64_t mem_size = n_seqs + 1;
++        const int64_t rtok     = ring_tok_floats();
++        const int64_t r_v_off  = H_k * S_v;
++        const int64_t r_gb_off = r_v_off + H_v * S_v;
++
++        std::mt19937 gen(0x524550);
++        std::uniform_real_distribution<float> dist_k(-0.2f, 0.2f);
++        std::uniform_real_distribution<float> dist_v(-0.5f, 0.5f);
++        std::uniform_real_distribution<float> dist_g(-1.0f, -0.05f);
++        std::uniform_real_distribution<float> dist_b(0.0f, 1.0f);
++
++        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
++            if (ggml_is_view_op(t->op)) { continue; }
++            if (strcmp(t->name, "replay_meta") == 0) {
++                std::vector<int32_t> data(6 * n_seqs);
++                for (int64_t s = 0; s < n_seqs; ++s) {
++                    data[s * 6 + 0] = d_tau;
++                    data[s * 6 + 1] = 0; // read_bank
++                    data[s * 6 + 2] = 1; // write_bank
++                    data[s * 6 + 3] = write_pending ? 1 : 0;
++                    data[s * 6 + 4] = (int32_t) s; // src0_cell
++                    data[s * 6 + 5] = (int32_t) s; // dst_cell
++                }
++                ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(int32_t));
++            } else if (strcmp(t->name, "ring") == 0) {
++                std::vector<float> data(ggml_nelements(t), 0.0f);
++                const int64_t row_stride = rtok * K_ring;
++                // populate bank 0 with valid replay tokens; leave bank 1 zeroed
++                for (int64_t c = 0; c < mem_size; ++c) {
++                    for (int64_t tok = 0; tok < K_ring; ++tok) {
++                        float * rt = data.data() + c * row_stride + tok * rtok;
++                        for (int64_t i = 0; i < H_k * S_v; ++i) {
++                            rt[i] = dist_k(gen);
++                        }
++                        for (int64_t i = 0; i < H_v * S_v; ++i) {
++                            rt[r_v_off + i] = dist_v(gen);
++                        }
++                        for (int64_t h = 0; h < H_v; ++h) {
++                            rt[r_gb_off + h]       = dist_g(gen);
++                            rt[r_gb_off + H_v + h] = dist_b(gen);
++                        }
++                    }
++                }
++                ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(float));
++            } else if (strcmp(t->name, "g") == 0) {
++                init_tensor_uniform(t, -2.0f, -0.05f);
++            } else if (strcmp(t->name, "beta") == 0) {
++                init_tensor_uniform(t, 0.0f, 1.0f);
++            } else if (strcmp(t->name, "v") == 0) {
++                init_tensor_uniform(t, -0.3f, 2.0f);
++            } else if (strcmp(t->name, "state") == 0) {
++                init_tensor_uniform(t, -0.5f, 0.5f);
++            } else {
++                init_tensor_uniform(t);
++            }
++        }
++    }
++};
++
+ // GGML_OP_GATED_LINEAR_ATTN
+ struct test_gla : public test_case {
+     const ggml_type type;
+@@ -10907,7 +11156,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_BF16}) {
          for (int v : {0, 1}) {
              for (int op = 0; op < GGML_GLU_OP_COUNT; op++) {
@@ -81,7 +779,7 @@ index 9b8d701..dd49288 100644
                      continue;
                  }
  
-@@ -10940,6 +11003,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -10940,6 +11189,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
          }
      }
  
@@ -99,7 +797,7 @@ index 9b8d701..dd49288 100644
      for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_Q4_0}) {
          test_cases.emplace_back(new test_get_rows(type, 300*256,   5,         4,   1,   2, false));
          test_cases.emplace_back(new test_get_rows(type,     256,   80000, 70000,   2,   1, false));
-@@ -13346,6 +13420,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -13346,6 +13606,35 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {16, 1},  1025,  64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}));
      test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {16, 1}, 16384,   1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
  
@@ -113,6 +811,611 @@ index 9b8d701..dd49288 100644
 +    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, 1025, 1, false, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}));
 +    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, 1025, 4, false, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}));
 +
++    // Gemma-4 Global D=512 GQA decode & verify shapes (Orion Slice W3: Q8_0 ncols=8 and F16 ncols=4 for nb<=4; nb=8 verifies tile fallback)
++    for (int64_t kv : {256, 1024, 4096}) {
++        for (int64_t nb : {1, 2, 3, 4, 8}) {
++            // Gemma-4-26B shape: D=512, nh_kv=2, gqa=8, Q8_0 KV (permuted KV cache + contiguous)
++            test_cases.emplace_back(new test_flash_attn_ext(512, 512, 2, {8, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}));
++            test_cases.emplace_back(new test_flash_attn_ext(512, 512, 2, {8, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}));
++            // Gemma-4-E2B shape: D=512, nh_kv=1, gqa=8, F16 KV
++            test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, {8, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16,  GGML_TYPE_F16,  {0, 2, 1, 3}));
++        }
++    }
++    // W3 D=512 edge cases: sinks, multi-sequence (nr3=2) for Q8_0 gqa=8 & F16 gqa=4, padded Q stride, and clean tile fallback for Q8_0 gqa=4/2
++    test_cases.emplace_back(new test_flash_attn_ext(512, 512, 2, {8, 1}, 1024, 1, true, true,  0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}));
++    test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, {8, 1}, 1024, 1, true, true,  0, 0, GGML_PREC_F32, GGML_TYPE_F16,  GGML_TYPE_F16,  {0, 2, 1, 3}));
++    test_cases.emplace_back(new test_flash_attn_ext(512, 512, 2, {8, 2}, 1024, 3, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}));
++    test_cases.emplace_back(new test_flash_attn_ext(512, 512, 2, {4, 2}, 1024, 3, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16,  GGML_TYPE_F16,  {0, 2, 1, 3}));
++    test_cases.emplace_back(new test_flash_attn_ext(512, 512, 2, {8, 1}, 1024, 3, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, true, false, 0, 4));
++    test_cases.emplace_back(new test_flash_attn_ext(512, 512, 2, {4, 1}, 1024, 3, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}));
++    test_cases.emplace_back(new test_flash_attn_ext(512, 512, 2, {2, 1}, 1024, 5, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}));
++
      // Dense Q8 KV pre-dequantization: both query thresholds and a partial final tile.
      test_cases.emplace_back(new test_flash_attn_ext(64, 64, 1, {8, 1}, 4096, 1024, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false));
      test_cases.emplace_back(new test_flash_attn_ext(64, 64, 1, {8, 1}, 8192,  512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false));
+@@ -13808,6 +14097,21 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 128, 64,   4, 1, 4));
+     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 32,   8, 1, 4));
+ 
++    // ReplaySSM: CPU vs CUDA parity for neqk1 < H, flush_only (d_tau == 0 and > 0), same_state_buf, and t < K_ring
++    test_cases.emplace_back(new test_gated_delta_net_replay(GGML_TYPE_F32, 4, 128,  4, 1, 2, 4, 2, true,  false, false));
++    test_cases.emplace_back(new test_gated_delta_net_replay(GGML_TYPE_F32, 4, 128, 12, 2, 2, 8, 3, true,  false, false));
++    test_cases.emplace_back(new test_gated_delta_net_replay(GGML_TYPE_F32, 4,  64,  4, 2, 2, 4, 2, true,  false, false));
++    test_cases.emplace_back(new test_gated_delta_net_replay(GGML_TYPE_F32, 4, 128,  1, 1, 2, 4, 3, false, true,  false));
++    test_cases.emplace_back(new test_gated_delta_net_replay(GGML_TYPE_F32, 4, 128,  1, 1, 2, 4, 0, false, true,  false));
++    test_cases.emplace_back(new test_gated_delta_net_replay(GGML_TYPE_F32, 4,  64,  1, 2, 2, 4, 0, false, true,  false));
++    test_cases.emplace_back(new test_gated_delta_net_replay(GGML_TYPE_F32, 4, 128,  4, 1, 2, 4, 2, true,  false, true));
++    test_cases.emplace_back(new test_gated_delta_net_replay(GGML_TYPE_F32, 4, 128,  4, 1, 2, 4, 0, true,  false, true));
++    test_cases.emplace_back(new test_gated_delta_net_replay(GGML_TYPE_F32, 4, 128,  1, 1, 2, 4, 2, false, false, true));
++    test_cases.emplace_back(new test_gated_delta_net_replay(GGML_TYPE_F32, 4, 128,  1, 1, 2, 4, 2, false, true,  true));
++    test_cases.emplace_back(new test_gated_delta_net_replay(GGML_TYPE_F32, 4, 128,  1, 1, 2, 4, 0, false, true,  true));
++    test_cases.emplace_back(new test_gated_delta_net_replay(GGML_TYPE_F32, 4, 128,  6, 1, 2, 4, 4, true,  false, false));
++    test_cases.emplace_back(new test_gated_delta_net_replay(GGML_TYPE_F32, 4,  64,  6, 1, 2, 4, 2, true,  false, false));
++
+ #if 0
+     // these tests are disabled to save execution time, sbut they can be handy for debugging
+     test_cases.emplace_back(new test_llama(2, true));
+diff --git a/tests/test-moe-cache-w4.cpp b/tests/test-moe-cache-w4.cpp
+new file mode 100644
+index 0000000..e628e81
+--- /dev/null
++++ b/tests/test-moe-cache-w4.cpp
+@@ -0,0 +1,558 @@
++#include "llama-moe-cache-policy.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <filesystem>
++#include <fstream>
++#include <numeric>
++#include <random>
++#include <string>
++#include <unordered_map>
++#include <unordered_set>
++#include <vector>
++
++namespace {
++
++static void set_env_var(const char * name, const char * val) {
++#ifdef _WIN32
++    _putenv_s(name, val ? val : "");
++#else
++    if (val == nullptr) {
++        unsetenv(name);
++    } else {
++        setenv(name, val, 1);
++    }
++#endif
++}
++
++struct scoped_env_guard {
++    std::string name;
++    bool        had_orig = false;
++    std::string orig_val;
++
++    explicit scoped_env_guard(const char * env_name) : name(env_name) {
++        if (const char * v = std::getenv(env_name)) {
++            had_orig = true;
++            orig_val = v;
++        }
++    }
++
++    ~scoped_env_guard() {
++        if (had_orig) {
++            set_env_var(name.c_str(), orig_val.c_str());
++        } else {
++            set_env_var(name.c_str(), nullptr);
++        }
++    }
++};
++
++static void verify_ghost_invariant(const moe_cache_lru & lru) {
++    std::unordered_map<int32_t, size_t> seen_in_ring;
++    for (size_t i = 0; i < lru.ghost_ring.size(); ++i) {
++        const int32_t k = lru.ghost_ring[i];
++        if (k >= 0) {
++            GGML_ASSERT(seen_in_ring.find(k) == seen_in_ring.end());
++            seen_in_ring[k] = i;
++            GGML_ASSERT((size_t) k < lru.in_ghost.size());
++            GGML_ASSERT(lru.in_ghost[k] == 1 || lru.in_ghost[k] == 2);
++        }
++    }
++    for (size_t k = 0; k < lru.in_ghost.size(); ++k) {
++        const bool in_ring = seen_in_ring.find((int32_t) k) != seen_in_ring.end();
++        if (lru.in_ghost[k] == 0) {
++            GGML_ASSERT(!in_ring);
++        } else {
++            GGML_ASSERT(lru.in_ghost[k] == 1 || lru.in_ghost[k] == 2);
++            GGML_ASSERT(in_ring);
++        }
++    }
++}
++
++struct synth_record {
++    int32_t              il;
++    std::vector<int32_t> ids;
++};
++
++static std::vector<double> build_zipf_cdf(int32_t n, double alpha) {
++    std::vector<double> cdf(n, 0.0);
++    double total = 0.0;
++    for (int32_t i = 0; i < n; ++i) {
++        total += 1.0 / std::pow((double) (i + 1), alpha);
++    }
++    double acc = 0.0;
++    for (int32_t i = 0; i < n; ++i) {
++        acc += (1.0 / std::pow((double) (i + 1), alpha)) / total;
++        cdf[i] = acc;
++    }
++    cdf.back() = 1.0;
++    return cdf;
++}
++
++static std::vector<int32_t> sample_distinct_zipf(
++        std::mt19937 & rng, const std::vector<double> & cdf, const std::vector<int32_t> & perm, int32_t k) {
++    std::uniform_real_distribution<double> u01(0.0, 1.0);
++    std::vector<int32_t> out;
++    out.reserve(k);
++    while ((int32_t) out.size() < k) {
++        const double u = u01(rng);
++        auto it = std::lower_bound(cdf.begin(), cdf.end(), u);
++        const size_t idx = (it == cdf.end()) ? (cdf.size() - 1) : (size_t) (it - cdf.begin());
++        const int32_t e = perm[idx];
++        if (std::find(out.begin(), out.end(), e) == out.end()) {
++            out.push_back(e);
++        }
++    }
++    return out;
++}
++
++static std::vector<synth_record> generate_trace(
++        int32_t n_layer, int32_t n_expert, int32_t n_used, int32_t n_tokens,
++        double zipf_alpha, double cold_burst_prob, int32_t cold_burst_slots,
++        int32_t phase_shift_token, uint32_t seed) {
++    std::mt19937 rng(seed);
++    const std::vector<double> cdf = build_zipf_cdf(n_expert, zipf_alpha);
++
++    std::vector<std::vector<int32_t>> perms_a(n_layer, std::vector<int32_t>(n_expert));
++    std::vector<std::vector<int32_t>> perms_b(n_layer, std::vector<int32_t>(n_expert));
++    for (int32_t il = 0; il < n_layer; ++il) {
++        std::iota(perms_a[il].begin(), perms_a[il].end(), 0);
++        std::shuffle(perms_a[il].begin(), perms_a[il].end(), rng);
++        std::iota(perms_b[il].begin(), perms_b[il].end(), 0);
++        std::shuffle(perms_b[il].begin(), perms_b[il].end(), rng);
++    }
++
++    std::uniform_real_distribution<double> u01(0.0, 1.0);
++    std::vector<synth_record> recs;
++    recs.reserve((size_t) n_tokens * (size_t) n_layer);
++    for (int32_t tok = 0; tok < n_tokens; ++tok) {
++        const bool use_b = phase_shift_token >= 0 && tok >= phase_shift_token;
++        const auto & perms = use_b ? perms_b : perms_a;
++        const bool is_burst = u01(rng) < cold_burst_prob;
++        for (int32_t il = 0; il < n_layer; ++il) {
++            const auto & perm = perms[il];
++            std::vector<int32_t> ids;
++            if (is_burst) {
++                const int32_t n_hot = std::max<int32_t>(0, n_used - cold_burst_slots);
++                ids = sample_distinct_zipf(rng, cdf, perm, n_hot);
++                const int32_t half = n_expert / 2;
++                std::uniform_int_distribution<int32_t> tail_dist(half, n_expert - 1);
++                while ((int32_t) ids.size() < n_used) {
++                    const int32_t cand = perm[tail_dist(rng)];
++                    if (std::find(ids.begin(), ids.end(), cand) == ids.end()) {
++                        ids.push_back(cand);
++                    }
++                }
++            } else {
++                ids = sample_distinct_zipf(rng, cdf, perm, n_used);
++            }
++            recs.push_back({ il, std::move(ids) });
++        }
++    }
++    return recs;
++}
++
++struct replay_result {
++    size_t hits           = 0;
++    size_t misses         = 0;
++    size_t uploads        = 0;
++    size_t steady_uploads = 0;
++    size_t admit_rejected = 0;
++    size_t last_500_hits  = 0;
++    size_t last_500_total = 0;
++    size_t win_hits       = 0;
++    size_t win_total      = 0;
++    std::vector<int32_t> final_key_of;
++
++    double hit_rate() const {
++        const size_t tot = hits + misses;
++        return tot > 0 ? 100.0 * (double) hits / (double) tot : 0.0;
++    }
++    double last_500_hit_rate() const {
++        return last_500_total > 0 ? 100.0 * (double) last_500_hits / (double) last_500_total : 0.0;
++    }
++    double win_hit_rate() const {
++        return win_total > 0 ? 100.0 * (double) win_hits / (double) win_total : 0.0;
++    }
++};
++
++static replay_result run_replay(
++        const std::vector<synth_record> & recs,
++        int32_t n_layer, int32_t n_expert, int32_t n_slots, int32_t n_used,
++        const llama_moe_cache_w4_config & cfg,
++        float cpu_share, bool enable_refund,
++        int32_t win_start = -1, int32_t win_end = -1,
++        bool check_partition_invariant = false) {
++    moe_cache_lru lru;
++    lru.init(n_layer, n_expert, n_slots);
++    lru.configure_w4(cfg);
++
++    std::vector<std::vector<int32_t>> slot_storage(n_layer, std::vector<int32_t>(n_expert, lru.empty));
++    for (int32_t il = 0; il < n_layer; ++il) {
++        lru.slot_map[il] = slot_storage[il].data();
++    }
++
++    const uint32_t cpu_share_q = (uint32_t) std::lround(std::clamp(cpu_share, 0.0f, 1.0f) * 65536.0f);
++    std::vector<uint32_t> cpu_acc(n_layer, 0u);
++    std::vector<moe_cache_lru::fill> fills;
++    std::vector<moe_cache_lru::fill> cpu;
++
++    replay_result res;
++    const int32_t total_tokens = (int32_t) recs.size() / std::max<int32_t>(1, n_layer);
++
++    for (size_t idx = 0; idx < recs.size(); ++idx) {
++        const auto & rec = recs[idx];
++        const int32_t il = rec.il;
++        const bool is_steady = (lru.n_filled == lru.n_slots);
++        const bool has_cpu   = (cpu_share_q > 0);
++        const uint32_t share_q = (has_cpu && is_steady) ? cpu_share_q : 0u;
++
++        auto n_cpu = [&](size_t n_miss) -> size_t {
++            const uint64_t acc = (uint64_t) n_miss * share_q + cpu_acc[il];
++            cpu_acc[il] = (uint32_t) (acc & 0xffffu);
++            return (size_t) (acc >> 16);
++        };
++        auto is_pending = [](int32_t, int32_t) -> bool { return false; };
++
++        size_t n_hit = 0;
++        size_t n_rej = 0;
++        const bool ok = lru.plan(
++            il, rec.ids.data(), rec.ids.size(), 1, n_used, 0,
++            n_cpu, is_pending, fills, cpu, n_hit,
++            /*use_neg_skip=*/ true, /*allow_partial=*/ true, /*has_cpu=*/ has_cpu, &n_rej);
++        GGML_ASSERT(ok);
++
++        if (enable_refund) {
++            moe_cache_lru::refund_cpu_acc(cpu_acc[il], n_rej, fills.size(), has_cpu, is_steady, share_q);
++        }
++
++        if (check_partition_invariant) {
++            std::unordered_set<int32_t> cpu_set;
++            for (const auto & c : cpu) {
++                cpu_set.insert(c.expert);
++            }
++            for (int32_t e : rec.ids) {
++                const int32_t slot = lru.slot_map[il][e];
++                const bool on_gpu = (slot >= 0 && slot < n_slots);
++                const bool on_cpu = (cpu_set.count(e) > 0);
++                // Every selected expert must run on GPU xor CPU (never both, never neither)
++                GGML_ASSERT(on_gpu != on_cpu);
++                if (on_cpu) {
++                    GGML_ASSERT(slot == -1);
++                }
++            }
++        }
++
++        const size_t n_miss = fills.size() + cpu.size();
++        res.hits           += n_hit;
++        res.misses         += n_miss;
++        res.uploads        += fills.size();
++        res.admit_rejected += n_rej;
++        if (is_steady) {
++            res.steady_uploads += fills.size();
++        }
++        const int32_t tok_idx = (int32_t) idx / n_layer;
++        if (tok_idx >= std::max<int32_t>(0, total_tokens - 500)) {
++            res.last_500_hits  += n_hit;
++            res.last_500_total += n_hit + n_miss;
++        }
++        if (win_start >= 0 && tok_idx >= win_start && tok_idx < win_end) {
++            res.win_hits  += n_hit;
++            res.win_total += n_hit + n_miss;
++        }
++    }
++
++    verify_ghost_invariant(lru);
++    res.final_key_of = lru.key_of;
++    return res;
++}
++
++static void test_ghost_ring_3state_invariants() {
++    moe_cache_lru lru;
++    lru.init(4, 64, 16);
++    std::mt19937 rng(1337);
++    std::uniform_int_distribution<int32_t> key_dist(0, 4 * 64 - 1);
++    std::uniform_int_distribution<int> op_dist(0, 2);
++
++    for (int step = 0; step < 5000; ++step) {
++        const int32_t k = key_dist(rng);
++        if (op_dist(rng) < 2) {
++            lru.push_ghost(k);
++        } else {
++            lru.clear_ghost_on_admit(k);
++        }
++        if (step % 100 == 0) {
++            verify_ghost_invariant(lru);
++        }
++    }
++    verify_ghost_invariant(lru);
++
++    const size_t n_keys = 4u * 64u;
++    const size_t ghost_cap = std::max<size_t>(2u * 16u, n_keys / 4u);
++    const size_t expected_bytes = 2u * n_keys + 4u * ghost_cap;
++    GGML_ASSERT(lru.w4_host_metadata_bytes() == expected_bytes);
++    std::printf("[PASS] test_ghost_ring_3state_invariants (host_meta=%zu B)\n", expected_bytes);
++}
++
++static void test_kill_switch_and_env_knobs() {
++    scoped_env_guard g_dis("ORION_DISABLE_W4_MOE_ADMISSION_GUARD");
++    scoped_env_guard g_am ("ORION_W4_ADMIT_MARGIN");
++    scoped_env_guard g_gm ("ORION_W4_GHOST_MARGIN");
++    scoped_env_guard g_rm ("ORION_W4_RESET_MULT");
++
++    set_env_var("ORION_DISABLE_W4_MOE_ADMISSION_GUARD", nullptr);
++    set_env_var("ORION_W4_ADMIT_MARGIN", nullptr);
++    set_env_var("ORION_W4_GHOST_MARGIN", nullptr);
++    set_env_var("ORION_W4_RESET_MULT", nullptr);
++
++    const auto def_cfg = llama_moe_cache_w4_config_from_env();
++    GGML_ASSERT(def_cfg.guard_enabled == true);
++    GGML_ASSERT(std::fabs(def_cfg.admit_margin - 1.0f) < 1e-5f);
++    GGML_ASSERT(std::fabs(def_cfg.ghost_margin - 0.5f) < 1e-5f);
++    GGML_ASSERT(def_cfg.reset_mult == 8u);
++
++    set_env_var("ORION_W4_ADMIT_MARGIN", "1.75");
++    set_env_var("ORION_W4_GHOST_MARGIN", "0.0");
++    set_env_var("ORION_W4_RESET_MULT",   "16");
++    const auto tuned_cfg = llama_moe_cache_w4_config_from_env();
++    GGML_ASSERT(tuned_cfg.guard_enabled == true);
++    GGML_ASSERT(std::fabs(tuned_cfg.admit_margin - 1.75f) < 1e-5f);
++    GGML_ASSERT(std::fabs(tuned_cfg.ghost_margin - 0.0f)  < 1e-5f);
++    GGML_ASSERT(tuned_cfg.reset_mult == 16u);
++
++    moe_cache_lru lru;
++    lru.init(4, 64, 48);
++    lru.configure_w4(tuned_cfg);
++    GGML_ASSERT(lru.freq_reset_period == 16u * 48u);
++
++    // Kill-switch bypass test
++    set_env_var("ORION_DISABLE_W4_MOE_ADMISSION_GUARD", "1");
++    const auto off_cfg = llama_moe_cache_w4_config_from_env();
++    GGML_ASSERT(off_cfg.guard_enabled == false);
++
++    llama_moe_cache_w4_config explicit_off;
++    explicit_off.guard_enabled = false;
++    const auto trace = generate_trace(4, 64, 6, 200, 1.15, 0.25, 3, -1, 99u);
++    const auto r_env = run_replay(trace, 4, 64, 48, 6, off_cfg,      0.98f, true);
++    const auto r_ref = run_replay(trace, 4, 64, 48, 6, explicit_off, 0.98f, false);
++    GGML_ASSERT(r_env.admit_rejected == 0);
++    GGML_ASSERT(r_env.hits == r_ref.hits);
++    GGML_ASSERT(r_env.misses == r_ref.misses);
++    GGML_ASSERT(r_env.uploads == r_ref.uploads);
++    GGML_ASSERT(r_env.final_key_of == r_ref.final_key_of);
++    std::printf("[PASS] test_kill_switch_and_env_knobs (admit_rejected=0, hit=%.2f%%)\n", r_env.hit_rate());
++}
++
++static void test_admission_guard_thrash_resistance() {
++    const auto trace = generate_trace(8, 128, 8, 1500, 1.15, 0.25, 4, -1, 2026u);
++    llama_moe_cache_w4_config base_cfg;
++    base_cfg.guard_enabled = false;
++
++    llama_moe_cache_w4_config w4_cfg;
++    w4_cfg.guard_enabled = true;
++    w4_cfg.admit_margin  = 1.25f;
++    w4_cfg.ghost_margin  = 0.8f;
++    w4_cfg.reset_mult    = 8u;
++
++    const auto base = run_replay(trace, 8, 128, 96, 8, base_cfg, 0.98f, false, -1, -1, /*check_partition=*/ true);
++    const auto w4   = run_replay(trace, 8, 128, 96, 8, w4_cfg,   0.98f, true,  -1, -1, /*check_partition=*/ true);
++
++    const double upload_cut = 100.0 * (1.0 - (double) w4.steady_uploads / (double) std::max<size_t>(1u, base.steady_uploads));
++    GGML_ASSERT(w4.admit_rejected > 0);
++    GGML_ASSERT(w4.last_500_hit_rate() > base.last_500_hit_rate());
++    GGML_ASSERT(w4.hit_rate() >= base.hit_rate());
++    GGML_ASSERT(upload_cut >= 25.0);
++    std::printf(
++        "[PASS] test_admission_guard_thrash_resistance | base=%.2f%% (up=%zu) | w4=%.2f%% (up=%zu, cut=%.1f%%, rej=%zu)\n",
++        base.hit_rate(), base.steady_uploads, w4.hit_rate(), w4.steady_uploads, upload_cut, w4.admit_rejected);
++}
++
++static void test_cpu_acc_refund_prevents_starvation() {
++    // Unit-level refund semantics checks
++    {
++        uint32_t acc = 0xf123u;
++        moe_cache_lru::refund_cpu_acc(acc, /*n_rej=*/ 1, /*n_fills=*/ 0, true, true, 64225u);
++        GGML_ASSERT(acc == 0u);
++
++        acc = 0xf123u;
++        moe_cache_lru::refund_cpu_acc(acc, /*n_rej=*/ 1, /*n_fills=*/ 1, true, true, 64225u);
++        GGML_ASSERT(acc == 0xf123u); // preserve cooldown when an admission actually occurred
++
++        acc = 0xf123u;
++        moe_cache_lru::refund_cpu_acc(acc, /*n_rej=*/ 0, /*n_fills=*/ 0, true, true, 64225u);
++        GGML_ASSERT(acc == 0xf123u);
++    }
++
++    // Domain phase-shift recovery test at cpu_share = 0.98
++    const auto trace = generate_trace(4, 128, 8, 750, 1.25, 0.35, 5, /*phase_shift=*/ 300, 5150u);
++    llama_moe_cache_w4_config cfg;
++    cfg.guard_enabled = true;
++    cfg.admit_margin  = 1.25f;
++    cfg.ghost_margin  = 0.8f;
++
++    const auto no_ref = run_replay(trace, 4, 128, 64, 8, cfg, 0.98f, /*enable_refund=*/ false, 300, 700);
++    const auto ref    = run_replay(trace, 4, 128, 64, 8, cfg, 0.98f, /*enable_refund=*/ true,  300, 700);
++
++    GGML_ASSERT(ref.win_hit_rate() > no_ref.win_hit_rate());
++    GGML_ASSERT(ref.hit_rate() > no_ref.hit_rate());
++    std::printf(
++        "[PASS] test_cpu_acc_refund_prevents_starvation | no_refund rec=%.2f%% (all=%.2f%%) | refund rec=%.2f%% (all=%.2f%%)\n",
++        no_ref.win_hit_rate(), no_ref.hit_rate(), ref.win_hit_rate(), ref.hit_rate());
++}
++
++static void test_profile_json_loader_and_vram_cap() {
++    namespace fs = std::filesystem;
++    std::vector<llama_moe_cache_profile_entry> entries;
++
++    // 1. Missing file returns false gracefully
++    const fs::path tmp_dir = fs::temp_directory_path();
++    const fs::path missing_p = tmp_dir / "orion_w4_definitely_missing_profile_99999.json";
++    fs::remove(missing_p);
++    GGML_ASSERT(!llama_moe_cache_parse_profile_json(missing_p.string().c_str(), entries));
++    GGML_ASSERT(entries.empty());
++
++    // 2. Corrupt / invalid / unsupported version JSON strings fail gracefully
++    GGML_ASSERT(!llama_moe_cache_parse_profile_json_str("", entries));
++    GGML_ASSERT(!llama_moe_cache_parse_profile_json_str("{corrupt json", entries));
++    GGML_ASSERT(!llama_moe_cache_parse_profile_json_str("{\"version\":2,\"entries\":[{\"il\":0,\"e\":1,\"count\":5}]}", entries));
++    GGML_ASSERT(!llama_moe_cache_parse_profile_json_str("{\"entries\":[{\"il\":0,\"e\":1,\"count\":5}],\"version\":2}", entries));
++    GGML_ASSERT(!llama_moe_cache_parse_profile_json_str("{\"version\":1,\"entries\":[]}", entries));
++    GGML_ASSERT(!llama_moe_cache_parse_profile_json_str("{\"version\":1,\"entries\":[{\"il\":-1,\"e\":0,\"count\":5}]}", entries));
++    GGML_ASSERT(!llama_moe_cache_parse_profile_json_str("{\"version\":1,\"entries\":[{\"il\":0,\"e\":1,\"count\":12abc}]}", entries));
++    GGML_ASSERT(!llama_moe_cache_parse_profile_json_str("{\"version\":1,\"entries\":[{\"il\":0,\"e\":1,\"count\":0}]}", entries));
++
++    // 3. Valid JSON v1 with "count" key via file roundtrip
++    const fs::path count_p = tmp_dir / "orion_w4_test_count.json";
++    {
++        std::ofstream ofs(count_p);
++        ofs << "{\"version\":1,\"n_layer\":4,\"n_expert\":64,\"entries\":[\n"
++            << "  {\"il\":0,\"e\":7,\"count\":500},\n"
++            << "  {\"il\":2,\"e\":13,\"count\":900}\n"
++            << "]}\n";
++    }
++    GGML_ASSERT(llama_moe_cache_parse_profile_json(count_p.string().c_str(), entries));
++    GGML_ASSERT(entries.size() == 2u);
++    GGML_ASSERT(entries[0].il == 0 && entries[0].e == 7  && entries[0].count == 500u);
++    GGML_ASSERT(entries[1].il == 2 && entries[1].e == 13 && entries[1].count == 900u);
++    fs::remove(count_p);
++
++    // 4. Valid JSON v1 with "cnt" key (Colab notebook / Job 1 interop) via file roundtrip
++    const fs::path cnt_p = tmp_dir / "orion_w4_test_cnt.json";
++    {
++        std::ofstream ofs(cnt_p);
++        ofs << "{\"entries\":[{\"il\":1,\"e\":5,\"cnt\":1234},{\"il\":3,\"e\":9,\"cnt\":42}],\"version\":1}\n";
++    }
++    GGML_ASSERT(llama_moe_cache_parse_profile_json(cnt_p.string().c_str(), entries));
++    GGML_ASSERT(entries.size() == 2u);
++    GGML_ASSERT(entries[0].il == 1 && entries[0].e == 5 && entries[0].count == 1234u);
++    GGML_ASSERT(entries[1].il == 3 && entries[1].e == 9 && entries[1].count == 42u);
++    fs::remove(cnt_p);
++
++    // 5. Hard VRAM cap enforcement + descending count ranking + clear_slots() preservation
++    moe_cache_lru lru;
++    lru.init(/*n_layer=*/ 4, /*n_expert=*/ 64, /*n_slots=*/ 16);
++    std::vector<std::vector<int32_t>> slot_storage(4, std::vector<int32_t>(64, lru.empty));
++    for (int32_t il = 0; il < 4; ++il) {
++        lru.slot_map[il] = slot_storage[il].data();
++    }
++
++    std::unordered_map<int32_t, uint64_t> counts;
++    for (int32_t il = 0; il < 4; ++il) {
++        for (int32_t e = 0; e < 50; ++e) {
++            counts[lru.make_key(il, e)] = (uint64_t) (100 + e);
++        }
++    }
++    // Give layer 0 expert 3 count=600 (must rank #1 above 100..149)
++    const int32_t top_key = lru.make_key(0, 3);
++    counts[top_key] = 600u;
++    // Include invalid/out-of-range keys that must be ignored cleanly
++    counts[-5] = 999999u;
++    counts[4 * 64 + 10] = 999999u;
++
++    const std::vector<int32_t> preload = lru.rank_and_seed_profile(counts);
++    GGML_ASSERT(preload.size() == 16u); // strictly capped at n_slots (hard VRAM cap!)
++    GGML_ASSERT(preload[0] == top_key);
++    GGML_ASSERT(lru.crf[top_key] >= 15.9f && lru.crf[top_key] <= 16.01f);
++    GGML_ASSERT(lru.tiny_freq[top_key] == 15u);
++
++    // Overflow profiled key (outside top 16) still has seeded crf >= 1.0 and tiny_freq >= 2
++    const int32_t tail_key = lru.make_key(3, 0);
++    GGML_ASSERT(lru.crf[tail_key] >= 1.0f);
++    GGML_ASSERT(lru.tiny_freq[tail_key] >= 2u);
++
++    // Simulate preload into slots and verify clear_slots() preserves frequency sketch
++    for (size_t s = 0; s < preload.size(); ++s) {
++        const int32_t k = preload[s];
++        lru.key_of[s] = k;
++        lru.slot_map[lru.key_layer(k)][lru.key_expert(k)] = (int32_t) s;
++        lru.move((int32_t) s, lru.class_of(k));
++        lru.n_filled++;
++    }
++    GGML_ASSERT(lru.n_filled == 16);
++    lru.clear_slots();
++    GGML_ASSERT(lru.n_filled == 0);
++    GGML_ASSERT(lru.tiny_freq[top_key] == 15u);
++    GGML_ASSERT(lru.crf[top_key] >= 15.9f);
++    std::printf("[PASS] test_profile_json_loader_and_vram_cap (count+cnt ok, cap=16/200 enforced)\n");
++}
++
++static void test_no_cpu_fallback_never_drops_experts() {
++    // Regression test: when has_cpu == false (e.g., cpu_share == 0, --lora, weight_before_ffn,
++    // or rotated MoE without CPU fallback graph) even with use_neg_skip == true and w4_guard_enabled == true,
++    // the admission guard MUST NOT reject experts to CPU (which would silently drop them on GPU MMVQ!).
++    const auto trace = generate_trace(4, 64, 6, 120, 1.15, 0.40, 4, -1, 777u);
++    moe_cache_lru lru;
++    lru.init(/*n_layer=*/ 4, /*n_expert=*/ 64, /*n_slots=*/ 32);
++    llama_moe_cache_w4_config cfg;
++    cfg.guard_enabled = true;
++    cfg.admit_margin  = 2.0f;
++    cfg.ghost_margin  = 1.0f;
++    lru.configure_w4(cfg);
++
++    std::vector<std::vector<int32_t>> slot_storage(4, std::vector<int32_t>(64, lru.empty));
++    for (int32_t il = 0; il < 4; ++il) {
++        lru.slot_map[il] = slot_storage[il].data();
++    }
++
++    std::vector<moe_cache_lru::fill> fills;
++    std::vector<moe_cache_lru::fill> cpu;
++    auto n_cpu_zero = [](size_t) -> size_t { return 0u; };
++    auto is_pending = [](int32_t, int32_t) -> bool { return false; };
++
++    bool saw_full_cache = false;
++    for (const auto & rec : trace) {
++        if (lru.n_filled == lru.n_slots) {
++            saw_full_cache = true;
++        }
++        size_t n_hit = 0;
++        size_t n_rej = 999;
++        const bool ok = lru.plan(
++            rec.il, rec.ids.data(), rec.ids.size(), 1, 6, 0,
++            n_cpu_zero, is_pending, fills, cpu, n_hit,
++            /*use_neg_skip=*/ true, /*allow_partial=*/ false, /*has_cpu=*/ false, &n_rej);
++        GGML_ASSERT(ok);
++        GGML_ASSERT(n_rej == 0u);
++        GGML_ASSERT(cpu.empty());
++        for (int32_t e : rec.ids) {
++            const int32_t slot = lru.slot_map[rec.il][e];
++            GGML_ASSERT(slot >= 0 && slot < lru.n_slots);
++        }
++    }
++    GGML_ASSERT(saw_full_cache);
++    std::printf("[PASS] test_no_cpu_fallback_never_drops_experts (has_cpu=false, 0 dropped, 0 rejected)\n");
++}
++
++} // namespace
++
++int main() {
++    test_ghost_ring_3state_invariants();
++    test_kill_switch_and_env_knobs();
++    test_admission_guard_thrash_resistance();
++    test_cpu_acc_refund_prevents_starvation();
++    test_profile_json_loader_and_vram_cap();
++    test_no_cpu_fallback_never_drops_experts();
++    std::printf("ALL 6 W4 MOE CACHE UNIT TESTS PASSED.\n");
++    return 0;
++}

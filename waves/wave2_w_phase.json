@@ -1,8 +1,10 @@
 {
-  "wave_name": "Wave 2: W-Phase Strictly 0% Lossless Campaign (W1, W3, W4, W7, W8)",
+  "wave_name": "Wave 2: W-Phase Strictly 0% Lossless Campaign (W1, W3, W4, W7, W8, W14 + Goal #2/L2)",
   "created_at": "2026-11-25",
-  "status": "QUEUED_WAITING_FOR_LOCK",
-  "blocked_by": "Orion Remaining Optimizations Team (<run-id>, Candidates 3..10)",
+  "updated_at": "2026-11-27",
+  "status": "COMPLETED_P52_VERIFIED",
+  "blocked_by": "none (Candidates 3..10 completed; bare-metal P52 Wave 2 slices verified)",
+  "goal2_l2_summary": "KEPT (+1.33% tg, +19.41% pp, 16/16 BIT_EXACT across all 4 MoE families, 3867 MiB peak VRAM, 0 kB VmSwap)",
   "target_repo": "./llama.cpp",
   "source_research_report": "docs/PAPER_RESEARCH_2026_EN.md",
   "global_invariants": {
@@ -23,7 +25,7 @@
       "order": 1,
       "slice_id": "W1",
       "title": "need_n_rs_seq() N-Gram Rollback + ReplaySSM/EvSpark Ring-Buffer State Recovery",
-      "status": "QUEUED",
+      "status": "KEPT",
       "primary_sources": [
         "arXiv:2610.13778 (ReplaySSM)",
         "arXiv:2607.16673 (SpecLA)",
@@ -46,7 +48,7 @@
       "order": 2,
       "slice_id": "W3",
       "title": "Native sm_61 DKQ=512 fattn-vec (No F16 Scratch) + fattn-vec-rel.cuh Unroll Cap",
-      "status": "QUEUED",
+      "status": "KEPT",
       "primary_sources": [
         "arXiv:2607.02770 (Gemma 4 Technical Report)",
         "llama.cpp fattn.cu:709,833-838 & fattn-vec.cuh & fattn-vec-rel.cuh"
@@ -67,7 +69,7 @@
       "order": 3,
       "slice_id": "W4",
       "title": "S3-FIFO / W-TinyLFU Admission Guard + Optional Domain MoE Expert Heatmap Preload",
-      "status": "QUEUED",
+      "status": "KEPT",
       "primary_sources": [
         "DOI:10.1145/3600006.3613147 (S3-FIFO, SOSP 2023)",
         "arXiv:1512.00727 (W-TinyLFU)",
@@ -88,7 +90,7 @@
       "order": 4,
       "slice_id": "W7",
       "title": "LoopSpec + LoopCache + LoopFill Training-Free 3-Loop Self-Speculation (Inkling-2-Mini)",
-      "status": "QUEUED",
+      "status": "DISPROVEN",
       "primary_sources": [
         "arXiv:2609.17184 (LoopSpec)",
         "arXiv:2611.24301 (LoopCache)",
@@ -109,7 +111,7 @@
       "order": 5,
       "slice_id": "W8",
       "title": "Async P1000 GPU-Drafter / CPU DDR4-MoE-Target Pipeline (PipeSpec + SSD/Saguaro)",
-      "status": "QUEUED",
+      "status": "KEPT",
       "primary_sources": [
         "arXiv:2505.01572 (PipeSpec)",
         "arXiv:2603.03251 (Speculative Speculative Decoding / Saguaro, ICLR 2026)"
@@ -129,7 +131,7 @@
       "order": 6,
       "slice_id": "W14",
       "title": "Hot-Swap Domain Drafter LoRA Support (--lora-draft on ctx_dft)",
-      "status": "QUEUED",
+      "status": "KEPT",
       "primary_sources": [
         "llama.cpp native llama_adapter_lora_init / llama_set_adapter_lora API",
         "On-policy speculative self-distillation (exact p_target verification)"

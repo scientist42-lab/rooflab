@@ -36,3 +36,10 @@
 | 31 | `Cand7B_DSpark_Cleanup_32K_Loop` | `orion-p52` | `lfm3-dflash+lfm24b-dflash+inkling2-iq4xs-dflash` | **KEPT** | 7/7 | +1.67% | +2.42% | `BIT_EXACT` | 3711 MiB | 0 kB | `354896de08` |
 | 32 | `Cand8_Gemma4_E2B_77M_MTP_Q4_0` | `orion-p52` | `gemma4-e2b-mtp` | **KEPT** | 3/3 | +0.22% | +67.60% | `BIT_EXACT` | 2759 MiB | 0 kB | `fa204b0dcf` |
 | 33 | `Cand9_ZeroVRAM_Config_SoT_Cache_HTML` | `orion-p52` | `gemma4-e2b-mtp+gemma4-e2b-sot+inkling2-all12` | **KEPT** | 3/3 | +90.88% | +34.46% | `BIT_EXACT` | 3697 MiB | 0 kB | `b05b57f688` |
+| 34 | `W1` | `orion_p52_sm61` | `qwen36-35b, qwen36-35b-dflash, qwen36-35b-128k, lfm3, lfm24b, lfm24b-dflash` | **KEPT** | 3/3 | +2.71% | +2.48% | `BIT_EXACT` | 3716 MiB | 0 kB | `37e9c69b8d` |
+| 35 | `W3` | `orion-p52-p1000-sm61` | `gemma4-26b-mtp,gemma4-e2b-mtp,inkling2-q4km-128k-solo` | **KEPT** | 3/3 | +0.00% | +6.01% | `BIT_EXACT` | 3863 MiB | 0 kB | `dccb9cc08f` |
+| 36 | `W7` | `colab_l4_24gb_sm89` | `inkling2-q4km-128k-solo` | **DISPROVEN** | 0/0 | +0.00% | +0.00% | `FAIL` | 0 MiB | 0 kB | `5bb9b4ba85` |
+| 37 | `G2_L2` | `orion_p52_sm61_i7_8850h` | `qwen36-35b-dflash,gemma4-26b-mtp,lfm24b-dflash,inkling2-q4km-128k-solo` | **KEPT** | 3/3 | +19.41% | +1.33% | `BIT_EXACT` | 3867 MiB | 0 kB | `35e1764ee6` |
+| 38 | `W14` | `orion_p52_sm61_i7_8850h` | `gemma4-e2b-mtp,qwen36-35b-dflash,lfm24b-dflash,gemma4-26b-mtp` | **KEPT** | 4/4 | +0.00% | +0.00% | `BIT_EXACT` | 3869 MiB | 0 kB | `8c600f61bb` |
+| 39 | `W4` | `orion-p52` | `qwen36-35b+gemma4-26b+lfm24b+inkling2` | **KEPT** | 3/3 | +9.52% | +10.61% | `BIT_EXACT` | 3865 MiB | 0 kB | `0abf718a24` |
+| 40 | `W8` | `orion-p52` | `qwen36-35b-dflash+lfm24b-dflash+gemma4-26b-mtp` | **KEPT** | 3/3 | +36.07% | +4.51% | `BIT_EXACT` | 3843 MiB | 0 kB | `aa86e78970` |

@@ -16,3 +16,6 @@ orion-opt-lab = "orion_opt_lab.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["orion_opt_lab*"]
+
+[tool.setuptools.package-data]
+orion_opt_lab = ["csrc/*.cu"]

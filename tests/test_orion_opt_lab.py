@@ -539,6 +539,7 @@ class TestOrionOptLab(unittest.TestCase):
                 pairs=3,
                 check_parity=True,
                 parity_regex=r"OUTPUT: ([^\n]+)",
+                vram_cap_mib=99999.0,
                 cooldown=False,
             )
             self.assertTrue(g_ok["gate_passed"])
@@ -565,6 +566,7 @@ class TestOrionOptLab(unittest.TestCase):
                 pairs=3,
                 check_parity=True,
                 parity_regex=r"OUTPUT: ([^\n]+)",
+                vram_cap_mib=99999.0,
                 cooldown=False,
             )
             self.assertFalse(g_bad["gate_passed"])
@@ -669,19 +671,167 @@ class TestOrionOptLab(unittest.TestCase):
                 f"// {fake_home}/ai-stack/inference/llama.cpp ORION_DISABLE_W3_FATTN_VEC_D512\n",
                 encoding="utf-8",
             )
+            # Also verify untracked new files are exported cleanly without mutating git index
+            (repo / "src").mkdir(parents=True, exist_ok=True)
+            (repo / "src/llama-moe-cache-policy.h").write_text(
+                f"// {fake_home}/ai-stack ORION_DISABLE_W4_MOE_ADMISSION_GUARD\n",
+                encoding="utf-8",
+            )
             p_out = Path(td) / "patches_out"
             exp = export_sanitized_patches(repo, p_out)
-            self.assertEqual(exp["kill_switches"], ["ORION_DISABLE_W3_FATTN_VEC_D512"])
+            self.assertEqual(
+                exp["kill_switches"],
+                ["ORION_DISABLE_W3_FATTN_VEC_D512", "ORION_DISABLE_W4_MOE_ADMISSION_GUARD"],
+            )
             patch_txt = (p_out / "01_cuda_kernels.patch").read_text(encoding="utf-8")
             self.assertNotIn(fake_home, patch_txt)
             self.assertIn("./llama.cpp", patch_txt)
+            moe_patch_txt = (p_out / "04_memory_moe_context.patch").read_text(encoding="utf-8")
+            self.assertIn("diff --git a/src/llama-moe-cache-policy.h b/src/llama-moe-cache-policy.h", moe_patch_txt)
+            self.assertIn("ORION_DISABLE_W4_MOE_ADMISSION_GUARD", moe_patch_txt)
+            self.assertNotIn(fake_home, moe_patch_txt)
+            st = subprocess.run(["git", "-C", str(repo), "status", "--porcelain", "-uall"], capture_output=True, text=True, check=True)
+            self.assertIn("?? src/llama-moe-cache-policy.h", st.stdout)
             self.assertTrue((p_out / "MANIFEST.md").exists())
+
+    def test_auto_plan_dense_moe_longctx_parallel_and_drafters(self) -> None:
+        from orion_opt_lab.auto_plan import (
+            build_auto_plan,
+            plan_to_ini,
+            plan_to_markdown,
+            write_sidecar_plan,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+
+            # 1. Small dense GGUF -> 100% GPU with lossless native F16/F16 KV on Orion
+            dense_p = tdp / "small-e2b-qat.gguf"
+            _write_synthetic_gguf(dense_p, mode="gemma4")
+            kvs_dense = [
+                ("general.architecture", GGUF_TYPE_STRING, _pack_string("gemma4")),
+                ("general.name", GGUF_TYPE_STRING, _pack_string("Dense-2B-Test")),
+                ("general.alignment", GGUF_TYPE_UINT32, struct.pack("<I", 32)),
+                ("gemma4.block_count", GGUF_TYPE_UINT32, struct.pack("<I", 18)),
+                ("gemma4.context_length", GGUF_TYPE_UINT32, struct.pack("<I", 131072)),
+                ("gemma4.embedding_length", GGUF_TYPE_UINT32, struct.pack("<I", 1536)),
+                ("gemma4.attention.head_count", GGUF_TYPE_UINT32, struct.pack("<I", 8)),
+                ("gemma4.attention.head_count_kv", GGUF_TYPE_UINT32, struct.pack("<I", 1)),
+                ("gemma4.attention.key_length", GGUF_TYPE_UINT32, struct.pack("<I", 256)),
+                ("gemma4.attention.sliding_window", GGUF_TYPE_UINT32, struct.pack("<I", 512)),
+            ]
+            raw_q4 = bytes(144 * 64)
+            hdr = bytearray(GGUF_MAGIC + struct.pack("<IQQ", 3, 1, len(kvs_dense)))
+            for k, vt, pay in kvs_dense:
+                hdr.extend(_pack_string(k) + struct.pack("<I", vt) + pay)
+            hdr.extend(_pack_string("blk.0.attn_k.weight") + struct.pack("<IQQIQ", 2, 256, 64, 12, 0))
+            if len(hdr) % 32:
+                hdr.extend(b"\x00" * (32 - len(hdr) % 32))
+            dense_p.write_bytes(bytes(hdr) + raw_q4)
+
+            # Synthetic MTP drafter
+            mtp_p = tdp / "mtp-gemma-4-E2B-Q4_0.gguf"
+            kvs_mtp = [
+                ("general.architecture", GGUF_TYPE_STRING, _pack_string("gemma4")),
+                ("general.name", GGUF_TYPE_STRING, _pack_string("MTP-E2B")),
+                ("general.alignment", GGUF_TYPE_UINT32, struct.pack("<I", 32)),
+            ]
+            hdr_m = bytearray(GGUF_MAGIC + struct.pack("<IQQ", 3, 1, len(kvs_mtp)))
+            for k, vt, pay in kvs_mtp:
+                hdr_m.extend(_pack_string(k) + struct.pack("<I", vt) + pay)
+            hdr_m.extend(_pack_string("mtp.0.weight") + struct.pack("<IQQIQ", 2, 32, 32, 2, 0))
+            if len(hdr_m) % 32:
+                hdr_m.extend(b"\x00" * (32 - len(hdr_m) % 32))
+            mtp_p.write_bytes(bytes(hdr_m) + bytes(18 * 32))
+
+            p_dense = build_auto_plan(dense_p, profile="orion-p52", draft_path=mtp_p, vram_headroom_mib=150)
+            self.assertEqual(p_dense.placement_strategy, "FULL_GPU_RESIDENT")
+            self.assertEqual(p_dense.kv_cache_type, "f16")
+            self.assertEqual(p_dense.llama_ini_params["spec-type"], "ngram-suffix,draft-mtp")
+            self.assertEqual(p_dense.llama_ini_params["threads"], 6)
+            self.assertEqual(p_dense.llama_ini_params["threads-batch"], 6)
+            self.assertTrue(p_dense.safety_proof["fits_vram_cap"])
+            self.assertTrue(p_dense.safety_proof["lossless_kv"])
+
+            # 2. Multi-slot SoT plan (--parallel 3) enables kv-unified & cont-batching
+            p_sot = build_auto_plan(dense_p, profile="orion-p52", parallel=3, ctx_size=32768)
+            self.assertEqual(p_sot.llama_ini_params["parallel"], 3)
+            self.assertEqual(p_sot.llama_ini_params["kv-unified"], "true")
+            self.assertEqual(p_sot.llama_ini_params["cont-batching"], "true")
+
+            # 3. Synthetic huge MoE (metadata declares 16 GiB expert tensor without writing 16 GiB)
+            moe_p = tdp / "qwen36-35b-test.gguf"
+            kvs_moe = [
+                ("general.architecture", GGUF_TYPE_STRING, _pack_string("qwen35moe")),
+                ("general.name", GGUF_TYPE_STRING, _pack_string("Qwen36-35B-Synthetic")),
+                ("general.alignment", GGUF_TYPE_UINT32, struct.pack("<I", 32)),
+                ("qwen35moe.block_count", GGUF_TYPE_UINT32, struct.pack("<I", 40)),
+                ("qwen35moe.context_length", GGUF_TYPE_UINT32, struct.pack("<I", 131072)),
+                ("qwen35moe.embedding_length", GGUF_TYPE_UINT32, struct.pack("<I", 2048)),
+                ("qwen35moe.attention.head_count", GGUF_TYPE_UINT32, struct.pack("<I", 16)),
+                ("qwen35moe.attention.head_count_kv", GGUF_TYPE_UINT32, struct.pack("<I", 2)),
+                ("qwen35moe.attention.key_length", GGUF_TYPE_UINT32, struct.pack("<I", 256)),
+                ("qwen35moe.expert_count", GGUF_TYPE_UINT32, struct.pack("<I", 256)),
+                ("qwen35moe.expert_used_count", GGUF_TYPE_UINT32, struct.pack("<I", 8)),
+                ("qwen35moe.ssm.conv_kernel", GGUF_TYPE_UINT32, struct.pack("<I", 4)),
+            ]
+            t_specs = []
+            off = 0
+            for li in range(10):
+                t_specs.append((f"blk.{li}.attn_k.weight", [256, 512], 12, off))
+                off += 512 * 144
+            t_specs.append(("blk.0.attn_q.weight", [256, 15000000], 12, off))
+            off += 15000000 * 144
+            t_specs.append(("blk.0.ffn_down_exps.weight", [256, 100000000], 12, off))
+            hdr_moe = bytearray(GGUF_MAGIC + struct.pack("<IQQ", 3, len(t_specs), len(kvs_moe)))
+            for k, vt, pay in kvs_moe:
+                hdr_moe.extend(_pack_string(k) + struct.pack("<I", vt) + pay)
+            for tname, tdims, tid, toff in t_specs:
+                hdr_moe.extend(_pack_string(tname) + struct.pack("<I", len(tdims)))
+                for d in tdims:
+                    hdr_moe.extend(struct.pack("<Q", d))
+                hdr_moe.extend(struct.pack("<IQ", tid, toff))
+            if len(hdr_moe) % 32:
+                hdr_moe.extend(b"\x00" * (32 - len(hdr_moe) % 32))
+            moe_p.write_bytes(bytes(hdr_moe) + b"\x00" * 4096)
+
+            p_moe_orion = build_auto_plan(moe_p, profile="orion-p52", ctx_size=16384)
+            self.assertEqual(p_moe_orion.placement_strategy, "HYBRID_GPU_ATTENTION_CPU_MOE")
+            self.assertEqual(p_moe_orion.llama_ini_params["override-tensor"], r"\.ffn_.*_exps=CPU")
+            self.assertGreater(p_moe_orion.llama_ini_params["moe-cache-mib"], 500)
+            self.assertEqual(p_moe_orion.llama_ini_params["threads"], 6)
+            self.assertEqual(p_moe_orion.llama_ini_params["threads-batch"], 12)
+            self.assertTrue(p_moe_orion.safety_proof["fits_vram_cap"])
+
+            p_moe_128k = build_auto_plan(moe_p, profile="orion-p52", ctx_size=131072)
+            self.assertEqual(p_moe_128k.kv_location, "ddr4")
+            self.assertEqual(p_moe_128k.llama_ini_params.get("kv-offload"), "false")
+            self.assertTrue(p_moe_128k.safety_proof["fits_vram_cap"])
+
+            p_moe_3090 = build_auto_plan(moe_p, profile="rtx-3090", ctx_size=32768)
+            p_moe_strix = build_auto_plan(moe_p, profile="strix-halo-128g", ctx_size=32768)
+            self.assertEqual(p_moe_3090.placement_strategy, "FULL_GPU_RESIDENT")
+            self.assertEqual(p_moe_strix.placement_strategy, "FULL_UMA_GPU_RESIDENT")
+
+            sidecar = write_sidecar_plan(p_moe_orion)
+            self.assertTrue(sidecar.exists())
+            self.assertTrue(sidecar.name.endswith(".orionplan.json"))
+            ini_txt = plan_to_ini(p_moe_orion)
+            md_txt = plan_to_markdown(p_moe_orion)
+            for txt in (ini_txt, md_txt, sidecar.read_text(encoding="utf-8")):
+                self.assertNotIn("\u2014", txt)
+                self.assertNotIn("\u2013", txt)
+
+            out_json = tdp / "explicit.orionplan.json"
+            rc = cli_main(["auto-plan", str(moe_p), "--profile", "orion-p52", "--ctx", "16384", "--out", str(out_json), "--quiet"])
+            self.assertEqual(rc, 0)
+            self.assertTrue(out_json.exists())
 
     def test_wave2_manifest_and_repo_zero_dashes(self) -> None:
         root = Path(__file__).resolve().parent.parent
         wave_path = root / "waves" / "wave2_w_phase.json"
         wave = json.loads(wave_path.read_text(encoding="utf-8"))
-        self.assertEqual(wave["status"], "QUEUED_WAITING_FOR_LOCK")
+        self.assertIn(wave["status"], ("QUEUED_WAITING_FOR_LOCK", "COMPLETED_P52_VERIFIED", "COMPLETED"))
         slice_ids = [s["slice_id"] for s in wave["slices"]]
         self.assertEqual(slice_ids, ["W1", "W3", "W4", "W7", "W8", "W14"])
 

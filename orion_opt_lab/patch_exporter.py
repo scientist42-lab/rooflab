@@ -24,7 +24,9 @@ PII_SCRUB_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\u2013"), "-"),
 ]
 
-KILL_SWITCH_RE = re.compile(r"\bORION_(?:DISABLE|ENABLE|SPEC|W\d+|C\d+)[A-Z0-9_]*\b")
+KILL_SWITCH_RE = re.compile(
+    r"\bORION_(?:DISABLE|ENABLE|SPEC|W\d+|C\d+|MOE_CACHE_PROFILE|MOE_TRACE_DUMP|NGRAM_SUFFIX)[A-Z0-9_]*\b"
+)
 
 
 def scrub_patch_text(text: str) -> str:
@@ -45,11 +47,31 @@ def classify_file_bucket(rel_path: str) -> str:
     return "06_misc.patch"
 
 
+def _untracked_new_file_diff(repo: Path, rel_path: str) -> str:
+    """Build a git-apply-compatible unified new-file diff without mutating the git index."""
+    res = subprocess.run(
+        ["git", "-C", str(repo), "diff", "--no-index", "--", "/dev/null", rel_path],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode not in (0, 1):
+        raise RuntimeError(f"git diff --no-index failed for {rel_path}: {res.stderr.strip()}")
+    raw = res.stdout
+    if not raw.strip():
+        return ""
+    lines = raw.splitlines(keepends=True)
+    if lines and lines[0].startswith("diff --git "):
+        lines[0] = f"diff --git a/{rel_path} b/{rel_path}\n"
+    return "".join(lines)
+
+
 def export_sanitized_patches(
     repo_dir: str | Path,
     out_dir: str | Path,
     base_ref: str = "HEAD",
     include_working_tree: bool = True,
+    include_untracked: bool = True,
 ) -> dict[str, Any]:
     """Export sanitized, grouped .patch files + MANIFEST.md from a llama.cpp git repo (read-only on repo)."""
     repo = Path(repo_dir)
@@ -63,25 +85,58 @@ def export_sanitized_patches(
     if res.returncode != 0:
         raise RuntimeError(f"git diff --name-only failed: {res.stderr.strip()}")
 
-    changed_files = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
-    buckets: dict[str, list[str]] = {}
-    for rf in changed_files:
-        buckets.setdefault(classify_file_bucket(rf), []).append(rf)
+    tracked_files = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
+    untracked_files: list[str] = []
+    if include_working_tree and include_untracked:
+        ures = subprocess.run(
+            ["git", "-C", str(repo), "ls-files", "--others", "--exclude-standard"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if ures.returncode != 0:
+            raise RuntimeError(f"git ls-files --others failed: {ures.stderr.strip()}")
+        tracked_set = set(tracked_files)
+        untracked_files = [
+            ln.strip() for ln in ures.stdout.splitlines() if ln.strip() and ln.strip() not in tracked_set
+        ]
+
+    buckets_tracked: dict[str, list[str]] = {}
+    buckets_untracked: dict[str, list[str]] = {}
+    all_bucket_names: set[str] = set()
+    for rf in tracked_files:
+        b = classify_file_bucket(rf)
+        buckets_tracked.setdefault(b, []).append(rf)
+        all_bucket_names.add(b)
+    for uf in untracked_files:
+        b = classify_file_bucket(uf)
+        buckets_untracked.setdefault(b, []).append(uf)
+        all_bucket_names.add(b)
 
     written: list[dict[str, Any]] = []
     all_switches: set[str] = set()
 
-    for patch_name in sorted(buckets.keys()):
-        files = sorted(buckets[patch_name])
-        cmd = ["git", "-C", str(repo), "diff", base_ref, "--"] + files
-        if not include_working_tree:
-            cmd = ["git", "-C", str(repo), "diff", f"{base_ref}..HEAD", "--"] + files
-        dres = subprocess.run(cmd, capture_output=True, text=True, check=False)
-        if dres.returncode != 0:
-            raise RuntimeError(f"git diff failed for {patch_name}: {dres.stderr.strip()}")
-        clean_diff = scrub_patch_text(dres.stdout)
+    for patch_name in sorted(all_bucket_names):
+        t_files = sorted(buckets_tracked.get(patch_name, []))
+        u_files = sorted(buckets_untracked.get(patch_name, []))
+        parts: list[str] = []
+        if t_files:
+            cmd = ["git", "-C", str(repo), "diff", base_ref, "--"] + t_files
+            if not include_working_tree:
+                cmd = ["git", "-C", str(repo), "diff", f"{base_ref}..HEAD", "--"] + t_files
+            dres = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            if dres.returncode != 0:
+                raise RuntimeError(f"git diff failed for {patch_name}: {dres.stderr.strip()}")
+            if dres.stdout.strip():
+                parts.append(dres.stdout)
+        for uf in u_files:
+            udiff = _untracked_new_file_diff(repo, uf)
+            if udiff.strip():
+                parts.append(udiff)
+        clean_diff = scrub_patch_text("".join(parts))
         if not clean_diff.strip():
             continue
+        files = sorted(t_files + u_files)
         switches = extract_kill_switches(clean_diff)
         all_switches.update(switches)
         p_out = out / patch_name
@@ -90,6 +145,7 @@ def export_sanitized_patches(
             {
                 "patch_file": patch_name,
                 "file_count": len(files),
+                "untracked_count": len(u_files),
                 "files": files,
                 "bytes": len(clean_diff.encode("utf-8")),
                 "kill_switches": switches,
