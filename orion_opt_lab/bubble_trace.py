@@ -7,13 +7,20 @@ cudaEventSynchronize) and computes exact resource-domain conservation, critical-
 
 from __future__ import annotations
 
+import bisect
 import json
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
+from functools import reduce
+from math import gcd
 from pathlib import Path
 from typing import Any, Sequence
 
 BUBBLE_CLASSES: tuple[str, ...] = (
     "B_sync", "B_launch", "B_bus_cont", "B_thermal", "B_mem_hyst", "B_mispredict", "B_unattr",
+)
+
+_SPARSE_NAME_TOKENS: tuple[str, ...] = (
+    "embed", "embd", "per_layer", "cache_k", "cache_v", "cache_r",
 )
 
 
@@ -37,6 +44,7 @@ class TraceEvent:
     deps: tuple[int, ...] | None = None
     bubble_class: str | None = None
     split_id: int = -1
+    loop_pass_idx: int = 0
 
     @property
     def duration_us(self) -> float:
@@ -168,6 +176,152 @@ def _classify_gap(prev_ev: TraceEvent | None, next_ev: TraceEvent, gap_us: float
     return "B_launch" if (next_ev.backend == "gpu" and gap_us <= 60.0) else "B_unattr"
 
 
+def is_sparse_table_op(ev: TraceEvent) -> bool:
+    """Detect sparse lookup/scatter table ops (GET_ROWS, SET_ROWS, PLE/embed, in-place KV views).
+
+    llama.cpp logs full table tensor nbytes on these ops even though actual DRAM/VRAM traffic
+    is O(B * row_bytes). Filtering them prevents GB-scale phantom weight/PCIe inflation.
+    """
+    if ev.op_type in ("GET_ROWS", "SET_ROWS"):
+        return True
+    if ev.backend == "cpu" and ev.op_type == "CPU_SPLIT":
+        low = ev.op_name.lower()
+        if ev.split_id == 0 and ev.layer_id < 0 and ev.bytes_read >= 16_000_000:
+            return True
+        if ev.bytes_read >= 1_000_000 and any(tok in low for tok in _SPARSE_NAME_TOKENS):
+            return True
+        if ev.bytes_read >= 16_000_000 and ev.bytes_written >= int(0.75 * ev.bytes_read):
+            return True
+    return False
+
+
+def effective_sparse_op_bytes(ev: TraceEvent, *, batch_size: int = 1) -> tuple[float, float]:
+    """Return physical (bytes_read, bytes_written) for an op, bounding sparse table ops to O(B)."""
+    if not is_sparse_table_op(ev):
+        return (float(ev.bytes_read), float(ev.bytes_written))
+    b = max(1, int(batch_size))
+    row_cap = 16384.0 * float(b)
+    br = float(ev.bytes_read)
+    bw = float(ev.bytes_written)
+    # In-place KV-cache scatter (SET_ROWS or full-ring CPU_SPLIT view): both rd & wr are full-buffer views
+    if ev.op_type == "SET_ROWS" or (br >= 16_000_000.0 and bw >= 0.75 * br):
+        return (min(br, row_cap), min(bw, row_cap))
+    # Embedding / PLE row gather (GET_ROWS or split-0 CPU_SPLIT): bytes_written reflects gathered rows
+    eff_w = min(bw, max(row_cap, 65536.0 * float(b))) if bw > 0.0 else 0.0
+    eff_r = min(br, max(eff_w, row_cap))
+    return (eff_r, eff_w)
+
+
+def segment_loop_passes(events: Sequence[TraceEvent]) -> list[TraceEvent]:
+    """Assign monotonic `loop_pass_idx` to disambiguate LoopLM physical weight `layer_id` aliasing.
+
+    When a looped model (e.g. Inkling-2-Mini 3-pass LoopLM) re-executes physical layers 6..17
+    multiple times in one eval, GPU `layer_id` drops backward (e.g. 17 -> 6) while `split_id`
+    and `op_idx` increase monotonically. Incrementing `loop_pass_idx` on each backward GPU
+    layer drop >= 2 isolates each pass cleanly without affecting non-looped graphs.
+    """
+    if not events:
+        return []
+    indexed = list(enumerate(events))
+    # Order by execution sequence within the eval (monotonic split_id when present, then op_idx)
+    has_splits = any(ev.split_id >= 0 for ev in events)
+    if has_splits:
+        indexed.sort(key=lambda pair: (pair[1].token_idx, pair[1].split_id if pair[1].split_id >= 0 else 10**9, pair[1].op_idx, pair[0]))
+    else:
+        indexed.sort(key=lambda pair: (pair[1].token_idx, pair[1].op_idx, pair[0]))
+
+    # Track loop pass rollbacks on GPU MUL_MAT_ID (physical expert layers) when present;
+    # otherwise track the minimum GPU MUL_MAT layer_id per split_id so mixed physical/virtual
+    # layer_ids inside a single prefill split do not false-trigger extra passes.
+    has_gpu_mmid = any(ev.backend == "gpu" and ev.op_type == "MUL_MAT_ID" and ev.layer_id >= 0 for ev in events)
+
+    out: list[TraceEvent | None] = [None] * len(events)
+    cur_tok: int | None = None
+    cur_pass = 0
+    max_anchor_layer = -1
+
+    if has_gpu_mmid:
+        for orig_idx, ev in indexed:
+            if cur_tok is None or ev.token_idx != cur_tok:
+                cur_tok = ev.token_idx
+                cur_pass = 0
+                max_anchor_layer = -1
+            if ev.backend == "gpu" and ev.op_type == "MUL_MAT_ID" and ev.layer_id >= 0:
+                if max_anchor_layer >= 0 and ev.layer_id <= max_anchor_layer - 2:
+                    cur_pass += 1
+                    max_anchor_layer = ev.layer_id
+                elif ev.layer_id > max_anchor_layer:
+                    max_anchor_layer = ev.layer_id
+            out[orig_idx] = replace(ev, loop_pass_idx=cur_pass) if ev.loop_pass_idx != cur_pass else ev
+    else:
+        split_min_layer: dict[tuple[int, int], int] = {}
+        for _, ev in indexed:
+            if ev.backend == "gpu" and ev.op_type == "MUL_MAT" and ev.layer_id >= 0 and ev.split_id >= 0:
+                sk = (ev.token_idx, ev.split_id)
+                prev = split_min_layer.get(sk)
+                if prev is None or ev.layer_id < prev:
+                    split_min_layer[sk] = ev.layer_id
+        seen_splits: set[tuple[int, int]] = set()
+        for orig_idx, ev in indexed:
+            if cur_tok is None or ev.token_idx != cur_tok:
+                cur_tok = ev.token_idx
+                cur_pass = 0
+                max_anchor_layer = -1
+                seen_splits.clear()
+            if ev.backend == "gpu" and ev.op_type == "MUL_MAT" and ev.layer_id >= 0 and ev.split_id >= 0:
+                sk = (ev.token_idx, ev.split_id)
+                if sk not in seen_splits:
+                    seen_splits.add(sk)
+                    sp_l = split_min_layer[sk]
+                    if max_anchor_layer >= 0 and sp_l <= max_anchor_layer - 2:
+                        cur_pass += 1
+                        max_anchor_layer = sp_l
+                    elif sp_l > max_anchor_layer:
+                        max_anchor_layer = sp_l
+            out[orig_idx] = replace(ev, loop_pass_idx=cur_pass) if ev.loop_pass_idx != cur_pass else ev
+    return [e for e in out if e is not None]
+
+
+def count_loop_passes(events: Sequence[TraceEvent]) -> int:
+    """Return number of distinct loop passes present in an eval's events (>= 1 when non-empty)."""
+    if not events:
+        return 0
+    return 1 + max(ev.loop_pass_idx for ev in events)
+
+
+def infer_session_sp0_unit_bytes(eval_events: dict[int, list[TraceEvent]], target_tokens: Sequence[int]) -> int:
+    """Infer 1-token embedding output byte stride across target evals via GCD of split-0 bytes_written."""
+    sp0_sizes: list[int] = []
+    is_ple = False
+    for tok in target_tokens:
+        for ev in eval_events.get(tok, ()):
+            if ev.backend == "cpu" and ev.split_id == 0 and ev.bytes_written > 0:
+                sp0_sizes.append(int(ev.bytes_written))
+                if "per_layer" in ev.op_name.lower():
+                    is_ple = True
+                break
+    if not sp0_sizes:
+        return 0
+    unit = int(reduce(gcd, sp0_sizes))
+    # If every target eval ran at the same speculative verify batch B > 1 (e.g. constant B=3..4),
+    # split-0 GCD equals B * d_model * 4; reduce against standard F32 embedding row widths unless PLE.
+    if not is_ple and unit > 16384:
+        for cand_u in (8192, 11264, 9216, 12288, 16384):
+            if unit % cand_u == 0:
+                unit = cand_u
+                break
+    return max(1, unit)
+
+
+def infer_eval_batch_size(events: Sequence[TraceEvent], *, unit_sp0_bytes: int = 0) -> int:
+    """Estimate active token batch size B for a single eval from split-0 output bytes."""
+    if unit_sp0_bytes > 0:
+        for ev in events:
+            if ev.backend == "cpu" and ev.split_id == 0 and ev.bytes_written > 0:
+                return max(1, int(round(float(ev.bytes_written) / float(unit_sp0_bytes))))
+    return 1
+
+
 def extract_critical_path(
     events: Sequence[TraceEvent],
 ) -> tuple[list[TraceEvent], list[tuple[TraceEvent | None, TraceEvent, float, str]]]:
@@ -176,26 +330,42 @@ def extract_critical_path(
         return ([], [])
     t_start = min(ev.start_us for ev in events)
     ordered = sorted(events, key=lambda e: (e.end_us, e.start_us, e.token_idx, e.op_idx))
+    end_times = [e.end_us for e in ordered]
     by_tok_op = {(e.token_idx, e.op_idx): i for i, e in enumerate(ordered)}
     cur_idx = max(range(len(ordered)), key=lambda i: (ordered[i].end_us, ordered[i].duration_us))
     crit_rev, visited = [ordered[cur_idx]], {cur_idx}
     while True:
         cur = ordered[cur_idx]
-        cands = [
-            by_tok_op[(cur.token_idx, d)]
-            for d in (cur.deps or ())
-            if (cur.token_idx, d) in by_tok_op
-            and by_tok_op[(cur.token_idx, d)] not in visited
-            and ordered[by_tok_op[(cur.token_idx, d)]].end_us <= cur.start_us + 1e-9
-        ]
-        if not cands:
-            cands = [
-                i for i, ev in enumerate(ordered)
-                if i not in visited and ev.end_us <= cur.start_us + 1e-9
+        pred_idx: int | None = None
+        if cur.deps:
+            dep_cands = [
+                by_tok_op[(cur.token_idx, d)]
+                for d in cur.deps
+                if (cur.token_idx, d) in by_tok_op
+                and by_tok_op[(cur.token_idx, d)] not in visited
+                and ordered[by_tok_op[(cur.token_idx, d)]].end_us <= cur.start_us + 1e-9
             ]
-        if not cands:
+            if dep_cands:
+                pred_idx = max(dep_cands, key=lambda i: (ordered[i].end_us, ordered[i].duration_us))
+        if pred_idx is None:
+            hi = bisect.bisect_right(end_times, cur.start_us + 1e-9) - 1
+            while hi >= 0 and hi in visited:
+                hi -= 1
+            if hi >= 0:
+                best_end = end_times[hi]
+                best_i = hi
+                best_dur = ordered[hi].duration_us
+                k = hi - 1
+                while k >= 0 and end_times[k] == best_end:
+                    if k not in visited:
+                        kd = ordered[k].duration_us
+                        if kd > best_dur:
+                            best_dur = kd
+                            best_i = k
+                    k -= 1
+                pred_idx = best_i
+        if pred_idx is None:
             break
-        pred_idx = max(cands, key=lambda i: (ordered[i].end_us, ordered[i].duration_us))
         crit_rev.append(ordered[pred_idx])
         visited.add(pred_idx)
         cur_idx = pred_idx

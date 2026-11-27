@@ -18,7 +18,7 @@ from typing import Any, Sequence
 
 @dataclass(frozen=True)
 class SiliconModel:
-    """Measured Layer 0 (v1/v2) silicon constants driving Laws 1-4."""
+    """Measured Layer 0 (v1/v2/v3) silicon constants driving Laws 1-4."""
 
     profile_id: str = "silicon-generic"
     bw_cpu_gbps: float = 36.71
@@ -49,6 +49,15 @@ class SiliconModel:
     shared_tdp_detected: bool = False
     is_uma: bool = False
     uma_pool_alpha: float = 0.0
+    # System Model v3 Layer-0 hardware geometry & pageable/bounce staging parameters
+    gpu_cc_major: int = 0
+    gpu_sm_count: int = 0
+    gpu_fp32_tflops: float = 0.0
+    gpu_quant_tops: float = 0.0
+    gpu_l2_bytes: int = 0
+    beta_h2d_pageable_gbps: float = 0.0
+    bw_cpu_copy_gbps: float = 0.0
+    cpu_phys_cores: int = 0
 
     @classmethod
     def from_silicon_json(cls, source: dict[str, Any] | str | Path) -> "SiliconModel":
@@ -64,8 +73,30 @@ class SiliconModel:
         bw_gpu = max(0.5, float(gmem.get("peak_read_gbps") or gmem.get("peak_copy_gbps") or (bw_cpu if not raw.get("gpu_available") else 80.0)))
         is_uma = bool(gdev.get("integrated", False))
         knee_v = ll.get("b_knee_20pct_gbps")
+        arch_str = str(gdev.get("arch") or "cpu_only")
+        cc_maj = int(gdev.get("cc_major") or 0)
+        if cc_maj == 0 and arch_str.startswith("sm_") and len(arch_str) >= 4 and arch_str[3].isdigit():
+            cc_maj = int(arch_str[3])
+        sm_cnt = max(0, int(gdev.get("sm_count") or 0))
+        clk_khz = float(gdev.get("clock_khz") or 0.0)
+        fp32_tflops = 0.0
+        quant_tops = 0.0
+        if cc_maj > 0 and sm_cnt > 0:
+            clk_ghz = max(0.5, clk_khz / 1e6) if clk_khz > 0.0 else 1.5
+            cores_per_sm = 128 if cc_maj in (6, 8, 9) else 64
+            fp32_tflops = (float(sm_cnt) * float(cores_per_sm) * 2.0 * clk_ghz) / 1000.0
+            quant_tops = fp32_tflops * (8.0 if cc_maj >= 7 else 4.0)
+        gpu_l2 = max(0, int(gdev.get("l2_cache_bytes") or 0))
+        pag_h2d = max(0.0, float(((pcie.get("pageable") or {}).get("h2d") or {}).get("beta_gbps") or 0.0))
+        cpu_copy = max(0.0, float(cpu.get("peak_copy_gbps") or bw_cpu))
+        raw_phys = cpu.get("physical_cores")
+        if raw_phys is not None and int(raw_phys) > 0:
+            phys_cores = int(raw_phys)
+        else:
+            log_cpus = int(cpu.get("logical_cpus") or (raw.get("host_cpu") or {}).get("logical_cpus") or 0)
+            phys_cores = max(1, log_cpus // 2) if log_cpus >= 2 else max(0, log_cpus)
         return cls(
-            profile_id=str(gdev.get("arch") or "cpu_only"), bw_cpu_gbps=bw_cpu, bw_gpu_gbps=bw_gpu,
+            profile_id=arch_str, bw_cpu_gbps=bw_cpu, bw_gpu_gbps=bw_gpu,
             alpha_us=0.0 if is_uma else max(0.0, float(pcie.get("alpha_us") or 0.0)),
             beta_h2d_gbps=max(0.1, float(pcie.get("beta_gbps") or bw_cpu)),
             beta_d2h_gbps=max(0.1, float(pcie.get("beta_d2h_gbps") or pcie.get("beta_gbps") or bw_cpu)),
@@ -90,6 +121,14 @@ class SiliconModel:
             cpu_clock_ret_both=float(therm.get("cpu_clock_retention_under_both") or 1.0),
             gpu_clock_ret_both=float(therm.get("gpu_clock_retention_under_both") or 1.0),
             shared_tdp_detected=bool(therm.get("shared_tdp_detected", False)), is_uma=is_uma,
+            gpu_cc_major=cc_maj,
+            gpu_sm_count=sm_cnt,
+            gpu_fp32_tflops=round(fp32_tflops, 4),
+            gpu_quant_tops=round(quant_tops, 4),
+            gpu_l2_bytes=gpu_l2,
+            beta_h2d_pageable_gbps=pag_h2d,
+            bw_cpu_copy_gbps=cpu_copy,
+            cpu_phys_cores=phys_cores,
         )
 
     @classmethod
@@ -129,6 +168,14 @@ class SiliconModel:
             gpu_clock_ret_both=float(q.get("gpu_clock_retention_under_both") or 1.0),
             shared_tdp_detected=bool(q.get("shared_tdp_detected", False)), is_uma=is_uma,
             uma_pool_alpha=float(q.get("uma_pool_alpha", 0.18 if is_uma else 0.0)),
+            gpu_cc_major=int(q.get("gpu_cc_major", 0) or 0),
+            gpu_sm_count=int(q.get("gpu_sm_count", 0) or 0),
+            gpu_fp32_tflops=float(q.get("gpu_fp32_tflops", 0.0) or 0.0),
+            gpu_quant_tops=float(q.get("gpu_quant_tops", 0.0) or 0.0),
+            gpu_l2_bytes=int(q.get("gpu_l2_bytes", 0) or 0),
+            beta_h2d_pageable_gbps=float(q.get("beta_h2d_pageable_gbps", 0.0) or 0.0),
+            bw_cpu_copy_gbps=float(q.get("bw_cpu_copy_gbps", 0.0) or 0.0),
+            cpu_phys_cores=int(q.get("cpu_phys_cores", 0) or 0),
         )
 
 
@@ -302,12 +349,86 @@ def loggp_control_us(n_gpu_launches: int, model: SiliconModel, *, use_cuda_graph
     return float(k) * model.t_launch_us
 
 
+def cc_logged_bytes_dedup(
+    batch_size: int,
+    expert_count: int = 128,
+    experts_active: int = 8,
+    gamma: float = 0.31,
+) -> tuple[float, float]:
+    """Return (mem_dedup_ratio, compute_mult) for ggml's min(E, B*k) logged MUL_MAT_ID bytes.
+
+    At small B (B*k < E), ggml logs B*k linear expert bytes whereas DRAM reads only E_unique(B).
+    At large B (B*k >= E), ggml caps logged bytes at the full table E while compute still executes B*k.
+    """
+    b = max(1, int(batch_size))
+    e_cnt = max(1, int(expert_count))
+    k_act = max(1, int(experts_active))
+    if b <= 1 or e_cnt <= 1:
+        return (1.0, 1.0)
+    p_hit = min(1.0, float(k_act) / float(e_cnt))
+    e_indep = float(e_cnt) * (1.0 - (1.0 - p_hit) ** float(b))
+    e_eff = float(k_act) + (1.0 - max(0.0, min(0.95, gamma))) * max(0.0, e_indep - float(k_act))
+    logged_slots = float(min(e_cnt, b * k_act))
+    mem_ratio = max(0.25, min(1.0, e_eff / max(1.0, logged_slots)))
+    comp_mult = float(b * k_act) / max(1.0, logged_slots)
+    return (mem_ratio, comp_mult)
+
+
+def gpu_mem_attainment(model: SiliconModel, batch_size: int, n_gpu_launches: int) -> float:
+    """First-principles GPU memory bandwidth attainment eta_gpu_mem(B, arch) from Layer-0 geometry."""
+    if n_gpu_launches <= 8 or model.gpu_cc_major <= 0:
+        return 1.0
+    b_int = max(1, int(batch_size))
+    cc = model.gpu_cc_major
+    if cc <= 6:
+        # Pascal sm_61 (no Tensor Cores): MMVQ at B=1 (~0.68), small-M MMQ dip at B=4..8 (~0.44), wider at B>8
+        if b_int == 1:
+            return 0.68
+        if b_int <= 8:
+            t_m = min(1.0, (float(b_int) - 1.0) / 3.0)
+            return 0.68 - 0.24 * t_m
+        return 0.52
+    s_b = max(0.0, min(1.0, math.log2(max(1.0, float(b_int))) / 6.0))
+    if cc == 7:
+        # Turing sm_75 (40 SMs, 4 MiB L2)
+        return 0.64 + (0.88 - 0.64) * s_b
+    # Ampere/Ada+ sm_80/89 (large L2 >= 16 MiB captures small-working-set reuse)
+    eta_hi = 1.15 if model.gpu_l2_bytes >= 16_000_000 else 0.96
+    return 0.78 + (eta_hi - 0.78) * s_b
+
+
+def stage_wgt_transfer_us(
+    stage_wgt_bytes: float,
+    model: SiliconModel,
+    *,
+    n_stages: int = 1,
+    pinned: bool = False,
+) -> float:
+    """Predict S1b copy_wgt PCIe staging latency using Layer-0 pinned vs pageable H2D constants."""
+    if stage_wgt_bytes <= 0.0 or model.is_uma:
+        return 0.0
+    beta_pin = max(0.1, model.beta_h2d_gbps)
+    if pinned:
+        beta_stage = beta_pin
+    elif model.beta_h2d_pageable_gbps > 0.5:
+        # Unregistered mmap staging through pinned bounce ring sits at geometric mean of pin & pageable H2D
+        beta_stage = math.sqrt(beta_pin * model.beta_h2d_pageable_gbps)
+    else:
+        bw_bounce = 0.55 * max(1.0, model.bw_cpu_copy_gbps or model.bw_cpu_gbps)
+        beta_stage = (beta_pin * bw_bounce) / max(0.1, beta_pin + bw_bounce)
+    return float(max(1, int(n_stages))) * (model.alpha_us + model.t_sync_us) + (stage_wgt_bytes / 1e9) / max(0.1, beta_stage) * 1e6
+
+
 def predict_hybrid_step(
     model: SiliconModel, *, gpu_bytes: float, cpu_bytes: float, pcie_act_bytes: float = 0.0,
     n_pcie_xfers: int = 0, dma_upload_bytes: float = 0.0, n_dma_uploads: int = 0,
     n_gpu_launches: int = 0, use_cuda_graph: bool = True, overlap_gpu_cpu: bool = True, defer_dma_after_cpu: bool = True,
+    batch_size: int = 1, gpu_weight_bytes: float | None = None, b_eff_compute: float | None = None,
+    bytes_per_weight: float = 0.62, n_small_gpu_ops: int = 0, n_cpu_splits: int = 0,
+    cpu_compute_bytes: float = 0.0, stage_wgt_bytes: float = 0.0, n_wgt_stages: int = 0,
+    stage_pinned: bool = False, gpu_overlap_shadow_frac: float = 1.0, cpu_split_barrier_us: float = 95.0,
 ) -> dict[str, Any]:
-    """Predict coupled hybrid CPU+GPU step time using Layer 0 (v1/v2) silicon constants."""
+    """Predict coupled hybrid CPU+GPU step time using System Model v3 Layer-0 physics."""
     bw_gpu, bw_cpu = model.bw_gpu_gbps, model.bw_cpu_gbps
     if overlap_gpu_cpu and gpu_bytes > 0.0 and cpu_bytes > 0.0:
         if model.is_uma:
@@ -320,25 +441,91 @@ def predict_hybrid_step(
         elif model.e_mem_cpu_gpu < 0.99 and (model.k_cpu_gpu < 0.99 or model.k_gpu_cpu < 0.99):
             bw_gpu = max(0.1, bw_gpu * model.k_gpu_cpu)
             bw_cpu = max(0.1, bw_cpu * model.k_cpu_gpu)
-    t_gpu = (max(0.0, gpu_bytes) / 1e9) / max(0.1, bw_gpu) * 1e6
-    t_cpu_solo = (max(0.0, cpu_bytes) / 1e9) / max(0.1, bw_cpu) * 1e6
 
+    b_int = max(1, int(batch_size))
+    b_eff = float(b_eff_compute) if b_eff_compute is not None else float(b_int)
+    w_bytes = float(gpu_weight_bytes) if gpu_weight_bytes is not None else max(0.0, gpu_bytes)
+
+    # 1. GPU memory attainment + FLOPS compute roofline + non-GEMM small-op execution floor
+    eta_mem = gpu_mem_attainment(model, b_int, n_gpu_launches)
+    t_gpu_mem = (max(0.0, gpu_bytes) / 1e9) / max(0.1, bw_gpu * eta_mem) * 1e6
+    t_gpu_comp = 0.0
+    t_gpu_small = 0.0
+    if n_gpu_launches > 8 and model.gpu_cc_major > 0:
+        n_sm_ops = n_small_gpu_ops if n_small_gpu_ops > 0 else int(round(0.45 * n_gpu_launches))
+        t_per_sm = max(2.5, model.l_plus_or_us) if model.l_plus_or_us > 0.0 else 4.5
+        t_gpu_small = float(n_sm_ops) * t_per_sm
+        min_b_comp = 16 if model.gpu_cc_major <= 6 else 8
+        if w_bytes > 0.0 and model.gpu_quant_tops > 0.0 and b_int >= min_b_comp:
+            bpw = max(0.25, float(bytes_per_weight))
+            gpu_flops = 2.0 * b_eff * (w_bytes / bpw)
+            if model.gpu_cc_major <= 6:
+                peak_eff_tops = 0.42 * model.gpu_quant_tops * (b_eff / (b_eff + 8.0))
+            elif model.gpu_cc_major == 7:
+                peak_eff_tops = 0.48 * model.gpu_quant_tops * (b_eff / (b_eff + 48.0))
+            else:
+                peak_eff_tops = 0.40 * model.gpu_quant_tops * (b_eff / (b_eff + 40.0))
+            t_gpu_comp = (gpu_flops / 1e12) / max(0.05, peak_eff_tops) * 1e6
+    t_gpu = max(t_gpu_mem, t_gpu_comp) + t_gpu_small
+
+    # 2. CPU-MoE B_k20 loaded-latency knee + split barrier + AVX2 prefill compute roofline
+    if n_cpu_splits >= 2 and cpu_bytes > 0.0:
+        bw_cpu_eff = (
+            model.bw_cpu_knee_gbps
+            if (model.bw_cpu_knee_gbps is not None and model.bw_cpu_knee_gbps > 0.1)
+            else 0.72 * bw_cpu
+        )
+        t_cpu_mem = (max(0.0, cpu_bytes) / 1e9) / max(0.1, bw_cpu_eff) * 1e6
+        t_cpu_comp = 0.0
+        if b_int > 8 and cpu_compute_bytes > 0.0:
+            phys_c = model.cpu_phys_cores if model.cpu_phys_cores > 0 else 6
+            cpu_flops = 2.0 * (cpu_compute_bytes / max(0.25, float(bytes_per_weight)))
+            cpu_tops_eff = max(0.05, float(phys_c) * 0.042)
+            t_cpu_comp = (cpu_flops / 1e12) / cpu_tops_eff * 1e6
+        t_cpu_solo = float(n_cpu_splits) * max(0.0, float(cpu_split_barrier_us)) + max(t_cpu_mem, t_cpu_comp)
+    else:
+        t_cpu_solo = (max(0.0, cpu_bytes) / 1e9) / max(0.1, bw_cpu) * 1e6
+
+    # 3. DMA + IMC contention + S1b copy_wgt staging
     dma_ovl = (dma_upload_bytes > 0.0) and (not defer_dma_after_cpu) and (cpu_bytes > 0.0)
     t_dma = pcie_transfer_us(dma_upload_bytes, model, direction="h2d", cpu_concurrent=dma_ovl, n_transfers=n_dma_uploads)
     k_cd = max(0.1, min(1.0, model.k_cpu_dma))
     imc_pen = min(t_dma * (1.0 - k_cd), t_cpu_solo * ((1.0 / k_cd) - 1.0)) if dma_ovl else 0.0
     t_cpu_eff = t_cpu_solo + imc_pen
     exposed_dma = max(0.0, t_dma - t_cpu_eff) if dma_ovl else (t_dma if dma_upload_bytes > 0.0 else 0.0)
+
+    t_copy_wgt = stage_wgt_transfer_us(
+        stage_wgt_bytes, model, n_stages=max(1, n_wgt_stages), pinned=stage_pinned,
+    ) if stage_wgt_bytes > 0.0 else 0.0
+
     t_pcie = pcie_transfer_us(pcie_act_bytes, model, direction="d2h", n_transfers=n_pcie_xfers)
+    t_sync_handoff = (
+        float(n_pcie_xfers) * (model.d2h_flag_us + model.t_sync_us)
+        if (n_pcie_xfers >= 2 and not model.is_uma and n_cpu_splits >= 2)
+        else 0.0
+    )
+    t_pcie_tot = t_pcie + t_sync_handoff
     t_ctrl = loggp_control_us(n_gpu_launches, model, use_cuda_graph=use_cuda_graph)
     t_tdp = (min(t_gpu, t_cpu_eff) * max(0.0, 1.0 - min(model.cpu_clock_ret_both, model.gpu_clock_ret_both))) if (overlap_gpu_cpu and model.shared_tdp_detected and t_gpu > 0.0 and t_cpu_eff > 0.0) else 0.0
 
-    serial = t_gpu + t_cpu_solo + t_pcie + t_dma + t_ctrl
-    overlapped = (max(t_gpu, t_cpu_eff) + t_pcie + exposed_dma + t_ctrl + t_tdp) if overlap_gpu_cpu else serial
+    # 4. Partial GPU shadow overlap: serial attention/LM-head stays outside max(t_gpu_shadow, t_cpu_eff)
+    sh_frac = max(0.0, min(1.0, float(gpu_overlap_shadow_frac)))
+    t_gpu_shadow = t_gpu * sh_frac
+    t_gpu_serial = t_gpu - t_gpu_shadow
+
+    serial = t_gpu + t_cpu_solo + t_pcie_tot + t_dma + t_copy_wgt + t_ctrl
+    overlapped = (
+        t_gpu_serial + max(t_gpu_shadow, t_cpu_eff) + t_pcie_tot + exposed_dma + t_copy_wgt + t_ctrl + t_tdp
+    ) if overlap_gpu_cpu else serial
     return {
-        "t_gpu_us": round(t_gpu, 3), "t_cpu_solo_us": round(t_cpu_solo, 3), "t_cpu_eff_us": round(t_cpu_eff, 3),
-        "imc_penalty_us": round(imc_pen, 3), "t_pcie_act_us": round(t_pcie, 3), "t_dma_us": round(t_dma, 3),
-        "exposed_dma_us": round(exposed_dma, 3), "t_ctrl_us": round(t_ctrl, 3), "t_tdp_us": round(t_tdp, 3),
+        "t_gpu_us": round(t_gpu, 3), "t_gpu_mem_us": round(t_gpu_mem, 3),
+        "t_gpu_comp_us": round(t_gpu_comp, 3), "t_gpu_small_us": round(t_gpu_small, 3),
+        "eta_gpu_mem": round(eta_mem, 4),
+        "t_cpu_solo_us": round(t_cpu_solo, 3), "t_cpu_eff_us": round(t_cpu_eff, 3),
+        "imc_penalty_us": round(imc_pen, 3), "t_pcie_act_us": round(t_pcie_tot, 3),
+        "t_dma_us": round(t_dma, 3), "exposed_dma_us": round(exposed_dma, 3),
+        "t_copy_wgt_us": round(t_copy_wgt, 3),
+        "t_ctrl_us": round(t_ctrl, 3), "t_tdp_us": round(t_tdp, 3),
         "serial_us": round(serial, 3), "overlapped_us": round(overlapped, 3),
         "overlap_speedup": round(serial / max(1e-6, overlapped), 3),
         "optimal_gpu_hit_fraction": round(bw_gpu / max(1e-6, bw_gpu + bw_cpu), 4),

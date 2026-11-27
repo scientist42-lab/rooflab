@@ -14,8 +14,14 @@ from orion_opt_lab.bubble_trace import (
     analyze_trace,
     bubble_report_to_ascii,
     bubble_report_to_dict,
+    count_loop_passes,
+    effective_sparse_op_bytes,
+    infer_eval_batch_size,
+    infer_session_sp0_unit_bytes,
+    is_sparse_table_op,
     load_trace_jsonl,
     parse_trace_records,
+    segment_loop_passes,
 )
 from orion_opt_lab.cli import main as cli_main
 
@@ -125,6 +131,99 @@ class TestBubbleTraceLaw1(unittest.TestCase):
         self.assertAlmostEqual(rep.t_useful_crit_us, 1700.0, places=3)
         self.assertLess(rep.crit_conservation_err_us, 1e-6)
         self.assertLess(rep.resource_conservation_err_us, 1e-6)
+
+    def test_v3_looplm_pass_segmentation_and_virtual_layer_stability(self) -> None:
+        # 3-pass LoopLM: physical GPU MUL_MAT_ID layers 6..9 repeat 3x while virtual ADD/CPU_SPLIT use 6..9, 24..27, 36..39
+        records = []
+        op_i = 0
+        sp_i = 1
+        t = 0.0
+        for p_idx, virt_base in enumerate((6, 24, 36)):
+            for offset in range(4):
+                phys_l = 6 + offset
+                virt_l = virt_base + offset
+                records.append({
+                    "op_idx": op_i, "op_name": f"ffn_moe_gate-{phys_l}", "op_type": "MUL_MAT_ID",
+                    "backend": "CUDA0", "host_start_us": t, "host_end_us": t + 5.0,
+                    "gpu_start_us": t, "gpu_end_us": t + 100.0, "bytes_read": 20_000_000,
+                    "bytes_written": 32768, "layer_id": phys_l, "split_id": sp_i, "token_idx": 0,
+                })
+                op_i += 1
+                records.append({
+                    "op_idx": op_i, "op_name": f"cpu_split_{sp_i + 1}:node_{op_i}", "op_type": "CPU_SPLIT",
+                    "backend": "CPU", "host_start_us": t + 100.0, "host_end_us": t + 250.0,
+                    "bytes_read": 20_000_000, "bytes_written": 32768, "layer_id": virt_l,
+                    "split_id": sp_i + 1, "token_idx": 0,
+                })
+                op_i += 1
+                records.append({
+                    "op_idx": op_i, "op_name": f"ffn_out-{virt_l}", "op_type": "ADD",
+                    "backend": "CUDA0", "host_start_us": t + 250.0, "host_end_us": t + 255.0,
+                    "gpu_start_us": t + 250.0, "gpu_end_us": t + 260.0, "bytes_read": 32768,
+                    "bytes_written": 32768, "layer_id": virt_l, "split_id": sp_i + 2, "token_idx": 0,
+                })
+                op_i += 1
+                sp_i += 3
+                t += 265.0
+        evs = parse_trace_records(records)
+        seg = segment_loop_passes(evs)
+        self.assertEqual(count_loop_passes(seg), 3)
+        # Verify each pass tags both GPU MUL_MAT_ID and its paired CPU_SPLIT identically
+        mmid_passes = [e.loop_pass_idx for e in seg if e.op_type == "MUL_MAT_ID"]
+        cpu_passes = [e.loop_pass_idx for e in seg if e.op_type == "CPU_SPLIT"]
+        self.assertEqual(mmid_passes, [0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2])
+        self.assertEqual(cpu_passes, [0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2])
+
+        # Non-looped monotonic trace stays single pass
+        mono = segment_loop_passes(parse_trace_records(records[:12]))
+        self.assertEqual(count_loop_passes(mono), 1)
+
+    def test_v3_sparse_table_op_filter_and_batch_size_inference(self) -> None:
+        recs = [
+            # Sparse PLE split 0 (1548 MB table read, 167936 B gathered for B=4)
+            {"op_idx": 0, "op_name": "cpu_split_0:inp_per_layer_selected", "op_type": "CPU_SPLIT", "backend": "CPU",
+             "host_start_us": 0.0, "host_end_us": 80.0, "bytes_read": 1_548_000_000, "bytes_written": 167936,
+             "layer_id": -1, "split_id": 0, "token_idx": 1},
+            # Sparse GPU SET_ROWS KV view (268 MB buffer logged)
+            {"op_idx": 1, "op_name": "k_cache_set-0", "op_type": "SET_ROWS", "backend": "CUDA0",
+             "host_start_us": 80.0, "host_end_us": 85.0, "gpu_start_us": 80.0, "gpu_end_us": 92.0,
+             "bytes_read": 268_435_456, "bytes_written": 268_435_456, "layer_id": 0, "split_id": 1, "token_idx": 1},
+            # Sparse CPU global-KV view (571 MB rd / 570 MB wr -> wr >= 0.75 * rd)
+            {"op_idx": 2, "op_name": "cpu_split_17:node_900", "op_type": "CPU_SPLIT", "backend": "CPU",
+             "host_start_us": 92.0, "host_end_us": 130.0, "bytes_read": 571_300_000, "bytes_written": 570_500_000,
+             "layer_id": 5, "split_id": 17, "token_idx": 1},
+            # Real GPU MUL_MAT and real MoE CPU_SPLIT must NOT be filtered
+            {"op_idx": 3, "op_name": "blk.0.attn_q", "op_type": "MUL_MAT", "backend": "CUDA0",
+             "host_start_us": 130.0, "host_end_us": 135.0, "gpu_start_us": 130.0, "gpu_end_us": 500.0,
+             "bytes_read": 160_000_000, "bytes_written": 32768, "layer_id": 0, "split_id": 18, "token_idx": 1},
+            {"op_idx": 4, "op_name": "cpu_split_19:node_910", "op_type": "CPU_SPLIT", "backend": "CPU",
+             "host_start_us": 500.0, "host_end_us": 2000.0, "bytes_read": 58_984_064, "bytes_written": 950400,
+             "layer_id": 0, "split_id": 19, "token_idx": 1},
+        ]
+        evs = parse_trace_records(recs)
+        self.assertTrue(is_sparse_table_op(evs[0]))
+        self.assertTrue(is_sparse_table_op(evs[1]))
+        self.assertTrue(is_sparse_table_op(evs[2]))
+        self.assertFalse(is_sparse_table_op(evs[3]))
+        self.assertFalse(is_sparse_table_op(evs[4]))
+        er0, ew0 = effective_sparse_op_bytes(evs[0], batch_size=4)
+        self.assertLess(er0, 1_000_000.0)
+        self.assertEqual(ew0, 167936.0)
+        er1, ew1 = effective_sparse_op_bytes(evs[1], batch_size=4)
+        self.assertEqual(er1, 16384.0 * 4)
+        self.assertEqual(ew1, 16384.0 * 4)
+
+        # PLE batch size inference across B=1 (41984 B), B=4 (167936 B), B=13 (545792 B)
+        ev_map = {
+            0: parse_trace_records([{**recs[0], "token_idx": 0, "bytes_written": 41984}]),
+            1: evs,
+            2: parse_trace_records([{**recs[0], "token_idx": 2, "bytes_written": 545792}]),
+        }
+        unit = infer_session_sp0_unit_bytes(ev_map, [0, 1, 2])
+        self.assertEqual(unit, 41984)
+        self.assertEqual(infer_eval_batch_size(ev_map[0], unit_sp0_bytes=unit), 1)
+        self.assertEqual(infer_eval_batch_size(ev_map[1], unit_sp0_bytes=unit), 4)
+        self.assertEqual(infer_eval_batch_size(ev_map[2], unit_sp0_bytes=unit), 13)
 
 
 if __name__ == "__main__":

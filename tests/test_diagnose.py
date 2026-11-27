@@ -648,6 +648,93 @@ class TestDiagnoseEngine(unittest.TestCase):
         self.assertIsNone(_parse_proc_stat_total_and_steal("cpu  10 20 30\n"))
         self.assertIsNone(_parse_proc_stat_total_and_steal("intr 0 1 2\n"))
 
+    def test_v3_looplm_3pass_aliasing_and_sparse_kv_exclusion(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sil = _make_p52_silicon()
+            recs = []
+            for tok in range(4):
+                t = tok * 200_000.0
+                op_i = 0
+                # split 0: 492 MB embedding lookup (must be filtered as sparse, NOT billed as 492 MB CPU!)
+                recs.append({
+                    "op_idx": op_i, "op_name": "cpu_split_0:embd", "op_type": "CPU_SPLIT", "backend": "CPU",
+                    "host_start_us": t, "host_end_us": t + 40.0,
+                    "bytes_read": 492_000_000, "bytes_written": 9216, "layer_id": -1, "split_id": 0, "token_idx": tok,
+                })
+                op_i += 1
+                t += 40.0
+                # GPU SET_ROWS 268 MB KV view (must NOT inflate GPU bytes)
+                recs.append({
+                    "op_idx": op_i, "op_name": "k_cache-0", "op_type": "SET_ROWS", "backend": "CUDA0",
+                    "host_start_us": t, "host_end_us": t + 5.0, "gpu_start_us": t, "gpu_end_us": t + 15.0,
+                    "bytes_read": 268_435_456, "bytes_written": 268_435_456, "layer_id": 0, "split_id": 1, "token_idx": tok,
+                })
+                op_i += 1
+                t += 15.0
+                # CPU global-KV view 571 MB rd / 570 MB wr followed by copy_inp (must NOT pollute cpu_bytes or pcie_act_bytes!)
+                recs.append({
+                    "op_idx": op_i, "op_name": "cpu_split_2:node_100", "op_type": "CPU_SPLIT", "backend": "CPU",
+                    "host_start_us": t, "host_end_us": t + 35.0,
+                    "bytes_read": 571_300_000, "bytes_written": 570_500_000, "layer_id": 4, "split_id": 2, "token_idx": tok,
+                })
+                op_i += 1
+                t += 35.0
+                recs.append({
+                    "record_type": "meta", "phase": "copy_inp",
+                    "host_start_us": t, "host_end_us": t + 20.0, "split_id": 3, "token_idx": tok,
+                })
+                t += 20.0
+                # 3 LoopLM passes: physical GPU MUL_MAT_ID 6..8 paired with virtual CPU_SPLIT 6..8, 24..26, 36..38
+                sp = 3
+                for virt_base in (6, 24, 36):
+                    for off in range(3):
+                        pl, vl = 6 + off, virt_base + off
+                        recs.append({
+                            "op_idx": op_i, "op_name": f"ffn_moe_gate-{pl}", "op_type": "MUL_MAT_ID", "backend": "CUDA0",
+                            "host_start_us": t, "host_end_us": t + 10.0, "gpu_start_us": t, "gpu_end_us": t + 600.0,
+                            "bytes_read": 40_000_000, "bytes_written": 32768, "layer_id": pl, "split_id": sp, "token_idx": tok,
+                        })
+                        op_i += 1
+                        recs.append({
+                            "op_idx": op_i, "op_name": f"cpu_split_{sp + 1}:node_{op_i}", "op_type": "CPU_SPLIT", "backend": "CPU",
+                            "host_start_us": t + 600.0, "host_end_us": t + 1400.0,
+                            "bytes_read": 40_000_000, "bytes_written": 32768, "layer_id": vl, "split_id": sp + 1, "token_idx": tok,
+                        })
+                        op_i += 1
+                        sp += 2
+                        t += 1410.0
+            tr_p = _write_jsonl(root / "looplm.jsonl", recs)
+            rep = diagnose_session(silicon_path=sil, trace_path=tr_p, skip_warmup_evals=1)
+            self.assertEqual(rep["trace_summary"]["loop_pass_count"], 3)
+            self.assertLess(rep["mece_waterfall"]["mece_conservation_err_us"], 1e-6)
+            # Without sparse filtering, cpu_bytes > 1 GB and pcie_act_bytes = 570 MB -> >200% residual!
+            self.assertLess(abs(rep["gray_box_residual"]["sub_residuals_ms"]["sync_copy"]), 5.0)
+            self.assertLess(rep["gray_box_residual"]["unexplained_pct"], 25.0)
+
+    def test_v3_ple_embedding_not_billed_as_dense_cpu_workload(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sil = _make_p52_silicon()
+            smod = SiliconModel.from_silicon_json(sil)
+            recs = [
+                {"op_idx": 0, "op_name": "cpu_split_0:inp_per_layer_selected", "op_type": "CPU_SPLIT", "backend": "CPU",
+                 "host_start_us": 0.0, "host_end_us": 95.0, "bytes_read": 1_548_000_000, "bytes_written": 167936,
+                 "layer_id": -1, "split_id": 0, "token_idx": 0},
+                {"op_idx": 1, "op_name": "k_cache-0", "op_type": "SET_ROWS", "backend": "CUDA0",
+                 "host_start_us": 95.0, "host_end_us": 100.0, "gpu_start_us": 95.0, "gpu_end_us": 110.0,
+                 "bytes_read": 134_217_728, "bytes_written": 134_217_728, "layer_id": 0, "split_id": 1, "token_idx": 0},
+                {"op_idx": 2, "op_name": "blk.0.ffn_gate", "op_type": "MUL_MAT", "backend": "CUDA0",
+                 "host_start_us": 110.0, "host_end_us": 115.0, "gpu_start_us": 110.0, "gpu_end_us": 2110.0,
+                 "bytes_read": 160_000_000, "bytes_written": 32768, "layer_id": 0, "split_id": 1, "token_idx": 0},
+            ]
+            tr_p = _write_jsonl(root / "ple.jsonl", recs)
+            ev_map, meta_map = parse_prof2_trace(tr_p)
+            ed = decompose_eval_mece(ev_map[0], meta_map.get(0, ()), smod, sil, batch_size=4)
+            self.assertLess(ed["mece_err_us"], 1e-6)
+            self.assertLess(ed["workload_counters"]["cpu_bytes"], 1_000_000.0)
+            self.assertLess(ed["workload_counters"]["gpu_bytes"], 165_000_000.0)
+
         # 2) Direct call to sample_live_host_health() must never raise TypeError on real /proc/stat
         snap = sample_live_host_health()
         self.assertIsInstance(snap, dict)

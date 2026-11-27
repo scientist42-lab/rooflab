@@ -182,6 +182,7 @@ class ModelGeometry:
     shared_expert_mib: float = 0.0
     dtype_breakdown_bytes: dict[str, int] = field(default_factory=dict)
     preset_key: str | None = None
+    router_f32_required: bool = False
 
     @property
     def expert_mib_each(self) -> float:
@@ -247,7 +248,7 @@ def read_gguf_model_geometry(path: str | Path, *, ctx_override: int | None = Non
             dtype_bytes[t_label] = dtype_bytes.get(t_label, 0) + nb
 
             low = tname.lower()
-            if "token_embd" in low or low.startswith("output."):
+            if "token_embd" in low or "per_layer_embd" in low or "per_layer_token" in low or low.startswith("output."):
                 emb_b += nb
             elif (m := _RE_SHEXP_TENSOR.match(tname)) is not None:
                 shexp_layers.add(int(m.group(1)))
@@ -301,6 +302,7 @@ def read_gguf_model_geometry(path: str | Path, *, ctx_override: int | None = Non
         has_shared_expert=has_shared_expert,
         shared_expert_mib=round(shexp_b / mib, 4),
         dtype_breakdown_bytes=dtype_bytes,
+        router_f32_required=bool("gemma4" in arch.lower() and n_exp > 1),
     )
 
 
@@ -336,6 +338,7 @@ def geometry_from_preset(
         has_shared_expert=has_sh,
         shared_expert_mib=round(wl.shared_weight_mib * sh_frac, 4) if has_sh else 0.0,
         preset_key=preset_key,
+        router_f32_required=bool("gemma4" in wl.architecture.lower() and wl.is_sparse_moe),
     )
 
 
@@ -837,24 +840,61 @@ def evaluate_candidate_theta(
         delta_tdp_us=ovl_tdp_tax,
         g_async_us=g_split_sync,
     )
-    # Effective step prediction
+    # Effective step prediction (System Model v3: B_k20 barrier, FLOPS roofline, S1b copy_wgt cliff, partial shadow)
     n_gpu_launches = wl.n_layers * (12 if placement != "cpu_only" else 0)
     pcie_act_bytes = float(n_splits) * float(b_ver) * float(wl.d_model) * 4.0
     use_graph = placement == "full_gpu"
+    gpu_w_bytes = max(0.0, gpu_bytes - kv_gpu_b)
+    if wl.is_sparse_moe and e_act > 0.0 and gpu_w_bytes > 0.0:
+        routed_gpu_b = max(0.0, gpu_w_bytes - shared_all_b)
+        b_eff_exp = (float(b_ver) * float(max(1, wl.experts_active))) / max(1.0, e_act)
+        b_eff_c = (min(shared_all_b, gpu_w_bytes) * float(b_ver) + routed_gpu_b * b_eff_exp) / max(1.0, gpu_w_bytes)
+    else:
+        b_eff_c = float(b_ver)
+
+    if placement == "hybrid_moe_cache" and cpu_bytes > 0.0:
+        n_cpu_moe_splits = int(round(wl.n_layers * loop_m))
+    elif placement in ("cpu_only", "hybrid_layer_split") and cpu_bytes > 0.0:
+        n_cpu_moe_splits = int(round(wl.n_layers * loop_m * 2))
+    else:
+        n_cpu_moe_splits = 0
+    stage_wgt_bytes = 0.0
+    n_wgt_stages = 0
+    stage_pinned = True
+    if placement == "hybrid_moe_cache" and (b_ver > 8 or ubatch > 8):
+        # S1b copy_wgt PCIe cliff when eff_max_batch=8 is exceeded (uncached pageable mmap staging)
+        stage_wgt_bytes = routed_total_b if ubatch > 8 else max(0.0, (1.0 - moe_cache_cpu_share) * routed_total_b)
+        n_wgt_stages = int(round(wl.n_layers * loop_m))
+        stage_pinned = False
+
+    t_gpu_raw_us = (max(0.0, gpu_bytes) / 1e9) / max(0.1, sil_eff.bw_gpu_gbps) * 1e6
+    sh_ovl_frac = _clamp(d_gpu_shadow / max(1.0, t_gpu_raw_us), 0.0, 1.0) if overlap_mode != "serial" else 0.0
     hyb = predict_hybrid_step(
         sil_eff,
         gpu_bytes=gpu_bytes,
+        gpu_weight_bytes=gpu_w_bytes,
+        b_eff_compute=b_eff_c,
         cpu_bytes=cpu_bytes,
         pcie_act_bytes=pcie_act_bytes,
         n_pcie_xfers=n_splits,
         dma_upload_bytes=dma_upload_bytes,
         n_dma_uploads=n_dma_uploads,
         n_gpu_launches=n_gpu_launches,
+        n_cpu_splits=n_cpu_moe_splits,
+        batch_size=b_ver,
+        stage_wgt_bytes=stage_wgt_bytes,
+        n_wgt_stages=n_wgt_stages,
+        stage_pinned=stage_pinned,
+        gpu_overlap_shadow_frac=sh_ovl_frac,
         use_cuda_graph=use_graph,
-        overlap_gpu_cpu=True,
+        overlap_gpu_cpu=(overlap_mode != "serial"),
         defer_dma_after_cpu=defer_dma,
     )
-    t_sync_extra_us = float(n_splits) * (sil_eff.d2h_flag_us if not sil_eff.is_uma else 0.0)
+    t_sync_extra_us = (
+        float(n_splits) * (sil_eff.d2h_flag_us if not sil_eff.is_uma else 0.0)
+        if n_cpu_moe_splits < 2
+        else 0.0
+    )
     t_ver_serial_us = float(hyb["serial_us"]) + t_sync_extra_us
     if overlap_mode == "serial":
         t_ver_us = t_ver_serial_us
@@ -883,6 +923,7 @@ def evaluate_candidate_theta(
         "h_eff": round(h_eff, 4),
         "r_min_eff": rmin.r_min_eff,
         "thm1": thm1,
+        "t_copy_wgt_ms": round(float(hyb["t_copy_wgt_us"]) / 1000.0, 3),
         "t_draft_ms": round(t_draft_ms, 3),
         "t_verify_ms": round(t_ver_us / 1000.0, 3),
         "step_ms": round(step_ms, 3),
@@ -1246,6 +1287,7 @@ def solve_coupled_optimum(
             "n_layers": wl.n_layers,
             "has_shared_expert": geom.has_shared_expert,
             "shared_expert_mib": geom.shared_expert_mib,
+            "router_f32_required": geom.router_f32_required,
             "draft_kind": wl.draft_kind,
             "mrc_calibrated": mrc_cal,
             "mrc_source": mrc_src,

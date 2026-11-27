@@ -12,15 +12,18 @@ from orion_opt_lab.dag_solver import (
     CycleEdge,
     DagNode,
     SiliconModel,
+    cc_logged_bytes_dedup,
     dag_report_to_ascii,
     effective_pool_bw,
     evaluate_overlap_theorem1,
+    gpu_mem_attainment,
     karp_max_cycle_mean,
     loggp_control_us,
     min_buffer_depth,
     pcie_transfer_us,
     predict_hybrid_step,
     solve_dag_cpm,
+    stage_wgt_transfer_us,
     thermal_penalty_us,
 )
 
@@ -160,6 +163,79 @@ class TestDagSolverLaws2And3(unittest.TestCase):
         step = predict_hybrid_step(v2_mod, gpu_bytes=800e6, cpu_bytes=400e6, n_gpu_launches=100, use_cuda_graph=True)
         self.assertAlmostEqual(step["t_ctrl_us"], 65.16, places=1)
         self.assertAlmostEqual(step["cpu_knee_bw_gbps"], 24.5, places=2)
+
+    def test_v3_s1b_copy_wgt_pageable_vs_pinned_staging(self) -> None:
+        l4_json = {
+            "gpu_available": True,
+            "gpu_device": {"arch": "sm_89", "cc_major": 8, "sm_count": 58, "clock_khz": 2040000, "l2_cache_bytes": 48 * 1024 * 1024, "integrated": False},
+            "derived": {
+                "cpu": {"peak_read_gbps": 44.0, "peak_copy_gbps": 39.0, "physical_cores": 6, "loaded_latency": {"b_knee_20pct_gbps": 38.4}},
+                "gpu_mem": {"peak_read_gbps": 272.0},
+                "pcie": {"alpha_us": 7.5, "beta_gbps": 12.13, "beta_d2h_gbps": 12.20, "pageable": {"h2d": {"beta_gbps": 4.24}}},
+                "gpu_control": {"loggp": {"o_s_stream_us": 1.1, "g_stream_us": 0.7, "o_s_graph_us": 1.2, "g_graph_us": 0.6, "l_plus_or_us": 4.8}, "stream_sync_rt_us": 2.0, "d2h_4b_flag_us": 7.0},
+            },
+        }
+        l4 = SiliconModel.from_silicon_json(l4_json)
+        self.assertEqual(l4.gpu_cc_major, 8)
+        self.assertAlmostEqual(l4.beta_h2d_pageable_gbps, 4.24, places=2)
+        self.assertGreater(l4.gpu_quant_tops, 200.0)
+
+        # 12 GB uncached S1b pageable staging -> ~1.67 s at sqrt(12.13 * 4.24) = 7.17 GB/s vs ~0.99 s pinned
+        t_pag = stage_wgt_transfer_us(12e9, l4, n_stages=60, pinned=False)
+        t_pin = stage_wgt_transfer_us(12e9, l4, n_stages=60, pinned=True)
+        self.assertGreater(t_pag, 1.5e6)
+        self.assertLess(t_pag, 1.85e6)
+        self.assertGreater(t_pag, t_pin * 1.5)
+        # UMA has zero PCIe weight staging penalty
+        uma = SiliconModel(is_uma=True, beta_h2d_gbps=12.0, beta_h2d_pageable_gbps=4.0)
+        self.assertEqual(stage_wgt_transfer_us(12e9, uma, n_stages=60, pinned=False), 0.0)
+
+    def test_v3_compute_flops_roofline_and_small_kernel_floor(self) -> None:
+        t4 = SiliconModel(
+            profile_id="sm_75", bw_cpu_gbps=33.7, bw_gpu_gbps=230.0, l_plus_or_us=5.1,
+            gpu_cc_major=7, gpu_sm_count=40, gpu_fp32_tflops=8.1, gpu_quant_tops=64.8, gpu_l2_bytes=4 * 1024 * 1024,
+        )
+        p52 = SiliconModel(
+            profile_id="sm_61", bw_cpu_gbps=30.4, bw_gpu_gbps=88.1, l_plus_or_us=5.5,
+            gpu_cc_major=6, gpu_sm_count=4, gpu_fp32_tflops=1.55, gpu_quant_tops=6.22, gpu_l2_bytes=512 * 1024,
+        )
+        # B=1 is memory-bound + small-op floor; B=256 transitions to FLOPS compute roofline
+        b1 = predict_hybrid_step(t4, gpu_bytes=1.2e9, gpu_weight_bytes=1.1e9, cpu_bytes=0.0, n_gpu_launches=700, batch_size=1, overlap_gpu_cpu=False)
+        b256 = predict_hybrid_step(t4, gpu_bytes=2.5e9, gpu_weight_bytes=1.1e9, cpu_bytes=0.0, n_gpu_launches=700, batch_size=256, overlap_gpu_cpu=False)
+        self.assertEqual(b1["t_gpu_comp_us"], 0.0)
+        self.assertGreater(b1["t_gpu_small_us"], 1000.0)
+        self.assertGreater(b256["t_gpu_comp_us"], b256["t_gpu_mem_us"])
+        self.assertGreater(b256["t_gpu_us"], b1["t_gpu_us"] * 2.5)
+        # Pascal sm_61 small-M attainment dip at B=4 vs B=1
+        self.assertAlmostEqual(gpu_mem_attainment(p52, 1, 200), 0.68, places=2)
+        self.assertAlmostEqual(gpu_mem_attainment(p52, 4, 200), 0.44, places=2)
+
+    def test_v3_cpu_moe_bk20_barrier_cc_dedup_and_partial_shadow(self) -> None:
+        # Coupon-Collector dedup: B=1 -> (1,1); B=4 -> dedup < 1; B=64 -> comp_mult > 1
+        d1, c1 = cc_logged_bytes_dedup(1, 128, 8)
+        d4, c4 = cc_logged_bytes_dedup(4, 128, 8)
+        d64, c64 = cc_logged_bytes_dedup(64, 128, 8)
+        self.assertEqual((d1, c1), (1.0, 1.0))
+        self.assertLess(d4, 0.85)
+        self.assertEqual(c4, 1.0)
+        self.assertGreater(c64, 3.0)
+
+        p52 = SiliconModel(
+            profile_id="sm_61", bw_cpu_gbps=30.37, bw_cpu_knee_gbps=20.315, bw_gpu_gbps=88.09,
+            gpu_cc_major=6, gpu_sm_count=4, gpu_fp32_tflops=1.55, gpu_quant_tops=6.22, cpu_phys_cores=6,
+        )
+        # B_k20 + 30*95us barrier slows CPU relative to peak 30.37 GB/s; partial shadow keeps 75% GPU serial
+        full_ovl = predict_hybrid_step(
+            p52, gpu_bytes=2.0e9, cpu_bytes=1.0e9, n_gpu_launches=300, n_cpu_splits=30,
+            batch_size=4, gpu_overlap_shadow_frac=1.0, overlap_gpu_cpu=True,
+        )
+        part_ovl = predict_hybrid_step(
+            p52, gpu_bytes=2.0e9, cpu_bytes=1.0e9, n_gpu_launches=300, n_cpu_splits=30,
+            batch_size=4, gpu_overlap_shadow_frac=0.25, overlap_gpu_cpu=True,
+        )
+        # Expected t_cpu_solo ~ 1e9/20.315e9*1e6 + 30*95 = 52075 us (>> 32927 us peak)
+        self.assertGreater(part_ovl["t_cpu_solo_us"], 51000.0)
+        self.assertGreater(part_ovl["overlapped_us"], full_ovl["overlapped_us"] + 20000.0)
 
 
 if __name__ == "__main__":

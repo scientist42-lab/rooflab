@@ -488,6 +488,60 @@ class TestOptimizeEngine(unittest.TestCase):
         ):
             self.assertIn(k, ev)
 
+    def test_v3_ple_gguf_exclusion_and_gemma4_router_f32_flag(self) -> None:
+        sil = _make_p52_silicon()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Dense Gemma-4-E2B with large per_layer_token_embd table -> excluded from streamed shared_weight_mib
+            e2b_gguf = _write_minimal_gguf_v3(
+                root / "gemma4_e2b.gguf", arch="gemma4", model_name="Gemma-4-E2B",
+                n_layers=35, expert_count=0, expert_used=0,
+                tensors=[
+                    ("token_embd.weight", (1536, 262144), 12),
+                    ("per_layer_token_embd.weight", (8960, 262144), 12),
+                    ("blk.0.attn_q.weight", (1536, 1536), 12),
+                ],
+            )
+            g_e2b = read_gguf_model_geometry(e2b_gguf)
+            self.assertFalse(g_e2b.router_f32_required)
+            self.assertGreater(g_e2b.workload.token_embd_mib, 1000.0)
+            self.assertLess(g_e2b.workload.shared_weight_mib, 50.0)
+
+            # Gemma-4-26B MoE -> router_f32_required=True surfaced in model_summary
+            g4_plan = solve_coupled_optimum(silicon_path=sil, workload_preset="gemma4-26b-a4b")
+            self.assertTrue(g4_plan["model_summary"]["router_f32_required"])
+            q36_plan = solve_coupled_optimum(silicon_path=sil, workload_preset="qwen36-35b-a3b")
+            self.assertFalse(q36_plan["model_summary"]["router_f32_required"])
+
+    def test_v3_s1b_copy_wgt_cliff_penalizes_ubatch_gt_8(self) -> None:
+        sil = _make_p52_silicon()
+        smod = SiliconModel.from_silicon_json(sil)
+        geom = geometry_from_preset("qwen36-35b-a3b")
+        ac = AlphaEntropyCurve(True, "scalar", scalar_alpha=0.80)
+        mrc = EmpiricalMRC.from_points([(0.0, 0.0), (0.10, 0.62), (0.25, 0.80), (1.0, 1.0)])
+        w4p = {"guard_enabled": True, "admit_margin": 1.0, "ghost_margin": 0.5, "reset_mult": 8}
+
+        ev_ub8 = evaluate_candidate_theta(
+            silicon=smod, raw_silicon=sil, geom=geom, placement="hybrid_moe_cache",
+            kv_dtype="q8_0", flash_attn=True, moe_cache_mib=1000.0, moe_cache_cpu_share=0.98,
+            overlap_mode="serial", w4_profile=w4p, ubatch=8, k_draft=3, h_sem=0.5,
+            alpha_curve=ac, mrc=mrc, delta_h_w4=0.0, vram_budget_mib=3772.0,
+            host_usable_cap_mib=27000.0, runtime_overhead_mib=340.0,
+        )
+        ev_ub16 = evaluate_candidate_theta(
+            silicon=smod, raw_silicon=sil, geom=geom, placement="hybrid_moe_cache",
+            kv_dtype="q8_0", flash_attn=True, moe_cache_mib=1000.0, moe_cache_cpu_share=0.98,
+            overlap_mode="serial", w4_profile=w4p, ubatch=16, k_draft=3, h_sem=0.5,
+            alpha_curve=ac, mrc=mrc, delta_h_w4=0.0, vram_budget_mib=3772.0,
+            host_usable_cap_mib=27000.0, runtime_overhead_mib=340.0,
+        )
+        self.assertEqual(ev_ub8["t_copy_wgt_ms"], 0.0)
+        self.assertGreater(ev_ub16["t_copy_wgt_ms"], 50.0)
+        self.assertEqual(ev_ub16["h_eff"], 0.0)
+        self.assertGreater(ev_ub16["t_verify_ms"], ev_ub8["t_verify_ms"])
+        plan = solve_coupled_optimum(silicon_path=sil, workload_preset="qwen36-35b-a3b")
+        self.assertLessEqual(plan["stage1_static_config"]["ubatch"], 8)
+
 
 if __name__ == "__main__":
     unittest.main()

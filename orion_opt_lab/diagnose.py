@@ -29,12 +29,20 @@ from .bubble_trace import (
     _classify_gap,
     _merge_intervals,
     analyze_trace,
+    count_loop_passes,
+    effective_sparse_op_bytes,
     extract_critical_path,
+    infer_eval_batch_size,
+    infer_session_sp0_unit_bytes,
+    is_sparse_table_op,
     parse_trace_records,
+    segment_loop_passes,
 )
 from .dag_solver import (
     SiliconModel,
+    cc_logged_bytes_dedup,
     evaluate_overlap_theorem1,
+    gpu_mem_attainment,
     loggp_control_us,
     predict_hybrid_step,
     thermal_penalty_us,
@@ -192,8 +200,14 @@ def _subtract_intervals(
     return out
 
 
-def is_moe_cpu_split(ev: TraceEvent, layer_has_gpu_moe: set[int]) -> bool:
-    """Canonical predicate matching both named `ffn_moe*` and live `cpu_split_<id>:node_<N>`."""
+def is_moe_cpu_split(
+    ev: TraceEvent,
+    layer_has_gpu_moe: set[int],
+    gpu_mmid_splits: set[int] | None = None,
+) -> bool:
+    """Canonical predicate matching named `ffn_moe*`, split-adjacent, and live `cpu_split_<id>:node_<N>`."""
+    if is_sparse_table_op(ev):
+        return False
     return (
         ev.backend == "cpu"
         and ev.op_type == "CPU_SPLIT"
@@ -201,6 +215,7 @@ def is_moe_cpu_split(ev: TraceEvent, layer_has_gpu_moe: set[int]) -> bool:
         and (
             "ffn_moe" in ev.op_name.lower()
             or ev.layer_id in layer_has_gpu_moe
+            or (gpu_mmid_splits is not None and ev.split_id >= 0 and (ev.split_id - 1) in gpu_mmid_splits)
             or (ev.layer_id >= 0 and ev.bytes_read >= 1_048_576)
         )
     )
@@ -539,8 +554,16 @@ def _compute_hybrid_moe_hit_shares(
     events: Sequence[TraceEvent],
     silicon: SiliconModel,
     moe_log_hit_pct: float | None,
-) -> tuple[dict[int, float], set[int], set[int], str]:
-    """Compute per-layer GPU hit share h_eff(l) to prevent 2x neg-skip byte double counting."""
+    *,
+    batch_size: int = 1,
+    n_gpu_launches: int = 0,
+) -> tuple[dict[int, float], set[int], set[int], str, set[int], set[int], set[int], dict[tuple[int, int], float]]:
+    """Compute GPU hit share h_eff across layers, LoopLM passes, and adjacent split pairs."""
+    gpu_mmid_splits: set[int] = {
+        ev.split_id
+        for ev in events
+        if ev.backend == "gpu" and ev.op_type == "MUL_MAT_ID" and ev.split_id >= 0
+    }
     layer_has_gpu_moe: set[int] = {
         ev.layer_id
         for ev in events
@@ -551,47 +574,90 @@ def _compute_hybrid_moe_hit_shares(
         for ev in events
         if ev.backend == "cpu" and ev.op_type == "CPU_SPLIT_ZERO_SKIP" and ev.layer_id >= 0
     }
-    layer_has_cpu_moe: set[int] = {
-        ev.layer_id
-        for ev in events
-        if is_moe_cpu_split(ev, layer_has_gpu_moe) and ev.layer_id >= 0
+    cpu_moe_evs = [ev for ev in events if is_moe_cpu_split(ev, layer_has_gpu_moe, gpu_mmid_splits)]
+    layer_has_cpu_moe: set[int] = {ev.layer_id for ev in cpu_moe_evs if ev.layer_id >= 0}
+
+    # Split-adjacent pairing disambiguates LoopLM virtual CPU layer_ids (e.g. 24..47) vs physical GPU layer_ids (6..17)
+    dual_gpu_splits: set[int] = {
+        ev.split_id - 1
+        for ev in cpu_moe_evs
+        if ev.split_id >= 0 and (ev.split_id - 1) in gpu_mmid_splits
     }
+    dual_cpu_splits: set[int] = {sid + 1 for sid in dual_gpu_splits}
     dual_layers = layer_has_gpu_moe & layer_has_cpu_moe
+    if dual_gpu_splits:
+        dual_layers = dual_layers | {
+            ev.layer_id
+            for ev in events
+            if ev.backend == "gpu" and ev.op_type == "MUL_MAT_ID" and ev.split_id in dual_gpu_splits and ev.layer_id >= 0
+        }
 
     h_by_layer: dict[int, float] = {}
-    for lid in layer_has_zero_skip:
-        h_by_layer[lid] = 1.0
-    for lid in layer_has_cpu_moe - layer_has_gpu_moe:
-        h_by_layer[lid] = 0.0
+    h_by_pass: dict[tuple[int, int], float] = {}
+    for ev in events:
+        if ev.backend == "cpu" and ev.op_type == "CPU_SPLIT_ZERO_SKIP" and ev.layer_id >= 0:
+            h_by_layer[ev.layer_id] = 1.0
+            h_by_pass[(ev.layer_id, ev.loop_pass_idx)] = 1.0
+    for ev in cpu_moe_evs:
+        if ev.layer_id >= 0 and ev.split_id not in dual_cpu_splits and ev.layer_id not in dual_layers:
+            h_by_layer[ev.layer_id] = 0.0
+            h_by_pass[(ev.layer_id, ev.loop_pass_idx)] = 0.0
 
     source = "none"
-    if dual_layers:
+    has_dual = bool(dual_gpu_splits or dual_layers)
+    if has_dual:
         if moe_log_hit_pct is not None:
             h_val = _clamp(moe_log_hit_pct / 100.0, 0.0, 1.0)
             source = "moe_log"
         else:
-            t_gpu_mmid = sum(
-                ev.duration_us
-                for ev in events
-                if ev.backend == "gpu" and ev.op_type == "MUL_MAT_ID" and ev.layer_id in dual_layers
+            if dual_gpu_splits:
+                t_gpu_mmid = sum(
+                    ev.duration_us
+                    for ev in events
+                    if ev.backend == "gpu" and ev.op_type == "MUL_MAT_ID" and ev.split_id in dual_gpu_splits
+                )
+                t_cpu_moe = sum(ev.duration_us for ev in cpu_moe_evs if ev.split_id in dual_cpu_splits)
+            else:
+                t_gpu_mmid = sum(
+                    ev.duration_us
+                    for ev in events
+                    if ev.backend == "gpu" and ev.op_type == "MUL_MAT_ID" and ev.layer_id in dual_layers
+                )
+                t_cpu_moe = sum(ev.duration_us for ev in cpu_moe_evs if ev.layer_id in dual_layers)
+            eta_g = gpu_mem_attainment(silicon, batch_size, n_gpu_launches)
+            bw_g_ref = max(0.1, silicon.bw_gpu_gbps * eta_g)
+            bw_c_ref = (
+                silicon.bw_cpu_knee_gbps
+                if (silicon.bw_cpu_knee_gbps is not None and silicon.bw_cpu_knee_gbps > 0.1 and len(cpu_moe_evs) >= 2)
+                else max(0.1, silicon.bw_cpu_gbps)
             )
-            t_cpu_moe = sum(
-                ev.duration_us
-                for ev in events
-                if is_moe_cpu_split(ev, layer_has_gpu_moe) and ev.layer_id in dual_layers
-            )
-            w_gpu = t_gpu_mmid * max(0.1, silicon.bw_gpu_gbps)
-            w_cpu = t_cpu_moe * max(0.1, silicon.bw_cpu_gbps)
+            w_gpu = t_gpu_mmid * bw_g_ref
+            w_cpu = t_cpu_moe * bw_c_ref
             h_val = _clamp(w_gpu / max(1e-9, w_gpu + w_cpu), 0.0, 1.0)
             source = "bandwidth_ratio_estimate"
         for lid in dual_layers:
             h_by_layer[lid] = h_val
+        for ev in events:
+            if (ev.backend == "gpu" and ev.op_type == "MUL_MAT_ID" and (ev.split_id in dual_gpu_splits or ev.layer_id in dual_layers)) or (
+                ev in cpu_moe_evs and (ev.split_id in dual_cpu_splits or ev.layer_id in dual_layers)
+            ):
+                if ev.layer_id >= 0:
+                    h_by_pass[(ev.layer_id, ev.loop_pass_idx)] = h_val
     elif layer_has_zero_skip:
         source = "zero_skip_exact"
-    elif layer_has_cpu_moe:
+    elif cpu_moe_evs:
         source = "uncached_cpu_moe"
 
-    return h_by_layer, layer_has_gpu_moe, dual_layers, source
+    return (
+        h_by_layer,
+        layer_has_gpu_moe,
+        dual_layers,
+        source,
+        gpu_mmid_splits,
+        dual_gpu_splits,
+        dual_cpu_splits,
+        h_by_pass,
+    )
 
 
 def _effective_op_bytes_read(
@@ -599,13 +665,31 @@ def _effective_op_bytes_read(
     h_by_layer: dict[int, float],
     layer_has_gpu_moe: set[int],
     dual_layers: set[int],
+    *,
+    gpu_mmid_splits: set[int] | None = None,
+    dual_gpu_splits: set[int] | None = None,
+    dual_cpu_splits: set[int] | None = None,
+    h_by_pass: dict[tuple[int, int], float] | None = None,
+    h_default: float = 0.5,
+    batch_size: int = 1,
 ) -> float:
-    if ev.layer_id in dual_layers:
-        h_eff = h_by_layer.get(ev.layer_id, 0.5)
-        if ev.backend == "gpu" and ev.op_type == "MUL_MAT_ID":
-            return float(ev.bytes_read) * h_eff
-        if is_moe_cpu_split(ev, layer_has_gpu_moe):
-            return float(ev.bytes_read) * (1.0 - h_eff)
+    if is_sparse_table_op(ev):
+        return effective_sparse_op_bytes(ev, batch_size=batch_size)[0]
+    in_dual_gpu = bool(dual_gpu_splits and ev.split_id in dual_gpu_splits) or (
+        not dual_gpu_splits and ev.layer_id in dual_layers
+    )
+    in_dual_cpu = bool(dual_cpu_splits and ev.split_id in dual_cpu_splits) or (
+        not dual_cpu_splits and ev.layer_id in dual_layers
+    )
+    h_eff = (
+        h_by_pass.get((ev.layer_id, ev.loop_pass_idx), h_by_layer.get(ev.layer_id, h_default))
+        if h_by_pass
+        else h_by_layer.get(ev.layer_id, h_default)
+    )
+    if ev.backend == "gpu" and ev.op_type == "MUL_MAT_ID" and in_dual_gpu:
+        return float(ev.bytes_read) * h_eff
+    if is_moe_cpu_split(ev, layer_has_gpu_moe, gpu_mmid_splits) and in_dual_cpu:
+        return float(ev.bytes_read) * (1.0 - h_eff)
     return float(ev.bytes_read)
 
 
@@ -617,6 +701,9 @@ def decompose_eval_mece(
     health: dict[str, Any] | None = None,
     *,
     moe_log_hit_pct: float | None = None,
+    batch_size: int = 1,
+    expert_count_hint: int | None = None,
+    experts_active_hint: int | None = None,
 ) -> dict[str, Any]:
     """Decompose a single target eval into exact 7 MECE buckets + L1/L2/L3 diagnostics."""
     health = health or {}
@@ -639,6 +726,9 @@ def decompose_eval_mece(
             "crit_ops_diag": [],
             "off_crit_ops": 0,
             "h_by_layer": {},
+            "h_by_pass": {},
+            "loop_pass_count": 0,
+            "batch_size": max(1, int(batch_size)),
             "dual_layers": set(),
             "layer_has_gpu_moe": set(),
             "moe_hit_rate_source": "none",
@@ -649,18 +739,41 @@ def decompose_eval_mece(
             "opaque_graph": False,
         }
 
-    t_start = min(ev.start_us for ev in events)
-    t_end = max(ev.end_us for ev in events)
+    seg_events = segment_loop_passes(events)
+    loop_pass_count = count_loop_passes(seg_events)
+    b_est = max(1, int(batch_size))
+    n_gpu_launches = sum(1 for ev in seg_events if ev.backend == "gpu")
+
+    t_start = min(ev.start_us for ev in seg_events)
+    t_end = max(ev.end_us for ev in seg_events)
     t_eval_us = max(0.0, t_end - t_start)
-    rep = analyze_trace(events)
-    crit_path, crit_gaps = extract_critical_path(events)
-    h_by_layer, layer_has_gpu_moe, dual_layers, moe_hr_src = _compute_hybrid_moe_hit_shares(
-        events, silicon, moe_log_hit_pct
+    rep = analyze_trace(seg_events)
+    crit_path, crit_gaps = extract_critical_path(seg_events)
+    (
+        h_by_layer,
+        layer_has_gpu_moe,
+        dual_layers,
+        moe_hr_src,
+        gpu_mmid_splits,
+        dual_gpu_splits,
+        dual_cpu_splits,
+        h_by_pass,
+    ) = _compute_hybrid_moe_hit_shares(
+        seg_events,
+        silicon,
+        moe_log_hit_pct,
+        batch_size=b_est,
+        n_gpu_launches=n_gpu_launches,
+    )
+    h_dual_default = (
+        next((h_by_layer[lid] for lid in dual_layers if lid in h_by_layer), 0.5)
+        if dual_layers
+        else (next(iter(h_by_pass.values()), 0.5) if h_by_pass else 0.5)
     )
 
-    dma_ivs = _merge_intervals([(ev.start_us, ev.end_us) for ev in events if ev.backend == "dma" and ev.end_us > ev.start_us])
-    cpu_ivs = _merge_intervals([(ev.start_us, ev.end_us) for ev in events if ev.backend == "cpu" and ev.end_us > ev.start_us])
-    gpu_ivs = _merge_intervals([(ev.start_us, ev.end_us) for ev in events if ev.backend == "gpu" and ev.end_us > ev.start_us])
+    dma_ivs = _merge_intervals([(ev.start_us, ev.end_us) for ev in seg_events if ev.backend == "dma" and ev.end_us > ev.start_us])
+    cpu_ivs = _merge_intervals([(ev.start_us, ev.end_us) for ev in seg_events if ev.backend == "cpu" and ev.end_us > ev.start_us])
+    gpu_ivs = _merge_intervals([(ev.start_us, ev.end_us) for ev in seg_events if ev.backend == "gpu" and ev.end_us > ev.start_us])
 
     wgt_ivs = _merge_intervals([(m.host_start_us, m.host_end_us) for m in meta if m.phase == "copy_wgt" and m.host_end_us > m.host_start_us])
     sync_meta_ivs = _merge_intervals([
@@ -763,10 +876,22 @@ def decompose_eval_mece(
             sub_buckets["L2_copy_inp_sync"] += t_obs
             continue
 
-        eff_br = _effective_op_bytes_read(ev, h_by_layer, layer_has_gpu_moe, dual_layers)
-        bytes_total = max(0.0, eff_br + float(ev.bytes_written))
+        eff_br = _effective_op_bytes_read(
+            ev,
+            h_by_layer,
+            layer_has_gpu_moe,
+            dual_layers,
+            gpu_mmid_splits=gpu_mmid_splits,
+            dual_gpu_splits=dual_gpu_splits,
+            dual_cpu_splits=dual_cpu_splits,
+            h_by_pass=h_by_pass,
+            h_default=h_dual_default,
+            batch_size=b_est,
+        )
+        eff_bw = effective_sparse_op_bytes(ev, batch_size=b_est)[1] if is_sparse_table_op(ev) else float(ev.bytes_written)
+        bytes_total = max(0.0, eff_br + eff_bw)
 
-        if is_moe_cpu_split(ev, layer_has_gpu_moe) and eff_br > 0.0:
+        if is_moe_cpu_split(ev, layer_has_gpu_moe, gpu_mmid_splits) and eff_br > 0.0:
             f_o, f_n = _clock_ret("cpu", ev)
             t_th = _clamp(thermal_penalty_us(t_obs, f_o, f_n), 0.0, t_obs)
             t_rem1 = t_obs - t_th
@@ -835,19 +960,19 @@ def decompose_eval_mece(
             "knee_bw_gbps": silicon.bw_cpu_knee_gbps if ev.backend == "cpu" else None,
         })
 
-    # Shared-Expert || Routed-Expert serialization detector (Section 5.3)
-    shexp_by_layer: dict[int, list[TraceEvent]] = {}
-    cpu_moe_by_layer: dict[int, list[TraceEvent]] = {}
-    for ev in events:
+    # Shared-Expert || Routed-Expert serialization detector (Section 5.3), keyed by (layer_id, loop_pass_idx)
+    shexp_by_pass: dict[tuple[int, int], list[TraceEvent]] = {}
+    cpu_moe_by_pass: dict[tuple[int, int], list[TraceEvent]] = {}
+    for ev in seg_events:
         if ev.layer_id >= 0 and _is_shared_expert_gpu_op(ev):
-            shexp_by_layer.setdefault(ev.layer_id, []).append(ev)
-        if ev.layer_id >= 0 and is_moe_cpu_split(ev, layer_has_gpu_moe):
-            cpu_moe_by_layer.setdefault(ev.layer_id, []).append(ev)
+            shexp_by_pass.setdefault((ev.layer_id, ev.loop_pass_idx), []).append(ev)
+        if ev.layer_id >= 0 and is_moe_cpu_split(ev, layer_has_gpu_moe, gpu_mmid_splits):
+            cpu_moe_by_pass.setdefault((ev.layer_id, ev.loop_pass_idx), []).append(ev)
 
     shexp_gain_us = 0.0
     shexp_ser_layers = 0
-    for lid, sh_evs in shexp_by_layer.items():
-        cm_evs = cpu_moe_by_layer.get(lid)
+    for key_lp, sh_evs in shexp_by_pass.items():
+        cm_evs = cpu_moe_by_pass.get(key_lp)
         if not cm_evs:
             continue
         sh_ivs = _merge_intervals([(e.start_us, e.end_us) for e in sh_evs if e.end_us > e.start_us])
@@ -874,29 +999,97 @@ def decompose_eval_mece(
                 shexp_gain_us += float(thm1["net_gain_us"])
                 shexp_ser_layers += 1
 
-    # Workload counters for Gray-Box predict_hybrid_step() (Section 6.1)
-    gpu_bytes = sum(
-        _effective_op_bytes_read(ev, h_by_layer, layer_has_gpu_moe, dual_layers) + float(ev.bytes_written)
-        for ev in events
-        if ev.backend == "gpu"
+    # Workload counters for System Model v3 Gray-Box predict_hybrid_step() (Section 6.1)
+    cpu_moe_all = [ev for ev in seg_events if is_moe_cpu_split(ev, layer_has_gpu_moe, gpu_mmid_splits)]
+    n_cpu_splits = len(cpu_moe_all)
+    has_shexp_ops = bool(shexp_by_pass) or any(
+        ev.backend == "gpu"
+        and (
+            any(k in ev.op_name.lower() for k in ("shexp", "shared_expert"))
+            or (ev.op_type == "MUL_MAT" and "ffn_gate" in ev.op_name.lower() and ev.layer_id >= 0 and bool(cpu_moe_all))
+        )
+        for ev in seg_events
     )
-    cpu_bytes = sum(
-        _effective_op_bytes_read(ev, h_by_layer, layer_has_gpu_moe, dual_layers) + float(ev.bytes_written)
-        for ev in events
-        if ev.backend == "cpu" and ev.op_type != "CPU_SPLIT_ZERO_SKIP"
-    )
-    dma_bytes = sum(float(ev.bytes_read) for ev in events if ev.backend == "dma")
-    n_dma = sum(1 for ev in events if ev.backend == "dma")
-    n_gpu_launches = sum(1 for ev in events if ev.backend == "gpu")
-    opaque_graph = any(ev.op_type == "CUDA_GRAPH_REPLAY" for ev in events)
+    e_cnt_eff = int(expert_count_hint) if (expert_count_hint is not None and expert_count_hint > 1) else 128
+    k_act_eff = int(experts_active_hint) if (experts_active_hint is not None and experts_active_hint > 0) else 8
+    dedup_cpu, comp_mult_cpu = cc_logged_bytes_dedup(b_est, expert_count=e_cnt_eff, experts_active=k_act_eff, gamma=0.31)
+
+    gpu_bytes = 0.0
+    gpu_weight_bytes = 0.0
+    gpu_shadow_bytes = 0.0
+    n_small_gpu_ops = 0
+    for ev in seg_events:
+        if ev.backend != "gpu":
+            continue
+        if is_sparse_table_op(ev):
+            sr, sw = effective_sparse_op_bytes(ev, batch_size=b_est)
+            gpu_bytes += sr + sw
+            n_small_gpu_ops += 1
+            continue
+        br = _effective_op_bytes_read(
+            ev,
+            h_by_layer,
+            layer_has_gpu_moe,
+            dual_layers,
+            gpu_mmid_splits=gpu_mmid_splits,
+            dual_gpu_splits=dual_gpu_splits,
+            dual_cpu_splits=dual_cpu_splits,
+            h_by_pass=h_by_pass,
+            h_default=h_dual_default,
+            batch_size=b_est,
+        )
+        bw = float(ev.bytes_written)
+        gpu_bytes += br + bw
+        if "MUL_MAT" in ev.op_type:
+            gpu_weight_bytes += br
+        else:
+            n_small_gpu_ops += 1
+        if has_shexp_ops:
+            if (ev.op_type == "MUL_MAT_ID" and ev.split_id in dual_gpu_splits) or any(
+                tok in ev.op_name.lower() for tok in ("shexp", "shared_expert", "ffn_gate", "ffn_up", "ffn_down")
+            ):
+                gpu_shadow_bytes += br + bw
+
+    cpu_bytes = 0.0
+    cpu_compute_bytes = 0.0
+    for ev in seg_events:
+        if ev.backend != "cpu" or ev.op_type == "CPU_SPLIT_ZERO_SKIP":
+            continue
+        if is_sparse_table_op(ev):
+            sr, sw = effective_sparse_op_bytes(ev, batch_size=b_est)
+            cpu_bytes += sr + sw
+            continue
+        raw_br = _effective_op_bytes_read(
+            ev,
+            h_by_layer,
+            layer_has_gpu_moe,
+            dual_layers,
+            gpu_mmid_splits=gpu_mmid_splits,
+            dual_gpu_splits=dual_gpu_splits,
+            dual_cpu_splits=dual_cpu_splits,
+            h_by_pass=h_by_pass,
+            h_default=h_dual_default,
+            batch_size=b_est,
+        )
+        if is_moe_cpu_split(ev, layer_has_gpu_moe, gpu_mmid_splits):
+            cpu_compute_bytes += raw_br * comp_mult_cpu
+            cpu_bytes += raw_br * dedup_cpu + float(ev.bytes_written)
+        else:
+            cpu_bytes += raw_br + float(ev.bytes_written)
+
+    dma_bytes = sum(float(ev.bytes_read) for ev in seg_events if ev.backend == "dma")
+    n_dma = sum(1 for ev in seg_events if ev.backend == "dma")
+    opaque_graph = any(ev.op_type == "CUDA_GRAPH_REPLAY" for ev in seg_events)
     copy_inp_splits = {m.split_id for m in meta if m.phase == "copy_inp" and m.split_id >= 0}
     n_pcie_xfers = sum(1 for m in meta if m.phase == "copy_inp")
-    # Estimate boundary activation bytes entering each split_id from preceding split's final op
+    # Estimate boundary activation bytes entering each split_id from preceding non-sparse split's final op
     last_out_by_split: dict[int, float] = {}
-    for ev in events:
-        if ev.split_id >= 0:
+    for ev in seg_events:
+        if ev.split_id >= 0 and not is_sparse_table_op(ev):
             last_out_by_split[ev.split_id] = float(ev.bytes_written)
-    pcie_act_bytes = sum(last_out_by_split.get(sid - 1, 16384.0) for sid in copy_inp_splits) if copy_inp_splits else 0.0
+    pcie_act_bytes = sum(
+        last_out_by_split.get(sid - 1, 16384.0 * float(b_est)) for sid in copy_inp_splits
+    ) if copy_inp_splits else 0.0
 
     busy_gpu = float(rep.backend_busy_us.get("gpu", 0.0))
     busy_cpu = float(rep.backend_busy_us.get("cpu", 0.0))
@@ -904,6 +1097,16 @@ def decompose_eval_mece(
     dma_cpu_ovl = sum(_interval_overlap_len(s, e, cpu_ivs) for s, e in dma_ivs)
     overlap_gpu_cpu = rep.t_overlap_us > 0.05 * min(busy_gpu, busy_cpu) if (busy_gpu > 0.0 and busy_cpu > 0.0) else False
     defer_dma_after_cpu = (dma_cpu_ovl < 0.15 * dma_busy) if dma_busy > 0.0 else True
+
+    if overlap_gpu_cpu:
+        if n_gpu_launches <= 8:
+            gpu_overlap_shadow_frac = 1.0
+        elif has_shexp_ops:
+            gpu_overlap_shadow_frac = _clamp(gpu_shadow_bytes / max(1.0, gpu_bytes), 0.18, 0.45)
+        else:
+            gpu_overlap_shadow_frac = 0.08 if b_est > 1 else 0.03
+    else:
+        gpu_overlap_shadow_frac = 0.0
 
     mece_err_us = abs(sum(buckets.values()) - t_eval_us)
     return {
@@ -913,8 +1116,11 @@ def decompose_eval_mece(
         "mece_err_us": mece_err_us,
         "bubble_report": rep,
         "crit_ops_diag": crit_ops_diag,
-        "off_crit_ops": max(0, len(events) - len(crit_path)),
+        "off_crit_ops": max(0, len(seg_events) - len(crit_path)),
         "h_by_layer": h_by_layer,
+        "h_by_pass": h_by_pass,
+        "loop_pass_count": loop_pass_count,
+        "batch_size": b_est,
         "dual_layers": dual_layers,
         "layer_has_gpu_moe": layer_has_gpu_moe,
         "moe_hit_rate_source": moe_hr_src,
@@ -928,12 +1134,18 @@ def decompose_eval_mece(
         "dma_exposed_us": sub_buckets["L3_dma_refill_crit"],
         "workload_counters": {
             "gpu_bytes": gpu_bytes,
+            "gpu_weight_bytes": gpu_weight_bytes,
             "cpu_bytes": cpu_bytes,
+            "cpu_compute_bytes": cpu_compute_bytes,
             "pcie_act_bytes": pcie_act_bytes,
             "n_pcie_xfers": n_pcie_xfers,
             "dma_upload_bytes": dma_bytes,
             "n_dma_uploads": n_dma,
             "n_gpu_launches": n_gpu_launches,
+            "n_small_gpu_ops": n_small_gpu_ops,
+            "n_cpu_splits": n_cpu_splits,
+            "batch_size": b_est,
+            "gpu_overlap_shadow_frac": round(gpu_overlap_shadow_frac, 4),
             "use_cuda_graph": opaque_graph,
             "overlap_gpu_cpu": overlap_gpu_cpu,
             "defer_dma_after_cpu": defer_dma_after_cpu,
@@ -1043,12 +1255,18 @@ def compute_gray_box_residual(
         pred = predict_hybrid_step(
             silicon,
             gpu_bytes=wc["gpu_bytes"],
+            gpu_weight_bytes=wc.get("gpu_weight_bytes"),
             cpu_bytes=wc["cpu_bytes"],
+            cpu_compute_bytes=wc.get("cpu_compute_bytes", 0.0),
             pcie_act_bytes=wc["pcie_act_bytes"],
             n_pcie_xfers=wc["n_pcie_xfers"],
             dma_upload_bytes=wc["dma_upload_bytes"],
             n_dma_uploads=wc["n_dma_uploads"],
             n_gpu_launches=wc["n_gpu_launches"],
+            n_small_gpu_ops=wc.get("n_small_gpu_ops", 0),
+            n_cpu_splits=wc.get("n_cpu_splits", 0),
+            batch_size=wc.get("batch_size", 1),
+            gpu_overlap_shadow_frac=wc.get("gpu_overlap_shadow_frac", 1.0),
             use_cuda_graph=wc["use_cuda_graph"],
             overlap_gpu_cpu=ovl,
             defer_dma_after_cpu=wc["defer_dma_after_cpu"],
@@ -1073,7 +1291,7 @@ def compute_gray_box_residual(
         sub_ctrl_v.append(float(d["b_launch_crit_us"]) - float(pred["t_ctrl_us"]))
         sub_sync_v.append(
             (float(sb["L2_copy_inp_sync"]) + float(sb["L3_copy_wgt"]) + float(sb["L3_dma_refill_crit"]))
-            - (float(pred["t_pcie_act_us"]) + float(pred["exposed_dma_us"]))
+            - (float(pred["t_pcie_act_us"]) + float(pred["exposed_dma_us"]) + float(pred.get("t_copy_wgt_us", 0.0)))
         )
 
     n = len(eval_diags)
@@ -1417,6 +1635,9 @@ def diagnose_session(
     copy_inp_split_tot: dict[int, float] = {}
     opaque_graph_count = 0
 
+    all_non_draft_toks = [tok for tok, inf in sorted(eval_info.items()) if inf["kind"] != "draft_eval"]
+    unit_sp0_bytes = infer_session_sp0_unit_bytes(eval_events, all_non_draft_toks)
+
     for tok in sel_toks:
         inf = eval_info[tok]
         s_j, f_j = float(inf["start_us"]), float(inf["end_us"])
@@ -1444,6 +1665,9 @@ def diagnose_session(
             raw_silicon,
             health_snap,
             moe_log_hit_pct=moe_hit_pct,
+            batch_size=infer_eval_batch_size(eval_events[tok], unit_sp0_bytes=unit_sp0_bytes),
+            expert_count_hint=expert_count_hint,
+            experts_active_hint=experts_active_hint,
         )
         target_diags.append(ed)
         if ed["opaque_graph"]:
@@ -1899,6 +2123,8 @@ def diagnose_session(
             "warmup_evals_skipped": eff_skip,
             "target_evals_analyzed": len(target_diags),
             "draft_evals_analyzed": len(draft_durs_us),
+            "loop_pass_count": max((int(d.get("loop_pass_count", 1)) for d in target_diags), default=1),
+            "median_batch_size": int(statistics.median([int(d.get("batch_size", 1)) for d in target_diags])) if target_diags else 1,
             "opaque_cuda_graph_replays": opaque_graph_count,
             "t_total_ms": round(t_total_us / 1000.0, 3),
             "mean_target_eval_ms": round(mean_tgt_ms, 3),

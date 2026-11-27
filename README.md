@@ -6,6 +6,10 @@ Built during a systematic, strictly lossless (`0%` quality loss, `0 kB` swap) op
 
 ![Workstation Orion Live Audited Terminal Summary (Cand 1..9 + Wave 2 COMPLETE)](assets/orion-reddit-terminal.png)
 
+## Wave 3 Architecture, Gains & Remaining Hardware Walls
+
+![Workstation Orion Wave 3 Optimization Architecture & Hardware Limits](assets/orion-wave3-architecture-diagram.png)
+
 ## Audited Decode Growth Curves vs. Physical Hardware Walls
 
 ![Workstation Orion 6-Model Decode Growth Curves](assets/orion-decode-growth-curves.png)
@@ -14,10 +18,32 @@ Built during a systematic, strictly lossless (`0%` quality loss, `0 kB` swap) op
 
 ![Multi-Hardware Local LLM Roofline & Scaling Projection](assets/orion-multi-hardware-roofline.png)
 
-## Campaign Status: Cand 1..9 + Wave 2 COMPLETE
+## Campaign Status: Cand 1..9 + Wave 2 + Wave 3 COMPLETE
 
-- **SHA-256 Experiment Ledger ([ledger/LEDGER.md](ledger/LEDGER.md)):** **`41` hash-chained runs** (`#0..40`, `ok: true`, head `aa86e78970`), enforcing `BIT_EXACT` parity, `< 3,900 MiB` VRAM, and `0 kB` swap.
-- **Verification Gates:** **`45,961/45,961`** unfiltered `test-backend-ops` PASS (`25,013` CPU + `20,948` CUDA0), `489/489` zero-swap mmap tests, `6/6` W4 policy tests, and **`71/71`** `orion-opt-lab` unit tests PASS.
+- **SHA-256 Experiment Ledger ([ledger/LEDGER.md](ledger/LEDGER.md)):** **`51` hash-chained runs** (`#0..50`, `ok: true`, head `4125dbf334`), enforcing `0%` quality loss, `< 3,900 MiB` VRAM, and `0 kB` swap.
+- **Verification Gates:** **`45,961/45,961`** unfiltered `test-backend-ops` PASS (`25,013` CPU + `20,948` CUDA0), `6/6` C++ unit test targets PASS (`test-dfly-spec`, `test-spec-k-controller`, `test-moe-cache-w4` `9/9`, `test-llama-mmap` `489/489`, `test-quantize-fns`, `test-arg-parser`), and **`80/80`** `orion-opt-lab` unit tests PASS.
+- **Wave 3 Strictly 0% Lossless Slices (`#41..50`):**
+  - **Bare-Metal P52 Stage-B Combined Gate (`w3_combined`, 3-Pair Alternating AB/BA, 95% Student-`t` CI, `0` fatal, `0 kB` swap):**
+
+| Preset | Wave-2 Baseline (`tg` / `pp`) | Wave-3 Final (`tg` / `pp`) | `tg` Delta (95% CI, Wins) | `pp` Delta | Peak VRAM / Swap |
+|---|---:|---:|---:|---:|---|
+| `lfm24b-dflash` | `26.25` / `75.81 t/s` | **`27.57`** / `69.29 t/s` | **`+5.07%`** (`[-3.48, +13.63]`, `3/3`; code `+9.14%`) | `-8.64%` | `3,881 MiB` / `0 kB` |
+| `gemma4-26b-mtp` | `25.26` / `56.09 t/s` | **`26.33`** / **`58.89 t/s`** | **`+4.28%`** (`[-2.02, +10.58]`, `3/3`; json `+8.45%`) | **`+5.23%`** | `3,871 MiB` / `0 kB` |
+| `lfm3-dflash` | `39.78` / `491.67 t/s` | **`41.39`** / **`492.06 t/s`** | **`+4.05% STAT_WIN`** (`[+2.35, +5.75]`, `3/3`; code `+6.05%`) | `+0.08%` | `2,872 MiB` / `0 kB` |
+| `inkling2-q4km-128k-solo` | `11.27` / `25.90 t/s` | **`11.38`** / **`30.88 t/s`** | **`+1.01%`** (`[-4.65, +6.68]`, `2/3`; solo smoke `+10.43%`) | **`+20.00%`** | `3,885 MiB` / `0 kB` |
+| `qwen36-35b-dflash` (`510 MiB` legacy) | `22.49` / `55.89 t/s` | `21.41` / `48.86 t/s` | `-4.76%` (`[-18.90, +9.37]`, `0/3`; see `W3-6B` below) | `-3.65%` | `3,675 MiB` / `0 kB` |
+
+  - **KEPT Wave-3 Slices:**
+    - **`W3-1` Hybrid Multi-Shape CUDA Graphs + Async Copy (`ORION_DISABLE_W3_HYBRID_GRAPHS`, `ORION_DISABLE_W3_ASYNC_COPY`):** Fixed quantized-KV Hadamard (`cache_*_rot`) and DFlash `ctx_mix` false `skip_prefill`; raised multi-shape caps (`8` single / `4` multi, live `cudaMemGetInfo` guard, `evict_same = 0`). Verified `4/4 BIT_EXACT` on P52 smoke (`lfm24b +2.83% tg / +10.50% pp`, `qwen36 9,552` replays) and `BIT_EXACT` on Colab L4 `gemma4-26b` (`+2.0%` full-GPU `pp512`).
+    - **`W3-2` Law-5 Online Dynamic `K*(H_sem)` Controller (`ORION_DISABLE_W3_DYNAMIC_K`):** Real-time semantic-entropy draft depth controller with SSE2/AVX2 vectorized `262k`-vocab entropy (`6.3x..16x` faster, `<= 1e-6` nats error, `0` per-step heap allocs). P52 isolated smoke: `qwen36 +7.44%`, `lfm3 +5.40%`, `gemma4-26b +1.75%`; `test-spec-k-controller` ALL PASS.
+    - **`W3-5` `orion-opt-lab` System Model v3 ([docs/SYSTEM_MODEL_V3.md](docs/SYSTEM_MODEL_V3.md)):** Closed all 5 first-principles predictive defects (LoopLM `Lpass=3`, PLE/KV sparse table filter, S1b `copy_wgt` PCIe bounce, `B=256` active-weight FLOPS roofline + small-kernel floor, `B_k20` CPU-MoE knee + `sm_61` `eta` + CC dedup). **P52 6-model decode MAPE `85.07% -> 4.46%`**, **Colab 138-trace MAPE `49.40% -> 15.08%` (`13.31%` steady)**, **`80/80` unit tests PASS**.
+    - **`W3-6A` Auto-Scoped Loop-Weighted & Multi-Group Lagrange MoE-Cache Policy (`ORION_DISABLE_W3_LOOP_MOE_POLICY`, `+0 B` VRAM):** Auto-activates on looped/mixed-quant MoEs (`Inkling-2-Mini`: P52 smoke **`inkling2-q4km +10.43% tg / +42.0% pp`**, Stage-B `inkling2-128k-solo` **`+20.00% pp / +1.01% tg`**), while keeping single-group warm-start MoEs bit-for-bit on Wave-2 W4 (`test-moe-cache-w4` `9/9 PASS`).
+    - **`W3-6B` Bare-Metal VRAM Re-Budgeting Audit:** Verified **`qwen36-35b-dflash` `moe-cache-mib 510 -> 710 MiB` GO** (`tg 18.26 -> 19.34 t/s` **`+5.91%`**, `pp 32.38 -> 38.33 t/s` **`+18.36%`**, hit rate `12.29% -> 16.03%` **`+3.74 pp`**, uploads `-61.52 MiB`, `~3,825 MiB < 3,900 MiB`). Disproved `Gemma-4-E2B` PLE offload (`already CPU TENSOR_READ_LAZY`) and static whole-layer MoE pinning (dynamic `W4/W3-6A` beats static by `2.36x..9.68x` hits/MiB).
+    - **`W3-7` `VARIANT_DFLY` (AngelSpec Read-Only Target-KV-Sharing Parallel Drafter, `ORION_DISABLE_W3_DFLY`):** Full `llama.cpp` runtime with strict W8 race-free `max_shared_tgt_il < max_tap_il` + vocab-free `d2t` sidecar (`test-dfly-spec` ALL PASS). Colab L4 PoC (`Qwen3.5-0.8B-DFly-PoC-Q4_0.gguf`, `13.74 MiB`, `0.0 MiB` draft KV, `46.5s` train): holdout KL `11.24 -> 3.22`, **`E[tau] 1.000 -> 2.667`**.
+    - **`#296` Dual-Recurrent Rollback Fix + `CT-4A` Merged-LoRA Gate (`NVIDIA L4`):** Fixed `post_decode()` 3-pass rollback when both target (`Qwen3.6-35B` GDN `RS`) and drafter (`Qwen3.5-0.8B` GDN `FULL`) are recurrent/hybrid (`0` target replay). Live L4 3-way gate: **`54/54 BIT_EXACT`**, merged `r=8` `Q4_K_M` drafters boosted acceptance on `de_prose` (`+3.29 pp`, `tg 33.76 -> 35.52 t/s` **`+5.20%`**), `code_refactor` (`+5.06 pp`, `E[tau] 3.52 -> 3.72`), and `json_agent` (`+8.04 pp`, `E[tau] 4.36 -> 4.68`, unmerged warm `tg` **`+5.25%`**).
+  - **HONEST REVERTS & FALSIFICATIONS (`#43..44`):**
+    - **`W3-4` CPU-MoE (`ggml-cpu.c` / `ops.cpp`) REVERTED:** P52 smoke regressed `-1.58%` to `-4.36%` across all 3 hybrid MoEs (`-563` lines cleanly reverted; synchronous `llama_moe_cache` teardown `log_stats()` fix kept).
+    - **`Gemma-4-26B` F32 Router KLD Hypothesis DISPROVEN (L4):** 16-chunk KLD matrix showed `0.0774..0.0928` (OFF) vs `0.0823..0.0864` (ON), proving the `~0.08` KLD floor comes from `Q4_K_XL` weight quantization across 30 discrete top-8/128 MoE layers rather than router precision drift (`q8_0` KV delta `~0.004`).
 - **Wave 2 Strictly 0% Lossless Slices (`#34..40`):**
   - **KEPT (`6/7`):** **`W1`** (`need_n_rs_seq` + ReplaySSM rollback, `+2.48% tg` / `+2.71% pp`), **`W3`** (native `sm_61 DKQ=512` `fattn-vec` + `fattn-vec-rel` unroll cap, `+6.01% tg`, `-16 MiB` VRAM), **`W4`** (S3-FIFO/W-TinyLFU admission guard + 20-preset domain heatmap preload, `+4..10.61% tg`, `-27.9%` PCIe uploads on Inkling-2, `+0 MiB` VRAM), **`G2+L2`** (Fix 1A/1B/1C + Q2 CPU MoE reduce + Q3 shared-expert overlap, `+19.41% pp128` / `+1.33% tg`, `16/16 BIT_EXACT`), **`W8`** (Async GPU-Drafter / CPU-MoE PipeSpec, `+4.51%` 3/3 wins on `qwen36-35b-dflash`, `50/50` `GGML_CUDA_GRAPH_DEBUG=1` turns PASS, `0` resets), and **`W14`** (`--lora-draft` + `GET/POST /lora-adapters-draft` hot-swap preserving `ctx_tgt` KV, `100% BIT_EXACT` + `18/18` real Colab L4 F16 GGUF v3 LoRAs).
   - **DISPROVEN (`1/7`):** **`W7`** (LoopSpec/LoopCache/LoopFill 3-loop self-speculation on Inkling-2-Mini: shallow loop acceptance too low vs. full-loop verify cost, `0` net speedup; logged transparently in the ledger).
@@ -36,7 +62,7 @@ Built during a systematic, strictly lossless (`0%` quality loss, `0 kB` swap) op
 | **Inkling-2-Mini** (`15.5 GiB`, 3-Loop 48L) | `8.5 t/s` / `27 t/s` | Solo **`12.1 t/s`** / `74 t/s` (**Cand 9** CoT fix + **W4** S3-FIFO `-27.9%` uploads + **G2+L2** `+1.0%` tg, `100% BIT-EXACT`)<br>8-Slot **`18.3 t/s`** (`W7` LoopSpec **DISPROVEN**) | Solo **`+42%`**<br>8-Slot **`2.15x`**<br>Prefill **`2.7x`** | **`256K`**, `3,682 MiB`, `0 kB` Swap |
 
 ### Standalone Sanitized `llama.cpp` Patches (`patches/`)
-Clean, PII-free, kill-switch-gated patch buckets exported directly against upstream `llama.cpp` `b12631` (`e300919`) covering all audited **Phase U + V + Cand 1..9 + Wave 2 (`W1`, `W3`, `W4`, `G2+L2`, `W8`, `W14`)** kernels, schedulers, speculative engines, headers, and tests (**`94` files** including `3` new untracked headers/tests, **`78` runtime kill-switches**, `45,961/45,961` `test-backend-ops` PASS). See **[patches/MANIFEST.md](patches/MANIFEST.md)** for exact file counts and runtime `ORION_*` kill-switches.
+Clean, PII-free, kill-switch-gated patch buckets exported directly against upstream `llama.cpp` `b12631` (`e300919`) covering all audited **Phase U + V + Cand 1..9 + Wave 2 (`W1`, `W3`, `W4`, `G2+L2`, `W8`, `W14`) + Wave 3 (`W3-1`, `W3-2`, `W3-6A`, `W3-7` `VARIANT_DFLY`, `#296`)** kernels, schedulers, speculative engines, headers, and tests (**`98` files** including `5` new untracked headers/tests, **`96` runtime kill-switches**, `45,961/45,961` `test-backend-ops` PASS). See **[patches/MANIFEST.md](patches/MANIFEST.md)** for exact file counts and runtime `ORION_*` kill-switches.
 
 ## What Is Inside This Repository
 
@@ -69,6 +95,7 @@ Clean, PII-free, kill-switch-gated patch buckets exported directly against upstr
 - **`configs/rtx-3090/` & `configs/strix-halo-128g/`**: ready-to-run deployment kits (`sm_86` CUDA vs. Strix Halo Vulkan RADV / ROCm HIP + `models.ini` templates).
 
 ### 3. Engineering Playbooks, Falsification Reports & Methodology
+- **[docs/SYSTEM_MODEL_V3.md](docs/SYSTEM_MODEL_V3.md)** *(English)*: Wave-3 first-principles System Model v3 specification closing all 5 predictive defects (P52 6-model decode MAPE `85.07% -> 4.46%`, Colab 138-trace MAPE `49.40% -> 15.08%`).
 - **[docs/STAGE2A_FALSIFICATION_REPORT.md](docs/STAGE2A_FALSIFICATION_REPORT.md)** *(English)*: Complete 3-GPU (`P1000 sm_61`, `T4 sm_75`, `L4 sm_89`) empirical falsification report covering Law 1-5 traces, `1.19M`-token MoE MRC/policy replay, `10/10` L4 CUDA-Graph replay, `5/5` causal `K*(H_sem)`, `W8` PipeSpec P52 A/B & 50-turn stress, `18/18` real L4 `W14` LoRA rank scaling, and KLD fidelity gates.
 - **[docs/MODEL_PROBLEMS_AND_IMPROVEMENTS.md](docs/MODEL_PROBLEMS_AND_IMPROVEMENTS.md)** *(English)*: Per-model bottleneck diagnosis across all 6 production models, priority engineering roadmap, and Wave-3/4 evaluation (incl. DFly/DFly2 `AngelSpec` analysis).
 - **[docs/ORION_LOCAL_AI_MASTER_GUIDE_DE.md](docs/ORION_LOCAL_AI_MASTER_GUIDE_DE.md)** *(German)*: Complete living engineering handbook covering roofline physics, the two walls (`B=1` vs. MoE fan-out), Shannon entropy vs. semantic compression, RTX 3090 + Strix Halo + Direct-NVMe/SSG deep dives, and the full KEPT & Disproven campaign log.
@@ -83,7 +110,7 @@ Clean, PII-free, kill-switch-gated patch buckets exported directly against upstr
 # Optional editable install (includes csrc/orion_hw_probe.cu package data)
 pip install -e .
 
-# 1. Run all 71 unit tests + privacy audit (synthetic GGUFs, <3s, 0 GPU load)
+# 1. Run all 80 unit tests + privacy audit (synthetic GGUFs, <3s, 0 GPU load)
 python3 -B -m unittest discover -s tests -v
 python3 -B scripts/privacy_audit.py .
 
@@ -105,7 +132,7 @@ python3 -B -m orion_opt_lab stats aa --values "24.10,24.02,24.18,24.08,24.15,24.
 # 7. Generate a Taguchi L9 flag-tuning plan (9 runs instead of 81)
 python3 -B -m orion_opt_lab doe taguchi --preset strix-halo-uma
 
-# 8. Verify SHA-256 experiment ledger integrity (41 chained entries)
+# 8. Verify SHA-256 experiment ledger integrity (51 chained entries)
 python3 -B -m orion_opt_lab ledger verify ledger/orion_runs.chained.jsonl
 
 # 9. Inspect calibrated Layer-0 silicon profile (Orion P52 v2, T4, or L4)

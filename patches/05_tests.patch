@@ -1,13 +1,15 @@
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 5b997e9..6c51723 100644
+index 5b997e9..36a0240 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
-@@ -192,6 +192,8 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
+@@ -192,6 +192,10 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
      llama_build_and_test(test-batch-alloc.cpp  LABEL behavior  LINK llama)
      llama_build_and_test(test-kv-cache.cpp LABEL behavior)
      target_include_directories(test-kv-cache PRIVATE ${PROJECT_SOURCE_DIR}/src)
 +    llama_build_and_test(test-moe-cache-w4.cpp LABEL behavior LINK ggml)
 +    target_include_directories(test-moe-cache-w4 PRIVATE ${PROJECT_SOURCE_DIR}/src)
++    llama_build_and_test(test-spec-k-controller.cpp LABEL behavior)
++    llama_build_and_test(test-dfly-spec.cpp LABEL behavior)
      llama_build_and_test(test-chat.cpp  LABEL behavior  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
      target_include_directories(test-chat PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
      target_link_libraries(test-chat PRIVATE server-context)
@@ -855,12 +857,677 @@ index 9b8d701..4f7a6c8 100644
  #if 0
      // these tests are disabled to save execution time, sbut they can be handy for debugging
      test_cases.emplace_back(new test_llama(2, true));
+diff --git a/tests/test-dfly-spec.cpp b/tests/test-dfly-spec.cpp
+new file mode 100644
+index 0000000..ebd65ac
+--- /dev/null
++++ b/tests/test-dfly-spec.cpp
+@@ -0,0 +1,659 @@
++// Wave-3 Track W3-7: DFly (arXiv:2607.25852) read-only target-KV-sharing + AR head unit test
++// Runs 100% on CPU with synthetic in-memory GGUFs (no external model files, no GPU required).
++
++#include "common.h"
++#include "speculative.h"
++#include "ggml.h"
++#include "gguf.h"
++#include "llama.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <filesystem>
++#include <set>
++#include <string>
++#include <vector>
++
++#ifdef _WIN32
++#    include <process.h>
++#else
++#    include <unistd.h>
++#endif
++
++static void set_env_var(const char * name, const char * val) {
++#ifdef _WIN32
++    _putenv_s(name, val ? val : "");
++#else
++    if (val == nullptr) {
++        unsetenv(name);
++    } else {
++        setenv(name, val, 1);
++    }
++#endif
++}
++
++static int g_failures = 0;
++
++#define CHECK(cond, msg)                                                      \
++    do {                                                                      \
++        if (!(cond)) {                                                        \
++            std::fprintf(stderr, "[FAIL] %s:%d: %s\n", __FILE__, __LINE__,    \
++                         (msg));                                              \
++            g_failures++;                                                     \
++        }                                                                     \
++    } while (0)
++
++struct tensor_holder {
++    std::vector<uint8_t> bytes;
++};
++
++static ggml_tensor * add_f32_tensor(
++        gguf_context * gguf,
++        ggml_context * ctx,
++        std::vector<tensor_holder> & storage,
++        const char * name,
++        int64_t ne0,
++        int64_t ne1 = 0,
++        float fill_scale = 0.02f,
++        uint32_t seed = 1u) {
++    ggml_tensor * t = (ne1 > 0)
++        ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne0, ne1)
++        : ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne0);
++    ggml_set_name(t, name);
++
++    const size_t n_el = (size_t) ggml_nelements(t);
++    storage.emplace_back();
++    storage.back().bytes.resize(n_el * sizeof(float));
++    float * ptr = reinterpret_cast<float *>(storage.back().bytes.data());
++
++    uint32_t state = seed ^ 0x9e3779b9u;
++    for (size_t i = 0; i < n_el; ++i) {
++        if (ne1 <= 0 && fill_scale == 1.0f) {
++            ptr[i] = 1.0f;
++        } else {
++            state ^= state << 13;
++            state ^= state >> 17;
++            state ^= state << 5;
++            const float u = (float) (state & 0xFFFFu) / 32768.0f - 1.0f;
++            ptr[i] = u * fill_scale;
++        }
++    }
++    t->data = storage.back().bytes.data();
++    gguf_add_tensor(gguf, t);
++    return t;
++}
++
++static void add_dummy_tokenizer(gguf_context * gguf, uint32_t n_vocab) {
++    std::vector<std::string> tok_strs(n_vocab);
++    std::vector<const char *> tok_ptrs(n_vocab);
++    std::vector<float> scores(n_vocab, 0.0f);
++    for (uint32_t i = 0; i < n_vocab; ++i) {
++        tok_strs[i] = "tok_" + std::to_string(i);
++        tok_ptrs[i] = tok_strs[i].c_str();
++    }
++    gguf_set_val_str(gguf, "tokenizer.ggml.model", "test");
++    gguf_set_arr_str(gguf, "tokenizer.ggml.tokens", tok_ptrs.data(), n_vocab);
++    gguf_set_arr_data(gguf, "tokenizer.ggml.scores", GGUF_TYPE_FLOAT32, scores.data(), n_vocab);
++    gguf_set_val_u32(gguf, "tokenizer.ggml.bos_token_id", 1u);
++    gguf_set_val_u32(gguf, "tokenizer.ggml.eos_token_id", 2u);
++    gguf_set_val_u32(gguf, "tokenizer.ggml.mask_token_id", 3u);
++}
++
++static bool write_synthetic_target_gguf(
++        const std::string & path,
++        uint32_t n_vocab,
++        uint32_t n_embd,
++        uint32_t n_ff,
++        uint32_t n_head,
++        uint32_t n_head_kv,
++        uint32_t n_layer) {
++    gguf_context * gguf = gguf_init_empty();
++    if (!gguf) {
++        return false;
++    }
++
++    const uint32_t head_dim = n_embd / n_head;
++
++    gguf_set_val_str(gguf, "general.architecture", "llama");
++    gguf_set_val_u32(gguf, "llama.vocab_size", n_vocab);
++    gguf_set_val_u32(gguf, "llama.context_length", 128u);
++    gguf_set_val_u32(gguf, "llama.embedding_length", n_embd);
++    gguf_set_val_u32(gguf, "llama.feed_forward_length", n_ff);
++    gguf_set_val_u32(gguf, "llama.block_count", n_layer);
++    gguf_set_val_u32(gguf, "llama.attention.head_count", n_head);
++    gguf_set_val_u32(gguf, "llama.attention.head_count_kv", n_head_kv);
++    gguf_set_val_u32(gguf, "llama.attention.key_length", head_dim);
++    gguf_set_val_u32(gguf, "llama.attention.value_length", head_dim);
++    gguf_set_val_f32(gguf, "llama.attention.layer_norm_rms_epsilon", 1e-6f);
++    gguf_set_val_u32(gguf, "llama.rope.dimension_count", head_dim);
++    gguf_set_val_f32(gguf, "llama.rope.freq_base", 10000.0f);
++    add_dummy_tokenizer(gguf, n_vocab);
++
++    ggml_init_params p = { 256u * ggml_tensor_overhead(), nullptr, true };
++    ggml_context * ctx = ggml_init(p);
++    std::vector<tensor_holder> storage;
++    storage.reserve(64);
++
++    add_f32_tensor(gguf, ctx, storage, "token_embd.weight", n_embd, n_vocab, 0.05f, 11u);
++    add_f32_tensor(gguf, ctx, storage, "output_norm.weight", n_embd, 0, 1.0f, 12u);
++    add_f32_tensor(gguf, ctx, storage, "output.weight", n_embd, n_vocab, 0.05f, 13u);
++
++    for (uint32_t il = 0; il < n_layer; ++il) {
++        const std::string pfx = "blk." + std::to_string(il) + ".";
++        add_f32_tensor(gguf, ctx, storage, (pfx + "attn_norm.weight").c_str(),   n_embd, 0, 1.0f, 100u + il);
++        add_f32_tensor(gguf, ctx, storage, (pfx + "attn_q.weight").c_str(),      n_embd, n_head * head_dim,    0.03f, 200u + il);
++        add_f32_tensor(gguf, ctx, storage, (pfx + "attn_k.weight").c_str(),      n_embd, n_head_kv * head_dim, 0.03f, 300u + il);
++        add_f32_tensor(gguf, ctx, storage, (pfx + "attn_v.weight").c_str(),      n_embd, n_head_kv * head_dim, 0.03f, 400u + il);
++        add_f32_tensor(gguf, ctx, storage, (pfx + "attn_output.weight").c_str(), n_head * head_dim, n_embd,    0.03f, 500u + il);
++        add_f32_tensor(gguf, ctx, storage, (pfx + "ffn_norm.weight").c_str(),    n_embd, 0, 1.0f, 600u + il);
++        add_f32_tensor(gguf, ctx, storage, (pfx + "ffn_gate.weight").c_str(),    n_embd, n_ff, 0.03f, 700u + il);
++        add_f32_tensor(gguf, ctx, storage, (pfx + "ffn_up.weight").c_str(),      n_embd, n_ff, 0.03f, 800u + il);
++        add_f32_tensor(gguf, ctx, storage, (pfx + "ffn_down.weight").c_str(),    n_ff, n_embd, 0.03f, 900u + il);
++    }
++
++    const bool ok = gguf_write_to_file(gguf, path.c_str(), false);
++    ggml_free(ctx);
++    gguf_free(gguf);
++    return ok;
++}
++
++static bool write_synthetic_dfly_gguf(
++        const std::string & path,
++        uint32_t n_vocab,
++        uint32_t n_embd,
++        uint32_t n_ff,
++        uint32_t n_head,
++        uint32_t n_head_kv,
++        const std::vector<int32_t> & target_layers,
++        const std::vector<int32_t> & kv_share_layers,
++        uint32_t kv_share_window,
++        uint32_t ar_rank,
++        uint32_t block_size,
++        const std::vector<int64_t> & d2t_ids,
++        bool include_tokenizer = true) {
++    gguf_context * gguf = gguf_init_empty();
++    if (!gguf) {
++        return false;
++    }
++
++    const uint32_t n_layer  = (uint32_t) kv_share_layers.size();
++    const uint32_t head_dim = n_embd / n_head;
++
++    gguf_set_val_str(gguf, "general.architecture", "dflash");
++    gguf_set_val_str(gguf, "dflash.variant", "dfly");
++    if (include_tokenizer) {
++        gguf_set_val_u32(gguf, "dflash.vocab_size", n_vocab);
++    }
++    gguf_set_val_u32(gguf, "dflash.context_length", 128u);
++    gguf_set_val_u32(gguf, "dflash.embedding_length", n_embd);
++    gguf_set_val_u32(gguf, "dflash.feed_forward_length", n_ff);
++    gguf_set_val_u32(gguf, "dflash.block_count", n_layer);
++    gguf_set_val_u32(gguf, "dflash.attention.head_count", n_head);
++    gguf_set_val_u32(gguf, "dflash.attention.head_count_kv", n_head_kv);
++    gguf_set_val_u32(gguf, "dflash.attention.key_length", head_dim);
++    gguf_set_val_u32(gguf, "dflash.attention.value_length", head_dim);
++    gguf_set_val_f32(gguf, "dflash.attention.layer_norm_rms_epsilon", 1e-6f);
++    gguf_set_val_u32(gguf, "dflash.rope.dimension_count", head_dim);
++    gguf_set_val_f32(gguf, "dflash.rope.freq_base", 10000.0f);
++    gguf_set_val_u32(gguf, "dflash.block_size", block_size);
++    gguf_set_val_u32(gguf, "dflash.kv_share_window", kv_share_window);
++    gguf_set_val_u32(gguf, "dflash.ar_rank", ar_rank);
++    gguf_set_arr_data(gguf, "dflash.target_layers",   GGUF_TYPE_INT32, target_layers.data(),   target_layers.size());
++    gguf_set_arr_data(gguf, "dflash.kv_share_layers", GGUF_TYPE_INT32, kv_share_layers.data(), kv_share_layers.size());
++    if (include_tokenizer) {
++        add_dummy_tokenizer(gguf, n_vocab);
++    }
++
++    ggml_init_params p = { 256u * ggml_tensor_overhead(), nullptr, true };
++    ggml_context * ctx = ggml_init(p);
++    std::vector<tensor_holder> storage;
++    storage.reserve(64);
++
++    // Omitted (0 B): token_embd.weight, output.weight, blk.*.attn_k/v/k_norm
++    add_f32_tensor(gguf, ctx, storage, "fc.weight", (int64_t) target_layers.size() * n_embd, n_embd, 0.03f, 21u);
++    add_f32_tensor(gguf, ctx, storage, "hidden_norm.weight", n_embd, 0, 1.0f, 22u);
++    add_f32_tensor(gguf, ctx, storage, "output_norm.weight", n_embd, 0, 1.0f, 23u);
++
++    add_f32_tensor(gguf, ctx, storage, "dfly_pred_w1.weight",   2 * (int64_t) n_embd, ar_rank, 0.03f, 31u);
++    add_f32_tensor(gguf, ctx, storage, "dfly_pred_gate.weight", 2 * (int64_t) n_embd, ar_rank, 0.03f, 32u);
++    add_f32_tensor(gguf, ctx, storage, "dfly_pred_w2.weight",   ar_rank,              n_embd,  0.03f, 33u);
++    add_f32_tensor(gguf, ctx, storage, "dfly_pred_norm.weight", n_embd,               0,       1.0f,  34u);
++    add_f32_tensor(gguf, ctx, storage, "dfly_pos_embd.weight",  n_embd,               block_size, 0.02f, 35u);
++
++    if (!d2t_ids.empty()) {
++        ggml_tensor * t_d2t = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, (int64_t) d2t_ids.size());
++        ggml_set_name(t_d2t, "d2t");
++        storage.emplace_back();
++        storage.back().bytes.resize(d2t_ids.size() * sizeof(int64_t));
++        std::memcpy(storage.back().bytes.data(), d2t_ids.data(), d2t_ids.size() * sizeof(int64_t));
++        t_d2t->data = storage.back().bytes.data();
++        gguf_add_tensor(gguf, t_d2t);
++    }
++
++    for (uint32_t il = 0; il < n_layer; ++il) {
++        const std::string pfx = "blk." + std::to_string(il) + ".";
++        add_f32_tensor(gguf, ctx, storage, (pfx + "attn_norm.weight").c_str(),   n_embd, 0, 1.0f, 1100u + il);
++        add_f32_tensor(gguf, ctx, storage, (pfx + "attn_q.weight").c_str(),      n_embd, n_head * head_dim, 0.03f, 1200u + il);
++        add_f32_tensor(gguf, ctx, storage, (pfx + "attn_output.weight").c_str(), n_head * head_dim, n_embd, 0.03f, 1300u + il);
++        add_f32_tensor(gguf, ctx, storage, (pfx + "ffn_norm.weight").c_str(),    n_embd, 0, 1.0f, 1400u + il);
++        add_f32_tensor(gguf, ctx, storage, (pfx + "ffn_gate.weight").c_str(),    n_embd, n_ff, 0.03f, 1500u + il);
++        add_f32_tensor(gguf, ctx, storage, (pfx + "ffn_up.weight").c_str(),      n_embd, n_ff, 0.03f, 1600u + il);
++        add_f32_tensor(gguf, ctx, storage, (pfx + "ffn_down.weight").c_str(),    n_ff, n_embd, 0.03f, 1700u + il);
++    }
++
++    const bool ok = gguf_write_to_file(gguf, path.c_str(), false);
++    ggml_free(ctx);
++    gguf_free(gguf);
++    return ok;
++}
++
++static void test_kill_switch_and_spec_types() {
++    set_env_var("ORION_DISABLE_W3_DFLY", nullptr);
++    set_env_var("ORION_DISABLE_DFLY", nullptr);
++    set_env_var("ORION_DISABLE_W3_DYNAMIC_K", nullptr);
++    CHECK(!llama_orion_w3_dfly_disabled(), "default kill-switch must be OFF");
++
++    set_env_var("ORION_DISABLE_W3_DFLY", "1");
++    CHECK(llama_orion_w3_dfly_disabled(), "ORION_DISABLE_W3_DFLY=1 must disable DFly");
++
++    set_env_var("ORION_DISABLE_W3_DFLY", "0");
++    CHECK(!llama_orion_w3_dfly_disabled(), "ORION_DISABLE_W3_DFLY=0 must keep DFly enabled");
++
++    set_env_var("ORION_DISABLE_DFLY", "1");
++    CHECK(llama_orion_w3_dfly_disabled(), "ORION_DISABLE_DFLY=1 alias must disable DFly");
++
++    set_env_var("ORION_DISABLE_W3_DFLY", nullptr);
++    set_env_var("ORION_DISABLE_DFLY", nullptr);
++
++    CHECK(common_speculative_type_from_name("draft-dfly") == COMMON_SPECULATIVE_TYPE_DRAFT_DFLY,
++          "draft-dfly string must map to COMMON_SPECULATIVE_TYPE_DRAFT_DFLY");
++    CHECK(common_speculative_type_to_str(COMMON_SPECULATIVE_TYPE_DRAFT_DFLY) == "draft-dfly",
++          "COMMON_SPECULATIVE_TYPE_DRAFT_DFLY must format to draft-dfly");
++
++    common_params_speculative sparams;
++    sparams.types = { COMMON_SPECULATIVE_TYPE_DRAFT_DFLY };
++    sparams.draft.n_max = 5;
++    CHECK(sparams.has_neural_drafter(), "draft-dfly must be recognized as neural drafter");
++    CHECK(sparams.need_n_rs_seq() == 5u, "draft-dfly must reserve n_rs_seq == draft.n_max");
++
++    // Verify W3-2 dynamic K controller integrates cleanly with DFly cost config
++    orion_spec_k_config kcfg;
++    kcfg.enabled          = true;
++    kcfg.n_max            = 5;
++    kcfg.n_min            = 0;
++    kcfg.fixed_cost_ratio = 0.04f;
++    kcfg.step_cost_ratio  = 0.05f;
++    orion_spec_k_controller ctrl;
++    ctrl.init(1, kcfg);
++    ctrl.begin(0);
++    for (int step = 0; step < 6; ++step) {
++        ctrl.observe_entropy(0, 0.05f);
++        ctrl.on_accept(0, 5, 5);
++    }
++    const int32_t k_easy = ctrl.select_k(0, 5);
++    CHECK(k_easy >= 3 && k_easy <= 5, "DFly dyn_k must select high K on low-entropy easy regime");
++
++    for (int step = 0; step < 8; ++step) {
++        ctrl.observe_entropy(0, 5.5f);
++        ctrl.on_accept(0, 3, 0);
++    }
++    const int32_t k_hard = ctrl.select_k(0, 5);
++    CHECK(k_hard <= 1, "DFly dyn_k must throttle K on high-entropy zero-accept regime");
++}
++
++static void test_end_to_end_dfly_readonly_kv_and_ar_head() {
++    set_env_var("ORION_DISABLE_W3_DFLY", nullptr);
++    set_env_var("ORION_DISABLE_DFLY", nullptr);
++    // Synthetic random weights produce uniform logits (H_sem = 4.0 nats), where W3-2 Law 5 dyn_k
++    // intentionally throttles K -> 0. Pin W3-2 OFF here so Stage-2 AR head runs K=4 deterministically.
++    set_env_var("ORION_DISABLE_W3_DYNAMIC_K", "1");
++
++    const uint32_t n_vocab   = 256;
++    const uint32_t n_embd    = 192; // >= 2 + 2*64 = 130 so top-64 draw fits cleanly
++    const uint32_t n_ff      = 256;
++    const uint32_t n_head    = 6;
++    const uint32_t n_head_kv = 2;
++    const uint32_t n_layer   = 4;
++    const uint32_t ar_rank   = 64;
++    const uint32_t block_sz  = 4;
++
++    const std::string tmp_dir = std::filesystem::temp_directory_path().string();
++#ifdef _WIN32
++    const long pid = (long) _getpid();
++#else
++    const long pid = (long) getpid();
++#endif
++    const std::string tgt_path      = tmp_dir + "/test_dfly_tgt_" + std::to_string(pid) + ".gguf";
++    const std::string dfly_path     = tmp_dir + "/test_dfly_dft_" + std::to_string(pid) + ".gguf";
++    const std::string dfly_d2t_path = tmp_dir + "/test_dfly_d2t_" + std::to_string(pid) + ".gguf";
++
++    const std::vector<int32_t> target_layers   = { 1, 3 };
++    const std::vector<int32_t> kv_share_layers = { 1, 3 };
++
++    std::vector<int64_t> d2t_ids;
++    std::set<llama_token> d2t_set;
++    for (int64_t id = 4; id < 256; id += 4) {
++        d2t_ids.push_back(id);
++        d2t_set.insert((llama_token) id);
++    }
++
++    CHECK(write_synthetic_target_gguf(tgt_path, n_vocab, n_embd, n_ff, n_head, n_head_kv, n_layer),
++          "write synthetic target GGUF");
++    CHECK(write_synthetic_dfly_gguf(dfly_path, n_vocab, n_embd, n_ff, n_head, n_head_kv,
++                                    target_layers, kv_share_layers, 8u, ar_rank, block_sz, {}),
++          "write synthetic DFly GGUF");
++    // Also exercise vocab-free DFly sidecar export (no tokenizer keys, matching Colab train_dfly_poc_l4.py)
++    CHECK(write_synthetic_dfly_gguf(dfly_d2t_path, n_vocab, n_embd, n_ff, n_head, n_head_kv,
++                                    target_layers, kv_share_layers, 8u, ar_rank, block_sz, d2t_ids, false),
++          "write synthetic vocab-free DFly+d2t GGUF");
++
++    llama_backend_init();
++
++    llama_model_params mparams = llama_model_default_params();
++    mparams.n_gpu_layers = 0;
++
++    llama_model * model_tgt = llama_model_load_from_file(tgt_path.c_str(), mparams);
++    llama_model * model_dft = llama_model_load_from_file(dfly_path.c_str(), mparams);
++    llama_model * model_d2t = llama_model_load_from_file(dfly_d2t_path.c_str(), mparams);
++    CHECK(model_tgt != nullptr, "load synthetic target model");
++    CHECK(model_dft != nullptr, "load synthetic DFly model");
++    CHECK(model_d2t != nullptr, "load synthetic DFly+d2t model");
++
++    if (model_tgt && model_dft && model_d2t) {
++        CHECK(llama_model_dflash_variant(model_dft) == LLAMA_DFLASH_VARIANT_DFLY,
++              "DFly model must report LLAMA_DFLASH_VARIANT_DFLY");
++        CHECK(llama_model_dflash_variant(model_d2t) == LLAMA_DFLASH_VARIANT_DFLY,
++              "DFly+d2t model must report LLAMA_DFLASH_VARIANT_DFLY");
++        CHECK(common_speculative_are_compatible(model_tgt, model_dft),
++              "DFly model with matching vocab must be compatible with target");
++        CHECK(common_speculative_are_compatible(model_tgt, model_d2t),
++              "Vocab-free DFly+d2t sidecar must be compatible with target");
++        CHECK(llama_model_target_layer_ids_n(model_dft) == 2u,
++              "DFly model must expose 2 target_layer_ids");
++
++        llama_context_params cparams_tgt = llama_context_default_params();
++        cparams_tgt.n_ctx       = 64;
++        cparams_tgt.n_batch     = 32;
++        cparams_tgt.n_ubatch    = 32;
++        cparams_tgt.n_seq_max   = 1;
++        cparams_tgt.n_threads   = 2;
++        cparams_tgt.offload_kqv = false;
++        cparams_tgt.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
++
++        llama_context * ctx_tgt = llama_init_from_model(model_tgt, cparams_tgt);
++        CHECK(ctx_tgt != nullptr, "init target context");
++
++        llama_context_params cparams_dft = cparams_tgt;
++        cparams_dft.n_ubatch  = 16;
++        cparams_dft.ctx_other = ctx_tgt;
++
++        llama_context * ctx_dft = llama_init_from_model(model_dft, cparams_dft);
++        CHECK(ctx_dft != nullptr, "init DFly context sharing target KV");
++
++        if (ctx_tgt && ctx_dft) {
++            llama_memory_t mem_tgt = llama_get_memory(ctx_tgt);
++            llama_memory_t mem_dft = llama_get_memory(ctx_dft);
++
++            // Verify W8 read-only prefix boundary: kv_share_layers = [1, 3] => max_shared_tgt_il = 3
++            // Strict '<': emit_layer_inp_dev_tap(max_tap_il) fires before layer max_tap_il writes K/V.
++            CHECK(llama_memory_shares_with(mem_dft, mem_tgt),
++                  "DFly memory must report shares_with(target) == true");
++            CHECK(llama_memory_shares_readonly_prefix(mem_dft, mem_tgt, 4),
++                  "DFly must satisfy shares_readonly_prefix when max_shared_tgt_il(3) < max_tap_il(4)");
++            CHECK(!llama_memory_shares_readonly_prefix(mem_dft, mem_tgt, 3),
++                  "DFly must reject shares_readonly_prefix when max_shared_tgt_il(3) == max_tap_il(3)");
++            CHECK(!llama_memory_shares_readonly_prefix(mem_dft, mem_tgt, 2),
++                  "DFly must reject shares_readonly_prefix when max_shared_tgt_il(3) > max_tap_il(2)");
++            CHECK(!llama_memory_shares_readonly_prefix(mem_tgt, mem_tgt, 4),
++                  "Target memory itself must NOT report shares_readonly_prefix");
++
++            // Configure common_speculative with draft-dfly (sets layer_inp_dev_max_rows=16)
++            common_params_speculative sparams;
++            sparams.types         = { COMMON_SPECULATIVE_TYPE_DRAFT_DFLY };
++            sparams.draft.ctx_tgt = ctx_tgt;
++            sparams.draft.ctx_dft = ctx_dft;
++            sparams.draft.n_max   = 4;
++            sparams.draft.n_min   = 0;
++            sparams.draft.p_min   = 0.0f;
++
++            common_speculative * spec = common_speculative_init(sparams, 1);
++            CHECK(spec != nullptr, "common_speculative_init(draft-dfly)");
++
++            // Run a 20-token (> 16 row cap!) target prefill batch
++            const int32_t n_prompt = 20;
++            common_batch batch_prompt(ctx_tgt);
++            llama_tokens prompt_toks;
++            for (int32_t i = 0; i < n_prompt; ++i) {
++                const llama_token tok = (llama_token) (10 + (i % 50));
++                prompt_toks.push_back(tok);
++                batch_prompt.add(tok, i, 0, i == n_prompt - 1);
++            }
++            CHECK(llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch_prompt.get()) == 0,
++                  "target 20-token prefill with 16-row capped layer_inp_dev must succeed");
++
++            // Check tail-capped row mapping: row 19 -> slot 15; row 0 -> -1 (evicted tail)
++            CHECK(llama_get_layer_inp_dev_row(ctx_tgt, n_prompt - 1) == 15,
++                  "last prefill token (19) must map to slot 15 of 16-row capped layer_inp_dev");
++            CHECK(llama_get_layer_inp_dev_row(ctx_tgt, 0) == -1,
++                  "early prefill token (0) must report -1 on 16-row capped layer_inp_dev");
++
++            // Snapshot target logits before any DFly mutations/execution
++            const float * tgt_logits_before_ptr = llama_get_logits_ith(ctx_tgt, n_prompt - 1);
++            CHECK(tgt_logits_before_ptr != nullptr, "target prefill logits present");
++            std::vector<float> tgt_logits_before(tgt_logits_before_ptr, tgt_logits_before_ptr + n_vocab);
++
++            // Strict read-only KV no-op mutation safety checks on mem_dft
++            llama_memory_clear(mem_dft, true);
++            CHECK(llama_memory_seq_rm(mem_dft, 0, 0, -1), "seq_rm on read-only DFly KV must return true");
++            llama_memory_seq_cp(mem_dft, 0, 1, 0, n_prompt);
++            llama_memory_seq_add(mem_dft, 0, 0, n_prompt, 5);
++            llama_memory_seq_div(mem_dft, 0, 0, n_prompt, 2);
++            llama_memory_seq_keep(mem_dft, 1);
++
++            CHECK(llama_memory_seq_pos_min(mem_tgt, 0) == 0,
++                  "target KV seq_pos_min(0) must stay 0 after all mutating ops on mem_dft");
++            CHECK(llama_memory_seq_pos_max(mem_tgt, 0) == n_prompt - 1,
++                  "target KV seq_pos_max(0) must stay 19 after all mutating ops on mem_dft");
++            CHECK(llama_memory_seq_pos_max(mem_tgt, 1) == -1,
++                  "target KV seq 1 must remain empty after seq_cp on mem_dft");
++
++            // Run DFly Stage-1 backbone + Stage-2 AR head via common_speculative
++            if (spec) {
++                common_speculative_begin(spec, 0, prompt_toks);
++                CHECK(common_speculative_process(spec, batch_prompt),
++                      "common_speculative_process(draft-dfly) Stage-1 backbone must succeed");
++
++                llama_tokens drafted;
++                auto & dp   = common_speculative_get_draft_params(spec, 0);
++                dp.drafting = true;
++                dp.n_max    = 4;
++                dp.pos0     = n_prompt;
++                dp.id_last  = prompt_toks.back();
++                dp.prompt   = &prompt_toks;
++                dp.result   = &drafted;
++
++                common_speculative_draft(spec);
++                CHECK(!drafted.empty() && drafted.size() <= 4u,
++                      "DFly Stage-2 AR head must produce 1..4 draft tokens");
++                for (llama_token tok : drafted) {
++                    CHECK(tok >= 0 && tok < (llama_token) n_vocab,
++                          "DFly drafted token must be in [0, n_vocab)");
++                }
++
++                // Target KV must still be 100% intact after Stage-1 + Stage-2
++                CHECK(llama_memory_seq_pos_min(mem_tgt, 0) == 0 &&
++                      llama_memory_seq_pos_max(mem_tgt, 0) == n_prompt - 1,
++                      "target KV bounds must remain 100% unchanged after DFly Stage-1 + Stage-2");
++
++                // Next target single-token decode must run cleanly and deterministically
++                common_batch batch_next(ctx_tgt);
++                batch_next.add(drafted.empty() ? 5 : drafted[0], n_prompt, 0, true);
++                CHECK(llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch_next.get()) == 0,
++                      "target decode after DFly draft must succeed");
++                CHECK(llama_get_layer_inp_dev_row(ctx_tgt, 0) == 0,
++                      "single-token verify decode must map batch_idx 0 -> slot 0 directly");
++
++                // Multi-token verify batch (Y < X: pos 21..23 with target KV seq_pos_max = 23)
++                common_batch batch_verify(ctx_tgt);
++                batch_verify.add(21, n_prompt + 1, 0, true);
++                batch_verify.add(22, n_prompt + 2, 0, true);
++                batch_verify.add(23, n_prompt + 3, 0, true);
++                CHECK(llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch_verify.get()) == 0,
++                      "target 3-token verify batch must succeed");
++                CHECK(common_speculative_process(spec, batch_verify),
++                      "DFly Stage-1 multi-token verify (Y < X on read-only shared KV) must succeed");
++
++                llama_tokens drafted_v;
++                auto & dp_v   = common_speculative_get_draft_params(spec, 0);
++                dp_v.drafting = true;
++                dp_v.n_max    = 4;
++                dp_v.pos0     = n_prompt + 4;
++                dp_v.id_last  = 23;
++                dp_v.prompt   = &prompt_toks;
++                dp_v.result   = &drafted_v;
++                common_speculative_draft(spec);
++                CHECK(!drafted_v.empty() && drafted_v.size() <= 4u,
++                      "DFly Stage-2 after multi-token verify must produce 1..4 draft tokens");
++                CHECK(llama_memory_seq_pos_min(mem_tgt, 0) == 0 &&
++                      llama_memory_seq_pos_max(mem_tgt, 0) == n_prompt + 3,
++                      "target KV bounds must remain intact after multi-token verify DFly round");
++
++                common_speculative_free(spec);
++            }
++
++            // Test DFly+d2t shortlist over shared ctx_other->output (0 B draft output)
++            {
++                llama_memory_seq_rm(mem_tgt, 0, n_prompt, -1); // back to pos 0..19
++                llama_context * ctx_d2t = llama_init_from_model(model_d2t, cparams_dft);
++                CHECK(ctx_d2t != nullptr, "init DFly+d2t context");
++                if (ctx_d2t) {
++                    common_params_speculative sp_d2t;
++                    sp_d2t.types         = { COMMON_SPECULATIVE_TYPE_DRAFT_DFLY };
++                    sp_d2t.draft.ctx_tgt = ctx_tgt;
++                    sp_d2t.draft.ctx_dft = ctx_d2t;
++                    sp_d2t.draft.n_max   = 4;
++                    sp_d2t.draft.n_min   = 0;
++                    sp_d2t.draft.p_min   = 0.0f;
++
++                    common_speculative * spec_d2t = common_speculative_init(sp_d2t, 1);
++                    CHECK(spec_d2t != nullptr, "common_speculative_init(draft-dfly + d2t)");
++                    if (spec_d2t) {
++                        // Refresh target layer_inp_dev with 1-token step at pos = n_prompt
++                        common_batch b_step(ctx_tgt);
++                        b_step.add(15, n_prompt, 0, true);
++                        CHECK(llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, b_step.get()) == 0,
++                              "target decode for DFly+d2t test");
++
++                        prompt_toks.push_back(15);
++                        common_speculative_begin(spec_d2t, 0, prompt_toks);
++                        CHECK(common_speculative_process(spec_d2t, b_step),
++                              "DFly+d2t Stage-1 backbone must succeed");
++
++                        llama_tokens drafted_d2t;
++                        auto & dp   = common_speculative_get_draft_params(spec_d2t, 0);
++                        dp.drafting = true;
++                        dp.n_max    = 4;
++                        dp.pos0     = n_prompt + 1;
++                        dp.id_last  = 15;
++                        dp.prompt   = &prompt_toks;
++                        dp.result   = &drafted_d2t;
++
++                        common_speculative_draft(spec_d2t);
++                        CHECK(!drafted_d2t.empty() && drafted_d2t.size() <= 4u,
++                              "DFly+d2t must produce 1..4 draft tokens");
++                        for (llama_token tok : drafted_d2t) {
++                            CHECK(d2t_set.count(tok) == 1u,
++                                  "DFly+d2t drafted token must lie strictly inside d2t shortlist");
++                        }
++                        common_speculative_free(spec_d2t);
++                    }
++                    llama_free(ctx_d2t);
++                }
++            }
++
++            // Test kill-switch ORION_DISABLE_W3_DFLY=1 end-to-end
++            {
++                set_env_var("ORION_DISABLE_W3_DFLY", "1");
++                llama_context * ctx_off = llama_init_from_model(model_dft, cparams_dft);
++                CHECK(ctx_off != nullptr, "init DFly context with ORION_DISABLE_W3_DFLY=1");
++                if (ctx_off) {
++                    llama_memory_t mem_off = llama_get_memory(ctx_off);
++                    CHECK(!llama_memory_shares_with(mem_off, mem_tgt),
++                          "ORION_DISABLE_W3_DFLY=1 must NOT share target KV");
++                    CHECK(!llama_memory_shares_readonly_prefix(mem_off, mem_tgt, 3),
++                          "ORION_DISABLE_W3_DFLY=1 must report shares_readonly_prefix == false");
++
++                    common_params_speculative sp_off;
++                    sp_off.types         = { COMMON_SPECULATIVE_TYPE_DRAFT_DFLY };
++                    sp_off.draft.ctx_tgt = ctx_tgt;
++                    sp_off.draft.ctx_dft = ctx_off;
++                    sp_off.draft.n_max   = 4;
++
++                    common_speculative * spec_off = common_speculative_init(sp_off, 1);
++                    CHECK(spec_off != nullptr, "common_speculative_init with ORION_DISABLE_W3_DFLY=1");
++                    if (spec_off) {
++                        llama_tokens drafted_off;
++                        auto & dp   = common_speculative_get_draft_params(spec_off, 0);
++                        dp.drafting = true;
++                        dp.n_max    = 4;
++                        dp.pos0     = n_prompt + 1;
++                        dp.id_last  = 15;
++                        dp.prompt   = &prompt_toks;
++                        dp.result   = &drafted_off;
++
++                        common_speculative_draft(spec_off);
++                        CHECK(drafted_off.empty(),
++                              "ORION_DISABLE_W3_DFLY=1 must bypass drafting and return 0 tokens");
++                        common_speculative_free(spec_off);
++                    }
++                    llama_free(ctx_off);
++                }
++                set_env_var("ORION_DISABLE_W3_DFLY", nullptr);
++            }
++
++            // Confirm prefill logits snapshot stayed finite
++            CHECK(std::isfinite(tgt_logits_before[0]), "target logits finite");
++        }
++
++        if (ctx_dft) {
++            llama_free(ctx_dft);
++        }
++        if (ctx_tgt) {
++            llama_free(ctx_tgt);
++        }
++    }
++
++    if (model_d2t) {
++        llama_model_free(model_d2t);
++    }
++    if (model_dft) {
++        llama_model_free(model_dft);
++    }
++    if (model_tgt) {
++        llama_model_free(model_tgt);
++    }
++
++    set_env_var("ORION_DISABLE_W3_DYNAMIC_K", nullptr);
++    llama_backend_free();
++
++    std::error_code ec;
++    std::filesystem::remove(tgt_path, ec);
++    std::filesystem::remove(dfly_path, ec);
++    std::filesystem::remove(dfly_d2t_path, ec);
++}
++
++int main() {
++    test_kill_switch_and_spec_types();
++    test_end_to_end_dfly_readonly_kv_and_ar_head();
++
++    if (g_failures > 0) {
++        std::fprintf(stderr, "test-dfly-spec: %d failure(s)\n", g_failures);
++        return 1;
++    }
++    std::printf("test-dfly-spec: ALL PASSED\n");
++    return 0;
++}
 diff --git a/tests/test-moe-cache-w4.cpp b/tests/test-moe-cache-w4.cpp
 new file mode 100644
-index 0000000..e628e81
+index 0000000..3faca16
 --- /dev/null
 +++ b/tests/test-moe-cache-w4.cpp
-@@ -0,0 +1,558 @@
+@@ -0,0 +1,954 @@
 +#include "llama-moe-cache-policy.h"
 +
 +#include <algorithm>
@@ -1164,39 +1831,66 @@ index 0000000..e628e81
 +    scoped_env_guard g_am ("ORION_W4_ADMIT_MARGIN");
 +    scoped_env_guard g_gm ("ORION_W4_GHOST_MARGIN");
 +    scoped_env_guard g_rm ("ORION_W4_RESET_MULT");
++    scoped_env_guard g_lp ("ORION_DISABLE_W3_LOOP_MOE_POLICY");
++    scoped_env_guard g_sk ("ORION_W3_MOE_SKEW_STRENGTH");
++    scoped_env_guard g_pw ("ORION_W3_MOE_LOOP_POWER");
 +
 +    set_env_var("ORION_DISABLE_W4_MOE_ADMISSION_GUARD", nullptr);
 +    set_env_var("ORION_W4_ADMIT_MARGIN", nullptr);
 +    set_env_var("ORION_W4_GHOST_MARGIN", nullptr);
 +    set_env_var("ORION_W4_RESET_MULT", nullptr);
++    set_env_var("ORION_DISABLE_W3_LOOP_MOE_POLICY", nullptr);
++    set_env_var("ORION_W3_MOE_SKEW_STRENGTH", nullptr);
++    set_env_var("ORION_W3_MOE_LOOP_POWER", nullptr);
 +
 +    const auto def_cfg = llama_moe_cache_w4_config_from_env();
 +    GGML_ASSERT(def_cfg.guard_enabled == true);
++    GGML_ASSERT(def_cfg.loop_policy_enabled == true);
 +    GGML_ASSERT(std::fabs(def_cfg.admit_margin - 1.0f) < 1e-5f);
 +    GGML_ASSERT(std::fabs(def_cfg.ghost_margin - 0.5f) < 1e-5f);
 +    GGML_ASSERT(def_cfg.reset_mult == 8u);
++    GGML_ASSERT(std::fabs(def_cfg.skew_strength - 0.0f)  < 1e-5f);
++    GGML_ASSERT(std::fabs(def_cfg.loop_power    - 0.30f) < 1e-5f);
 +
 +    set_env_var("ORION_W4_ADMIT_MARGIN", "1.75");
 +    set_env_var("ORION_W4_GHOST_MARGIN", "0.0");
 +    set_env_var("ORION_W4_RESET_MULT",   "16");
++    set_env_var("ORION_W3_MOE_SKEW_STRENGTH", "0.65");
++    set_env_var("ORION_W3_MOE_LOOP_POWER",    "0.45");
 +    const auto tuned_cfg = llama_moe_cache_w4_config_from_env();
 +    GGML_ASSERT(tuned_cfg.guard_enabled == true);
++    GGML_ASSERT(tuned_cfg.loop_policy_enabled == true);
 +    GGML_ASSERT(std::fabs(tuned_cfg.admit_margin - 1.75f) < 1e-5f);
 +    GGML_ASSERT(std::fabs(tuned_cfg.ghost_margin - 0.0f)  < 1e-5f);
 +    GGML_ASSERT(tuned_cfg.reset_mult == 16u);
++    GGML_ASSERT(std::fabs(tuned_cfg.skew_strength - 0.65f) < 1e-5f);
++    GGML_ASSERT(std::fabs(tuned_cfg.loop_power    - 0.45f) < 1e-5f);
 +
 +    moe_cache_lru lru;
 +    lru.init(4, 64, 48);
 +    lru.configure_w4(tuned_cfg);
 +    GGML_ASSERT(lru.freq_reset_period == 16u * 48u);
++    GGML_ASSERT(lru.w3_loop_policy_active() == true);
 +
-+    // Kill-switch bypass test
++    // W3-6A kill-switch bypass test (keeps W4 enabled, reverts bit-for-bit to legacy W4)
++    set_env_var("ORION_DISABLE_W3_LOOP_MOE_POLICY", "1");
++    const auto lp_off_cfg = llama_moe_cache_w4_config_from_env();
++    GGML_ASSERT(lp_off_cfg.guard_enabled == true);
++    GGML_ASSERT(lp_off_cfg.loop_policy_enabled == false);
++    lru.configure_w4(lp_off_cfg);
++    GGML_ASSERT(lru.w3_loop_policy_active() == false);
++
++    // W4 kill-switch bypass test (disables both W4 and W3-6A bit-for-bit)
++    set_env_var("ORION_DISABLE_W3_LOOP_MOE_POLICY", nullptr);
 +    set_env_var("ORION_DISABLE_W4_MOE_ADMISSION_GUARD", "1");
 +    const auto off_cfg = llama_moe_cache_w4_config_from_env();
 +    GGML_ASSERT(off_cfg.guard_enabled == false);
++    lru.configure_w4(off_cfg);
++    GGML_ASSERT(lru.w3_loop_policy_active() == false);
 +
 +    llama_moe_cache_w4_config explicit_off;
 +    explicit_off.guard_enabled = false;
++    explicit_off.loop_policy_enabled = false;
 +    const auto trace = generate_trace(4, 64, 6, 200, 1.15, 0.25, 3, -1, 99u);
 +    const auto r_env = run_replay(trace, 4, 64, 48, 6, off_cfg,      0.98f, true);
 +    const auto r_ref = run_replay(trace, 4, 64, 48, 6, explicit_off, 0.98f, false);
@@ -1205,7 +1899,7 @@ index 0000000..e628e81
 +    GGML_ASSERT(r_env.misses == r_ref.misses);
 +    GGML_ASSERT(r_env.uploads == r_ref.uploads);
 +    GGML_ASSERT(r_env.final_key_of == r_ref.final_key_of);
-+    std::printf("[PASS] test_kill_switch_and_env_knobs (admit_rejected=0, hit=%.2f%%)\n", r_env.hit_rate());
++    std::printf("[PASS] test_kill_switch_and_env_knobs (W4+W3-6A env+bypass ok, hit=%.2f%%)\n", r_env.hit_rate());
 +}
 +
 +static void test_admission_guard_thrash_resistance() {
@@ -1407,6 +2101,372 @@ index 0000000..e628e81
 +    std::printf("[PASS] test_no_cpu_fallback_never_drops_experts (has_cpu=false, 0 dropped, 0 rejected)\n");
 +}
 +
++static void test_w3_6a_loop_reuse_retention() {
++    // Inkling-2-Mini-style 12-layer schedule: prelude [0..2] (R=1), loop core [3..8] (R=3), coda [9..11] (R=1).
++    // Verify BOTH online dynamic call-frequency discovery (static layer_weight == 1) AND static layer_weight == 3.
++    constexpr int32_t n_layer  = 12;
++    constexpr int32_t n_expert = 64;
++    constexpr int32_t n_used   = 4;
++    constexpr int32_t n_slots  = 120;
++    constexpr int32_t n_tokens = 450;
++
++    std::vector<int32_t> reps(n_layer, 1);
++    for (int32_t il = 3; il < 9; ++il) {
++        reps[il] = 3;
++    }
++
++    std::mt19937 rng(3601u);
++    const std::vector<double> cdf = build_zipf_cdf(n_expert, 1.15);
++    std::vector<std::vector<int32_t>> perms(n_layer, std::vector<int32_t>(n_expert));
++    for (int32_t il = 0; il < n_layer; ++il) {
++        std::iota(perms[il].begin(), perms[il].end(), 0);
++        std::shuffle(perms[il].begin(), perms[il].end(), rng);
++    }
++
++    std::vector<synth_record> recs;
++    recs.reserve((size_t) n_tokens * 24u);
++    for (int32_t tok = 0; tok < n_tokens; ++tok) {
++        for (int32_t il = 0; il < n_layer; ++il) {
++            for (int32_t p = 0; p < reps[il]; ++p) {
++                recs.push_back({ il, sample_distinct_zipf(rng, cdf, perms[il], n_used) });
++            }
++        }
++    }
++
++    auto run_loop_case = [&](bool enable_w3, bool set_static_lw,
++                             double & out_hr, double & out_loop_per_l, double & out_nonloop_per_l,
++                             double & out_loop_eff, double & out_nonloop_eff) {
++        moe_cache_lru lru;
++        lru.init(n_layer, n_expert, n_slots);
++        if (set_static_lw) {
++            for (int32_t il = 0; il < n_layer; ++il) {
++                lru.layer_weight[il] = reps[il];
++            }
++        }
++        llama_moe_cache_w4_config cfg;
++        cfg.guard_enabled       = true;
++        cfg.loop_policy_enabled = enable_w3;
++        lru.configure_w4(cfg);
++
++        std::vector<std::vector<int32_t>> slot_storage(n_layer, std::vector<int32_t>(n_expert, lru.empty));
++        for (int32_t il = 0; il < n_layer; ++il) {
++            lru.slot_map[il] = slot_storage[il].data();
++        }
++        const uint32_t cpu_share_q = (uint32_t) std::lround(0.98f * 65536.0f);
++        std::vector<uint32_t> cpu_acc(n_layer, 0u);
++        std::vector<moe_cache_lru::fill> fills, cpu;
++        size_t hits = 0, misses = 0;
++
++        for (const auto & rec : recs) {
++            const int32_t il = rec.il;
++            const bool is_steady = (lru.n_filled == lru.n_slots);
++            const uint32_t share_q = is_steady ? cpu_share_q : 0u;
++            auto n_cpu = [&](size_t n_miss) -> size_t {
++                const uint64_t acc = (uint64_t) n_miss * share_q + cpu_acc[il];
++                cpu_acc[il] = (uint32_t) (acc & 0xffffu);
++                return (size_t) (acc >> 16);
++            };
++            auto is_pending = [](int32_t, int32_t) -> bool { return false; };
++            size_t n_hit = 0, n_rej = 0;
++            const bool ok = lru.plan(
++                il, rec.ids.data(), rec.ids.size(), 1, n_used, 0,
++                n_cpu, is_pending, fills, cpu, n_hit,
++                /*use_neg_skip=*/ true, /*allow_partial=*/ true, /*has_cpu=*/ true, &n_rej);
++            GGML_ASSERT(ok);
++            moe_cache_lru::refund_cpu_acc(cpu_acc[il], n_rej, fills.size(), true, is_steady, share_q);
++
++            std::unordered_set<int32_t> cpu_set;
++            for (const auto & c : cpu) {
++                cpu_set.insert(c.expert);
++            }
++            for (int32_t e : rec.ids) {
++                const int32_t slot = lru.slot_map[il][e];
++                const bool on_gpu = (slot >= 0 && slot < n_slots);
++                const bool on_cpu = (cpu_set.count(e) > 0);
++                GGML_ASSERT(on_gpu != on_cpu);
++            }
++            hits   += n_hit;
++            misses += fills.size() + cpu.size();
++        }
++        verify_ghost_invariant(lru);
++
++        int32_t loop_slots = 0, nonloop_slots = 0;
++        for (int32_t k : lru.key_of) {
++            if (k >= 0) {
++                const int32_t kl = lru.key_layer(k);
++                if (reps[kl] > 1) {
++                    loop_slots++;
++                } else {
++                    nonloop_slots++;
++                }
++            }
++        }
++        out_hr            = 100.0 * (double) hits / (double) std::max<size_t>(1u, hits + misses);
++        out_loop_per_l    = (double) loop_slots / 6.0;
++        out_nonloop_per_l = (double) nonloop_slots / 6.0;
++
++        double le_sum = 0.0, nle_sum = 0.0;
++        for (int32_t il = 0; il < n_layer; ++il) {
++            if (reps[il] > 1) {
++                le_sum += (double) lru.effective_layer_weight(il);
++            } else {
++                nle_sum += (double) lru.effective_layer_weight(il);
++            }
++        }
++        out_loop_eff    = le_sum / 6.0;
++        out_nonloop_eff = nle_sum / 6.0;
++    };
++
++    // Case 1: Dynamic online detection (static layer_weight left at 1)
++    double base_hr = 0.0, base_lp = 0.0, base_nlp = 0.0, base_le = 0.0, base_nle = 0.0;
++    double w3_hr   = 0.0, w3_lp   = 0.0, w3_nlp   = 0.0, w3_le   = 0.0, w3_nle   = 0.0;
++    run_loop_case(/*enable_w3=*/ false, /*set_static_lw=*/ false, base_hr, base_lp, base_nlp, base_le, base_nle);
++    run_loop_case(/*enable_w3=*/ true,  /*set_static_lw=*/ false, w3_hr,   w3_lp,   w3_nlp,   w3_le,   w3_nle);
++
++    GGML_ASSERT(w3_le >= 2.5 && w3_le <= 3.5);
++    GGML_ASSERT(w3_nle >= 0.99 && w3_nle <= 1.25);
++    GGML_ASSERT(w3_lp > w3_nlp * 2.0);
++    GGML_ASSERT(w3_lp > base_lp);
++    GGML_ASSERT(w3_hr > base_hr);
++
++    // Case 2: Static layer_weight == 3 (Inkling-2-Mini production path)
++    double st_base_hr = 0.0, st_base_lp = 0.0, st_base_nlp = 0.0, st_base_le = 0.0, st_base_nle = 0.0;
++    double st_w3_hr   = 0.0, st_w3_lp   = 0.0, st_w3_nlp   = 0.0, st_w3_le   = 0.0, st_w3_nle   = 0.0;
++    run_loop_case(/*enable_w3=*/ false, /*set_static_lw=*/ true, st_base_hr, st_base_lp, st_base_nlp, st_base_le, st_base_nle);
++    run_loop_case(/*enable_w3=*/ true,  /*set_static_lw=*/ true, st_w3_hr,   st_w3_lp,   st_w3_nlp,   st_w3_le,   st_w3_nle);
++
++    GGML_ASSERT(st_w3_lp > st_w3_nlp * 2.0);
++    GGML_ASSERT(st_w3_hr >= st_base_hr);
++
++    // Case 3: Multi-group value-per-MiB ROI weight (Inkling-2-Mini NVFP4 looped group vs Q8_0/Q5_K coda group)
++    const size_t exp_nvfp4 = 4478000u;
++    const size_t exp_q8q5  = 6470000u;
++    const size_t w_g0 = llama_moe_cache_group_roi_weight(/*n_phys=*/ 20, /*passes=*/ 44.0, exp_nvfp4, exp_nvfp4);
++    const size_t w_g1 = llama_moe_cache_group_roi_weight(/*n_phys=*/  4, /*passes=*/  4.0, exp_q8q5,  exp_nvfp4);
++    const double g0_share_new = (double) w_g0 / (double) (w_g0 + w_g1);
++    const double g0_share_old = (44.0 * (double) exp_nvfp4) / (44.0 * (double) exp_nvfp4 + 4.0 * (double) exp_q8q5);
++    GGML_ASSERT(g0_share_new > g0_share_old + 0.04); // shifts >= 4% extra VRAM into slimmer 3x-looped NVFP4 group
++
++    // Case 4: Auto-activation scoping (Inkling-2-Mini ON; non-looped Qwen3.6/LFM2.5/Gemma-4 stay bit-for-bit on Wave-2 W4)
++    llama_moe_cache_w4_config def_w3;
++    GGML_ASSERT(llama_moe_cache_should_enable_w3_group_roi(def_w3, 2, /*has_loop=*/ true,  exp_nvfp4, exp_q8q5) == true);
++    GGML_ASSERT(llama_moe_cache_should_enable_w3_group_policy(def_w3, /*group_has_loop=*/ true)  == true);
++    GGML_ASSERT(llama_moe_cache_should_enable_w3_group_policy(def_w3, /*group_has_loop=*/ false) == false);
++    // Qwen3.6 (2 near-uniform quant groups 1.688 vs 1.945 MiB, all R=1), LFM2.5/Gemma-4 (1 group, all R=1)
++    GGML_ASSERT(llama_moe_cache_should_enable_w3_group_roi(def_w3, 2, /*has_loop=*/ false, 1770000u, 2039000u) == false);
++    GGML_ASSERT(llama_moe_cache_should_enable_w3_group_roi(def_w3, 1, /*has_loop=*/ false, 5308000u, 5308000u) == false);
++    // Opt-in explicit skew_strength > 0 enables per-group policy; kill-switch disables both
++    llama_moe_cache_w4_config skew_opt_in = def_w3;
++    skew_opt_in.skew_strength = 0.25f;
++    GGML_ASSERT(llama_moe_cache_should_enable_w3_group_policy(skew_opt_in, /*group_has_loop=*/ false) == true);
++    llama_moe_cache_w4_config killed = skew_opt_in;
++    killed.loop_policy_enabled = false;
++    GGML_ASSERT(llama_moe_cache_should_enable_w3_group_roi(killed, 2, true, exp_nvfp4, exp_q8q5) == false);
++    GGML_ASSERT(llama_moe_cache_should_enable_w3_group_policy(killed, true) == false);
++
++    std::printf(
++        "[PASS] test_w3_6a_loop_reuse_retention | dyn: base=%.2f%% (%.1f vs %.1f) -> w3=%.2f%% (%.1f vs %.1f, R_eff=%.2f/%.2f) | g0_vram=%.1f%%->%.1f%%\n",
++        base_hr, base_lp, base_nlp, w3_hr, w3_lp, w3_nlp, w3_le, w3_nle, 100.0 * g0_share_old, 100.0 * g0_share_new);
++}
++
++static void test_w3_6a_skew_aware_layer_priority() {
++    // 8 layers with equal R=1: layers [0..3] heavily skewed (Zipf alpha=1.45), layers [4..7] flat uniform (alpha=0.10).
++    constexpr int32_t n_layer  = 8;
++    constexpr int32_t n_expert = 128;
++    constexpr int32_t n_used   = 8;
++    constexpr int32_t n_slots  = 96;
++    constexpr int32_t n_tokens = 600;
++
++    std::mt19937 rng(3602u);
++    const std::vector<double> cdf_skew = build_zipf_cdf(n_expert, 1.45);
++    const std::vector<double> cdf_flat = build_zipf_cdf(n_expert, 0.10);
++    std::vector<std::vector<int32_t>> perms(n_layer, std::vector<int32_t>(n_expert));
++    for (int32_t il = 0; il < n_layer; ++il) {
++        std::iota(perms[il].begin(), perms[il].end(), 0);
++        std::shuffle(perms[il].begin(), perms[il].end(), rng);
++    }
++
++    std::vector<synth_record> recs;
++    recs.reserve((size_t) n_tokens * (size_t) n_layer);
++    for (int32_t tok = 0; tok < n_tokens; ++tok) {
++        for (int32_t il = 0; il < n_layer; ++il) {
++            const auto & cdf = (il < 4) ? cdf_skew : cdf_flat;
++            recs.push_back({ il, sample_distinct_zipf(rng, cdf, perms[il], n_used) });
++        }
++    }
++
++    auto run_skew_case = [&](bool enable_w3, double & out_hr, double & out_last_hr,
++                             int32_t & out_skew_slots, int32_t & out_flat_slots,
++                             double & out_skew_mult, double & out_flat_mult) {
++        moe_cache_lru lru;
++        lru.init(n_layer, n_expert, n_slots);
++        llama_moe_cache_w4_config cfg;
++        cfg.guard_enabled       = true;
++        cfg.loop_policy_enabled = enable_w3;
++        cfg.skew_strength       = enable_w3 ? 0.25f : 0.0f;
++        lru.configure_w4(cfg);
++
++        std::vector<std::vector<int32_t>> slot_storage(n_layer, std::vector<int32_t>(n_expert, lru.empty));
++        for (int32_t il = 0; il < n_layer; ++il) {
++            lru.slot_map[il] = slot_storage[il].data();
++        }
++        const uint32_t cpu_share_q = (uint32_t) std::lround(0.98f * 65536.0f);
++        std::vector<uint32_t> cpu_acc(n_layer, 0u);
++        std::vector<moe_cache_lru::fill> fills, cpu;
++        size_t hits = 0, misses = 0, last_h = 0, last_t = 0;
++
++        for (size_t idx = 0; idx < recs.size(); ++idx) {
++            const auto & rec = recs[idx];
++            const int32_t il = rec.il;
++            const bool is_steady = (lru.n_filled == lru.n_slots);
++            const uint32_t share_q = is_steady ? cpu_share_q : 0u;
++            auto n_cpu = [&](size_t n_miss) -> size_t {
++                const uint64_t acc = (uint64_t) n_miss * share_q + cpu_acc[il];
++                cpu_acc[il] = (uint32_t) (acc & 0xffffu);
++                return (size_t) (acc >> 16);
++            };
++            auto is_pending = [](int32_t, int32_t) -> bool { return false; };
++            size_t n_hit = 0, n_rej = 0;
++            const bool ok = lru.plan(
++                il, rec.ids.data(), rec.ids.size(), 1, n_used, 0,
++                n_cpu, is_pending, fills, cpu, n_hit,
++                /*use_neg_skip=*/ true, /*allow_partial=*/ true, /*has_cpu=*/ true, &n_rej);
++            GGML_ASSERT(ok);
++            moe_cache_lru::refund_cpu_acc(cpu_acc[il], n_rej, fills.size(), true, is_steady, share_q);
++
++            std::unordered_set<int32_t> cpu_set;
++            for (const auto & c : cpu) {
++                cpu_set.insert(c.expert);
++            }
++            for (int32_t e : rec.ids) {
++                const int32_t slot = lru.slot_map[il][e];
++                GGML_ASSERT((slot >= 0 && slot < n_slots) != (cpu_set.count(e) > 0));
++            }
++            const size_t n_miss = fills.size() + cpu.size();
++            hits   += n_hit;
++            misses += n_miss;
++            if (idx >= recs.size() / 2u) {
++                last_h += n_hit;
++                last_t += n_hit + n_miss;
++            }
++        }
++        verify_ghost_invariant(lru);
++
++        out_skew_slots = 0;
++        out_flat_slots = 0;
++        for (int32_t k : lru.key_of) {
++            if (k >= 0) {
++                if (lru.key_layer(k) < 4) {
++                    out_skew_slots++;
++                } else {
++                    out_flat_slots++;
++                }
++            }
++        }
++        double sm = 0.0, fm = 0.0;
++        for (int32_t il = 0; il < 4; ++il) {
++            sm += (double) lru.effective_layer_skew(il);
++            fm += (double) lru.effective_layer_skew(il + 4);
++        }
++        out_skew_mult = sm / 4.0;
++        out_flat_mult = fm / 4.0;
++        out_hr      = 100.0 * (double) hits / (double) std::max<size_t>(1u, hits + misses);
++        out_last_hr = 100.0 * (double) last_h / (double) std::max<size_t>(1u, last_t);
++    };
++
++    double base_hr = 0.0, base_lhr = 0.0, base_sm = 0.0, base_fm = 0.0;
++    int32_t base_ss = 0, base_fs = 0;
++    double w3_hr = 0.0, w3_lhr = 0.0, w3_sm = 0.0, w3_fm = 0.0;
++    int32_t w3_ss = 0, w3_fs = 0;
++
++    run_skew_case(false, base_hr, base_lhr, base_ss, base_fs, base_sm, base_fm);
++    run_skew_case(true,  w3_hr,   w3_lhr,   w3_ss,   w3_fs,   w3_sm,   w3_fm);
++
++    GGML_ASSERT(w3_sm > 1.08);
++    GGML_ASSERT(w3_fm < 0.92);
++    GGML_ASSERT(w3_sm > w3_fm * 1.25);
++    GGML_ASSERT(w3_ss > w3_fs * 2);
++    GGML_ASSERT(w3_ss > base_ss);
++    GGML_ASSERT(w3_hr >= base_hr);
++    GGML_ASSERT(w3_lhr >= base_lhr);
++    std::printf(
++        "[PASS] test_w3_6a_skew_aware_layer_priority | base=%.2f%% (slots %d/%d) -> w3=%.2f%% (slots %d/%d, skew=%.2f/%.2f)\n",
++        base_hr, base_ss, base_fs, w3_hr, w3_ss, w3_fs, w3_sm, w3_fm);
++}
++
++static void test_w3_6a_phase_shift_and_metadata_budget() {
++    // Verify skew reversal adapts smoothly when previously flat layers become skewed mid-session,
++    // and host-only W3-6A metadata stays bounded with 0 B VRAM.
++    constexpr int32_t n_layer  = 4;
++    constexpr int32_t n_expert = 64;
++    constexpr int32_t n_used   = 4;
++    constexpr int32_t n_slots  = 32;
++
++    std::mt19937 rng(3603u);
++    const std::vector<double> cdf_skew = build_zipf_cdf(n_expert, 1.50);
++    const std::vector<double> cdf_flat = build_zipf_cdf(n_expert, 0.10);
++    std::vector<std::vector<int32_t>> perms(n_layer, std::vector<int32_t>(n_expert));
++    for (int32_t il = 0; il < n_layer; ++il) {
++        std::iota(perms[il].begin(), perms[il].end(), 0);
++        std::shuffle(perms[il].begin(), perms[il].end(), rng);
++    }
++
++    moe_cache_lru lru;
++    lru.init(n_layer, n_expert, n_slots);
++    llama_moe_cache_w4_config cfg;
++    cfg.guard_enabled       = true;
++    cfg.loop_policy_enabled = true;
++    cfg.skew_strength       = 0.25f;
++    lru.configure_w4(cfg);
++
++    std::vector<std::vector<int32_t>> slot_storage(n_layer, std::vector<int32_t>(n_expert, lru.empty));
++    for (int32_t il = 0; il < n_layer; ++il) {
++        lru.slot_map[il] = slot_storage[il].data();
++    }
++    const uint32_t cpu_share_q = (uint32_t) std::lround(0.98f * 65536.0f);
++    std::vector<uint32_t> cpu_acc(n_layer, 0u);
++    std::vector<moe_cache_lru::fill> fills, cpu;
++
++    auto run_phase = [&](bool first_half_skewed, int32_t n_tok) {
++        for (int32_t tok = 0; tok < n_tok; ++tok) {
++            for (int32_t il = 0; il < n_layer; ++il) {
++                const bool is_skewed = first_half_skewed ? (il < 2) : (il >= 2);
++                const auto ids = sample_distinct_zipf(rng, is_skewed ? cdf_skew : cdf_flat, perms[il], n_used);
++                const bool is_steady = (lru.n_filled == lru.n_slots);
++                const uint32_t share_q = is_steady ? cpu_share_q : 0u;
++                auto n_cpu = [&](size_t n_miss) -> size_t {
++                    const uint64_t acc = (uint64_t) n_miss * share_q + cpu_acc[il];
++                    cpu_acc[il] = (uint32_t) (acc & 0xffffu);
++                    return (size_t) (acc >> 16);
++                };
++                auto is_pending = [](int32_t, int32_t) -> bool { return false; };
++                size_t n_hit = 0, n_rej = 0;
++                const bool ok = lru.plan(il, ids.data(), ids.size(), 1, n_used, 0,
++                                         n_cpu, is_pending, fills, cpu, n_hit,
++                                         true, true, true, &n_rej);
++                GGML_ASSERT(ok);
++                moe_cache_lru::refund_cpu_acc(cpu_acc[il], n_rej, fills.size(), true, is_steady, share_q);
++            }
++        }
++    };
++
++    run_phase(/*first_half_skewed=*/ true, 250);
++    const double p1_l01 = 0.5 * (lru.effective_layer_skew(0) + lru.effective_layer_skew(1));
++    const double p1_l23 = 0.5 * (lru.effective_layer_skew(2) + lru.effective_layer_skew(3));
++    GGML_ASSERT(p1_l01 > p1_l23 * 1.15);
++
++    run_phase(/*first_half_skewed=*/ false, 350);
++    const double p2_l01 = 0.5 * (lru.effective_layer_skew(0) + lru.effective_layer_skew(1));
++    const double p2_l23 = 0.5 * (lru.effective_layer_skew(2) + lru.effective_layer_skew(3));
++    GGML_ASSERT(p2_l23 > p2_l01 * 1.15);
++
++    verify_ghost_invariant(lru);
++    const size_t w3_meta = lru.w3_layer_policy_metadata_bytes();
++    GGML_ASSERT(w3_meta > 0u && w3_meta <= 4096u);
++    std::printf("[PASS] test_w3_6a_phase_shift_and_metadata_budget (p1=%.2f/%.2f -> p2=%.2f/%.2f, meta=%zu B)\n",
++                p1_l01, p1_l23, p2_l01, p2_l23, w3_meta);
++}
++
 +} // namespace
 +
 +int main() {
@@ -1416,6 +2476,500 @@ index 0000000..e628e81
 +    test_cpu_acc_refund_prevents_starvation();
 +    test_profile_json_loader_and_vram_cap();
 +    test_no_cpu_fallback_never_drops_experts();
-+    std::printf("ALL 6 W4 MOE CACHE UNIT TESTS PASSED.\n");
++    test_w3_6a_loop_reuse_retention();
++    test_w3_6a_skew_aware_layer_priority();
++    test_w3_6a_phase_shift_and_metadata_budget();
++    std::printf("ALL 9 W4 + W3-6A MOE CACHE UNIT TESTS PASSED.\n");
++    return 0;
++}
+diff --git a/tests/test-spec-k-controller.cpp b/tests/test-spec-k-controller.cpp
+new file mode 100644
+index 0000000..7e26e58
+--- /dev/null
++++ b/tests/test-spec-k-controller.cpp
+@@ -0,0 +1,485 @@
++#include "speculative.h"
++
++#include "ggml.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <limits>
++#include <string>
++#include <vector>
++
++namespace {
++
++static void set_env_var(const char * name, const char * val) {
++#ifdef _WIN32
++    _putenv_s(name, val ? val : "");
++#else
++    if (val == nullptr) {
++        unsetenv(name);
++    } else {
++        setenv(name, val, 1);
++    }
++#endif
++}
++
++struct scoped_env_guard {
++    std::string name;
++    bool        had_orig = false;
++    std::string orig_val;
++
++    explicit scoped_env_guard(const char * env_name) : name(env_name) {
++        if (const char * v = std::getenv(env_name)) {
++            had_orig = true;
++            orig_val = v;
++        }
++    }
++
++    ~scoped_env_guard() {
++        if (had_orig) {
++            set_env_var(name.c_str(), orig_val.c_str());
++        } else {
++            set_env_var(name.c_str(), nullptr);
++        }
++    }
++};
++
++static double ref_verify_mult(const orion_spec_k_config & cfg, int32_t k) {
++    if (k <= 0) {
++        return 1.0;
++    }
++    const double share = std::clamp((double) cfg.moe_verify_share, 0.0, 1.0);
++    if (cfg.moe_n_expert <= 1 || cfg.moe_n_expert_used <= 0 || share <= 0.0) {
++        return 1.0;
++    }
++    const double u_eff = (double) orion_spec_moe_unique_experts(
++            cfg.moe_n_expert, cfg.moe_n_expert_used, k + 1, cfg.moe_cc_gamma);
++    return (1.0 - share) + share * (u_eff / (double) cfg.moe_n_expert_used);
++}
++
++static int32_t brute_force_law5_k(
++        const orion_spec_k_config & cfg,
++        const std::vector<float> & pis) {
++    const int32_t k_max = std::clamp(cfg.n_max, 0, (int32_t) pis.size());
++    const int32_t k_min = std::clamp(cfg.n_min, 0, k_max);
++    int32_t best_k = 0;
++    double best_tpot = 1.0;
++    double sum_pi = 0.0;
++    for (int32_t k = 1; k <= k_max; ++k) {
++        sum_pi += std::clamp((double) pis[k - 1], 0.0, 1.0);
++        if (k < k_min) {
++            continue;
++        }
++        const double cost = ref_verify_mult(cfg, k)
++            + std::max(0.0, (double) cfg.fixed_cost_ratio)
++            + std::max(0.0, (double) cfg.step_cost_ratio) * (double) k;
++        const double tpot = cost / (1.0 + sum_pi);
++        if (tpot < best_tpot - 1e-6) {
++            best_tpot = tpot;
++            best_k = k;
++        }
++    }
++    return best_k;
++}
++
++static void test_entropy_extractors() {
++    // Null / empty / invalid guards
++    GGML_ASSERT(orion_spec_entropy_from_probs(nullptr, 4) < 0.0f);
++    GGML_ASSERT(orion_spec_entropy_from_logits(nullptr, 4) < 0.0f);
++    const float empty_dummy = 0.0f;
++    GGML_ASSERT(orion_spec_entropy_from_probs(&empty_dummy, 0) < 0.0f);
++    GGML_ASSERT(orion_spec_entropy_from_logits(&empty_dummy, 0) < 0.0f);
++
++    // Deterministic 1-hot distribution -> H = 0.0
++    const float p_onehot[4] = { 1.0f, 0.0f, 0.0f, 0.0f };
++    GGML_ASSERT(std::fabs(orion_spec_entropy_from_probs(p_onehot, 4) - 0.0f) < 1e-5f);
++
++    const float l_onehot[4] = { 30.0f, 0.0f, -5.0f, -10.0f };
++    GGML_ASSERT(std::fabs(orion_spec_entropy_from_logits(l_onehot, 4) - 0.0f) < 1e-5f);
++
++    // Uniform over 4 tokens -> H = ln(4) ~= 1.386294
++    const float p_unif4[4] = { 0.25f, 0.25f, 0.25f, 0.25f };
++    GGML_ASSERT(std::fabs(orion_spec_entropy_from_probs(p_unif4, 4) - std::log(4.0f)) < 1e-4f);
++
++    // Truncated top-k probabilities renormalize cleanly
++    const float p_trunc[2] = { 0.30f, 0.30f };
++    GGML_ASSERT(std::fabs(orion_spec_entropy_from_probs(p_trunc, 2) - std::log(2.0f)) < 1e-4f);
++
++    // Shift-invariant logits with large vocab + distant negative tail
++    std::vector<float> big_logits(4096, -50.0f);
++    big_logits[17]   = 12.5f;
++    big_logits[2048] = 12.5f;
++    GGML_ASSERT(std::fabs(orion_spec_entropy_from_logits(big_logits.data(), (int32_t) big_logits.size()) - std::log(2.0f)) < 1e-4f);
++
++    // Monotonicity of entropy with temperature / flatness
++    const float l_sharp[4] = { 8.0f, 1.0f, 0.0f, -1.0f };
++    const float l_flat[4]  = { 1.5f, 1.0f, 0.5f,  0.0f };
++    const float h_sharp = orion_spec_entropy_from_logits(l_sharp, 4);
++    const float h_flat  = orion_spec_entropy_from_logits(l_flat, 4);
++    GGML_ASSERT(h_sharp >= 0.0f && h_flat > h_sharp && h_flat <= 4.0f);
++
++    // Clamping to [0, 4.0] for very flat distributions (e.g. uniform over 512 -> ln(512) = 6.23 -> 4.0)
++    std::vector<float> flat512(512, 1.0f);
++    GGML_ASSERT(std::fabs(orion_spec_entropy_from_logits(flat512.data(), 512) - 4.0f) < 1e-5f);
++
++    // Non-finite values ignored safely (scalar + multi-lane SIMD paths with odd tail)
++    const float l_nan[3] = { std::numeric_limits<float>::quiet_NaN(), 5.0f, 5.0f };
++    GGML_ASSERT(std::fabs(orion_spec_entropy_from_logits(l_nan, 3) - std::log(2.0f)) < 1e-4f);
++
++    std::vector<float> simd_edge(67, -25.0f);
++    simd_edge[0]  = 10.0f;
++    simd_edge[16] = std::numeric_limits<float>::quiet_NaN();
++    simd_edge[32] = 10.0f;
++    simd_edge[48] = std::numeric_limits<float>::infinity();
++    simd_edge[66] = -std::numeric_limits<float>::infinity();
++    GGML_ASSERT(std::fabs(orion_spec_entropy_from_logits(simd_edge.data(), (int32_t) simd_edge.size()) - std::log(2.0f)) < 1e-4f);
++
++    // Large 262,144-vocab Gemma-4 scale logits: verify SIMD fast-exp matches exact double-precision entropy
++    std::vector<float> vocab_262k(262144, -6.0f);
++    vocab_262k[13]     = 14.0f;
++    vocab_262k[1024]   = 13.0f;
++    vocab_262k[131072] = 12.0f;
++    const double z_ref = 1.0 + std::exp(-1.0) + std::exp(-2.0);
++    const double h_ref = std::log(z_ref) - ((-1.0 * std::exp(-1.0) - 2.0 * std::exp(-2.0)) / z_ref);
++    GGML_ASSERT(std::fabs(orion_spec_entropy_from_logits(vocab_262k.data(), (int32_t) vocab_262k.size()) - (float) h_ref) < 2e-4f);
++}
++
++static void test_monotonicity_dense_and_moe() {
++    // 1. Dense model (lfm3-1.7b-dspark profile): strict monotonicity in alpha and H_sem
++    orion_spec_k_config dense_cfg;
++    dense_cfg.n_max            = 8;
++    dense_cfg.n_min            = 0;
++    dense_cfg.fixed_cost_ratio = 0.30f;
++    dense_cfg.step_cost_ratio  = 0.08f;
++
++    int32_t prev_k_alpha = 0;
++    for (int i = 0; i <= 99; ++i) {
++        const float alpha = 0.01f * (float) i;
++        const auto sol = orion_spec_solve_law5_k_scalar(dense_cfg, alpha);
++        GGML_ASSERT(sol.optimal_k >= 0 && sol.optimal_k <= dense_cfg.n_max);
++        GGML_ASSERT(sol.optimal_k >= prev_k_alpha);
++        prev_k_alpha = sol.optimal_k;
++    }
++    GGML_ASSERT(prev_k_alpha == 8);
++
++    int32_t prev_k_h = dense_cfg.n_max;
++    for (int i = 0; i <= 80; ++i) {
++        const float h_sem = 0.05f * (float) i;
++        const auto sol = orion_spec_solve_law5_k_entropy(dense_cfg, h_sem);
++        GGML_ASSERT(sol.optimal_k >= 0 && sol.optimal_k <= dense_cfg.n_max);
++        GGML_ASSERT(sol.optimal_k <= prev_k_h);
++        prev_k_h = sol.optimal_k;
++    }
++    GGML_ASSERT(prev_k_h == 0);
++
++    // 2. Hybrid MoE model (lfm24b E=64, k=4 Coupon-Collector): strict monotonicity in alpha and H_sem
++    orion_spec_k_config moe_cfg;
++    moe_cfg.n_max             = 5;
++    moe_cfg.n_min             = 0;
++    moe_cfg.fixed_cost_ratio  = 0.10f;
++    moe_cfg.step_cost_ratio   = 0.10f;
++    moe_cfg.moe_n_expert      = 64;
++    moe_cfg.moe_n_expert_used = 4;
++    moe_cfg.moe_verify_share  = 0.35f;
++
++    prev_k_alpha = 0;
++    for (int i = 0; i <= 99; ++i) {
++        const float alpha = 0.01f * (float) i;
++        const auto sol = orion_spec_solve_law5_k_scalar(moe_cfg, alpha);
++        GGML_ASSERT(sol.optimal_k >= 0 && sol.optimal_k <= moe_cfg.n_max);
++        GGML_ASSERT(sol.optimal_k >= prev_k_alpha);
++        prev_k_alpha = sol.optimal_k;
++    }
++
++    prev_k_h = moe_cfg.n_max;
++    for (int i = 0; i <= 80; ++i) {
++        const float h_sem = 0.05f * (float) i;
++        const auto sol = orion_spec_solve_law5_k_entropy(moe_cfg, h_sem);
++        GGML_ASSERT(sol.optimal_k >= 0 && sol.optimal_k <= moe_cfg.n_max);
++        GGML_ASSERT(sol.optimal_k <= prev_k_h);
++        prev_k_h = sol.optimal_k;
++    }
++    GGML_ASSERT(prev_k_h == 0);
++}
++
++static void test_exact_law5_optimum_and_archetypes() {
++    // Verify exact match against independent brute-force Renewal-Reward TPOT solver
++    const float test_alphas[] = { 0.0f, 0.20f, 0.25f, 0.45f, 0.65f, 0.79f, 0.85f, 0.92f, 0.98f };
++
++    // Archetype 1: lfm3-1.7b-dspark (dense, high fixed draft ratio -> Exp 3A prose K*=0, json K*=8)
++    orion_spec_k_config lfm3;
++    lfm3.n_max            = 8;
++    lfm3.fixed_cost_ratio = 0.30f;
++    lfm3.step_cost_ratio  = 0.08f;
++
++    for (float a : test_alphas) {
++        std::vector<float> pis(lfm3.n_max);
++        float p = 1.0f;
++        for (int j = 0; j < lfm3.n_max; ++j) {
++            p *= a;
++            pis[j] = p;
++        }
++        const auto sol = orion_spec_solve_law5_k_scalar(lfm3, a);
++        const int32_t ref_k = brute_force_law5_k(lfm3, pis);
++        GGML_ASSERT(sol.optimal_k == ref_k);
++        GGML_ASSERT(sol.tpot_optimal <= sol.tpot_plain + 1e-6f);
++    }
++    // Stage 2A Exp 3A key assertions: de_prose alpha=0.25 -> K*=0; json_agent alpha=0.79 -> K*=7, alpha=0.85 -> K*=8
++    GGML_ASSERT(orion_spec_solve_law5_k_scalar(lfm3, 0.25f).optimal_k == 0);
++    GGML_ASSERT(orion_spec_solve_law5_k_scalar(lfm3, 0.79f).optimal_k == 7);
++    GGML_ASSERT(orion_spec_solve_law5_k_scalar(lfm3, 0.85f).optimal_k == 8);
++
++    // Archetype 2: gemma4-e2b-mtp (dense autoregressive MTP: slope/t_ver ~= 0.22)
++    orion_spec_k_config e2b;
++    e2b.n_max            = 8;
++    e2b.fixed_cost_ratio = 0.08f;
++    e2b.step_cost_ratio  = 0.22f;
++    GGML_ASSERT(orion_spec_solve_law5_k_scalar(e2b, 0.25f).optimal_k == 0);
++    GGML_ASSERT(orion_spec_solve_law5_k_scalar(e2b, 0.92f).optimal_k >= 6);
++
++    // Archetype 3: lfm24b-dflash (hybrid MoE E=64, k=4: trims over-drafting at alpha=0.65, expands at 0.90)
++    orion_spec_k_config lfm24b;
++    lfm24b.n_max             = 5;
++    lfm24b.fixed_cost_ratio  = 0.10f;
++    lfm24b.step_cost_ratio   = 0.10f;
++    lfm24b.moe_n_expert      = 64;
++    lfm24b.moe_n_expert_used = 4;
++    lfm24b.moe_verify_share  = 0.35f;
++    const auto s_lfm_mid  = orion_spec_solve_law5_k_scalar(lfm24b, 0.65f);
++    const auto s_lfm_high = orion_spec_solve_law5_k_scalar(lfm24b, 0.92f);
++    const auto s_lfm_low  = orion_spec_solve_law5_k_scalar(lfm24b, 0.25f);
++    GGML_ASSERT(s_lfm_low.optimal_k == 0);
++    GGML_ASSERT(s_lfm_mid.optimal_k >= 1 && s_lfm_mid.optimal_k <= 2);
++    GGML_ASSERT(s_lfm_high.optimal_k >= 4);
++
++    // Non-geometric per-position decaying survival curve (cliff after position 2)
++    orion_spec_k_config cliff_cfg;
++    cliff_cfg.n_max            = 6;
++    cliff_cfg.fixed_cost_ratio = 0.05f;
++    cliff_cfg.step_cost_ratio  = 0.15f;
++    const std::vector<float> cliff_pis = { 0.95f, 0.90f, 0.05f, 0.01f, 0.002f, 0.0005f };
++    const auto s_cliff = orion_spec_solve_law5_k(cliff_cfg, cliff_pis.data(), (int32_t) cliff_pis.size());
++    GGML_ASSERT(s_cliff.optimal_k == brute_force_law5_k(cliff_cfg, cliff_pis));
++    GGML_ASSERT(s_cliff.optimal_k == 2);
++}
++
++static void test_clamping_and_n_min() {
++    // n_max = 0 -> always 0
++    orion_spec_k_config zero_cfg;
++    zero_cfg.n_max = 0;
++    GGML_ASSERT(orion_spec_solve_law5_k_scalar(zero_cfg, 0.99f).optimal_k == 0);
++
++    // n_min = 3 -> solver never returns 1 or 2; returns 0 or >= 3
++    orion_spec_k_config nmin_cfg;
++    nmin_cfg.n_max            = 6;
++    nmin_cfg.n_min            = 3;
++    nmin_cfg.fixed_cost_ratio = 0.05f;
++    nmin_cfg.step_cost_ratio  = 0.20f;
++    for (int i = 0; i <= 99; ++i) {
++        const auto sol = orion_spec_solve_law5_k_scalar(nmin_cfg, 0.01f * (float) i);
++        GGML_ASSERT(sol.optimal_k == 0 || (sol.optimal_k >= 3 && sol.optimal_k <= 6));
++    }
++
++    // external_n_max clamping in controller (e.g. context window near full)
++    orion_spec_k_controller ctrl;
++    ctrl.init(2, nmin_cfg, /*apply_env=*/false);
++    ctrl.observe_entropy(0, 0.05f);
++    // external_n_max = 2 < n_min(3) -> must clamp to 0
++    GGML_ASSERT(ctrl.peek_k(0, 2) == 0);
++    GGML_ASSERT(ctrl.select_k(0, 2) == 0);
++    // external_n_max = 4 -> clamped to <= 4 and >= 3
++    const int32_t k4 = ctrl.select_k(0, 4);
++    GGML_ASSERT(k4 >= 3 && k4 <= 4);
++    // Out-of-range seq_id safely returns clamped fallback without crashing
++    GGML_ASSERT(ctrl.peek_k(-1, 5) == 5);
++    GGML_ASSERT(ctrl.peek_k(99, 5) == 5);
++}
++
++static void test_kill_switch_and_env_overrides() {
++    scoped_env_guard g_dis("ORION_DISABLE_W3_DYNAMIC_K");
++    scoped_env_guard g_cr("ORION_W3_DYNAMIC_K_COST_RATIO");
++    scoped_env_guard g_dbg("ORION_W3_DYNAMIC_K_DEBUG");
++
++    orion_spec_k_config base;
++    base.n_max            = 5;
++    base.n_min            = 0;
++    base.fixed_cost_ratio = 0.30f;
++    base.step_cost_ratio  = 0.08f;
++
++    // 1. Kill-switch ON: ORION_DISABLE_W3_DYNAMIC_K=1 bypasses controller completely
++    set_env_var("ORION_DISABLE_W3_DYNAMIC_K", "1");
++    set_env_var("ORION_W3_DYNAMIC_K_COST_RATIO", nullptr);
++    set_env_var("ORION_W3_DYNAMIC_K_DEBUG", "0");
++    GGML_ASSERT(orion_spec_w3_dynamic_k_disabled());
++
++    orion_spec_k_controller ctrl_off;
++    ctrl_off.init(1, base, /*apply_env=*/true);
++    GGML_ASSERT(!ctrl_off.is_enabled());
++    for (int t = 0; t < 10; ++t) {
++        ctrl_off.observe_entropy(0, 3.5f);
++        ctrl_off.on_draft_issued(0, 5);
++        ctrl_off.on_accept(0, 5, 0);
++        GGML_ASSERT(ctrl_off.peek_k(0) == 5);
++        GGML_ASSERT(ctrl_off.select_k(0) == 5);
++    }
++
++    // 2. Kill-switch OFF + custom ORION_W3_DYNAMIC_K_COST_RATIO override
++    set_env_var("ORION_DISABLE_W3_DYNAMIC_K", "0");
++    set_env_var("ORION_W3_DYNAMIC_K_COST_RATIO", "0.95");
++    GGML_ASSERT(!orion_spec_w3_dynamic_k_disabled());
++
++    orion_spec_k_controller ctrl_hi_cost;
++    ctrl_hi_cost.init(1, base, /*apply_env=*/true);
++    GGML_ASSERT(ctrl_hi_cost.is_enabled());
++    GGML_ASSERT(std::fabs(ctrl_hi_cost.cfg.step_cost_ratio - 0.95f) < 1e-5f);
++    GGML_ASSERT(ctrl_hi_cost.cfg.moe_verify_share == 0.0f);
++    // With step_cost_ratio=0.95 and fixed=0.30, even alpha=0.50 has Cost(1)=2.25 > E[tau]=1.5 -> K*=0
++    GGML_ASSERT(orion_spec_solve_law5_k_scalar(ctrl_hi_cost.cfg, 0.50f).optimal_k == 0);
++}
++
++static void test_online_ewma_hysteresis_and_wakeup() {
++    orion_spec_k_config cfg;
++    cfg.n_max                 = 8;
++    cfg.n_min                 = 0;
++    cfg.fixed_cost_ratio      = 0.30f;
++    cfg.step_cost_ratio       = 0.08f;
++    cfg.min_dwell_steps       = 2;
++    cfg.hysteresis_margin_pct = 2.5f;
++    cfg.zero_k_probe_interval = 6;
++
++    orion_spec_k_controller ctrl;
++    ctrl.init(1, cfg, /*apply_env=*/false);
++
++    // Cold start with no telemetry -> neutral n_max
++    GGML_ASSERT(ctrl.peek_k(0) == 8);
++    GGML_ASSERT(ctrl.select_k(0) == 8);
++
++    // High-entropy German prose phase (H_sem=1.8, 0/8 accepted): must drop cleanly to K*=0
++    for (int t = 0; t < 6; ++t) {
++        ctrl.on_draft_issued(0, 8);
++        ctrl.observe_entropy(0, 1.8f);
++        ctrl.on_accept(0, 8, 0);
++        (void) ctrl.select_k(0);
++    }
++    GGML_ASSERT(ctrl.seq[0].current_k == 0);
++
++    // Verify peek_k() is strictly read-only (does not mutate dwell/zero_k counters)
++    const int32_t saved_steps = ctrl.seq[0].steps_at_k;
++    const int32_t saved_zero  = ctrl.seq[0].zero_k_steps;
++    const int32_t pk = ctrl.peek_k(0);
++    GGML_ASSERT(pk == 0);
++    GGML_ASSERT(ctrl.seq[0].steps_at_k == saved_steps);
++    GGML_ASSERT(ctrl.seq[0].zero_k_steps == saved_zero);
++
++    // Regime shift from German prose -> deterministic JSON (H_sem drops to 0.05):
++    // Target entropy telemetry MUST wake controller out of K=0 without waiting for blind timeout
++    int32_t woke_k = 0;
++    for (int t = 0; t < 10; ++t) {
++        ctrl.observe_entropy(0, 0.05f);
++        woke_k = ctrl.select_k(0);
++        if (woke_k > 0) {
++            break;
++        }
++    }
++    GGML_ASSERT(woke_k > 0);
++
++    // Sustained 20-step high-entropy prose phase must also wake cleanly when H_sem drops
++    orion_spec_k_controller ctrl_long;
++    ctrl_long.init(1, cfg, /*apply_env=*/false);
++    for (int t = 0; t < 20; ++t) {
++        ctrl_long.on_draft_issued(0, 8);
++        ctrl_long.observe_entropy(0, 1.8f);
++        ctrl_long.on_accept(0, 8, 0);
++        (void) ctrl_long.select_k(0);
++    }
++    GGML_ASSERT(ctrl_long.seq[0].current_k == 0);
++    int32_t woke_long = 0;
++    for (int t = 0; t < 10; ++t) {
++        ctrl_long.observe_entropy(0, 0.05f);
++        woke_long = ctrl_long.select_k(0);
++        if (woke_long > 0) {
++            break;
++        }
++    }
++    GGML_ASSERT(woke_long > 0);
++
++    // High acceptance in JSON phase -> expands to full n_max = 8
++    int32_t k_cur = woke_k;
++    for (int t = 0; t < 12; ++t) {
++        ctrl.on_draft_issued(0, k_cur);
++        ctrl.observe_entropy(0, 0.05f);
++        ctrl.on_accept(0, k_cur, k_cur);
++        k_cur = ctrl.select_k(0);
++    }
++    GGML_ASSERT(k_cur == 8);
++
++    // Safety probe recovery when h_valid=true and beta_bias saturated at -2.5 (e.g. OOD stretch or W14 LoRA hot-swap):
++    //   (a) low-entropy probe triggers within zero_k_probe_interval steps
++    //   (b) moderate-entropy unconditional probe triggers within 2 * zero_k_probe_interval steps
++    orion_spec_k_controller ctrl_bias;
++    ctrl_bias.init(1, cfg, /*apply_env=*/false);
++    ctrl_bias.seq[0].current_k        = 0;
++    ctrl_bias.seq[0].n_accept_updates = 20;
++    ctrl_bias.seq[0].alpha_scalar     = 0.01f;
++    ctrl_bias.seq[0].alpha_pos[0]     = 0.01f;
++    ctrl_bias.seq[0].pos_counts[0]    = 20;
++    ctrl_bias.seq[0].h_valid          = true;
++    ctrl_bias.seq[0].h_sem_ewma       = 0.20f;
++    ctrl_bias.seq[0].h_sem_at_accept  = 0.80f;
++    ctrl_bias.seq[0].has_accept_h     = true;
++    ctrl_bias.seq[0].beta_bias        = -2.5f;
++    bool probed_low_h = false;
++    for (int t = 0; t < cfg.zero_k_probe_interval + 1; ++t) {
++        if (ctrl_bias.select_k(0) >= 1) {
++            probed_low_h = true;
++            break;
++        }
++    }
++    GGML_ASSERT(probed_low_h);
++
++    ctrl_bias.seq[0].current_k    = 0;
++    ctrl_bias.seq[0].zero_k_steps = 0;
++    ctrl_bias.seq[0].h_sem_ewma   = 1.20f;
++    bool probed_uncond = false;
++    for (int t = 0; t < 2 * cfg.zero_k_probe_interval + 1; ++t) {
++        if (ctrl_bias.select_k(0) >= 1) {
++            probed_uncond = true;
++            break;
++        }
++    }
++    GGML_ASSERT(probed_uncond);
++
++    // Fallback periodic probe when H_sem telemetry is unavailable (!h_valid)
++    orion_spec_k_controller ctrl_noh;
++    ctrl_noh.init(1, cfg, /*apply_env=*/false);
++    for (int t = 0; t < 6; ++t) {
++        ctrl_noh.on_draft_issued(0, 8);
++        ctrl_noh.on_accept(0, 8, 0);
++        (void) ctrl_noh.select_k(0);
++    }
++    GGML_ASSERT(ctrl_noh.seq[0].current_k == 0);
++    bool probed = false;
++    for (int t = 0; t < cfg.zero_k_probe_interval + 2; ++t) {
++        const int32_t kp = ctrl_noh.select_k(0);
++        if (kp >= 1) {
++            probed = true;
++            break;
++        }
++    }
++    GGML_ASSERT(probed);
++}
++
++} // namespace
++
++int main() {
++    test_entropy_extractors();
++    test_monotonicity_dense_and_moe();
++    test_exact_law5_optimum_and_archetypes();
++    test_clamping_and_n_min();
++    test_kill_switch_and_env_overrides();
++    test_online_ewma_hysteresis_and_wakeup();
++    std::printf("test-spec-k-controller: ALL TESTS PASSED\n");
 +    return 0;
 +}

@@ -43,3 +43,13 @@
 | 38 | `W14` | `orion_p52_sm61_i7_8850h` | `gemma4-e2b-mtp,qwen36-35b-dflash,lfm24b-dflash,gemma4-26b-mtp` | **KEPT** | 4/4 | +0.00% | +0.00% | `BIT_EXACT` | 3869 MiB | 0 kB | `8c600f61bb` |
 | 39 | `W4` | `orion-p52` | `qwen36-35b+gemma4-26b+lfm24b+inkling2` | **KEPT** | 3/3 | +9.52% | +10.61% | `BIT_EXACT` | 3865 MiB | 0 kB | `0abf718a24` |
 | 40 | `W8` | `orion-p52` | `qwen36-35b-dflash+lfm24b-dflash+gemma4-26b-mtp` | **KEPT** | 3/3 | +36.07% | +4.51% | `BIT_EXACT` | 3843 MiB | 0 kB | `aa86e78970` |
+| 41 | `W3-1` | `orion_p52_sm61+colab_l4_sm89` | `lfm24b-dflash,qwen36-35b-dflash,gemma4-26b-mtp,lfm3-dflash` | **KEPT** | 1/1 | +10.50% | +2.83% | `BIT_EXACT` | 3881 MiB | 0 kB | `de36fdd840` |
+| 42 | `W3-2` | `orion_p52_sm61` | `qwen36-35b-dflash,lfm3-dflash,gemma4-26b-mtp,lfm24b-dflash` | **KEPT** | 3/3 | +0.08% | +4.05% | `KLD_PASS` | 3881 MiB | 0 kB | `3e336f3169` |
+| 43 | `W3-4_CPU_MOE` | `orion_p52_sm61` | `qwen36-35b-dflash,lfm24b-dflash,gemma4-26b-mtp` | **REVERTED** | 0/3 | -2.50% | -3.11% | `BIT_EXACT` | 3860 MiB | 0 kB | `4bbc406ba8` |
+| 44 | `W3-4_ROUTER_F32_KLD` | `colab_l4_sm89` | `gemma4-26b` | **DISPROVEN** | 0/0 | +0.00% | +0.00% | `FAIL` | 0 MiB | 0 kB | `5faf08676f` |
+| 45 | `W3-5` | `orion_p52_sm61+colab_t4_l4` | `all_6_models+138_colab_traces` | **KEPT** | 0/0 | +0.00% | +0.00% | `BIT_EXACT` | 0 MiB | 0 kB | `eb8077594b` |
+| 46 | `W3-6A` | `orion_p52_sm61` | `inkling2-q4km,inkling2-q4km-128k-solo` | **KEPT** | 2/3 | +20.00% | +10.43% | `KLD_PASS` | 3885 MiB | 0 kB | `a6de0a404d` |
+| 47 | `W3-6B` | `orion_p52_sm61` | `qwen36-35b-dflash` | **KEPT** | 1/1 | +18.36% | +5.91% | `KLD_PASS` | 3825 MiB | 0 kB | `ba036f916f` |
+| 48 | `W3-7_DFLY` | `orion_p52_sm61+colab_l4_sm89` | `VARIANT_DFLY (Qwen3.5-0.8B PoC + llama.cpp runtime)` | **KEPT** | 0/0 | +0.00% | +0.00% | `BIT_EXACT` | 14 MiB | 0 kB | `22930cc941` |
+| 49 | `W3_296_CT4A` | `colab_l4_sm89` | `Qwen3.6-35B-A3B + Qwen3.5-0.8B (248320 vocab)` | **KEPT** | 3/3 | +0.00% | +5.20% | `BIT_EXACT` | 0 MiB | 0 kB | `97f8ac896b` |
+| 50 | `W3_COMBINED_P52` | `orion_p52_sm61` | `lfm24b-dflash,gemma4-26b-mtp,lfm3-dflash,inkling2-q4km-128k-solo,qwen36-35b-dflash` | **KEPT** | 3/3 | +20.00% | +5.07% | `KLD_PASS` | 3885 MiB | 0 kB | `4125dbf334` |

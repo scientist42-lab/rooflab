@@ -277,7 +277,7 @@ index 7c5b1e5..1a8f56a 100644
      //
      // q:       [n_embd_idx, n_head_idx, n_batch, ne3 ]
 diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
-index d598ca3..69cff16 100644
+index d598ca3..77de8b8 100644
 --- a/ggml/src/ggml-backend.cpp
 +++ b/ggml/src/ggml-backend.cpp
 @@ -20,7 +20,10 @@
@@ -1190,7 +1190,7 @@ index d598ca3..69cff16 100644
              const size_t input_id = hash_id(input);
              struct ggml_tensor * input_cpy = tensor_id_copy(input_id, split->backend_id, sched->cur_copy);
  
-@@ -2091,23 +2798,23 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
+@@ -2091,29 +2798,50 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
      return true;
  }
  
@@ -1198,8 +1198,14 @@ index d598ca3..69cff16 100644
 -    return t->buffer != NULL &&
 -        ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
 -        ggml_backend_buffer_is_host(t->buffer);
--}
--
++static bool ggml_orion_w3_async_copy_enabled() {
++    static const bool enabled = []() {
++        const char * e = getenv("ORION_DISABLE_W3_ASYNC_COPY");
++        return e == nullptr || e[0] == '\0' || e[0] == '0';
++    }();
++    return enabled;
+ }
+ 
 -static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split, struct ggml_tensor * input) {
 +static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split, int input_idx) {
 +    struct ggml_tensor * input = split->inputs[input_idx];
@@ -1224,7 +1230,26 @@ index d598ca3..69cff16 100644
                  return;
              }
          }
-@@ -2124,21 +2831,45 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
+     }
+ 
+     if (input->flags & GGML_TENSOR_FLAG_INPUT) {
++        // Orion W3-1B: for CUDA host -> device inputs, cpy_tensor_async copies input->data synchronously
++        // into a private pinned staging ring before enqueuing stream-ordered H2D DMA, so the caller may
++        // safely overwrite input->data immediately with zero GPU stream stall.
++        if (ggml_orion_w3_async_copy_enabled() &&
++            sched->events[split_backend_id][sched->cur_copy] == NULL &&
++            split_backend->iface.cpy_tensor_async != NULL &&
++            strncmp(ggml_backend_name(split_backend), "CUDA", 4) == 0) {
++            ggml_backend_buffer_t in_buf = input->view_src ? input->view_src->buffer : input->buffer;
++            if (in_buf != NULL && ggml_backend_buffer_is_host(in_buf) &&
++                split_backend->iface.cpy_tensor_async(input_backend, split_backend, input, input_cpy)) {
++                return;
++            }
++        }
+         // inputs from the user must be copied immediately to prevent the user overwriting the data before the copy is done
+         if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
+             ggml_backend_event_synchronize(sched->events[split_backend_id][sched->cur_copy]);
+@@ -2124,21 +2852,45 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
          return;
      }
  
@@ -1275,7 +1300,7 @@ index d598ca3..69cff16 100644
          ggml_backend_synchronize(input_backend);
          if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
              ggml_backend_event_synchronize(sched->events[split_backend_id][sched->cur_copy]);
-@@ -2154,6 +2885,7 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
+@@ -2154,6 +2906,7 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
  // e.g. a CPU split runs while a GPU split computes, if it reads only the results of the earlier splits
  static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int split_id) {
      sched->n_prefetched = 0;
@@ -1283,7 +1308,7 @@ index d598ca3..69cff16 100644
      if (split_id + 1 >= sched->n_splits) {
          return;
      }
-@@ -2166,6 +2898,9 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
+@@ -2166,6 +2919,9 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
      }
  
      for (int i = 0; i < next->n_inputs && sched->n_prefetched < GGML_SCHED_MAX_SPLIT_INPUTS; i++) {
@@ -1293,7 +1318,7 @@ index d598ca3..69cff16 100644
          struct ggml_tensor * input = next->inputs[i];
          if ((input->flags & GGML_TENSOR_FLAG_INPUT) || tensor_backend_id(input) != backend_id) {
              continue;
-@@ -2176,16 +2911,27 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
+@@ -2176,16 +2932,27 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
          }
  
          // only results of earlier splits, the copy callback of this split runs later and can write other tensors (e.g. the MoE cache)
@@ -1324,10 +1349,88 @@ index d598ca3..69cff16 100644
          }
          if (written) {
              continue;
-@@ -2210,16 +2956,140 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
+@@ -2210,16 +2977,218 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
      }
  }
  
++// Orion W3-1B: after a GPU split is submitted, batch all remaining GPU -> CPU inputs needed by the
++// immediately following CPU split onto the GPU stream via get_tensor_async + one event record,
++// eliminating per-tensor synchronous GPU round-trips in copy_inp.
++static void ggml_backend_sched_post_prefetch_cpu_inputs(ggml_backend_sched_t sched, int split_id) {
++    if (!ggml_orion_w3_async_copy_enabled() || split_id + 1 >= sched->n_splits) {
++        return;
++    }
++    struct ggml_backend_sched_split * split = &sched->splits[split_id];
++    struct ggml_backend_sched_split * next  = &sched->splits[split_id + 1];
++    const int backend_id = split->backend_id;
++    const int cpu_backend_id = sched->n_backends - 1;
++    if (next->backend_id != cpu_backend_id || backend_id == cpu_backend_id) {
++        return;
++    }
++    ggml_backend_t backend = sched->backends[backend_id];
++    if (backend->iface.get_tensor_async == NULL) {
++        return;
++    }
++    if (sched->n_prefetched > 0 && sched->prefetch_split != split_id + 1) {
++        return;
++    }
++
++    int n_added = 0;
++    for (int i = 0; i < next->n_inputs && sched->n_prefetched < GGML_SCHED_MAX_SPLIT_INPUTS; i++) {
++        if (next->input_copies[i] != NULL) {
++            continue;
++        }
++        struct ggml_tensor * input = next->inputs[i];
++        if ((input->flags & GGML_TENSOR_FLAG_INPUT) ||
++            ggml_backend_sched_is_host_weight(input) ||
++            !sched->hv_tensor_requires_copy[hash_id(input)] ||
++            tensor_backend_id(input) != backend_id) {
++            continue;
++        }
++        bool already = false;
++        for (int p = 0; p < sched->n_prefetched; p++) {
++            if (sched->prefetched[p] == input) {
++                already = true;
++                break;
++            }
++        }
++        if (already) {
++            continue;
++        }
++        const struct ggml_backend_buffer * direct_buf = input->view_src ? input->view_src->buffer : input->buffer;
++        const struct ggml_tensor * base = input;
++        while (base->view_src != NULL) {
++            base = base->view_src;
++        }
++        if (direct_buf == NULL || base->buffer == NULL || ggml_backend_buffer_is_host(base->buffer) ||
++            base->buffer->buft != ggml_backend_dev_buffer_type(backend->device)) {
++            continue;
++        }
++        struct ggml_tensor * input_cpy = tensor_copy(input, next->backend_id, sched->cur_copy);
++        if (input_cpy == NULL || input_cpy->buffer == NULL || !ggml_backend_buffer_is_host(input_cpy->buffer) ||
++            ggml_nbytes(input) != ggml_nbytes(input_cpy)) {
++            continue;
++        }
++        if (!sched->prefetch_tried[backend_id]) {
++            sched->prefetch_tried[backend_id]  = true;
++            sched->prefetch_events[backend_id] = ggml_backend_event_new(backend->device);
++        }
++        if (sched->prefetch_events[backend_id] == NULL) {
++            return;
++        }
++        ggml_backend_tensor_get_async(backend, input, input_cpy->data, 0, ggml_nbytes(input));
++        sched->prefetched[sched->n_prefetched++] = input;
++        n_added++;
++    }
++
++    if (n_added > 0) {
++        sched->prefetch_split      = split_id + 1;
++        sched->prefetch_backend_id = backend_id;
++        sched->prefetch_synced     = false;
++        ggml_backend_event_record(sched->prefetch_events[backend_id], backend);
++    }
++}
++
 +static int orion_sched_find_prefetchable_weight(
 +        ggml_backend_sched_t sched,
 +        const struct ggml_backend_sched_split * split,
@@ -1465,7 +1568,7 @@ index d598ca3..69cff16 100644
  
          // ensure the previous split's async work has completed before we start
          // this split, the allocator may have reused buffer regions across splits
-@@ -2230,29 +3100,104 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+@@ -2230,29 +3199,157 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                  ggml_backend_synchronize(sched->backends[prev_backend_id]);
              }
          }
@@ -1557,25 +1660,78 @@ index d598ca3..69cff16 100644
 +                }
 +                sched->trigger_cb(split_backend, sched->trigger_user_data);
 +            }
-+            if (split->scratch_slot >= 0 && ws->can_double_buf && ws->fn_pf_compute_done != NULL) {
-+                ws->fn_pf_compute_done(split_backend, split->scratch_slot);
++            bool cur_uses_full_scratch = false;
++            if (split->scratch_slot < 0) {
++                for (int j = 0; j < split->n_inputs; j++) {
++                    if (split->input_copies[j] != NULL) {
++                        cur_uses_full_scratch = true;
++                        break;
++                    }
++                }
 +            }
-+            // Orion Slice S1b: while GPU SMs execute this split on compute_stream, prefetch the
-+            // next split's host weight into the disjoint scratch half on the dedicated Copy Engine stream.
++            if (ws->can_double_buf && ws->fn_pf_compute_done != NULL) {
++                if (split->scratch_slot >= 0) {
++                    ws->fn_pf_compute_done(split_backend, split->scratch_slot);
++                } else if (cur_uses_full_scratch) {
++                    // Full-scratch split spans both halves: record completion on both slots so no
++                    // subsequent S1b upload can overwrite either half while this split is running.
++                    ws->fn_pf_compute_done(split_backend, 0);
++                    ws->fn_pf_compute_done(split_backend, 1);
++                }
++            }
++            if (!is_cpu_split) {
++                ggml_backend_sched_post_prefetch_cpu_inputs(sched, split_id);
++            }
++            // Orion Slice S1b + W3-1B: while GPU SMs execute this split on compute_stream (and
++            // across intervening attention/CPU splits), prefetch the next scratch-bearing split's
++            // host weight into the disjoint scratch half on the dedicated Copy Engine stream.
 +            if (ws->can_double_buf && split_id + 1 < sched->n_splits) {
-+                struct ggml_backend_sched_split * next = &splits[split_id + 1];
-+                if (next->backend_id == split_backend_id && next->scratch_slot >= 0 && next->scratch_slot != split->scratch_slot) {
-+                    struct ggml_tensor * n_src = NULL;
-+                    struct ggml_tensor * n_dst = NULL;
-+                    if (orion_sched_find_prefetchable_weight(sched, next, &n_src, &n_dst) >= 0) {
-+                        ws->fn_pf_upload_slot(split_backend, next->scratch_slot, n_dst->data, n_src->data, ggml_nbytes(n_src));
-+                        pf_split_id[split_backend_id] = split_id + 1;
++                if (ggml_orion_w3_async_copy_enabled()) {
++                    if (!cur_uses_full_scratch && pf_split_id[split_backend_id] < 0) {
++                        for (int k = split_id + 1; k < sched->n_splits; k++) {
++                            struct ggml_backend_sched_split * cand = &splits[k];
++                            if (cand->backend_id != split_backend_id) {
++                                continue;
++                            }
++                            if (cand->scratch_slot < 0) {
++                                bool blocks_lookahead = false;
++                                for (int j = 0; j < cand->n_inputs; j++) {
++                                    if (cand->input_copies[j] != NULL || ggml_backend_sched_is_host_weight(cand->inputs[j])) {
++                                        blocks_lookahead = true;
++                                        break;
++                                    }
++                                }
++                                if (blocks_lookahead) {
++                                    break;
++                                }
++                                continue;
++                            }
++                            if (cand->scratch_slot != split->scratch_slot) {
++                                struct ggml_tensor * n_src = NULL;
++                                struct ggml_tensor * n_dst = NULL;
++                                if (orion_sched_find_prefetchable_weight(sched, cand, &n_src, &n_dst) >= 0) {
++                                    ws->fn_pf_upload_slot(split_backend, cand->scratch_slot, n_dst->data, n_src->data, ggml_nbytes(n_src));
++                                    pf_split_id[split_backend_id] = k;
++                                }
++                            }
++                            break;
++                        }
++                    }
++                } else {
++                    struct ggml_backend_sched_split * next = &splits[split_id + 1];
++                    if (next->backend_id == split_backend_id && next->scratch_slot >= 0 && next->scratch_slot != split->scratch_slot) {
++                        struct ggml_tensor * n_src = NULL;
++                        struct ggml_tensor * n_dst = NULL;
++                        if (orion_sched_find_prefetchable_weight(sched, next, &n_src, &n_dst) >= 0) {
++                            ws->fn_pf_upload_slot(split_backend, next->scratch_slot, n_dst->data, n_src->data, ggml_nbytes(n_src));
++                            pf_split_id[split_backend_id] = split_id + 1;
++                        }
 +                    }
 +                }
              }
          } else {
              // similar to ggml_backend_compare_graph_backend
-@@ -2274,6 +3219,12 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+@@ -2274,6 +3371,12 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
  
                  enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &gv);
                  if (ec != GGML_STATUS_SUCCESS) {
@@ -1588,7 +1744,7 @@ index d598ca3..69cff16 100644
                      return ec;
                  }
  
-@@ -2287,15 +3238,91 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+@@ -2287,15 +3390,99 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                  j0 = j1;
              }
          }
@@ -1663,6 +1819,14 @@ index d598ca3..69cff16 100644
          prev_backend_id = split_backend_id;
      }
  
++    // Defensively drain any unconsumed S1b prefetch before ending the eval.
++    for (int b = 0; b < sched->n_backends; b++) {
++        if (pf_split_id[b] >= 0 && sched->weight_scratch[b].fn_pf_sync != NULL) {
++            sched->weight_scratch[b].fn_pf_sync(sched->backends[b]);
++            pf_split_id[b] = -1;
++        }
++    }
++
 +    // STRICT ORDER: drain final-layer armed DMA onto Copy Engine stream BEFORE prof2 flush
 +    // so the final DMA record resolves cleanly against this eval's ev_anchor.
 +    if (sched->callback_post_split != NULL) {
@@ -1680,7 +1844,7 @@ index d598ca3..69cff16 100644
      return GGML_STATUS_SUCCESS;
  }
  
-@@ -2331,6 +3358,7 @@ ggml_backend_sched_t ggml_backend_sched_new(
+@@ -2331,6 +3518,7 @@ ggml_backend_sched_t ggml_backend_sched_new(
      sched->hv_tensor_backend_ids   = (int *) malloc(sched->hash_set.size * sizeof(sched->hv_tensor_backend_ids[0]));
      sched->hv_tensor_copies        = (ggml_tensor **) malloc(sched->hash_set.size * sched->n_backends * sched->n_copies * sizeof(struct ggml_tensor *));
      sched->hv_tensor_requires_copy = (bool *) malloc(sched->hash_set.size * sizeof(sched->hv_tensor_requires_copy[0]));
@@ -1688,7 +1852,7 @@ index d598ca3..69cff16 100644
  
      const size_t ggml_sched_max_splits = graph_size; // at most there is one split for each node in the graph
      const size_t nodes_size = graph_size + ggml_sched_max_splits*GGML_SCHED_MAX_SPLIT_INPUTS*2;
-@@ -2352,6 +3380,9 @@ ggml_backend_sched_t ggml_backend_sched_new(
+@@ -2352,6 +3540,9 @@ ggml_backend_sched_t ggml_backend_sched_new(
      sched->graph_inputs_capacity = GGML_SCHED_MAX_SPLIT_INPUTS;
      sched->graph_inputs = (struct ggml_tensor **) calloc(sched->graph_inputs_capacity, sizeof(struct ggml_tensor *));
  
@@ -1698,7 +1862,7 @@ index d598ca3..69cff16 100644
      for (int b = 0; b < n_backends; b++) {
          sched->backends[b] = backends[b];
          sched->bufts[b] = bufts ? bufts[b] : ggml_backend_get_default_buffer_type(backends[b]);
-@@ -2362,10 +3393,33 @@ ggml_backend_sched_t ggml_backend_sched_new(
+@@ -2362,10 +3553,33 @@ ggml_backend_sched_t ggml_backend_sched_new(
                  sched->events[b][c] = ggml_backend_event_new(backends[b]->device);
              }
          }
@@ -1732,7 +1896,7 @@ index d598ca3..69cff16 100644
  
      ggml_backend_sched_reset(sched);
  
-@@ -2387,12 +3441,14 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
+@@ -2387,12 +3601,14 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
      ggml_hash_set_free(&sched->hash_set);
      for (int i = 0; i < sched->splits_capacity; i++) {
          free(sched->splits[i].inputs);
@@ -1747,7 +1911,7 @@ index d598ca3..69cff16 100644
      free(sched->node_backend_ids);
      free(sched->leaf_backend_ids);
      free(sched->prev_node_backend_ids);
-@@ -2411,6 +3467,15 @@ void ggml_backend_sched_reset(ggml_backend_sched_t sched) {
+@@ -2411,6 +3627,15 @@ void ggml_backend_sched_reset(ggml_backend_sched_t sched) {
          memset(sched->hv_tensor_backend_ids,  -1, sched->hash_set.size * sizeof(sched->hv_tensor_backend_ids[0]));
          memset(sched->hv_tensor_copies,        0, sched->hash_set.size * sched->n_backends * sched->n_copies * sizeof(struct ggml_tensor *));
          memset(sched->hv_tensor_requires_copy, 0, sched->hash_set.size * sizeof(sched->hv_tensor_requires_copy[0]));
@@ -1763,7 +1927,7 @@ index d598ca3..69cff16 100644
          sched->is_reset = true;
      }
      sched->is_alloc = false;
-@@ -2518,6 +3583,95 @@ void ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_ba
+@@ -2518,6 +3743,95 @@ void ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_ba
      sched->callback_realloc_user_data = user_data;
  }
  
@@ -1859,7 +2023,7 @@ index d598ca3..69cff16 100644
  int ggml_backend_sched_get_n_splits(ggml_backend_sched_t sched) {
      GGML_ASSERT(sched);
      return sched->n_splits;
-@@ -2573,6 +3727,73 @@ ggml_backend_t ggml_backend_sched_get_tensor_backend(ggml_backend_sched_t sched,
+@@ -2573,6 +3887,73 @@ ggml_backend_t ggml_backend_sched_get_tensor_backend(ggml_backend_sched_t sched,
      return sched->backends[backend_index];
  }
  
