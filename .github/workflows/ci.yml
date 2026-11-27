@@ -1,24 +1,46 @@
-name: Privacy Audit, Unit Tests & SHA-256 Ledger Gate
+name: Orion CI - Integrity, Privacy, System Model v3 & Ledger Gate
 
 on:
   push:
     branches: [ main ]
   pull_request:
     branches: [ main ]
+  workflow_dispatch:
 
 jobs:
   verify:
+    name: Full Static, Security, Model v3 & Ledger Verification
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install NumPy
-        run: pip install numpy
-      - name: Run Privacy, Secret, Local-Path & Dash Audit
+
+      - name: Install Dependencies
+        run: python3 -m pip install --upgrade pip && pip install numpy
+
+      - name: Check Repository Integrity (AST, Links, Figures, JSON, Manifest)
+        run: python3 -B scripts/repo_integrity_check.py .
+
+      - name: Run Privacy, Secret, Local-Path, PNG-Metadata & Dash Audit
         run: python3 -B scripts/privacy_audit.py .
-      - name: Run Full Unit Test Suite
+
+      - name: Run Full Unit, System Model v3 & Security Prove-It Suite
         run: python3 -B -m unittest discover -s tests -v
+
       - name: Verify SHA-256 Hash-Chained Experiment Ledger
         run: python3 -B -m orion_opt_lab ledger verify ledger/orion_runs.chained.jsonl
+
+      - name: Smoke-Test System Model v3 Profiles & Roofline CLI
+        run: |
+          python3 -B -m orion_opt_lab probe --detect-only
+          python3 -B -c "
+          import pathlib
+          from orion_opt_lab.dag_solver import SiliconModel
+          for p in sorted(pathlib.Path('profiles').glob('*.json')):
+              sm = SiliconModel.from_silicon_json(str(p))
+              assert sm.bw_gpu_gbps > 0 and sm.bw_cpu_gbps > 0, f'Invalid silicon profile {p}'
+              print(f'OK {p.name}: bw_gpu={sm.bw_gpu_gbps:.2f} GB/s, bw_cpu={sm.bw_cpu_gbps:.2f} GB/s')
+          "

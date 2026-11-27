@@ -14,6 +14,7 @@ All primary figures are rendered at `300 DPI` (plus lossless vector `.svg` in `a
 | [Figure 2](#figure-2-wave-3-controlled-alternating-ab-statistics--memory-invariants) | Bare-Metal P52 Wave-3 A/B Gate & VRAM | Forest plot (`95%` Student-`t` CI), domain heatmap, `< 3,900 MiB` VRAM, `0 kB` swap |
 | [Figure 3](#figure-3-system-model-v3-validation--sparse-moe-miss-rate-scaling) | System Model v3 & `1.19M`-Token MoE MRC | P52 MAPE `85.07% -> 4.46%`, Colab `49.40% -> 15.08%`, calibrated `w4_s3fifo` gammas |
 | [Figure 4](#figure-4-speculative-drafter-adaptation-w14--ct-4a--dfly--kld-falsification) | Speculative Drafters & KLD Falsification | `W14` `r=8` Pareto, `CT-4A` `54/54` exact, `DFly` `h1..h6`, `Gemma-4` router-F32 falsified |
+| [Figure 5](#figure-5-6-layer-system-model-v3-equations--gray-box-residual-diagnostics) | 6-Layer System Model v3 & Residual Map | All 6 layer equations (`L0..L5`), P52 `T_obs` vs `T_hat` (`4.46%` MAPE), cross-GPU error collapse |
 
 ### Figure 1: Chronological Optimization Trajectory & Hypothesis Discipline
 
@@ -30,6 +31,10 @@ All primary figures are rendered at `300 DPI` (plus lossless vector `.svg` in `a
 ### Figure 4: Speculative Drafter Adaptation (W14 / CT-4A / DFly) & KLD Falsification
 
 ![Figure 4: Speculative Drafter Adaptation & Empirical KLD Falsification](assets/figures/fig4_speculation_lora_dfly_kld.png)
+
+### Figure 5: 6-Layer System Model v3 Equations & Gray-Box Residual Diagnostics
+
+![Figure 5: Orion 6-Layer First-Principles System Model v3 Equations & Gray-Box Residual Diagnostics](assets/figures/fig5_system_model_equations_and_residuals.png)
 
 <details>
 <summary><b>Supplementary Diagrams: Architecture Stack, Hardware Limits & Multi-Hardware Scaling (RTX 3090 / Strix Halo)</b></summary>
@@ -49,7 +54,7 @@ All primary figures are rendered at `300 DPI` (plus lossless vector `.svg` in `a
 ## Campaign Status: Cand 1..9 + Wave 2 + Wave 3 COMPLETE
 
 - **SHA-256 Experiment Ledger ([ledger/LEDGER.md](ledger/LEDGER.md)):** **`51` hash-chained runs** (`#0..50`, `ok: true`, head `4125dbf334`), enforcing `0%` quality loss, `< 3,900 MiB` VRAM, and `0 kB` swap.
-- **Verification Gates:** **`45,961/45,961`** unfiltered `test-backend-ops` PASS (`25,013` CPU + `20,948` CUDA0), `6/6` C++ unit test targets PASS (`test-dfly-spec`, `test-spec-k-controller`, `test-moe-cache-w4` `9/9`, `test-llama-mmap` `489/489`, `test-quantize-fns`, `test-arg-parser`), and **`80/80`** `orion-opt-lab` unit tests PASS.
+- **Verification Gates:** **`45,961/45,961`** unfiltered `test-backend-ops` PASS (`25,013` CPU + `20,948` CUDA0), `6/6` C++ unit test targets PASS (`test-dfly-spec`, `test-spec-k-controller`, `test-moe-cache-w4` `9/9`, `test-llama-mmap` `489/489`, `test-quantize-fns`, `test-arg-parser`), and **`87/87`** `orion-opt-lab` unit & security/ledger Prove-It tests PASS.
 - **Wave 3 Strictly 0% Lossless Slices (`#41..50`):**
   - **Bare-Metal P52 Stage-B Combined Gate (`w3_combined`, 3-Pair Alternating AB/BA, 95% Student-`t` CI, `0` fatal, `0 kB` swap):**
 
@@ -138,7 +143,8 @@ Clean, PII-free, kill-switch-gated patch buckets exported directly against upstr
 # Optional editable install (includes csrc/orion_hw_probe.cu package data)
 pip install -e .
 
-# 1. Run all 80 unit tests + privacy audit (synthetic GGUFs, <3s, 0 GPU load)
+# 1. Run all 87 unit tests, repo integrity & privacy audit (synthetic GGUFs, <4s, 0 GPU load)
+python3 -B scripts/repo_integrity_check.py .
 python3 -B -m unittest discover -s tests -v
 python3 -B scripts/privacy_audit.py .
 
