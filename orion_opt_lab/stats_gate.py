@@ -160,6 +160,10 @@ class PairedABStats:
     required_pairs_for_observed_effect: int
     stat_verdict: str  # STAT_WIN, STAT_REGRESSION, NEUTRAL_OR_UNDERPOWERED, DRIFT_CONTAMINATED
     summary_line: str
+    pair_orders: list[str] = field(default_factory=list)
+    first_arm_balanced: bool = True
+    first_arm_imbalance_warning: bool = False
+    position_bias: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -185,6 +189,8 @@ def analyze_paired_ab(
     noise_floor_pct: float | None = None,
     n_boot: int = 5000,
     seed: int = 42,
+    pair_orders: Sequence[str] | None = None,
+    position_bias_warn_pct: float = 1.0,
 ) -> PairedABStats:
     """Compute rigorous uncertainty bounds and verdict for paired alternating AB/BA runs."""
     if len(off_values) != len(on_values) or len(off_values) < 2:
@@ -196,6 +202,14 @@ def analyze_paired_ab(
         raise ValueError("All baseline off_values must be strictly positive")
 
     n = int(off.size)
+    if pair_orders is None:
+        eff_orders = list(build_balanced_ab_schedule(n)["orders"])
+        orders_inferred = True
+    else:
+        if len(pair_orders) != n:
+            raise ValueError("pair_orders must have the same length as off_values and on_values")
+        eff_orders = [_normalize_pair_order(o) for o in pair_orders]
+        orders_inferred = False
     if higher_is_better:
         deltas = ((on - off) / off) * 100.0
     else:
@@ -249,6 +263,15 @@ def analyze_paired_ab(
     else:
         verdict = "NEUTRAL_OR_UNDERPOWERED"
 
+    pos_bias = check_first_arm_position_bias(
+        deltas,
+        eff_orders,
+        bias_warn_threshold_pct=position_bias_warn_pct,
+    )
+    pos_bias["orders_inferred"] = orders_inferred
+    first_arm_balanced = bool(pos_bias["first_arm_balanced"])
+    first_arm_imbalance_warning = not first_arm_balanced
+
     summary = (
         f"{mean_d:+.2f}% +/- {half_width:.2f}% (95% t-CI [{t_lo:+.2f}%, {t_hi:+.2f}%], "
         f"wins {wins}/{n}, MDE95={effective_mde:.2f}%, p_perm={perm_p:.3f}) -> {verdict}"
@@ -284,6 +307,10 @@ def analyze_paired_ab(
         required_pairs_for_observed_effect=req_obs,
         stat_verdict=verdict,
         summary_line=summary,
+        pair_orders=eff_orders,
+        first_arm_balanced=first_arm_balanced,
+        first_arm_imbalance_warning=first_arm_imbalance_warning,
+        position_bias=pos_bias,
     )
 
 
@@ -320,7 +347,7 @@ def analyze_aa_null(values: list[float]) -> AANullCalibration:
     drift_warning = bool(total_drift >= 1.5)
 
     mde_table: dict[str, float] = {}
-    for k_pairs in (3, 5, 7, 10):
+    for k_pairs in (3, 4, 5, 7, 10):
         mde_table[f"N={k_pairs}_pairs"] = round(t_critical_95(k_pairs - 1) * paired_std / math.sqrt(k_pairs), 3)
 
     return AANullCalibration(
@@ -347,10 +374,12 @@ def aa_calibration_to_dict(cal: AANullCalibration) -> dict[str, Any]:
 
 
 def ab_stats_to_markdown(st: PairedABStats, label: str = "A/B Gate") -> str:
+    sched_str = "/".join(st.pair_orders) if st.pair_orders else "n/a"
     lines = [
         f"## Uncertainty Report: {label}",
         "",
         f"- **Summary:** `{st.summary_line}`",
+        f"- **Schedule:** `{sched_str}` (`first_arm_balanced={st.first_arm_balanced}`, `imbalance_warning={st.first_arm_imbalance_warning}`)",
         f"- **Baseline (OFF):** `{st.mean_off:.4f}` +/- `{st.std_off:.4f}` (`CV = {st.cv_off_pct:.2f}%`)",
         f"- **Candidate (ON):** `{st.mean_on:.4f}` +/- `{st.std_on:.4f}` (`CV = {st.cv_on_pct:.2f}%`)",
         f"- **Per-Pair Deltas:** `{st.pair_deltas_pct}` (wins `{st.wins}/{st.n_pairs}`)",
@@ -360,6 +389,19 @@ def ab_stats_to_markdown(st: PairedABStats, label: str = "A/B Gate") -> str:
         f"- **Thermal Drift (OFF):** `{st.thermal_drift_off_pct_per_pair:+.3f}% / pair` (`drift_warning={st.drift_warning}`)",
         f"- **Power / Sample Size Guide:** MDE95 = `{st.observed_mde95_pct:.2f}%`; need `N={st.required_pairs_for_1p0_pct}` pairs to resolve `1.0%`, `N={st.required_pairs_for_0p5_pct}` pairs to resolve `0.5%`.",
     ]
+    pb = st.position_bias
+    if pb:
+        eff = pb.get("within_pair_position_effect_pct")
+        deb = pb.get("debiased_mean_delta_pct")
+        ind = pb.get("induced_schedule_bias_pct")
+        eff_s = f"{float(eff):+.2f}%" if eff is not None else "n/a"
+        deb_s = f"{float(deb):+.2f}%" if deb is not None else "n/a"
+        ind_s = f"{float(ind):+.2f}%" if ind is not None else "n/a"
+        lines.append(
+            f"- **First-Arm Position Bias:** effect=`{eff_s}`, debiased=`{deb_s}`, "
+            f"induced_bias=`{ind_s}` (`warning={pb.get('position_bias_warning')}`, "
+            f"`contaminated={pb.get('schedule_imbalance_contaminated')}`)"
+        )
     return "\n".join(lines) + "\n"
 
 
@@ -498,6 +540,7 @@ def adaptive_stop_decision(
     min_pairs: int = 3,
     max_pairs: int = 10,
     noise_floor_pct: float | None = None,
+    pair_orders: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """NVBench-inspired adaptive stopping rule for alternating AB/BA benchmark loops."""
     st = analyze_paired_ab(
@@ -505,6 +548,7 @@ def adaptive_stop_decision(
         on_values,
         higher_is_better=higher_is_better,
         noise_floor_pct=noise_floor_pct,
+        pair_orders=pair_orders,
     )
     n = st.n_pairs
     stdrel_sem = st.sem_delta_pct
@@ -1410,9 +1454,9 @@ def evaluate_delta_iqr_drift(
 
 def _normalize_pair_order(order: str) -> str:
     tok = str(order).strip().upper().replace(" ", "")
-    if tok in ("AB", "OFF->ON", "OFF_ON", "OFFON"):
+    if tok in ("AB", "OFF->ON", "OFF_ON", "OFF/ON", "OFFON"):
         return "AB"
-    if tok in ("BA", "ON->OFF", "ON_OFF", "ONOFF"):
+    if tok in ("BA", "ON->OFF", "ON_OFF", "ON/OFF", "ONOFF"):
         return "BA"
     raise ValueError(f"Unsupported pair order label: {order!r} (expected AB/BA or OFF->ON/ON->OFF)")
 

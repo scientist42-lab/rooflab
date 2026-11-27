@@ -24,6 +24,7 @@ from .auto_plan import (
     plan_to_markdown,
     write_sidecar_plan,
 )
+
 from .bubble_trace import (
     analyze_trace,
     bubble_report_to_ascii,
@@ -39,29 +40,39 @@ from .dag_solver import (
     SiliconModel,
     dag_report_to_ascii,
     predict_hybrid_step,
+    predict_long_context_kv_scan_us,
 )
 from .diagnose import (
     diagnose_report_to_ascii,
     diagnose_session,
 )
-from .doe_tuner import (
-    PRESET_FACTOR_SPACES,
-    generate_morris_design,
-    generate_taguchi_design,
-)
+try:
+    from .doe_tuner import (
+        PRESET_FACTOR_SPACES,
+        generate_morris_design,
+        generate_taguchi_design,
+    )
+    _HAS_DOE = True
+except ImportError:
+    PRESET_FACTOR_SPACES = {}
+    _HAS_DOE = False
 from .domain_bench import (
     classify_prompt_domain,
     collect_self_distillation_dataset,
     export_prompts_jsonl,
     list_domains,
 )
-from .evolve import (
-    EvolutionCandidate,
-    archive_summary,
-    init_archive,
-    record_candidate,
-    select_diverse_parents,
-)
+try:
+    from .evolve import (
+        EvolutionCandidate,
+        archive_summary,
+        init_archive,
+        record_candidate,
+        select_diverse_parents,
+    )
+    _HAS_EVOLVE = True
+except ImportError:
+    _HAS_EVOLVE = False
 from .hw_probe import (
     compile_hw_probe,
     fit_silicon_parameters,
@@ -88,7 +99,18 @@ from .optimize import (
     solve_coupled_optimum,
 )
 from .patch_exporter import export_sanitized_patches
-from .perf_gate import perf_report_to_dict, run_perf_gate
+from .perf_gate import (
+    DEFAULT_VRAM_POLL_INTERVAL_MS,
+    MIN_WARMUP_TOKENS_T2_FLOOR,
+    _read_proc_memavailable_gib,
+    build_context_ladder,
+    build_measurement_funnel_config,
+    build_prefill_sweep,
+    check_page_cache_headroom,
+    perf_report_to_dict,
+    read_proc_majflt,
+    run_perf_gate,
+)
 from .roofline_probe import (
     BUILTIN_PROFILES,
     detect_host_hardware,
@@ -108,6 +130,8 @@ from .stats_gate import (
     analyze_aa_null,
     analyze_paired_ab,
     binary_sha256,
+    build_balanced_ab_schedule,
+    check_first_arm_position_bias,
     sample_telemetry,
     wait_for_cooldown,
 )
@@ -191,6 +215,31 @@ def cmd_predict(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_auto_plan(args: argparse.Namespace) -> int:
+    plan = build_auto_plan(
+        args.model,
+        profile=args.profile,
+        draft_path=args.draft,
+        ctx_size=args.ctx,
+        parallel=args.parallel,
+        preset_name=args.name,
+        vram_headroom_mib=args.vram_headroom,
+    )
+    if args.write_sidecar or args.out:
+        written = write_sidecar_plan(plan, out_path=args.out)
+        if not args.quiet and not args.json and not args.ini:
+            print(f"Sidecar written: {written}")
+    if args.ini:
+        print(plan_to_ini(plan), end="")
+    elif args.json:
+        payload = plan_to_dict(plan)
+        payload["models_ini_stanza"] = plan_to_ini(plan)
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+    elif not args.quiet:
+        print(plan_to_markdown(plan), end="")
+    return 0 if plan.safety_proof["fits_vram_cap"] and plan.safety_proof["fits_host_ram"] else 2
+
+
 def cmd_ledger(args: argparse.Namespace) -> int:
     if args.ledger_cmd == "verify":
         res = verify_ledger(args.path)
@@ -240,6 +289,13 @@ def _parse_float_list(raw: str) -> list[float]:
     return [float(x.strip()) for x in raw.split(",") if x.strip()]
 
 
+def _parse_str_list(raw: str | None) -> list[str] | None:
+    if not raw:
+        return None
+    items = [x.strip() for x in raw.split(",") if x.strip()]
+    return items or None
+
+
 def cmd_stats(args: argparse.Namespace) -> int:
     if args.stats_cmd == "ab":
         off_v = _parse_float_list(args.off)
@@ -249,16 +305,32 @@ def cmd_stats(args: argparse.Namespace) -> int:
             on_v,
             higher_is_better=not args.lower_is_better,
             noise_floor_pct=args.noise_floor,
+            pair_orders=_parse_str_list(getattr(args, "orders", None)),
+            position_bias_warn_pct=float(getattr(args, "bias_warn_pct", 1.0)),
         )
         if args.md:
             print(ab_stats_to_markdown(st, label=args.label))
         else:
-            print(json.dumps(ab_stats_to_dict(st), indent=2))
+            print(json.dumps(ab_stats_to_dict(st), indent=2, allow_nan=False))
+        return 0
+    if args.stats_cmd == "schedule":
+        sched = build_balanced_ab_schedule(args.pairs, start_with=args.start_with)
+        print(json.dumps(sched, indent=2, allow_nan=False))
+        return 0
+    if args.stats_cmd == "position-bias":
+        deltas = _parse_float_list(args.deltas)
+        orders = _parse_str_list(args.orders) or []
+        res = check_first_arm_position_bias(
+            deltas,
+            orders,
+            bias_warn_threshold_pct=float(args.warn_pct),
+        )
+        print(json.dumps(res, indent=2, allow_nan=False))
         return 0
     if args.stats_cmd == "aa":
         vals = _parse_float_list(args.values)
         cal = analyze_aa_null(vals)
-        print(json.dumps(aa_calibration_to_dict(cal), indent=2))
+        print(json.dumps(aa_calibration_to_dict(cal), indent=2, allow_nan=False))
         return 0
     if args.stats_cmd == "adapt":
         off_v = _parse_float_list(args.off)
@@ -271,11 +343,12 @@ def cmd_stats(args: argparse.Namespace) -> int:
             min_pairs=args.min_pairs,
             max_pairs=args.max_pairs,
             noise_floor_pct=args.noise_floor,
+            pair_orders=_parse_str_list(getattr(args, "orders", None)),
         )
-        print(json.dumps(dec, indent=2))
+        print(json.dumps(dec, indent=2, allow_nan=False))
         return 0
     if args.stats_cmd == "telemetry":
-        print(json.dumps(sample_telemetry(), indent=2))
+        print(json.dumps(sample_telemetry(), indent=2, allow_nan=False))
         return 0
     if args.stats_cmd == "wait-cool":
         res = wait_for_cooldown(
@@ -284,27 +357,109 @@ def cmd_stats(args: argparse.Namespace) -> int:
             max_wait_s=args.max_wait,
             poll_interval_s=args.poll,
         )
-        print(json.dumps(res, indent=2))
+        print(json.dumps(res, indent=2, allow_nan=False))
         return 0
     if args.stats_cmd == "bin-hash":
-        print(json.dumps(binary_sha256(args.path), indent=2))
+        print(json.dumps(binary_sha256(args.path), indent=2, allow_nan=False))
         return 0
     return 2
 
 
 def cmd_perf(args: argparse.Namespace) -> int:
+    if args.perf_cmd == "funnel":
+        vp_override: dict[str, Any] | None = None
+        vp_patch: dict[str, Any] = {}
+        if args.no_vendor_probe:
+            vp_patch["enabled"] = False
+        if args.vendor_temp is not None:
+            vp_patch["temperature"] = float(args.vendor_temp)
+        if args.vendor_top_k is not None:
+            vp_patch["top_k"] = int(args.vendor_top_k)
+        if args.vendor_seed is not None:
+            vp_patch["seed"] = int(args.vendor_seed)
+        if vp_patch:
+            vp_override = vp_patch
+        cfg = build_measurement_funnel_config(
+            args.tier,
+            ctx_size=args.ctx,
+            n_pairs=args.pairs,
+            warmup_tokens=args.warmup_tokens,
+            vram_poll_interval_ms=args.vram_poll_ms,
+            temp_vendor_probe=vp_override,
+        )
+        print(json.dumps(cfg, indent=2, allow_nan=False))
+        return 0
+    if args.perf_cmd == "context-ladder":
+        pts = build_context_ladder(
+            args.ctx,
+            include_edge_95pct=not args.no_edge_95,
+            min_edge_gap_tokens=args.min_edge_gap,
+        )
+        print(
+            json.dumps(
+                {
+                    "ctx_size": int(args.ctx),
+                    "include_edge_95pct": not args.no_edge_95,
+                    "points": pts,
+                },
+                indent=2,
+                allow_nan=False,
+            )
+        )
+        return 0
+    if args.perf_cmd == "prefill-sweep":
+        pts = build_prefill_sweep(max_prompt_tokens=args.max_tokens)
+        print(
+            json.dumps(
+                {
+                    "max_prompt_tokens": args.max_tokens,
+                    "points": pts,
+                },
+                indent=2,
+                allow_nan=False,
+            )
+        )
+        return 0
+    if args.perf_cmd == "page-cache":
+        avail = args.avail_ram_gib if args.avail_ram_gib is not None else _read_proc_memavailable_gib()
+        if avail is None:
+            print("ERROR: unable to auto-detect MemAvailable; pass --avail-ram-gib explicitly.", file=sys.stderr)
+            return 2
+        res = check_page_cache_headroom(
+            model_gib=args.model_gib,
+            cache_ram_gib=args.cache_ram_gib,
+            avail_ram_gib=float(avail),
+            os_overhead_gib=args.os_overhead_gib,
+            safe_margin_gib=args.safe_margin_gib,
+        )
+        print(json.dumps(res, indent=2, allow_nan=False))
+        return 2 if (args.strict and res["thrash_risk"]) else 0
+    if args.perf_cmd == "majflt":
+        val = read_proc_majflt(pid=args.pid, stat_path=args.stat_path)
+        print(json.dumps({"pid": args.pid, "stat_path": args.stat_path, "majflt": val}, indent=2, allow_nan=False))
+        return 0
     cmd = list(args.command)
     if cmd and cmd[0] == "--":
         cmd = cmd[1:]
     if not cmd:
         print("No command provided after `perf run -- <cmd>`", file=sys.stderr)
         return 2
-    rep = run_perf_gate(cmd, prefer_perf=not args.no_perf)
-    print(json.dumps(perf_report_to_dict(rep), indent=2))
+    rep = run_perf_gate(
+        cmd,
+        prefer_perf=not args.no_perf,
+        sample_interval_s=float(args.sample_interval_ms) / 1000.0,
+        model_gib=args.model_gib,
+        cache_ram_gib=args.cache_ram_gib,
+        avail_ram_gib=args.avail_ram_gib,
+    )
+    print(json.dumps(perf_report_to_dict(rep), indent=2, allow_nan=False))
     return rep.returncode
 
 
 def cmd_doe(args: argparse.Namespace) -> int:
+    if not _HAS_DOE:
+        print("ERROR: doe_tuner module is not installed in this distribution.", file=sys.stderr)
+        return 2
     if args.doe_cmd == "presets":
         print(json.dumps({k: [{"name": f.name, "levels": f.levels} for f in v] for k, v in PRESET_FACTOR_SPACES.items()}, indent=2))
         return 0
@@ -396,13 +551,19 @@ def cmd_gate(args: argparse.Namespace) -> int:
         max_wait_s=args.max_wait,
         test_cmd=test_cmd,
         timeout_per_run_s=args.timeout,
+        start_with=args.start_with,
+        vram_poll_interval_ms=args.vram_poll_ms,
+        warmup_tokens=args.warmup_tokens,
+        model_gib=args.model_gib,
+        cache_ram_gib=args.cache_ram_gib,
+        avail_ram_gib=args.avail_ram_gib,
     )
     if args.json:
-        Path(args.json).write_text(json.dumps(rep, indent=2), encoding="utf-8")
+        Path(args.json).write_text(json.dumps(rep, indent=2, allow_nan=False), encoding="utf-8")
     if args.md and rep.get("markdown"):
         print(rep["markdown"])
     else:
-        print(json.dumps(rep, indent=2))
+        print(json.dumps(rep, indent=2, allow_nan=False))
     return 0 if rep["gate_passed"] else 2
 
 
@@ -424,6 +585,9 @@ def cmd_cuda_bench(args: argparse.Namespace) -> int:
 
 
 def cmd_evolve(args: argparse.Namespace) -> int:
+    if not _HAS_EVOLVE:
+        print("ERROR: evolve module is not installed in this distribution.", file=sys.stderr)
+        return 2
     if args.ev_cmd == "init":
         res = init_archive(args.archive, slice_id=args.slice_id, arch=args.arch, baseline_bw_gbs=args.baseline_bw)
         print(json.dumps(res, indent=2))
@@ -485,31 +649,6 @@ def cmd_wave(args: argparse.Namespace) -> int:
             f"`{s['kill_switch']}` | {s['expected_gain']} | `{s['status']}` |"
         )
     return 0
-
-
-def cmd_auto_plan(args: argparse.Namespace) -> int:
-    plan = build_auto_plan(
-        args.model,
-        profile=args.profile,
-        draft_path=args.draft,
-        ctx_size=args.ctx,
-        parallel=args.parallel,
-        preset_name=args.name,
-        vram_headroom_mib=args.vram_headroom,
-    )
-    if args.write_sidecar or args.out:
-        written = write_sidecar_plan(plan, out_path=args.out)
-        if not args.quiet and not args.json and not args.ini:
-            print(f"Sidecar written: {written}")
-    if args.ini:
-        print(plan_to_ini(plan), end="")
-    elif args.json:
-        payload = plan_to_dict(plan)
-        payload["models_ini_stanza"] = plan_to_ini(plan)
-        print(json.dumps(payload, indent=2, ensure_ascii=False))
-    elif not args.quiet:
-        print(plan_to_markdown(plan), end="")
-    return 0 if plan.safety_proof["fits_vram_cap"] and plan.safety_proof["fits_host_ram"] else 2
 
 
 def cmd_vn_plan(args: argparse.Namespace) -> int:
@@ -662,6 +801,21 @@ def cmd_bubble_trace(args: argparse.Namespace) -> int:
 
 def cmd_dag_solve(args: argparse.Namespace) -> int:
     model = SiliconModel.from_silicon_json(args.silicon) if args.silicon else SiliconModel()
+    kv_scan: dict[str, Any] | None = None
+    if args.ctx_len > 0 and (args.kv_layers_gpu > 0 or args.kv_layers_cpu > 0 or args.swa_layers_gpu > 0):
+        kv_scan = predict_long_context_kv_scan_us(
+            model,
+            ctx_len=args.ctx_len,
+            n_kv_layers_gpu=args.kv_layers_gpu,
+            n_kv_layers_cpu=args.kv_layers_cpu,
+            n_kv_heads=args.kv_heads,
+            head_dim=args.head_dim,
+            bytes_per_elem=args.kv_bytes_per_elem,
+            swa_window=args.swa_window,
+            n_swa_layers_gpu=args.swa_layers_gpu,
+            batch_size=args.batch_size,
+            bt_verify_split=args.bt_verify_split,
+        )
     res = predict_hybrid_step(
         model,
         gpu_bytes=args.gpu_mib * 1024.0 * 1024.0,
@@ -674,9 +828,15 @@ def cmd_dag_solve(args: argparse.Namespace) -> int:
         use_cuda_graph=not args.no_graph,
         overlap_gpu_cpu=not args.serial,
         defer_dma_after_cpu=not args.concurrent_dma,
+        batch_size=args.batch_size,
+        n_moe_router_syncs=args.moe_router_syncs,
+        n_experts=args.experts,
+        kv_scan=kv_scan,
     )
+    if kv_scan is not None:
+        res["kv_scan"] = kv_scan
     if args.json:
-        print(json.dumps(res, indent=2))
+        print(json.dumps(res, indent=2, allow_nan=False))
     else:
         print(dag_report_to_ascii(res, title=f"LAWS 2-3 DAG SOLVER [{model.profile_id}]"), end="")
     return 0
@@ -873,7 +1033,7 @@ def build_parser() -> argparse.ArgumentParser:
     la.add_argument("--kill-switch", required=True)
     la.add_argument("--verdict", required=True, choices=["KEPT", "REVERTED", "DISPROVEN", "IN_REVIEW"])
     la.add_argument("--ab-won", type=int, default=0)
-    la.add_argument("--ab-total", type=int, default=3)
+    la.add_argument("--ab-total", type=int, default=4)
     la.add_argument("--pp-delta", type=float)
     la.add_argument("--tg-delta", type=float)
     la.add_argument("--parity", default="BIT_EXACT", choices=["BIT_EXACT", "KLD_PASS", "FAIL", "NOT_RUN"])
@@ -892,20 +1052,30 @@ def build_parser() -> argparse.ArgumentParser:
     ws.add_argument("path")
     pw.set_defaults(func=cmd_wave)
 
-    ps = sub.add_parser("stats", help="Paired A/B uncertainty CIs and A/A noise-floor calibration")
+    ps = sub.add_parser("stats", help="Paired A/B uncertainty CIs, balanced schedules, position-bias, and A/A calibration")
     ssub = ps.add_subparsers(dest="stats_cmd", required=True)
-    sab = ssub.add_parser("ab", help="Compute Student-t 95 pct CI, bootstrap CI, MDE95, and drift check")
+    sab = ssub.add_parser("ab", help="Compute Student-t 95 pct CI, bootstrap CI, MDE95, drift, and first-arm bias")
     sab.add_argument("--off", required=True, help="Comma-separated baseline OFF measurements")
     sab.add_argument("--on", required=True, help="Comma-separated candidate ON measurements")
+    sab.add_argument("--orders", help="Optional comma-separated pair orders (e.g. AB,BA,BA,AB)")
+    sab.add_argument("--bias-warn-pct", type=float, default=1.0, help="First-arm position bias warning threshold pct")
     sab.add_argument("--lower-is-better", action="store_true", help="Set for latency metrics (ms, us)")
     sab.add_argument("--noise-floor", type=float, help="Calibrated A/A noise floor in percent")
     sab.add_argument("--label", default="A/B Gate")
     sab.add_argument("--md", action="store_true", help="Print Markdown report instead of JSON")
+    ssched = ssub.add_parser("schedule", help="Generate symmetric counterbalanced AB/BA/BA/AB schedule")
+    ssched.add_argument("--pairs", type=int, default=4, help="Number of pairs (default: 4, warns on odd)")
+    ssched.add_argument("--start-with", default="AB", help="Initial pair direction (AB or BA)")
+    spb = ssub.add_parser("position-bias", help="Diagnose within-pair first-arm position bias from AB vs BA deltas")
+    spb.add_argument("--deltas", required=True, help="Comma-separated relative pair deltas in percent")
+    spb.add_argument("--orders", required=True, help="Comma-separated pair orders (AB/BA or OFF/ON)")
+    spb.add_argument("--warn-pct", type=float, default=1.0, help="Warning threshold in percent")
     saa = ssub.add_parser("aa", help="Calibrate hardware noise floor from consecutive identical A/A runs")
     saa.add_argument("--values", required=True, help="Comma-separated >=4 identical-config runs")
     sad = ssub.add_parser("adapt", help="NVBench-style adaptive stopping decision for AB/BA pairs")
     sad.add_argument("--off", required=True)
     sad.add_argument("--on", required=True)
+    sad.add_argument("--orders", help="Optional comma-separated pair orders (e.g. AB,BA,BA,AB)")
     sad.add_argument("--lower-is-better", action="store_true")
     sad.add_argument("--target-stdrel", type=float, default=0.5)
     sad.add_argument("--min-pairs", type=int, default=3)
@@ -921,23 +1091,59 @@ def build_parser() -> argparse.ArgumentParser:
     sbh.add_argument("path")
     ps.set_defaults(func=cmd_stats)
 
-    ppf = sub.add_parser("perf", help="CPU hardware-counter and telemetry profiler gate")
+    ppf = sub.add_parser("perf", help="CPU hardware-counter, telemetry, measurement funnel, context-ladder, and page-cache gate")
     pfsub = ppf.add_subparsers(dest="perf_cmd", required=True)
-    pfr = pfsub.add_parser("run", help="Profile a command via perf stat or rusage+telemetry fallback")
+    pfr = pfsub.add_parser("run", help="Profile a command via perf stat or rusage+telemetry+majflt fallback")
     pfr.add_argument("--no-perf", action="store_true", help="Force rusage+telemetry fallback")
+    pfr.add_argument(
+        "--sample-interval-ms",
+        type=int,
+        default=DEFAULT_VRAM_POLL_INTERVAL_MS,
+        help="Observer-safe telemetry/VRAM poll interval in ms (default: 500)",
+    )
+    pfr.add_argument("--model-gib", type=float, help="Optional model weight size in GiB for page-cache headroom preflight")
+    pfr.add_argument("--cache-ram-gib", type=float, default=0.0, help="Prompt cache RAM allocation in GiB")
+    pfr.add_argument("--avail-ram-gib", type=float, help="Available host RAM in GiB (auto-detected if omitted)")
     pfr.add_argument("command", nargs=argparse.REMAINDER)
+    pff = pfsub.add_parser("funnel", help="Build Tier-1/Tier-2 measurement funnel config with AB/BA/BA/AB and vendor probe")
+    pff.add_argument("--tier", choices=["tier1", "tier2"], default="tier1")
+    pff.add_argument("--ctx", type=int, default=32768)
+    pff.add_argument("--pairs", type=int, help="Override A/B pair count (default: 4)")
+    pff.add_argument("--warmup-tokens", type=int, default=MIN_WARMUP_TOKENS_T2_FLOOR)
+    pff.add_argument("--vram-poll-ms", type=int, default=DEFAULT_VRAM_POLL_INTERVAL_MS)
+    pff.add_argument("--vendor-temp", type=float, help="Override vendor sampling probe temperature")
+    pff.add_argument("--vendor-top-k", type=int, help="Override vendor sampling probe top_k")
+    pff.add_argument("--vendor-seed", type=int, help="Override vendor sampling probe seed")
+    pff.add_argument("--no-vendor-probe", action="store_true", help="Disable vendor sampling probe in funnel config")
+    pfcl = pfsub.add_parser("context-ladder", help="Generate full logarithmic context ladder points + 95 pct edge")
+    pfcl.add_argument("--ctx", type=int, required=True, help="Preset context window size in tokens")
+    pfcl.add_argument("--no-edge-95", action="store_true", help="Omit 95 pct context edge point")
+    pfcl.add_argument("--min-edge-gap", type=int, default=64)
+    pfps = pfsub.add_parser("prefill-sweep", help="Generate standard prefill length sweep [64, 128, 512, 2048, 8192]")
+    pfps.add_argument("--max-tokens", type=int, help="Optional max prompt token cap")
+    pfpc = pfsub.add_parser("page-cache", help="Check host page-cache residency headroom for mmap weights + prompt cache")
+    pfpc.add_argument("--model-gib", type=float, required=True)
+    pfpc.add_argument("--cache-ram-gib", type=float, default=0.0)
+    pfpc.add_argument("--avail-ram-gib", type=float, help="Available host RAM in GiB (auto-detected if omitted)")
+    pfpc.add_argument("--os-overhead-gib", type=float, default=1.0)
+    pfpc.add_argument("--safe-margin-gib", type=float, default=2.0)
+    pfpc.add_argument("--strict", action="store_true", help="Exit 2 on THRASH_RISK")
+    pfmf = pfsub.add_parser("majflt", help="Read per-process cumulative major page faults from /proc/<pid>/stat")
+    pfmf.add_argument("--pid", type=int, help="Target PID (default: current process)")
+    pfmf.add_argument("--stat-path", help="Optional override path to /proc/<pid>/stat file")
     ppf.set_defaults(func=cmd_perf)
 
-    pdoe = sub.add_parser("doe", help="Morris screening and Taguchi orthogonal array DoE planner")
-    dsub = pdoe.add_subparsers(dest="doe_cmd", required=True)
-    dsub.add_parser("presets", help="List built-in Orion, RTX 3090, and Strix Halo factor spaces")
-    dm = dsub.add_parser("morris", help="Generate Morris OAT screening plan")
-    dm.add_argument("--preset", required=True, choices=sorted(PRESET_FACTOR_SPACES.keys()))
-    dm.add_argument("--trajectories", type=int, default=4)
-    dm.add_argument("--seed", type=int, default=42)
-    dt = dsub.add_parser("taguchi", help="Generate Taguchi orthogonal array plan (L4/L8/L9/L16)")
-    dt.add_argument("--preset", required=True, choices=sorted(PRESET_FACTOR_SPACES.keys()))
-    pdoe.set_defaults(func=cmd_doe)
+    if _HAS_DOE:
+        pdoe = sub.add_parser("doe", help="Morris screening and Taguchi orthogonal array DoE planner")
+        dsub = pdoe.add_subparsers(dest="doe_cmd", required=True)
+        dsub.add_parser("presets", help="List built-in Orion, RTX 3090, and Strix Halo factor spaces")
+        dm = dsub.add_parser("morris", help="Generate Morris OAT screening plan")
+        dm.add_argument("--preset", required=True, choices=sorted(PRESET_FACTOR_SPACES.keys()))
+        dm.add_argument("--trajectories", type=int, default=4)
+        dm.add_argument("--seed", type=int, default=42)
+        dt = dsub.add_parser("taguchi", help="Generate Taguchi orthogonal array plan (L4/L8/L9/L16)")
+        dt.add_argument("--preset", required=True, choices=sorted(PRESET_FACTOR_SPACES.keys()))
+        pdoe.set_defaults(func=cmd_doe)
 
     pdom = sub.add_parser("domain", help="Application-adaptive prompt suites and on-policy self-distillation")
     domsub = pdom.add_subparsers(dest="domain_cmd", required=True)
@@ -967,7 +1173,7 @@ def build_parser() -> argparse.ArgumentParser:
     pts.add_argument("--json", help="Write full JSON report")
     pts.set_defaults(func=cmd_test_shard)
 
-    pg = sub.add_parser("gate", help="All-in-one bin-hash, test, wait-cool, alternating AB/BA, parity, and stats gate")
+    pg = sub.add_parser("gate", help="All-in-one bin-hash, test, wait-cool, balanced AB/BA/BA/AB, parity, majflt, and stats gate")
     pg.add_argument("--label", default="Slice Gate")
     pg.add_argument("--binary", help="Optional binary path for SHA-256 provenance")
     pg.add_argument("--kill-switch", help="Env var toggled 1 (OFF) vs 0 (ON) on --cmd")
@@ -975,7 +1181,8 @@ def build_parser() -> argparse.ArgumentParser:
     pg.add_argument("--cmd-off", help="Explicit baseline OFF command")
     pg.add_argument("--cmd-on", help="Explicit candidate ON command")
     pg.add_argument("--test-cmd", help="Optional pre-benchmark unit test command")
-    pg.add_argument("--pairs", type=int, default=3, help="Initial alternating AB/BA pairs")
+    pg.add_argument("--pairs", type=int, default=4, help="Initial balanced AB/BA/BA/AB pairs (default: 4, warns on odd)")
+    pg.add_argument("--start-with", default="AB", help="Initial pair direction (AB or BA)")
     pg.add_argument("--adaptive-max", type=int, default=0, help="Auto-extend up to N pairs if underpowered")
     pg.add_argument("--metric-regex", help="Regex with capture group extracting numeric metric")
     pg.add_argument("--lower-is-better", action="store_true")
@@ -983,6 +1190,21 @@ def build_parser() -> argparse.ArgumentParser:
     pg.add_argument("--check-parity", action="store_true", help="Enforce 100 pct bit-exact stdout parity")
     pg.add_argument("--parity-regex", help="Optional regex extracting token output region for parity hash")
     pg.add_argument("--vram-cap", type=float, default=3900.0)
+    pg.add_argument(
+        "--vram-poll-ms",
+        type=int,
+        default=DEFAULT_VRAM_POLL_INTERVAL_MS,
+        help="Observer-safe VRAM/swap/majflt poll interval in ms (default: 500)",
+    )
+    pg.add_argument(
+        "--warmup-tokens",
+        type=int,
+        default=MIN_WARMUP_TOKENS_T2_FLOOR,
+        help="Warmup token floor recorded in gate report (clamped >= 128)",
+    )
+    pg.add_argument("--model-gib", type=float, help="Optional model size in GiB for page-cache headroom check")
+    pg.add_argument("--cache-ram-gib", type=float, default=0.0, help="Prompt cache RAM in GiB for page-cache check")
+    pg.add_argument("--avail-ram-gib", type=float, help="Available host RAM in GiB (auto-detected if omitted)")
     pg.add_argument("--no-cooldown", action="store_true")
     pg.add_argument("--max-temp", type=float, default=80.0)
     pg.add_argument("--max-wait", type=float, default=30.0)
@@ -1006,34 +1228,35 @@ def build_parser() -> argparse.ArgumentParser:
     cbp.add_argument("--arch", default="sm_61", choices=["sm_61", "sm_86"])
     pcb.set_defaults(func=cmd_cuda_bench)
 
-    pev = sub.add_parser("evolve", help="OpenEvolve/AutoKernel MAP-Elites archive & 5-stage anti-cheat gate")
-    evsub = pev.add_subparsers(dest="ev_cmd", required=True)
-    evi = evsub.add_parser("init")
-    evi.add_argument("archive")
-    evi.add_argument("--slice-id", required=True)
-    evi.add_argument("--arch", default="sm_61")
-    evi.add_argument("--baseline-bw", type=float, default=0.0)
-    evr = evsub.add_parser("record")
-    evr.add_argument("archive")
-    evr.add_argument("--cand-id", required=True)
-    evr.add_argument("--slice-id", required=True)
-    evr.add_argument("--parent-id", default="root")
-    evr.add_argument("--arch", default="sm_61")
-    evr.add_argument("--shape", default="default")
-    evr.add_argument("--mutation", required=True)
-    evr.add_argument("--regs", type=int, required=True)
-    evr.add_argument("--spill", type=int, default=0)
-    evr.add_argument("--occ", type=float, required=True)
-    evr.add_argument("--bw", type=float, required=True)
-    evr.add_argument("--speedup", type=float, required=True)
-    evr.add_argument("--stages-passed", default="ptx_gate,smoke,edge_sweep,parity_kld,l2_cold_bench")
-    evr.add_argument("--notes", default="")
-    evs = evsub.add_parser("select")
-    evs.add_argument("archive")
-    evs.add_argument("-k", type=int, default=3)
-    evst = evsub.add_parser("status")
-    evst.add_argument("archive")
-    pev.set_defaults(func=cmd_evolve)
+    if _HAS_EVOLVE:
+        pev = sub.add_parser("evolve", help="OpenEvolve/AutoKernel MAP-Elites archive & 5-stage anti-cheat gate")
+        evsub = pev.add_subparsers(dest="ev_cmd", required=True)
+        evi = evsub.add_parser("init")
+        evi.add_argument("archive")
+        evi.add_argument("--slice-id", required=True)
+        evi.add_argument("--arch", default="sm_61")
+        evi.add_argument("--baseline-bw", type=float, default=0.0)
+        evr = evsub.add_parser("record")
+        evr.add_argument("archive")
+        evr.add_argument("--cand-id", required=True)
+        evr.add_argument("--slice-id", required=True)
+        evr.add_argument("--parent-id", default="root")
+        evr.add_argument("--arch", default="sm_61")
+        evr.add_argument("--shape", default="default")
+        evr.add_argument("--mutation", required=True)
+        evr.add_argument("--regs", type=int, required=True)
+        evr.add_argument("--spill", type=int, default=0)
+        evr.add_argument("--occ", type=float, required=True)
+        evr.add_argument("--bw", type=float, required=True)
+        evr.add_argument("--speedup", type=float, required=True)
+        evr.add_argument("--stages-passed", default="ptx_gate,smoke,edge_sweep,parity_kld,l2_cold_bench")
+        evr.add_argument("--notes", default="")
+        evs = evsub.add_parser("select")
+        evs.add_argument("archive")
+        evs.add_argument("-k", type=int, default=3)
+        evst = evsub.add_parser("status")
+        evst.add_argument("archive")
+        pev.set_defaults(func=cmd_evolve)
 
     pep = sub.add_parser("export-patches", help="Export PII-free grouped llama.cpp patches + kill-switch manifest")
     pep.add_argument("--repo", required=True)
@@ -1097,7 +1320,7 @@ def build_parser() -> argparse.ArgumentParser:
     pbt.add_argument("--json", action="store_true")
     pbt.set_defaults(func=cmd_bubble_trace)
 
-    pdg = sub.add_parser("dag-solve", help="Laws 2-3: coupled IMC/PCIe/TDP hybrid step and overlap solver")
+    pdg = sub.add_parser("dag-solve", help="Laws 2-3: coupled IMC/PCIe/TDP hybrid step, MoE router sync, and long-context KV solver")
     pdg.add_argument("--silicon", help="Layer-0 silicon_profile.json path")
     pdg.add_argument("--gpu-mib", type=float, default=1800.0)
     pdg.add_argument("--cpu-mib", type=float, default=900.0)
@@ -1106,6 +1329,18 @@ def build_parser() -> argparse.ArgumentParser:
     pdg.add_argument("--dma-mib", type=float, default=0.0)
     pdg.add_argument("--dma-uploads", type=int, default=0)
     pdg.add_argument("--launches", type=int, default=400)
+    pdg.add_argument("--batch-size", type=int, default=1, help="Decode/verify batch size B (default: 1)")
+    pdg.add_argument("--moe-router-syncs", type=int, default=0, help="Opt-in MoE router D2H+sync+H2D boundary count")
+    pdg.add_argument("--experts", type=int, default=128, help="MoE expert count for slot_map H2D sizing (default: 128)")
+    pdg.add_argument("--ctx-len", type=int, default=0, help="Opt-in context length L for analytical O(L) KV scan")
+    pdg.add_argument("--kv-layers-gpu", type=int, default=0, help="Global KV layers resident on GPU")
+    pdg.add_argument("--kv-layers-cpu", type=int, default=0, help="Global KV layers resident on CPU (Hybrid-ISWA)")
+    pdg.add_argument("--kv-heads", type=int, default=8, help="Number of KV attention heads (default: 8)")
+    pdg.add_argument("--head-dim", type=int, default=128, help="KV head dimension (default: 128)")
+    pdg.add_argument("--kv-bytes-per-elem", type=float, default=2.0, help="KV cache bytes per element (2.0=F16, 1.0=Q8_0)")
+    pdg.add_argument("--swa-window", type=int, help="Optional sliding-window attention window size")
+    pdg.add_argument("--swa-layers-gpu", type=int, default=0, help="Sliding-window attention layers on GPU")
+    pdg.add_argument("--bt-verify-split", type=int, help="Optional CPU FlashAttention BT verify tile width (1 models BT=1 re-read bug)")
     pdg.add_argument("--no-graph", action="store_true")
     pdg.add_argument("--serial", action="store_true")
     pdg.add_argument("--concurrent-dma", action="store_true")

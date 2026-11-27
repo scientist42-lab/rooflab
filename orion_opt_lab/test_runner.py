@@ -9,17 +9,27 @@ import re
 import resource
 import shlex
 import subprocess
+import threading
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .perf_gate import (
+    DEFAULT_VRAM_POLL_INTERVAL_MS,
+    MIN_SAFE_VRAM_POLL_INTERVAL_MS,
+    MIN_WARMUP_TOKENS_T2_FLOOR,
+    _read_proc_memavailable_gib,
+    check_page_cache_headroom,
+    read_proc_majflt,
+)
 from .stats_gate import (
     ab_stats_to_dict,
     ab_stats_to_markdown,
     adaptive_stop_decision,
     analyze_paired_ab,
     binary_sha256,
+    build_balanced_ab_schedule,
     sample_telemetry,
     wait_for_cooldown,
 )
@@ -361,31 +371,92 @@ def _read_system_swap_used_kb() -> int:
     return max(0, kv.get("SwapTotal", 0) - kv.get("SwapFree", 0))
 
 
+def _read_proc_vm_swap_kb(pid: int) -> int:
+    """Read per-process VmSwap (kB) from /proc/<pid>/status; returns 0 if unavailable."""
+    status_path = Path(f"/proc/{int(pid)}/status")
+    try:
+        text = status_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return 0
+    m = re.search(r"^VmSwap:\s+(\d+)\s+kB", text, re.M)
+    return int(m.group(1)) if m else 0
+
+
 def _exec_gate_cmd(
     cmd: list[str],
     extra_env: dict[str, str],
     timeout_s: float,
-) -> tuple[int, str, float, float | None, int]:
+    *,
+    vram_poll_interval_ms: int = DEFAULT_VRAM_POLL_INTERVAL_MS,
+) -> tuple[int, str, float, float | None, int, int]:
     env = dict(os.environ)
     env.update(extra_env)
+    poll_s = max(0.05, float(vram_poll_interval_ms) / 1000.0)
     swap_before = _read_system_swap_used_kb()
+    ru_before = resource.getrusage(resource.RUSAGE_CHILDREN)
+
+    vram_samples: list[float] = []
+    proc_swap_samples: list[int] = []
+    proc_majflt_samples: list[int] = []
+    stop_evt = threading.Event()
+    pid_box: list[int | None] = [None]
+
+    def _poll() -> None:
+        while not stop_evt.wait(poll_s):
+            tel = sample_telemetry()
+            v = tel.get("gpu_vram_used_mib") if isinstance(tel, dict) else getattr(tel, "gpu_vram_used_mib", None)
+            if v is not None:
+                vram_samples.append(float(v))
+            cpid = pid_box[0]
+            if cpid is not None:
+                proc_swap_samples.append(_read_proc_vm_swap_kb(cpid))
+                mf = read_proc_majflt(cpid)
+                if mf is not None:
+                    proc_majflt_samples.append(mf)
+
+    t_poller = threading.Thread(target=_poll, daemon=True)
     t0 = time.perf_counter()
-    res = subprocess.run(
+    proc = subprocess.Popen(
         cmd,
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
         env=env,
-        timeout=timeout_s,
         preexec_fn=_disable_core_dumps,
-        check=False,
     )
+    pid_box[0] = proc.pid
+    t_poller.start()
+    try:
+        try:
+            stdout_txt, stderr_txt = proc.communicate(timeout=timeout_s)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+            raise
+    finally:
+        stop_evt.set()
+        t_poller.join(timeout=1.0)
+
     elapsed = time.perf_counter() - t0
-    tel = sample_telemetry()
+    ru_after = resource.getrusage(resource.RUSAGE_CHILDREN)
+    tel_end = sample_telemetry()
+    v_end = tel_end.get("gpu_vram_used_mib") if isinstance(tel_end, dict) else getattr(tel_end, "gpu_vram_used_mib", None)
+    if v_end is not None:
+        vram_samples.append(float(v_end))
+
     swap_after = _read_system_swap_used_kb()
-    swap_delta_kb = max(0, swap_after - swap_before)
-    combined = (res.stdout or "") + ("\n" + res.stderr if res.stderr else "")
-    vram_mib = tel.get("gpu_vram_used_mib") if isinstance(tel, dict) else getattr(tel, "gpu_vram_used_mib", None)
-    return res.returncode, combined, elapsed, vram_mib, swap_delta_kb
+    host_swap_delta = max(0, swap_after - swap_before)
+    proc_swap_max = max(proc_swap_samples) if proc_swap_samples else 0
+    swap_delta_kb = max(host_swap_delta, proc_swap_max)
+
+    ru_majflt_delta = max(0, int(ru_after.ru_majflt - ru_before.ru_majflt))
+    proc_majflt_max = max(proc_majflt_samples) if proc_majflt_samples else 0
+    majflt_delta = max(ru_majflt_delta, proc_majflt_max)
+
+    combined = (stdout_txt or "") + ("\n" + stderr_txt if stderr_txt else "")
+    vram_mib = max(vram_samples) if vram_samples else None
+    rc = int(proc.returncode if proc.returncode is not None else -1)
+    return rc, combined, elapsed, vram_mib, swap_delta_kb, majflt_delta
 
 
 def run_oneshot_gate(
@@ -394,7 +465,7 @@ def run_oneshot_gate(
     cmd_on: list[str],
     kill_switch: str | None = None,
     binary_path: str | Path | None = None,
-    pairs: int = 3,
+    pairs: int = 4,
     adaptive_max_pairs: int = 0,
     metric_regex: str | None = None,
     lower_is_better: bool = False,
@@ -407,26 +478,84 @@ def run_oneshot_gate(
     max_wait_s: float = 30.0,
     test_cmd: list[str] | None = None,
     timeout_per_run_s: float = 300.0,
+    *,
+    start_with: str = "AB",
+    vram_poll_interval_ms: int = DEFAULT_VRAM_POLL_INTERVAL_MS,
+    warmup_tokens: int = MIN_WARMUP_TOKENS_T2_FLOOR,
+    model_gib: float | None = None,
+    cache_ram_gib: float = 0.0,
+    avail_ram_gib: float | None = None,
 ) -> dict[str, Any]:
-    """Execute one-shot provenance + test + cooldown + alternating AB/BA + parity + stats gate."""
+    """Execute one-shot provenance + test + cooldown + balanced AB/BA/BA/AB + parity + majflt + stats gate."""
+    max_pairs = max(int(pairs), int(adaptive_max_pairs)) if adaptive_max_pairs > 0 else int(pairs)
+    sched = build_balanced_ab_schedule(max_pairs, start_with=start_with)
+    poll_ms = int(vram_poll_interval_ms)
+    if poll_ms <= 0:
+        raise ValueError("vram_poll_interval_ms must be positive")
+    req_warmup = int(warmup_tokens)
+    eff_warmup = max(MIN_WARMUP_TOKENS_T2_FLOOR, req_warmup)
+
+    warnings_list: list[str] = []
+    if sched["first_arm_imbalance_warning"] and sched.get("warning"):
+        warnings_list.append(str(sched["warning"]))
+    if poll_ms < MIN_SAFE_VRAM_POLL_INTERVAL_MS:
+        warnings_list.append(
+            f"vram_poll_interval_ms={poll_ms} < {MIN_SAFE_VRAM_POLL_INTERVAL_MS} ms observer-safe floor; "
+            f"prefer {DEFAULT_VRAM_POLL_INTERVAL_MS} ms."
+        )
+    if req_warmup < MIN_WARMUP_TOKENS_T2_FLOOR:
+        warnings_list.append(
+            f"warmup_tokens={req_warmup} clamped up to T2 floor {MIN_WARMUP_TOKENS_T2_FLOOR}."
+        )
+    if not check_parity:
+        warnings_list.append("check_parity=False: BIT_EXACT output parity not enforced on this run.")
+
+    pc_headroom: dict[str, Any] | None = None
+    if model_gib is not None:
+        eff_avail = avail_ram_gib if avail_ram_gib is not None else _read_proc_memavailable_gib()
+        if eff_avail is not None:
+            pc_headroom = check_page_cache_headroom(
+                model_gib=float(model_gib),
+                cache_ram_gib=float(cache_ram_gib),
+                avail_ram_gib=float(eff_avail),
+            )
+            if pc_headroom["thrash_risk"]:
+                warnings_list.append(
+                    f"PAGE_CACHE_THRASH_RISK: deficit={pc_headroom['deficit_gib']} GiB "
+                    f"(recommended_cache_ram_gib={pc_headroom['recommended_cache_ram_gib']})."
+                )
+
     report: dict[str, Any] = {
         "label": label,
         "kill_switch": kill_switch,
         "binary_provenance": None,
         "pre_test": None,
         "cooldown": None,
+        "schedule": sched,
+        "vram_poll_interval_ms": poll_ms,
+        "observer_safe_polling": bool(poll_ms >= MIN_SAFE_VRAM_POLL_INTERVAL_MS),
+        "warmup_tokens": eff_warmup,
+        "warmup_t2_floor_tokens": MIN_WARMUP_TOKENS_T2_FLOOR,
+        "warmup_clamped_to_t2_floor": bool(req_warmup < MIN_WARMUP_TOKENS_T2_FLOOR),
+        "page_cache_headroom": pc_headroom,
         "pairs_executed": 0,
         "off_values": [],
         "on_values": [],
         "pair_order": [],
         "parity_checked": check_parity,
         "parity_exact": True if check_parity else None,
+        "parity_status": "BIT_EXACT" if check_parity else "NOT_RUN",
         "parity_mismatches": [],
         "peak_vram_mib": 0.0,
         "vram_cap_mib": vram_cap_mib,
         "max_swap_delta_kb": 0,
+        "max_majflt_delta": 0,
+        "total_majflt_delta": 0,
+        "per_run_majflt": [],
+        "position_bias": None,
         "stats": None,
         "adaptive": None,
+        "warnings": warnings_list,
         "gate_passed": False,
         "failure_reasons": [],
     }
@@ -435,7 +564,9 @@ def run_oneshot_gate(
         report["binary_provenance"] = binary_sha256(binary_path)
 
     if test_cmd:
-        rc, out, elapsed, _, _ = _exec_gate_cmd(test_cmd, {}, timeout_s=timeout_per_run_s)
+        rc, out, elapsed, _, _, _ = _exec_gate_cmd(
+            test_cmd, {}, timeout_s=timeout_per_run_s, vram_poll_interval_ms=poll_ms,
+        )
         report["pre_test"] = {"cmd": test_cmd, "returncode": rc, "elapsed_s": round(elapsed, 3)}
         if rc != 0:
             report["failure_reasons"].append(f"PRE_TEST_FAILED (rc={rc})")
@@ -445,23 +576,32 @@ def run_oneshot_gate(
     if cooldown:
         report["cooldown"] = wait_for_cooldown(max_cpu_temp_c=max_cpu_temp, max_wait_s=max_wait_s)
 
-    max_pairs = max(pairs, adaptive_max_pairs) if adaptive_max_pairs > 0 else pairs
     off_vals: list[float] = []
     on_vals: list[float] = []
+    executed_orders: list[str] = []
     peak_vram = 0.0
     max_swap_delta = 0
+    max_majflt = 0
+    total_majflt = 0
 
     for p in range(max_pairs):
-        order = ("OFF", "ON") if (p % 2 == 0) else ("ON", "OFF")
+        order = sched["arm_pairs"][p]
+        order_code = sched["orders"][p]
         report["pair_order"].append("/".join(order))
+        executed_orders.append(order_code)
         pair_hashes: dict[str, str] = {}
         for side in order:
             cmd = cmd_off if side == "OFF" else cmd_on
             env_add = {kill_switch: ("1" if side == "OFF" else "0")} if kill_switch else {}
-            rc, out, _, vram, swap_kb = _exec_gate_cmd(cmd, env_add, timeout_s=timeout_per_run_s)
+            rc, out, _, vram, swap_kb, majflt_d = _exec_gate_cmd(
+                cmd, env_add, timeout_s=timeout_per_run_s, vram_poll_interval_ms=poll_ms,
+            )
             if vram is not None:
                 peak_vram = max(peak_vram, float(vram))
             max_swap_delta = max(max_swap_delta, swap_kb)
+            max_majflt = max(max_majflt, majflt_d)
+            total_majflt += majflt_d
+            report["per_run_majflt"].append({"pair": p, "side": side, "majflt_delta": majflt_d})
             if rc != 0:
                 report["failure_reasons"].append(f"RUN_FAILED pair={p} side={side} rc={rc}")
                 return report
@@ -475,6 +615,7 @@ def run_oneshot_gate(
 
         if check_parity and pair_hashes.get("OFF") != pair_hashes.get("ON"):
             report["parity_exact"] = False
+            report["parity_status"] = "FAIL"
             report["parity_mismatches"].append(
                 {"pair": p, "off_sha256": pair_hashes.get("OFF", "")[:12], "on_sha256": pair_hashes.get("ON", "")[:12]}
             )
@@ -487,9 +628,10 @@ def run_oneshot_gate(
                 min_pairs=pairs,
                 max_pairs=adaptive_max_pairs,
                 noise_floor_pct=noise_floor_pct,
+                pair_orders=executed_orders,
             )
             report["adaptive"] = adapt
-            if adapt["action"] != "CONTINUE":
+            if adapt["action"] != "CONTINUE_NEXT_PAIR":
                 break
 
     stats = analyze_paired_ab(
@@ -497,12 +639,18 @@ def run_oneshot_gate(
         on_vals,
         higher_is_better=not lower_is_better,
         noise_floor_pct=noise_floor_pct,
+        pair_orders=executed_orders,
     )
+    if stats.position_bias.get("schedule_imbalance_contaminated"):
+        warnings_list.append(str(stats.position_bias.get("note", "Position bias contamination detected.")))
     report["pairs_executed"] = len(off_vals)
     report["off_values"] = off_vals
     report["on_values"] = on_vals
     report["peak_vram_mib"] = round(peak_vram, 1)
     report["max_swap_delta_kb"] = max_swap_delta
+    report["max_majflt_delta"] = max_majflt
+    report["total_majflt_delta"] = total_majflt
+    report["position_bias"] = stats.position_bias
     report["stats"] = ab_stats_to_dict(stats)
     report["markdown"] = ab_stats_to_markdown(stats, label=label)
 

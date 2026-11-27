@@ -59,6 +59,22 @@ VMSTAT_KEYS = (
 )
 
 DEFAULT_CONTEXT_LADDER: tuple[int, ...] = (1024, 16384, 65536)
+FULL_CONTEXT_LADDER_POINTS: tuple[int, ...] = (
+    512,
+    1024,
+    2048,
+    4096,
+    8192,
+    16384,
+    32768,
+    65536,
+    131072,
+    262144,
+)
+DEFAULT_PREFILL_SWEEP: tuple[int, ...] = (64, 128, 512, 2048, 8192)
+MIN_WARMUP_TOKENS_T2_FLOOR: int = 128
+DEFAULT_VRAM_POLL_INTERVAL_MS: int = 500
+MIN_SAFE_VRAM_POLL_INTERVAL_MS: int = 250
 
 
 def _sanitize_finite(obj: Any) -> Any:
@@ -114,6 +130,12 @@ class PerfGateReport:
     cpu_pl1_sustained_mhz: float | None = None
     cpu_pl1_retention_ratio: float | None = None
     cpu_power_phase: str | None = None
+    vram_poll_interval_ms: int = 500
+    observer_safe_polling: bool = True
+    peak_vram_mib: float | None = None
+    child_majflt_delta: int = 0
+    proc_majflt_last: int | None = None
+    page_cache_headroom: dict[str, Any] | None = None
 
 
 @dataclass
@@ -131,6 +153,8 @@ class ContextLadderPoint:
     pl1_retention_ratio: float | None = None
     passed_hard_gates: bool = True
     violations: list[str] = field(default_factory=list)
+    majflt_delta: int = 0
+    parity_exact: bool | None = None
 
 
 @dataclass
@@ -359,6 +383,9 @@ def diagnose_counters(
     rapl_avg_watts: float | None = None,
     rapl_pl1_limit_w: float | None = None,
     pl1_retention_ratio: float | None = None,
+    child_majflt_delta: int | None = None,
+    vram_poll_interval_ms: int | None = None,
+    page_cache_headroom: dict[str, Any] | None = None,
 ) -> tuple[float | None, float | None, float | None, list[str]]:
     """Derive IPC, cache/branch miss rates, and physical bottleneck diagnostics."""
     def _find(prefix: str) -> float | None:
@@ -449,21 +476,70 @@ def diagnose_counters(
                 "transparent huge-page allocation latency may perturb measurements."
             )
 
+    if child_majflt_delta is not None and int(child_majflt_delta) > 0:
+        diags.append(
+            f"CHILD_MAJOR_PAGE_FAULTS: process majflt_delta={int(child_majflt_delta)} (>0); "
+            "cold mmap disk reads or page-cache eviction detected."
+        )
+
+    if vram_poll_interval_ms is not None and int(vram_poll_interval_ms) < MIN_SAFE_VRAM_POLL_INTERVAL_MS:
+        diags.append(
+            f"OBSERVER_POLL_TOO_FAST: vram_poll_interval_ms={int(vram_poll_interval_ms)} "
+            f"(<{MIN_SAFE_VRAM_POLL_INTERVAL_MS} ms); prefer {DEFAULT_VRAM_POLL_INTERVAL_MS} ms observer-safe polling."
+        )
+
+    if page_cache_headroom and page_cache_headroom.get("thrash_risk"):
+        diags.append(
+            f"PAGE_CACHE_THRASH_RISK: deficit={page_cache_headroom.get('deficit_gib')} GiB, "
+            f"recommended_cache_ram_gib={page_cache_headroom.get('recommended_cache_ram_gib')}."
+        )
+
     return ipc, cmiss_pct, bmiss_pct, diags
+
+
+def _read_proc_memavailable_gib(meminfo_path: str | Path = "/proc/meminfo") -> float | None:
+    """Read MemAvailable in GiB from /proc/meminfo without elevated privileges."""
+    p = Path(meminfo_path)
+    try:
+        text = p.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return None
+    for line in text.splitlines():
+        if line.startswith("MemAvailable:"):
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                return round(int(parts[1]) / (1024.0 * 1024.0), 3)
+    return None
 
 
 def run_perf_gate(
     command: list[str],
     *,
     prefer_perf: bool = True,
-    sample_interval_s: float = 0.25,
+    sample_interval_s: float = DEFAULT_VRAM_POLL_INTERVAL_MS / 1000.0,
     timeout_s: float | None = None,
     vmstat_path: str | Path = "/proc/vmstat",
     rapl_dir: str | Path = "/sys/class/powercap/intel-rapl:0",
+    model_gib: float | None = None,
+    cache_ram_gib: float = 0.0,
+    avail_ram_gib: float | None = None,
 ) -> PerfGateReport:
-    """Execute command under perf stat (if available) or rusage + vmstat/RAPL/clock sampling."""
+    """Execute command under perf stat (if available) or rusage + vmstat/RAPL/clock/majflt sampling."""
     use_perf = bool(prefer_perf and shutil.which("perf"))
     backend = "perf_stat" if use_perf else "rusage_fallback"
+    poll_s = max(0.01, float(sample_interval_s))
+    poll_ms = max(1, int(round(poll_s * 1000.0)))
+    observer_safe = bool(poll_ms >= MIN_SAFE_VRAM_POLL_INTERVAL_MS)
+
+    pc_headroom: dict[str, Any] | None = None
+    if model_gib is not None:
+        eff_avail = avail_ram_gib if avail_ram_gib is not None else _read_proc_memavailable_gib()
+        if eff_avail is not None:
+            pc_headroom = check_page_cache_headroom(
+                model_gib=float(model_gib),
+                cache_ram_gib=float(cache_ram_gib),
+                avail_ram_gib=float(eff_avail),
+            )
 
     run_cmd = (
         ["perf", "stat", "-x", ",", "-e", ",".join(DEFAULT_PERF_EVENTS), "--", *command]
@@ -476,24 +552,37 @@ def run_perf_gate(
 
     t0 = time.perf_counter()
     timed_samples: list[tuple[float, dict[str, Any]]] = [(0.0, sample_telemetry())]
+    proc_majflt_samples: list[int] = []
     stop_evt = threading.Event()
+    child_pid_box: list[int | None] = [None]
 
     def _poll() -> None:
-        while not stop_evt.wait(sample_interval_s):
+        while not stop_evt.wait(poll_s):
             timed_samples.append((time.perf_counter() - t0, sample_telemetry()))
+            cpid = child_pid_box[0]
+            if cpid is not None:
+                mf = read_proc_majflt(cpid)
+                if mf is not None:
+                    proc_majflt_samples.append(mf)
 
     t_poller = threading.Thread(target=_poll, daemon=True)
     ru_before = resource.getrusage(resource.RUSAGE_CHILDREN)
     t_run_start = time.perf_counter()
+    proc = subprocess.Popen(
+        run_cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    child_pid_box[0] = proc.pid
     t_poller.start()
     try:
-        proc = subprocess.run(
-            run_cmd,
-            capture_output=True,
-            text=True,
-            timeout=timeout_s,
-            check=False,
-        )
+        try:
+            _, stderr_txt = proc.communicate(timeout=timeout_s)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+            raise
     finally:
         stop_evt.set()
         t_poller.join(timeout=1.0)
@@ -513,8 +602,11 @@ def run_perf_gate(
     peak_rss_mib = round(ru_after.ru_maxrss / 1024.0, 2)
     vol_cs = max(0, int(ru_after.ru_nvcsw - ru_before.ru_nvcsw))
     invol_cs = max(0, int(ru_after.ru_nivcsw - ru_before.ru_nivcsw))
+    ru_majflt_delta = max(0, int(ru_after.ru_majflt - ru_before.ru_majflt))
+    proc_majflt_last = proc_majflt_samples[-1] if proc_majflt_samples else None
+    child_majflt_delta = max(ru_majflt_delta, proc_majflt_last or 0)
 
-    counters = parse_perf_stat_csv(proc.stderr) if use_perf else {}
+    counters = parse_perf_stat_csv(stderr_txt or "") if use_perf else {}
 
     samples = [s for _, s in timed_samples]
     freq_series = [
@@ -526,11 +618,13 @@ def run_perf_gate(
     gpu_clks = [s["gpu_clock_sm_mhz"] for s in samples if s.get("gpu_clock_sm_mhz") is not None]
     cpu_temps = [s["cpu_temp_c"] for s in samples if s.get("cpu_temp_c") is not None]
     gpu_temps = [s["gpu_temp_c"] for s in samples if s.get("gpu_temp_c") is not None]
+    gpu_vrams = [float(s["gpu_vram_used_mib"]) for s in samples if s.get("gpu_vram_used_mib") is not None]
 
     cpu_min = min(cpu_freqs) if cpu_freqs else None
     cpu_max = max(cpu_freqs) if cpu_freqs else None
     gpu_min = min(gpu_clks) if gpu_clks else None
     gpu_max = max(gpu_clks) if gpu_clks else None
+    peak_vram = round(max(gpu_vrams), 2) if gpu_vrams else None
 
     pl_phase = classify_pl1_pl2_phase(
         freq_series,
@@ -550,12 +644,15 @@ def run_perf_gate(
         rapl_avg_watts=rapl_avg_w,
         rapl_pl1_limit_w=pl1_limit_w,
         pl1_retention_ratio=pl_phase["pl1_retention_ratio"],
+        child_majflt_delta=child_majflt_delta,
+        vram_poll_interval_ms=poll_ms,
+        page_cache_headroom=pc_headroom,
     )
 
     return PerfGateReport(
         command=list(command),
         backend=backend,
-        returncode=proc.returncode,
+        returncode=int(proc.returncode if proc.returncode is not None else -1),
         wall_time_s=round(wall_s, 4),
         user_time_s=round(user_s, 4),
         sys_time_s=round(sys_s, 4),
@@ -583,6 +680,12 @@ def run_perf_gate(
         cpu_pl1_sustained_mhz=pl_phase["pl1_sustained_mhz"],
         cpu_pl1_retention_ratio=pl_phase["pl1_retention_ratio"],
         cpu_power_phase=pl_phase["power_phase"],
+        vram_poll_interval_ms=poll_ms,
+        observer_safe_polling=observer_safe,
+        peak_vram_mib=peak_vram,
+        child_majflt_delta=child_majflt_delta,
+        proc_majflt_last=proc_majflt_last,
+        page_cache_headroom=pc_headroom,
     )
 
 
@@ -593,16 +696,21 @@ def build_context_ladder_plan(
     ladder: tuple[int, ...] = DEFAULT_CONTEXT_LADDER,
     margin_tokens: int = 64,
     min_clamped_tokens: int = 2048,
+    full_ladder: bool = False,
 ) -> list[dict[str, Any]]:
-    """Build a 1k/16k/64k context-scaling evaluation plan clamped cleanly to preset ctx."""
+    """Build a 1k/16k/64k (or full logarithmic + 95% edge) context-scaling evaluation plan."""
     if preset_ctx_limit <= 0:
         raise ValueError("preset_ctx_limit must be positive")
+    if full_ladder:
+        eff_ladder = tuple(build_context_ladder(preset_ctx_limit, include_edge_95pct=True))
+    else:
+        eff_ladder = ladder
     usable = max(0, int(preset_ctx_limit) - int(max_gen_tokens) - int(margin_tokens))
     plan: list[dict[str, Any]] = []
     max_scheduled = 0
     clamped_once = False
 
-    for target in sorted(int(t) for t in ladder):
+    for target in sorted(int(t) for t in eff_ladder):
         if target <= usable:
             plan.append({
                 "target_ctx_tokens": target,
@@ -640,13 +748,15 @@ def run_context_ladder(
     margin_tokens: int = 64,
     vram_cap_mib: float = 3900.0,
     vmstat_path: str | Path = "/proc/vmstat",
+    full_ladder: bool = False,
 ) -> ContextLadderReport:
-    """Evaluate a 3-point context ladder (1k/16k/64k) with VRAM and swap hard gates."""
+    """Evaluate a 3-point or full logarithmic context ladder with VRAM, swap, parity, and majflt gates."""
     plan = build_context_ladder_plan(
         preset_ctx_limit,
         max_gen_tokens=max_gen_tokens,
         ladder=ladder,
         margin_tokens=margin_tokens,
+        full_ladder=full_ladder,
     )
     points: list[ContextLadderPoint] = []
     executed_tg: list[tuple[int, float]] = []
@@ -682,6 +792,10 @@ def run_context_ladder(
         peak_vram = _to_finite_float(res.get("peak_vram_mib"))
         vm_swap_kb = max(0, int(res.get("vm_swap_kb") or 0))
         pl1_ratio = _to_finite_float(res.get("pl1_retention_ratio"))
+        majflt_d = max(0, int(res.get("majflt_delta", vm_delta.get("pgmajfault_delta", 0)) or 0))
+        parity_ex = res.get("parity_exact")
+        if parity_ex is not None:
+            parity_ex = bool(parity_ex)
 
         violations: list[str] = []
         if peak_vram is not None and peak_vram >= vram_cap_mib:
@@ -692,6 +806,8 @@ def run_context_ladder(
         pswpout = int(vm_delta.get("pswpout_delta", 0))
         if pswpin > 0 or pswpout > 0:
             violations.append(f"HOST_SWAP_ACTIVITY: pswpin={pswpin} pswpout={pswpout}")
+        if parity_ex is False:
+            violations.append("PARITY_MISMATCH")
 
         if tg_tps is not None and tg_tps > 0.0:
             executed_tg.append((prompt_tokens, tg_tps))
@@ -711,6 +827,8 @@ def run_context_ladder(
                 pl1_retention_ratio=round(pl1_ratio, 3) if pl1_ratio is not None else None,
                 passed_hard_gates=(len(violations) == 0),
                 violations=violations,
+                majflt_delta=majflt_d,
+                parity_exact=parity_ex,
             )
         )
 
@@ -745,23 +863,6 @@ def context_ladder_to_dict(rep: ContextLadderReport) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 # Tier-1 / Tier-2 Measurement Funnel, Context Ladder, Prefill Sweep & Page Cache
 # ---------------------------------------------------------------------------
-
-FULL_CONTEXT_LADDER_POINTS: tuple[int, ...] = (
-    512,
-    1024,
-    2048,
-    4096,
-    8192,
-    16384,
-    32768,
-    65536,
-    131072,
-    262144,
-)
-DEFAULT_PREFILL_SWEEP: tuple[int, ...] = (64, 128, 512, 2048, 8192)
-MIN_WARMUP_TOKENS_T2_FLOOR: int = 128
-DEFAULT_VRAM_POLL_INTERVAL_MS: int = 500
-MIN_SAFE_VRAM_POLL_INTERVAL_MS: int = 250
 
 
 def build_context_ladder(

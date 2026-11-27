@@ -12,11 +12,15 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
+from orion_opt_lab.cli import main as cli_main
 from orion_opt_lab.dag_solver import (
     SiliconModel,
     moe_router_sync_us,
@@ -33,11 +37,16 @@ from orion_opt_lab.perf_gate import (
     build_prefill_sweep,
     check_page_cache_headroom,
     read_proc_majflt,
+    run_context_ladder,
+    run_perf_gate,
 )
 from orion_opt_lab.stats_gate import (
+    ab_stats_to_markdown,
+    analyze_paired_ab,
     build_balanced_ab_schedule,
     check_first_arm_position_bias,
 )
+from orion_opt_lab.test_runner import run_oneshot_gate
 
 
 def _make_p52_silicon_model(*, is_uma: bool = False) -> SiliconModel:
@@ -341,6 +350,270 @@ class TestV33MeasurementFunnel(unittest.TestCase):
             kv_gpu_iswa["t_gpu_kv_us"],
             places=1,
         )
+
+    def test_analyze_paired_ab_auto_position_bias_and_markdown_wiring(self) -> None:
+        # 4-pair symmetric default schedule inferred as AB/BA/BA/AB -> balanced, zero schedule contamination
+        st4 = analyze_paired_ab([20.0, 20.1, 20.0, 20.1], [23.0, 23.1, 23.0, 23.1])
+        self.assertEqual(st4.pair_orders, ["AB", "BA", "BA", "AB"])
+        self.assertTrue(st4.first_arm_balanced)
+        self.assertFalse(st4.first_arm_imbalance_warning)
+        self.assertTrue(st4.position_bias["orders_inferred"])
+        self.assertFalse(st4.position_bias["schedule_imbalance_contaminated"])
+        md4 = ab_stats_to_markdown(st4, label="Wired4Pair")
+        self.assertIn("AB/BA/BA/AB", md4)
+        self.assertIn("First-Arm Position Bias", md4)
+        self.assertNotIn("\u2014", md4)
+        self.assertNotIn("\u2013", md4)
+
+        # Explicit odd 3-pair schedule with strong first-arm bias -> flags imbalance & contamination
+        st3 = analyze_paired_ab(
+            [100.0, 100.0, 100.0],
+            [103.6, 96.4, 103.6],
+            pair_orders=["OFF/ON", "ON/OFF", "OFF/ON"],
+        )
+        self.assertEqual(st3.pair_orders, ["AB", "BA", "AB"])
+        self.assertFalse(st3.first_arm_balanced)
+        self.assertTrue(st3.first_arm_imbalance_warning)
+        self.assertFalse(st3.position_bias["orders_inferred"])
+        self.assertTrue(st3.position_bias["schedule_imbalance_contaminated"])
+        self.assertAlmostEqual(st3.position_bias["debiased_mean_delta_pct"], 0.0, places=3)
+
+    def test_perf_gate_v33_observer_safe_defaults_majflt_page_cache_and_full_ladder(self) -> None:
+        # Default 500 ms observer-safe polling + majflt + page-cache headroom preflight
+        rep = run_perf_gate(
+            [sys.executable, "-c", "sum(range(20000))"],
+            prefer_perf=False,
+            model_gib=19.5,
+            cache_ram_gib=4.0,
+            avail_ram_gib=20.5,
+        )
+        self.assertEqual(rep.returncode, 0)
+        self.assertEqual(rep.vram_poll_interval_ms, DEFAULT_VRAM_POLL_INTERVAL_MS)
+        self.assertTrue(rep.observer_safe_polling)
+        self.assertGreaterEqual(rep.child_majflt_delta, 0)
+        self.assertIsNotNone(rep.page_cache_headroom)
+        self.assertTrue(rep.page_cache_headroom["thrash_risk"])
+        self.assertTrue(any("PAGE_CACHE_THRASH_RISK" in d for d in rep.diagnostics))
+
+        # Fast 100 ms poll is flagged by OBSERVER_POLL_TOO_FAST
+        rep_fast = run_perf_gate(
+            [sys.executable, "-c", "sum(range(10000))"],
+            prefer_perf=False,
+            sample_interval_s=0.1,
+        )
+        self.assertFalse(rep_fast.observer_safe_polling)
+        self.assertTrue(any("OBSERVER_POLL_TOO_FAST" in d for d in rep_fast.diagnostics))
+
+        # Full logarithmic context ladder + 95% edge + parity enforcement
+        seen_pts: list[int] = []
+
+        def mock_eval(prompt_tokens: int) -> dict[str, object]:
+            seen_pts.append(prompt_tokens)
+            return {
+                "pp_tps": 150.0,
+                "tg_tps": 18.0,
+                "ms_per_eval": 55.5,
+                "peak_vram_mib": 3200.0,
+                "vm_swap_kb": 0,
+                "majflt_delta": 0,
+                "parity_exact": prompt_tokens < 100000,
+                "vmstat_delta": {"pswpin_delta": 0, "pswpout_delta": 0, "pgmajfault_delta": 0},
+            }
+
+        lad_rep = run_context_ladder(
+            "inkling2-q4km-128k-solo",
+            131072,
+            mock_eval,
+            vram_cap_mib=3900.0,
+            full_ladder=True,
+        )
+        self.assertEqual(seen_pts, [512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 124518])
+        self.assertFalse(lad_rep.all_hard_gates_passed)
+        self.assertIn("PARITY_MISMATCH", lad_rep.points[-1].violations)
+
+    def test_oneshot_gate_v33_4pair_palindrome_majflt_page_cache_and_adaptive_fix(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            bench_py = Path(td) / "mock_gate_bench.py"
+            bench_py.write_text(
+                "import os\n"
+                "off = os.environ.get('ORION_DISABLE_V33', '0') == '1'\n"
+                "val = 20.00 if off else 23.00\n"
+                "print('OUTPUT: deterministic token stream 42')\n"
+                "print(f'{val:.2f} tok/s')\n",
+                encoding="utf-8",
+            )
+            rep = run_oneshot_gate(
+                label="V33DefaultGate",
+                cmd_off=[sys.executable, str(bench_py)],
+                cmd_on=[sys.executable, str(bench_py)],
+                kill_switch="ORION_DISABLE_V33",
+                check_parity=True,
+                parity_regex=r"OUTPUT: ([^\n]+)",
+                vram_cap_mib=99999.0,
+                cooldown=False,
+                warmup_tokens=32,
+                model_gib=5.0,
+                cache_ram_gib=1.0,
+                avail_ram_gib=24.0,
+            )
+            self.assertTrue(rep["gate_passed"])
+            self.assertEqual(rep["pairs_executed"], 4)
+            self.assertEqual(rep["pair_order"], ["OFF/ON", "ON/OFF", "ON/OFF", "OFF/ON"])
+            self.assertEqual(rep["schedule"]["schedule_str"], "AB/BA/BA/AB")
+            self.assertTrue(rep["schedule"]["first_arm_balanced"])
+            self.assertEqual(rep["vram_poll_interval_ms"], DEFAULT_VRAM_POLL_INTERVAL_MS)
+            self.assertTrue(rep["observer_safe_polling"])
+            self.assertEqual(rep["warmup_tokens"], MIN_WARMUP_TOKENS_T2_FLOOR)
+            self.assertTrue(rep["warmup_clamped_to_t2_floor"])
+            self.assertEqual(rep["parity_status"], "BIT_EXACT")
+            self.assertEqual(len(rep["per_run_majflt"]), 8)
+            self.assertGreaterEqual(rep["max_majflt_delta"], 0)
+            self.assertEqual(rep["page_cache_headroom"]["status"], "OK")
+            self.assertTrue(rep["position_bias"]["first_arm_balanced"])
+
+            # Verify adaptive loop CONTINUE_NEXT_PAIR bug fix: noisy first 2 pairs MUST extend to 4 pairs!
+            state_f = Path(td) / "pair_counter.txt"
+            noisy_py = Path(td) / "mock_noisy_adapt.py"
+            noisy_py.write_text(
+                "import os, pathlib\n"
+                f"sf = pathlib.Path({str(state_f)!r})\n"
+                "n = int(sf.read_text()) if sf.exists() else 0\n"
+                "sf.write_text(str(n + 1))\n"
+                "off = os.environ.get('ORION_DISABLE_ADAPT', '0') == '1'\n"
+                "pair_idx = n // 2\n"
+                "# Pair 0: +2.0%, Pair 1: -0.5% (SEM=1.25% > 0.5%, CI straddles 0 -> CONTINUE_NEXT_PAIR)\n"
+                "deltas = [0.02, -0.005, 0.015, 0.01]\n"
+                "d = deltas[min(pair_idx, len(deltas) - 1)]\n"
+                "val = 20.0 if off else 20.0 * (1.0 + d)\n"
+                "print(f'{val:.4f} tok/s')\n",
+                encoding="utf-8",
+            )
+            rep_ad = run_oneshot_gate(
+                label="V33AdaptiveExtend",
+                cmd_off=[sys.executable, str(noisy_py)],
+                cmd_on=[sys.executable, str(noisy_py)],
+                kill_switch="ORION_DISABLE_ADAPT",
+                pairs=2,
+                adaptive_max_pairs=4,
+                vram_cap_mib=99999.0,
+                cooldown=False,
+            )
+            self.assertEqual(rep_ad["pairs_executed"], 4)
+            self.assertEqual(rep_ad["pair_order"], ["OFF/ON", "ON/OFF", "ON/OFF", "OFF/ON"])
+
+    def test_cli_v33_subcommands_and_dag_solve_wiring(self) -> None:
+        def _run_cli_json(argv: list[str]) -> tuple[int, dict[str, object]]:
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = cli_main(argv)
+            return rc, json.loads(buf.getvalue())
+
+        rc, sched4 = _run_cli_json(["stats", "schedule", "--pairs", "4"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(sched4["schedule_str"], "AB/BA/BA/AB")
+
+        rc, sched3 = _run_cli_json(["stats", "schedule", "--pairs", "3"])
+        self.assertEqual(rc, 0)
+        self.assertTrue(sched3["first_arm_imbalance_warning"])
+
+        rc, ab_j = _run_cli_json(
+            ["stats", "ab", "--off", "20,20.1,20,20.1", "--on", "23,23.1,23,23.1", "--orders", "AB,BA,BA,AB"]
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(ab_j["pair_orders"], ["AB", "BA", "BA", "AB"])
+        self.assertTrue(ab_j["first_arm_balanced"])
+        self.assertIn("position_bias", ab_j)
+
+        rc, pb_j = _run_cli_json(
+            ["stats", "position-bias", "--deltas", "3.6,-3.6,3.6", "--orders", "AB,BA,AB"]
+        )
+        self.assertEqual(rc, 0)
+        self.assertTrue(pb_j["schedule_imbalance_contaminated"])
+
+        rc, fun1 = _run_cli_json(
+            ["perf", "funnel", "--tier", "tier1", "--ctx", "32768", "--warmup-tokens", "30"]
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(fun1["warmup_tokens"], 128)
+        self.assertEqual(fun1["ab_schedule"]["schedule_str"], "AB/BA/BA/AB")
+        self.assertEqual(fun1["vram_poll_interval_ms"], 500)
+
+        rc, fun2 = _run_cli_json(
+            ["perf", "funnel", "--tier", "tier2", "--ctx", "131072", "--vendor-temp", "1.0", "--vendor-top-k", "0"]
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(fun2["context_ladder"][-1], 124518)
+        self.assertEqual(fun2["temp_vendor_probe"]["temperature"], 1.0)
+        self.assertEqual(fun2["temp_vendor_probe"]["top_k"], 0)
+
+        rc, cl_j = _run_cli_json(["perf", "context-ladder", "--ctx", "131072"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(cl_j["points"][-1], 124518)
+
+        rc, ps_j = _run_cli_json(["perf", "prefill-sweep", "--max-tokens", "2048"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(ps_j["points"], [64, 128, 512, 2048])
+
+        rc, pc_j = _run_cli_json(
+            ["perf", "page-cache", "--model-gib", "19.5", "--cache-ram-gib", "4.0", "--avail-ram-gib", "20.5"]
+        )
+        self.assertEqual(rc, 0)
+        self.assertTrue(pc_j["thrash_risk"])
+
+        rc, mf_j = _run_cli_json(["perf", "majflt"])
+        self.assertEqual(rc, 0)
+        self.assertIn("majflt", mf_j)
+
+        rc, pr_j = _run_cli_json(
+            ["perf", "run", "--no-perf", "--", sys.executable, "-c", "sum(range(10000))"]
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(pr_j["vram_poll_interval_ms"], 500)
+        self.assertTrue(pr_j["observer_safe_polling"])
+        self.assertIn("child_majflt_delta", pr_j)
+
+        rc, dg_j = _run_cli_json([
+            "dag-solve",
+            "--moe-router-syncs", "48",
+            "--experts", "128",
+            "--ctx-len", "131072",
+            "--kv-layers-cpu", "8",
+            "--kv-heads", "4",
+            "--head-dim", "128",
+            "--batch-size", "3",
+            "--bt-verify-split", "1",
+            "--json",
+        ])
+        self.assertEqual(rc, 0)
+        self.assertGreater(dg_j["t_sync_router_us"], 0.0)
+        self.assertGreater(dg_j["t_kv_scan_cpu_us"], 0.0)
+        self.assertTrue(dg_j["kv_scan"]["bt1_reread_bug"])
+
+        with tempfile.TemporaryDirectory() as td:
+            bench_py = Path(td) / "cli_gate_bench.py"
+            bench_py.write_text(
+                "import os\n"
+                "off = os.environ.get('ORION_DISABLE_CLI', '0') == '1'\n"
+                "print('OUTPUT: ok')\n"
+                "print('20.0 tok/s' if off else '23.0 tok/s')\n",
+                encoding="utf-8",
+            )
+            rc, gate_j = _run_cli_json([
+                "gate",
+                "--label", "CliDefault4Pair",
+                "--cmd", f"{sys.executable} {bench_py}",
+                "--kill-switch", "ORION_DISABLE_CLI",
+                "--check-parity",
+                "--parity-regex", r"OUTPUT: ([^\n]+)",
+                "--vram-cap", "99999",
+                "--no-cooldown",
+            ])
+            self.assertEqual(rc, 0)
+            self.assertTrue(gate_j["gate_passed"])
+            self.assertEqual(gate_j["pairs_executed"], 4)
+            self.assertEqual(gate_j["schedule"]["schedule_str"], "AB/BA/BA/AB")
+            self.assertEqual(gate_j["vram_poll_interval_ms"], 500)
+            self.assertEqual(gate_j["warmup_tokens"], 128)
 
 
 if __name__ == "__main__":
