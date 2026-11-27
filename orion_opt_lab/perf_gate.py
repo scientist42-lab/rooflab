@@ -1,32 +1,38 @@
-"""CPU Hardware-Counter and Telemetry Gate (CPU counterpart to ptx_gate.py).
+"""CPU Hardware-Counter, VMStat, RAPL/PL1-PL2 Clock, and Context-Ladder Telemetry Gate.
 
 Supports two execution modes automatically:
   1. Native `perf stat -x ,` hardware counters (cycles:u, instructions:u,
      cache-references:u, cache-misses:u, branches:u, branch-misses:u) whenever
      `perf` is installed and permitted.
   2. Zero-dependency unprivileged fallback using POSIX `rusage` + lightweight
-     sysfs CPU/GPU clock & temperature sampling (works out-of-the-box on any
-     Linux host without sudo or extra packages).
+     sysfs CPU/GPU clock, `/proc/vmstat`, and Intel RAPL power-limit sampling
+     (works out-of-the-box on any Linux host without sudo or extra packages).
 
 Flags physical bottlenecks directly for optimization agents:
   - LOW_IPC_MEM_BOUND (IPC < 1.0)
   - HIGH_CACHE_MISS_OR_FALSE_SHARING (cache miss rate > 12%)
   - HIGH_BRANCH_MISS (branch miss rate > 5%)
-  - PL1_THERMAL_THROTTLING (min/max CPU or GPU clock < 0.90)
+  - PL1_CPU_THERMAL_THROTTLING (min/max CPU clock < 0.90)
+  - PL1_POWER_DECAY (PL1 sustained / PL2 burst clock ratio < 0.88)
+  - RAPL_PL1_CLAMPED (measured RAPL package watts >= 95% of PL1 limit)
   - OS_CONTENTION_CTX_SW (high involuntary context switches per second)
-  - SWAP_VIOLATION (process VmSwap > 0 kB)
+  - HOST_SWAP_ACTIVITY (`/proc/vmstat` pswpin or pswpout delta > 0)
+  - MAJOR_PAGE_FAULTS (`/proc/vmstat` pgmajfault delta > 50)
+  - THP_ALLOC_PRESSURE (`/proc/vmstat` thp_fault_alloc delta > 100)
 """
 
 from __future__ import annotations
 
+import math
 import resource
 import shutil
+import statistics
 import subprocess
 import threading
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .stats_gate import sample_telemetry
 
@@ -39,6 +45,40 @@ DEFAULT_PERF_EVENTS = (
     "branch-misses:u",
     "context-switches",
 )
+
+VMSTAT_KEYS = (
+    "pgfault",
+    "pgmajfault",
+    "pswpin",
+    "pswpout",
+    "thp_fault_alloc",
+    "pgsteal_kswapd",
+    "pgsteal_direct",
+    "compact_stall",
+)
+
+DEFAULT_CONTEXT_LADDER: tuple[int, ...] = (1024, 16384, 65536)
+
+
+def _sanitize_finite(obj: Any) -> Any:
+    """Replace any non-finite float with None for strict JSON safety."""
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {k: _sanitize_finite(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_sanitize_finite(v) for v in obj]
+    return obj
+
+
+def _to_finite_float(val: Any) -> float | None:
+    if val is None:
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
 
 
 @dataclass
@@ -64,6 +104,224 @@ class PerfGateReport:
     max_gpu_temp_c: float | None = None
     max_cpu_temp_c: float | None = None
     diagnostics: list[str] = field(default_factory=list)
+    vmstat_delta: dict[str, int] = field(default_factory=dict)
+    rapl_status: str = "unavailable"
+    rapl_avg_watts: float | None = None
+    rapl_pl1_limit_w: float | None = None
+    rapl_pl2_limit_w: float | None = None
+    cpu_pl2_burst_mhz: float | None = None
+    cpu_pl1_sustained_mhz: float | None = None
+    cpu_pl1_retention_ratio: float | None = None
+    cpu_power_phase: str | None = None
+
+
+@dataclass
+class ContextLadderPoint:
+    target_ctx_tokens: int
+    effective_prompt_tokens: int
+    clamped_from: int | None = None
+    skipped_reason: str | None = None
+    pp_tps: float | None = None
+    tg_tps: float | None = None
+    ms_per_eval: float | None = None
+    peak_vram_mib: float | None = None
+    vm_swap_kb: int = 0
+    vmstat_delta: dict[str, int] = field(default_factory=dict)
+    pl1_retention_ratio: float | None = None
+    passed_hard_gates: bool = True
+    violations: list[str] = field(default_factory=list)
+
+
+@dataclass
+class ContextLadderReport:
+    preset: str
+    preset_ctx_limit: int
+    vram_cap_mib: float
+    points: list[ContextLadderPoint]
+    tg_decay_pct_per_16k: float | None = None
+    all_hard_gates_passed: bool = True
+
+
+def read_proc_vmstat(path: str | Path = "/proc/vmstat") -> dict[str, int]:
+    """Read key paging/swap/THP counters from /proc/vmstat without elevated privileges."""
+    p = Path(path)
+    out: dict[str, int] = {}
+    wanted = set(VMSTAT_KEYS)
+    try:
+        text = p.read_text(encoding="utf-8")
+    except OSError:
+        return out
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        key = parts[0]
+        if key not in wanted:
+            continue
+        try:
+            out[key] = int(parts[1])
+        except ValueError:
+            continue
+    return out
+
+
+def diff_vmstat(before: dict[str, int], after: dict[str, int]) -> dict[str, int]:
+    """Compute non-negative deltas across two /proc/vmstat snapshots."""
+    if not before or not after:
+        return {}
+    deltas: dict[str, int] = {}
+    for key in VMSTAT_KEYS:
+        if key in before or key in after:
+            deltas[f"{key}_delta"] = max(0, int(after.get(key, 0)) - int(before.get(key, 0)))
+    if "pgsteal_kswapd_delta" in deltas or "pgsteal_direct_delta" in deltas:
+        deltas["pgsteal_delta"] = deltas.get("pgsteal_kswapd_delta", 0) + deltas.get("pgsteal_direct_delta", 0)
+    return deltas
+
+
+def _read_sysfs_int(path: Path) -> int | None:
+    try:
+        return int(path.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return None
+
+
+def read_rapl_snapshot(base_dir: str | Path = "/sys/class/powercap/intel-rapl:0") -> dict[str, Any]:
+    """Read Intel RAPL energy counter and PL1/PL2 limits gracefully without root.
+
+    On modern Linux kernels (CVE-2020-8694), energy_uj is typically 0400 root:root
+    while constraint_0/1 power limits remain world-readable. Never raises PermissionError.
+    """
+    d = Path(base_dir)
+    if not d.exists():
+        return {
+            "status": "unavailable",
+            "energy_uj": None,
+            "max_energy_range_uj": None,
+            "pl1_limit_w": None,
+            "pl2_limit_w": None,
+        }
+
+    pl1_uw = _read_sysfs_int(d / "constraint_0_power_limit_uw")
+    pl2_uw = _read_sysfs_int(d / "constraint_1_power_limit_uw")
+    max_range_uj = _read_sysfs_int(d / "max_energy_range_uj")
+
+    energy_uj: int | None = None
+    status = "unavailable"
+    energy_path = d / "energy_uj"
+    try:
+        energy_uj = int(energy_path.read_text(encoding="utf-8").strip())
+        status = "ok"
+    except PermissionError:
+        status = "permission_denied"
+    except (OSError, ValueError):
+        status = "unavailable"
+
+    return {
+        "status": status,
+        "energy_uj": energy_uj,
+        "max_energy_range_uj": max_range_uj,
+        "pl1_limit_w": round(pl1_uw / 1e6, 2) if (pl1_uw is not None and pl1_uw > 0) else None,
+        "pl2_limit_w": round(pl2_uw / 1e6, 2) if (pl2_uw is not None and pl2_uw > 0) else None,
+    }
+
+
+def compute_rapl_watts(
+    before: dict[str, Any],
+    after: dict[str, Any],
+    wall_s: float,
+) -> float | None:
+    """Compute average package power in Watts across two RAPL snapshots, handling counter wrap."""
+    if not math.isfinite(wall_s) or wall_s <= 0.0:
+        return None
+    if before.get("status") != "ok" or after.get("status") != "ok":
+        return None
+    e0 = before.get("energy_uj")
+    e1 = after.get("energy_uj")
+    if not isinstance(e0, int) or not isinstance(e1, int):
+        return None
+    if e1 >= e0:
+        delta_uj = e1 - e0
+    else:
+        max_range = after.get("max_energy_range_uj") or before.get("max_energy_range_uj")
+        if not isinstance(max_range, int) or max_range <= 0 or e0 > max_range:
+            return None
+        delta_uj = (max_range - e0) + e1
+    watts = (delta_uj * 1e-6) / wall_s
+    return round(watts, 2) if math.isfinite(watts) else None
+
+
+def classify_pl1_pl2_phase(
+    freq_series: list[tuple[float, float]],
+    *,
+    pl1_limit_w: float | None = None,
+    rapl_avg_watts: float | None = None,
+    retention_threshold: float = 0.88,
+) -> dict[str, Any]:
+    """Classify CPU clock trace into PL2 burst vs PL1 sustained phase.
+
+    Works even when Intel RAPL energy_uj is permission-denied by comparing early
+    burst clocks (t <= 10s) against sustained clocks (t >= 28s, Coffee Lake tau).
+    """
+    clean = sorted(
+        ((float(t), float(f)) for t, f in freq_series if math.isfinite(t) and math.isfinite(f) and f > 0.0),
+        key=lambda x: x[0],
+    )
+    if not clean:
+        return {
+            "pl2_burst_mhz": None,
+            "pl1_sustained_mhz": None,
+            "pl1_retention_ratio": None,
+            "power_phase": "UNKNOWN",
+        }
+    if len(clean) == 1:
+        f0 = round(clean[0][1], 1)
+        return {
+            "pl2_burst_mhz": f0,
+            "pl1_sustained_mhz": f0,
+            "pl1_retention_ratio": 1.0,
+            "power_phase": "SHORT_RUN",
+        }
+
+    t0 = clean[0][0]
+    span_s = clean[-1][0] - t0
+    if span_s >= 15.0:
+        early = [f for t, f in clean if (t - t0) <= 10.0]
+        if not early:
+            early = [f for _, f in clean[: max(1, len(clean) // 3)]]
+    else:
+        early = [f for _, f in clean[: max(1, len(clean) // 3)]]
+
+    if span_s >= 35.0:
+        late = [f for t, f in clean if (t - t0) >= 28.0]
+        if not late:
+            late = [f for _, f in clean[-max(1, (len(clean) * 2 + 4) // 5) :]]
+    else:
+        late = [f for _, f in clean[-max(1, (len(clean) * 2 + 4) // 5) :]]
+
+    pl2_mhz = round(float(statistics.median(early)), 1)
+    pl1_mhz = round(float(statistics.median(late)), 1)
+    ratio = round(pl1_mhz / pl2_mhz, 3) if pl2_mhz > 0.0 else None
+
+    if ratio is not None and ratio < retention_threshold:
+        phase = "PL1_DECAY"
+    elif (
+        rapl_avg_watts is not None
+        and pl1_limit_w is not None
+        and pl1_limit_w > 0.0
+        and rapl_avg_watts >= 0.95 * pl1_limit_w
+    ):
+        phase = "PL1_CLAMPED_RAPL"
+    elif ratio is not None and ratio >= 0.95:
+        phase = "STEADY_BOOST"
+    else:
+        phase = "MODERATE_DROOP"
+
+    return {
+        "pl2_burst_mhz": pl2_mhz,
+        "pl1_sustained_mhz": pl1_mhz,
+        "pl1_retention_ratio": ratio,
+        "power_phase": phase,
+    }
 
 
 def parse_perf_stat_csv(stderr_text: str) -> dict[str, float]:
@@ -95,6 +353,11 @@ def diagnose_counters(
     cpu_max_mhz: float | None,
     gpu_min_mhz: float | None,
     gpu_max_mhz: float | None,
+    *,
+    vmstat_delta: dict[str, int] | None = None,
+    rapl_avg_watts: float | None = None,
+    rapl_pl1_limit_w: float | None = None,
+    pl1_retention_ratio: float | None = None,
 ) -> tuple[float | None, float | None, float | None, list[str]]:
     """Derive IPC, cache/branch miss rates, and physical bottleneck diagnostics."""
     def _find(prefix: str) -> float | None:
@@ -136,6 +399,22 @@ def diagnose_counters(
             f"(ratio {cpu_min_mhz / cpu_max_mhz:.2f} < 0.90)."
         )
 
+    if pl1_retention_ratio is not None and pl1_retention_ratio < 0.88:
+        diags.append(
+            f"PL1_POWER_DECAY: sustained/burst CPU clock ratio={pl1_retention_ratio:.3f} (<0.88); "
+            "increase cooldown or account for PL2-to-PL1 power droop in A/B pairs."
+        )
+
+    if (
+        rapl_avg_watts is not None
+        and rapl_pl1_limit_w is not None
+        and rapl_pl1_limit_w > 0.0
+        and rapl_avg_watts >= 0.95 * rapl_pl1_limit_w
+    ):
+        diags.append(
+            f"RAPL_PL1_CLAMPED: average package power={rapl_avg_watts:.1f}W >= 95% of PL1 ({rapl_pl1_limit_w:.1f}W)."
+        )
+
     if gpu_min_mhz and gpu_max_mhz and gpu_max_mhz > 0 and (gpu_min_mhz / gpu_max_mhz) < 0.90:
         diags.append(
             f"GPU_CLOCK_THROTTLING: GPU SM clock swung {gpu_min_mhz:.0f}..{gpu_max_mhz:.0f} MHz "
@@ -148,6 +427,27 @@ def diagnose_counters(
             "verify background load and thread count."
         )
 
+    if vmstat_delta:
+        pswpin = int(vmstat_delta.get("pswpin_delta", 0))
+        pswpout = int(vmstat_delta.get("pswpout_delta", 0))
+        pgmaj = int(vmstat_delta.get("pgmajfault_delta", 0))
+        thp = int(vmstat_delta.get("thp_fault_alloc_delta", 0))
+        if pswpin > 0 or pswpout > 0:
+            diags.append(
+                f"HOST_SWAP_ACTIVITY: /proc/vmstat recorded pswpin={pswpin}, pswpout={pswpout}; "
+                "invalidates bandwidth/latency benchmark."
+            )
+        if pgmaj > 50:
+            diags.append(
+                f"MAJOR_PAGE_FAULTS: /proc/vmstat pgmajfault_delta={pgmaj} (>50); "
+                "cold mmap reads or page-cache thrashing detected."
+            )
+        if thp > 100:
+            diags.append(
+                f"THP_ALLOC_PRESSURE: /proc/vmstat thp_fault_alloc_delta={thp} (>100); "
+                "transparent huge-page allocation latency may perturb measurements."
+            )
+
     return ipc, cmiss_pct, bmiss_pct, diags
 
 
@@ -157,8 +457,10 @@ def run_perf_gate(
     prefer_perf: bool = True,
     sample_interval_s: float = 0.25,
     timeout_s: float | None = None,
+    vmstat_path: str | Path = "/proc/vmstat",
+    rapl_dir: str | Path = "/sys/class/powercap/intel-rapl:0",
 ) -> PerfGateReport:
-    """Execute command under perf stat (if available) or rusage + telemetry sampling."""
+    """Execute command under perf stat (if available) or rusage + vmstat/RAPL/clock sampling."""
     use_perf = bool(prefer_perf and shutil.which("perf"))
     backend = "perf_stat" if use_perf else "rusage_fallback"
 
@@ -168,16 +470,20 @@ def run_perf_gate(
         else list(command)
     )
 
-    samples: list[dict[str, Any]] = [sample_telemetry()]
+    vmstat_before = read_proc_vmstat(vmstat_path)
+    rapl_before = read_rapl_snapshot(rapl_dir)
+
+    t0 = time.perf_counter()
+    timed_samples: list[tuple[float, dict[str, Any]]] = [(0.0, sample_telemetry())]
     stop_evt = threading.Event()
 
     def _poll() -> None:
         while not stop_evt.wait(sample_interval_s):
-            samples.append(sample_telemetry())
+            timed_samples.append((time.perf_counter() - t0, sample_telemetry()))
 
     t_poller = threading.Thread(target=_poll, daemon=True)
     ru_before = resource.getrusage(resource.RUSAGE_CHILDREN)
-    t0 = time.perf_counter()
+    t_run_start = time.perf_counter()
     t_poller.start()
     try:
         proc = subprocess.run(
@@ -190,9 +496,16 @@ def run_perf_gate(
     finally:
         stop_evt.set()
         t_poller.join(timeout=1.0)
-    wall_s = time.perf_counter() - t0
+    wall_s = time.perf_counter() - t_run_start
     ru_after = resource.getrusage(resource.RUSAGE_CHILDREN)
-    samples.append(sample_telemetry())
+    timed_samples.append((time.perf_counter() - t0, sample_telemetry()))
+
+    vmstat_after = read_proc_vmstat(vmstat_path)
+    rapl_after = read_rapl_snapshot(rapl_dir)
+    vmstat_delta = diff_vmstat(vmstat_before, vmstat_after)
+    rapl_avg_w = compute_rapl_watts(rapl_before, rapl_after, wall_s)
+    pl1_limit_w = rapl_after.get("pl1_limit_w") or rapl_before.get("pl1_limit_w")
+    pl2_limit_w = rapl_after.get("pl2_limit_w") or rapl_before.get("pl2_limit_w")
 
     user_s = max(0.0, ru_after.ru_utime - ru_before.ru_utime)
     sys_s = max(0.0, ru_after.ru_stime - ru_before.ru_stime)
@@ -202,7 +515,13 @@ def run_perf_gate(
 
     counters = parse_perf_stat_csv(proc.stderr) if use_perf else {}
 
-    cpu_freqs = [s["cpu_freq_avg_mhz"] for s in samples if s.get("cpu_freq_avg_mhz") is not None]
+    samples = [s for _, s in timed_samples]
+    freq_series = [
+        (ts, float(s["cpu_freq_avg_mhz"]))
+        for ts, s in timed_samples
+        if s.get("cpu_freq_avg_mhz") is not None
+    ]
+    cpu_freqs = [f for _, f in freq_series]
     gpu_clks = [s["gpu_clock_sm_mhz"] for s in samples if s.get("gpu_clock_sm_mhz") is not None]
     cpu_temps = [s["cpu_temp_c"] for s in samples if s.get("cpu_temp_c") is not None]
     gpu_temps = [s["gpu_temp_c"] for s in samples if s.get("gpu_temp_c") is not None]
@@ -212,8 +531,24 @@ def run_perf_gate(
     gpu_min = min(gpu_clks) if gpu_clks else None
     gpu_max = max(gpu_clks) if gpu_clks else None
 
+    pl_phase = classify_pl1_pl2_phase(
+        freq_series,
+        pl1_limit_w=pl1_limit_w,
+        rapl_avg_watts=rapl_avg_w,
+    )
+
     ipc, cmiss_pct, bmiss_pct, diags = diagnose_counters(
-        counters, wall_s, invol_cs, cpu_min, cpu_max, gpu_min, gpu_max
+        counters,
+        wall_s,
+        invol_cs,
+        cpu_min,
+        cpu_max,
+        gpu_min,
+        gpu_max,
+        vmstat_delta=vmstat_delta,
+        rapl_avg_watts=rapl_avg_w,
+        rapl_pl1_limit_w=pl1_limit_w,
+        pl1_retention_ratio=pl_phase["pl1_retention_ratio"],
     )
 
     return PerfGateReport(
@@ -238,8 +573,169 @@ def run_perf_gate(
         max_gpu_temp_c=max(gpu_temps) if gpu_temps else None,
         max_cpu_temp_c=max(cpu_temps) if cpu_temps else None,
         diagnostics=diags,
+        vmstat_delta=vmstat_delta,
+        rapl_status=str(rapl_after.get("status", "unavailable")),
+        rapl_avg_watts=rapl_avg_w,
+        rapl_pl1_limit_w=pl1_limit_w,
+        rapl_pl2_limit_w=pl2_limit_w,
+        cpu_pl2_burst_mhz=pl_phase["pl2_burst_mhz"],
+        cpu_pl1_sustained_mhz=pl_phase["pl1_sustained_mhz"],
+        cpu_pl1_retention_ratio=pl_phase["pl1_retention_ratio"],
+        cpu_power_phase=pl_phase["power_phase"],
+    )
+
+
+def build_context_ladder_plan(
+    preset_ctx_limit: int,
+    *,
+    max_gen_tokens: int = 128,
+    ladder: tuple[int, ...] = DEFAULT_CONTEXT_LADDER,
+    margin_tokens: int = 64,
+    min_clamped_tokens: int = 2048,
+) -> list[dict[str, Any]]:
+    """Build a 1k/16k/64k context-scaling evaluation plan clamped cleanly to preset ctx."""
+    if preset_ctx_limit <= 0:
+        raise ValueError("preset_ctx_limit must be positive")
+    usable = max(0, int(preset_ctx_limit) - int(max_gen_tokens) - int(margin_tokens))
+    plan: list[dict[str, Any]] = []
+    max_scheduled = 0
+    clamped_once = False
+
+    for target in sorted(int(t) for t in ladder):
+        if target <= usable:
+            plan.append({
+                "target_ctx_tokens": target,
+                "effective_prompt_tokens": target,
+                "clamped_from": None,
+                "skipped_reason": None,
+            })
+            max_scheduled = max(max_scheduled, target)
+        elif not clamped_once and usable >= min_clamped_tokens and usable > max_scheduled:
+            plan.append({
+                "target_ctx_tokens": target,
+                "effective_prompt_tokens": usable,
+                "clamped_from": target,
+                "skipped_reason": None,
+            })
+            max_scheduled = usable
+            clamped_once = True
+        else:
+            plan.append({
+                "target_ctx_tokens": target,
+                "effective_prompt_tokens": 0,
+                "clamped_from": None,
+                "skipped_reason": "exceeds_preset_ctx_limit",
+            })
+    return plan
+
+
+def run_context_ladder(
+    preset: str,
+    preset_ctx_limit: int,
+    eval_fn: Callable[[int], dict[str, Any]],
+    *,
+    max_gen_tokens: int = 128,
+    ladder: tuple[int, ...] = DEFAULT_CONTEXT_LADDER,
+    margin_tokens: int = 64,
+    vram_cap_mib: float = 3900.0,
+    vmstat_path: str | Path = "/proc/vmstat",
+) -> ContextLadderReport:
+    """Evaluate a 3-point context ladder (1k/16k/64k) with VRAM and swap hard gates."""
+    plan = build_context_ladder_plan(
+        preset_ctx_limit,
+        max_gen_tokens=max_gen_tokens,
+        ladder=ladder,
+        margin_tokens=margin_tokens,
+    )
+    points: list[ContextLadderPoint] = []
+    executed_tg: list[tuple[int, float]] = []
+
+    for item in plan:
+        if item["skipped_reason"] is not None:
+            points.append(
+                ContextLadderPoint(
+                    target_ctx_tokens=item["target_ctx_tokens"],
+                    effective_prompt_tokens=0,
+                    clamped_from=item["clamped_from"],
+                    skipped_reason=item["skipped_reason"],
+                    passed_hard_gates=True,
+                )
+            )
+            continue
+
+        prompt_tokens = int(item["effective_prompt_tokens"])
+        vm_before = read_proc_vmstat(vmstat_path)
+        res = eval_fn(prompt_tokens) or {}
+        vm_after = read_proc_vmstat(vmstat_path)
+
+        raw_delta = res.get("vmstat_delta")
+        vm_delta = (
+            {str(k): int(v) for k, v in raw_delta.items()}
+            if isinstance(raw_delta, dict)
+            else diff_vmstat(vm_before, vm_after)
+        )
+
+        pp_tps = _to_finite_float(res.get("pp_tps"))
+        tg_tps = _to_finite_float(res.get("tg_tps"))
+        ms_per_eval = _to_finite_float(res.get("ms_per_eval"))
+        peak_vram = _to_finite_float(res.get("peak_vram_mib"))
+        vm_swap_kb = max(0, int(res.get("vm_swap_kb") or 0))
+        pl1_ratio = _to_finite_float(res.get("pl1_retention_ratio"))
+
+        violations: list[str] = []
+        if peak_vram is not None and peak_vram >= vram_cap_mib:
+            violations.append(f"VRAM_CAP_EXCEEDED: {peak_vram:.1f} >= {vram_cap_mib:.1f} MiB")
+        if vm_swap_kb > 0:
+            violations.append(f"PROCESS_VMSWAP_VIOLATION: vm_swap_kb={vm_swap_kb} > 0")
+        pswpin = int(vm_delta.get("pswpin_delta", 0))
+        pswpout = int(vm_delta.get("pswpout_delta", 0))
+        if pswpin > 0 or pswpout > 0:
+            violations.append(f"HOST_SWAP_ACTIVITY: pswpin={pswpin} pswpout={pswpout}")
+
+        if tg_tps is not None and tg_tps > 0.0:
+            executed_tg.append((prompt_tokens, tg_tps))
+
+        points.append(
+            ContextLadderPoint(
+                target_ctx_tokens=int(item["target_ctx_tokens"]),
+                effective_prompt_tokens=prompt_tokens,
+                clamped_from=item["clamped_from"],
+                skipped_reason=None,
+                pp_tps=round(pp_tps, 3) if pp_tps is not None else None,
+                tg_tps=round(tg_tps, 3) if tg_tps is not None else None,
+                ms_per_eval=round(ms_per_eval, 3) if ms_per_eval is not None else None,
+                peak_vram_mib=round(peak_vram, 2) if peak_vram is not None else None,
+                vm_swap_kb=vm_swap_kb,
+                vmstat_delta=vm_delta,
+                pl1_retention_ratio=round(pl1_ratio, 3) if pl1_ratio is not None else None,
+                passed_hard_gates=(len(violations) == 0),
+                violations=violations,
+            )
+        )
+
+    decay_pct_per_16k: float | None = None
+    if len(executed_tg) >= 2:
+        tok_lo, tg_lo = executed_tg[0]
+        tok_hi, tg_hi = executed_tg[-1]
+        if tok_hi > tok_lo and tg_lo > 0.0:
+            span_16k = (tok_hi - tok_lo) / 16384.0
+            decay = (100.0 * (tg_lo - tg_hi) / tg_lo) / span_16k
+            if math.isfinite(decay):
+                decay_pct_per_16k = round(decay, 2)
+
+    return ContextLadderReport(
+        preset=preset,
+        preset_ctx_limit=int(preset_ctx_limit),
+        vram_cap_mib=float(vram_cap_mib),
+        points=points,
+        tg_decay_pct_per_16k=decay_pct_per_16k,
+        all_hard_gates_passed=all(p.passed_hard_gates for p in points),
     )
 
 
 def perf_report_to_dict(rep: PerfGateReport) -> dict[str, Any]:
-    return asdict(rep)
+    return _sanitize_finite(asdict(rep))
+
+
+def context_ladder_to_dict(rep: ContextLadderReport) -> dict[str, Any]:
+    return _sanitize_finite(asdict(rep))

@@ -53,3 +53,12 @@
 | 48 | `W3-7_DFLY` | `orion_p52_sm61+colab_l4_sm89` | `VARIANT_DFLY (Qwen3.5-0.8B PoC + llama.cpp runtime)` | **KEPT** | 0/0 | +0.00% | +0.00% | `BIT_EXACT` | 14 MiB | 0 kB | `22930cc941` |
 | 49 | `W3_296_CT4A` | `colab_l4_sm89` | `Qwen3.6-35B-A3B + Qwen3.5-0.8B (248320 vocab)` | **KEPT** | 3/3 | +0.00% | +5.20% | `BIT_EXACT` | 0 MiB | 0 kB | `97f8ac896b` |
 | 50 | `W3_COMBINED_P52` | `orion_p52_sm61` | `lfm24b-dflash,gemma4-26b-mtp,lfm3-dflash,inkling2-q4km-128k-solo,qwen36-35b-dflash` | **KEPT** | 3/3 | +20.00% | +5.07% | `KLD_PASS` | 3885 MiB | 0 kB | `4125dbf334` |
+| 51 | `W4-1` | `orion_p52_sm61` | `gemma4-e2b-mtp,lfm24b-dflash,gemma4-26b-mtp` | **REVERTED** | 0/1 | +0.00% | -6.10% | `FAIL` | 3879 MiB | 0 kB | `221979dc8a` |
+| 52 | `W4-2A` | `orion_p52_sm61` | `qwen36-35b-dflash,lfm3-dflash` | **KEPT** | 1/1 | +0.00% | +1.41% | `KLD_PASS` | 3869 MiB | 0 kB | `67a7bbe7dd` |
+| 53 | `W4-2B` | `orion_p52_sm61` | `gemma4-e2b-mtp,gemma4-26b-mtp,qwen36-35b-dflash,lfm3-dflash,lfm24b-dflash` | **KEPT** | 1/1 | +0.00% | +5.05% | `BIT_EXACT` | 3869 MiB | 0 kB | `5b38b7a3d1` |
+| 54 | `W4-3A` | `orion_p52_sm61` | `qwen36-35b-dflash` | **KEPT** | 1/1 | +0.00% | +6.23% | `BIT_EXACT` | 3869 MiB | 0 kB | `9d457241d0` |
+| 55 | `W4-3B` | `orion_p52_sm61` | `inkling2-q4km-128k-solo` | **KEPT** | 1/1 | +0.00% | +3.91% | `BIT_EXACT` | 3859 MiB | 0 kB | `43682b396d` |
+| 56 | `W4_COMBINED_P52` | `orion_p52_sm61` | `gemma4-e2b-mtp,lfm3-dflash,gemma4-26b-mtp,lfm24b-dflash,qwen36-35b-dflash,inkling2-q4km-128k-solo` | **KEPT** | 3/3 | +24.42% | +5.84% | `KLD_PASS` | 3879 MiB | 0 kB | `4ea7973963` |
+| 57 | `W4-C2` | `colab_l4_sm89` | `Qwen3.6-35B-A3B + Qwen3.5-0.8B (generalist r=16 merged Q4_0/Q4_K_M)` | **KEPT** | 3/3 | +0.00% | +6.28% | `BIT_EXACT` | 478 MiB | 0 kB | `ab703d3762` |
+| 58 | `W4-C2A` | `colab_l4_sm89` | `Gemma-4-26B-A4B-it-qat + Gemma-4-E2B-it-qat MTP drafters` | **KEPT** | 3/3 | +0.00% | +6.88% | `BIT_EXACT` | 240 MiB | 0 kB | `890635f609` |
+| 59 | `W4_SYSMODEL_V3_1` | `orion_p52_sm61+colab_t4_l4` | `all_6_models+138_colab_traces` | **KEPT** | 0/0 | +0.00% | +0.00% | `BIT_EXACT` | 0 MiB | 0 kB | `9650203b18` |

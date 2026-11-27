@@ -8,6 +8,9 @@ Provides:
   - Exact two-tailed Student-t 95% CI for paired relative deltas (df = N - 1).
   - Deterministic percentile bootstrap 95% CI.
   - Exact paired sign-flip randomization p-value (for N <= 14; Monte Carlo above).
+  - Nonparametric Mann-Whitney U test (exact DP for small N + tie-corrected normal)
+    and Hodges-Lehmann median shift with distribution-free Moses CI (benchstat style).
+  - Longitudinal delta_iqr Tukey-fence + Theil-Sen drift guard (bencher style).
   - Minimal Detectable Effect (MDE_95%) and required pair-count estimator.
   - Thermal drift detector (linear slope across sequential pair indices).
   - A/A Null-Calibration analyzer to measure the true hardware noise floor before tuning.
@@ -794,4 +797,413 @@ def adaptive_ab_decision(
         "perm_p_two_sided": round(perm_p, 4),
         "noise_floor_pct": round(floor, 4),
         "min_effect_pct": round(float(min_effect_pct), 4),
+    }
+
+
+def _norm_ppf(p: float) -> float:
+    """Acklam rational approximation of standard normal inverse CDF (<1.15e-9 max error)."""
+    if not (0.0 < p < 1.0):
+        raise ValueError("p must lie strictly in (0, 1)")
+    a = (
+        -3.969683028665376e01,
+        2.209460984245205e02,
+        -2.759285104469687e02,
+        1.383577518672690e02,
+        -3.066479806614716e01,
+        2.506628277459239e00,
+    )
+    b = (
+        -5.447609879822406e01,
+        1.615858368580409e02,
+        -1.556989798598866e02,
+        6.680131188771972e01,
+        -1.328068155288572e01,
+    )
+    c = (
+        -7.784894002430293e-03,
+        -3.223964580411365e-01,
+        -2.400758277161838e00,
+        -2.549732539343734e00,
+        4.374664141464968e00,
+        2.938163982698783e00,
+    )
+    d = (
+        7.784695709041462e-03,
+        3.224671290700398e-01,
+        2.445134137142996e00,
+        3.754408661907416e00,
+    )
+    p_low = 0.02425
+    p_high = 1.0 - p_low
+    if p < p_low:
+        q = math.sqrt(-2.0 * math.log(p))
+        return (((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) / (
+            (((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1.0
+        )
+    if p <= p_high:
+        q = p - 0.5
+        r = q * q
+        return (((((a[0] * r + a[1]) * r + a[2]) * r + a[3]) * r + a[4]) * r + a[5]) * q / (
+            ((((b[0] * r + b[1]) * r + b[2]) * r + b[3]) * r + b[4]) * r + 1.0
+        )
+    q = math.sqrt(-2.0 * math.log(1.0 - p))
+    return -(((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) / (
+        (((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1.0
+    )
+
+
+def _mw_exact_counts(n1: int, n2: int) -> list[int]:
+    """Exact integer counts of Mann-Whitney U = 0..n1*n2 via Gaussian binomial q-polynomial."""
+    max_u = n1 * n2
+    dp = [1] + [0] * max_u
+    for k in range(1, n1 + 1):
+        shift = n2 + k
+        for u in range(max_u, shift - 1, -1):
+            dp[u] -= dp[u - shift]
+        for u in range(k, max_u + 1):
+            dp[u] += dp[u - k]
+    return dp
+
+
+def mann_whitney_u_test(
+    sample_a: Sequence[float],
+    sample_b: Sequence[float],
+    *,
+    alpha: float = 0.05,
+    exact_max_n: int = 20,
+    continuity_correction: bool = True,
+) -> dict[str, Any]:
+    """Two-sided Mann-Whitney U test (exact DP for small untied samples, tie-corrected normal otherwise).
+
+    Direction convention: sample_a = baseline (OFF), sample_b = candidate (ON).
+    rank_biserial > 0 and cles > 0.5 indicate sample_b tends to be larger than sample_a.
+    """
+    a = np.asarray(sample_a, dtype=np.float64)
+    b = np.asarray(sample_b, dtype=np.float64)
+    if a.ndim != 1 or b.ndim != 1 or a.size == 0 or b.size == 0:
+        raise ValueError("sample_a and sample_b must be non-empty 1D sequences")
+    if not (bool(np.all(np.isfinite(a))) and bool(np.all(np.isfinite(b)))):
+        raise ValueError("sample_a and sample_b must contain only finite numbers")
+    if not (0.0 < float(alpha) < 1.0):
+        raise ValueError("alpha must lie strictly in (0, 1)")
+
+    n1 = int(a.size)
+    n2 = int(b.size)
+    n_tot = n1 + n2
+
+    # Compute pooled midranks and exact tie-correction sum T = sum(t_k^3 - t_k)
+    pooled = [(float(v), 0) for v in a] + [(float(v), 1) for v in b]
+    pooled.sort(key=lambda item: item[0])
+
+    r1 = 0.0
+    r2 = 0.0
+    tie_sum = 0.0
+    has_ties = False
+    i = 0
+    while i < n_tot:
+        j = i + 1
+        while j < n_tot and pooled[j][0] == pooled[i][0]:
+            j += 1
+        t_k = j - i
+        if t_k > 1:
+            has_ties = True
+            tie_sum += float(t_k * t_k * t_k - t_k)
+        # 1-based positions [i+1 .. j] -> midrank = (i + 1 + j) / 2.0
+        midrank = 0.5 * float(i + 1 + j)
+        for k in range(i, j):
+            if pooled[k][1] == 0:
+                r1 += midrank
+            else:
+                r2 += midrank
+        i = j
+
+    u_a = r1 - 0.5 * float(n1 * (n1 + 1))
+    u_b = r2 - 0.5 * float(n2 * (n2 + 1))
+    prod = float(n1 * n2)
+    u_stat = min(u_a, u_b)
+    cles = u_b / prod
+    rank_biserial = 2.0 * cles - 1.0
+
+    mu_u = 0.5 * prod
+    denom_tie = float(n_tot * (n_tot - 1)) if n_tot > 1 else 1.0
+    var_u = (prod / 12.0) * (float(n_tot + 1) - (tie_sum / denom_tie))
+    if var_u <= 1e-12:
+        z_stat = 0.0
+        p_asym = 1.0
+    else:
+        sd_u = math.sqrt(var_u)
+        diff = u_b - mu_u
+        corr = 0.5 if continuity_correction else 0.0
+        z_abs = max(0.0, abs(diff) - corr) / sd_u
+        z_stat = math.copysign(z_abs, diff) if z_abs > 0.0 else 0.0
+        p_asym = float(math.erfc(z_abs / math.sqrt(2.0)))
+
+    use_exact = (not has_ties) and (n1 <= exact_max_n) and (n2 <= exact_max_n) and (n1 * n2 <= 400)
+    if use_exact:
+        counts = _mw_exact_counts(n1, n2)
+        total_ways = sum(counts)
+        u_int = int(round(u_stat))
+        tail_ways = sum(counts[: u_int + 1])
+        p_val = min(1.0, 2.0 * (float(tail_ways) / float(total_ways)))
+        method = "exact"
+    else:
+        p_val = p_asym
+        method = "asymptotic"
+
+    return {
+        "n_a": n1,
+        "n_b": n2,
+        "u_a": round(u_a, 4),
+        "u_b": round(u_b, 4),
+        "u_stat": round(u_stat, 4),
+        "z_stat": round(z_stat, 6),
+        "p_value": round(p_val, 6),
+        "p_asymptotic": round(p_asym, 6),
+        "alpha": round(float(alpha), 6),
+        "significant": bool(p_val < float(alpha)),
+        "method": method,
+        "has_ties": has_ties,
+        "rank_biserial": round(rank_biserial, 6),
+        "cles": round(cles, 6),
+    }
+
+
+def hodges_lehmann_shift_ci(
+    sample_a: Sequence[float],
+    sample_b: Sequence[float],
+    *,
+    higher_is_better: bool = True,
+    alpha: float = 0.05,
+    exact_max_n: int = 20,
+) -> dict[str, Any]:
+    """Hodges-Lehmann median pairwise shift and distribution-free Moses CI (benchstat style).
+
+    Positive shift always means candidate (sample_b) improved over baseline (sample_a):
+      - higher_is_better=True: pairwise differences b_j - a_i (e.g. tok/s)
+      - higher_is_better=False: pairwise differences a_i - b_j (e.g. ms latency)
+    Also computes pairwise relative percentage shift and CI when all values are strictly positive.
+    """
+    a = np.asarray(sample_a, dtype=np.float64)
+    b = np.asarray(sample_b, dtype=np.float64)
+    if a.ndim != 1 or b.ndim != 1 or a.size == 0 or b.size == 0:
+        raise ValueError("sample_a and sample_b must be non-empty 1D sequences")
+    if not (bool(np.all(np.isfinite(a))) and bool(np.all(np.isfinite(b)))):
+        raise ValueError("sample_a and sample_b must contain only finite numbers")
+    if not (0.0 < float(alpha) < 1.0):
+        raise ValueError("alpha must lie strictly in (0, 1)")
+
+    n1 = int(a.size)
+    n2 = int(b.size)
+    m = n1 * n2
+
+    if higher_is_better:
+        diffs = (b[None, :] - a[:, None]).ravel()
+    else:
+        diffs = (a[:, None] - b[None, :]).ravel()
+    diffs.sort()
+    shift = float(np.median(diffs))
+
+    all_pos = bool(np.all(a > 0.0) and np.all(b > 0.0))
+    if all_pos:
+        if higher_is_better:
+            rel_pct = (((b[None, :] - a[:, None]) / a[:, None]) * 100.0).ravel()
+        else:
+            rel_pct = (((a[:, None] - b[None, :]) / a[:, None]) * 100.0).ravel()
+        rel_pct.sort()
+        shift_pct: float | None = float(np.median(rel_pct))
+    else:
+        rel_pct = np.empty(0, dtype=np.float64)
+        shift_pct = None
+
+    use_exact = (n1 <= exact_max_n) and (n2 <= exact_max_n) and (m <= 400)
+    if use_exact:
+        counts = _mw_exact_counts(n1, n2)
+        total_ways = float(sum(counts))
+        half_alpha = 0.5 * float(alpha)
+        cum = 0
+        c_alpha = 1
+        achieved_tail = counts[0] / total_ways
+        for u in range(0, m // 2):
+            cum += counts[u]
+            tail_p = float(cum) / total_ways
+            if tail_p <= half_alpha + 1e-12:
+                c_alpha = u + 1
+                achieved_tail = tail_p
+            else:
+                break
+        lo_idx = max(0, min(m - 1, c_alpha - 1))
+        hi_idx = max(lo_idx, min(m - 1, m - c_alpha))
+        achieved_conf = max(0.0, min(1.0, 1.0 - 2.0 * achieved_tail))
+        ci_method = "exact"
+    else:
+        z_crit = _norm_ppf(1.0 - 0.5 * float(alpha))
+        sd_u = math.sqrt(float(n1 * n2 * (n1 + n2 + 1)) / 12.0)
+        c_alpha = int(round(0.5 * float(m) - z_crit * sd_u))
+        c_alpha = max(1, min(max(1, m // 2), c_alpha))
+        lo_idx = c_alpha - 1
+        hi_idx = m - c_alpha
+        achieved_conf = 1.0 - float(alpha)
+        ci_method = "asymptotic"
+
+    ci_low = float(diffs[lo_idx])
+    ci_high = float(diffs[hi_idx])
+    ci_low_pct: float | None = float(rel_pct[lo_idx]) if all_pos else None
+    ci_high_pct: float | None = float(rel_pct[hi_idx]) if all_pos else None
+
+    return {
+        "n_a": n1,
+        "n_b": n2,
+        "higher_is_better": bool(higher_is_better),
+        "shift": round(shift, 6),
+        "ci_low": round(ci_low, 6),
+        "ci_high": round(ci_high, 6),
+        "shift_pct": round(shift_pct, 4) if shift_pct is not None else None,
+        "ci_low_pct": round(ci_low_pct, 4) if ci_low_pct is not None else None,
+        "ci_high_pct": round(ci_high_pct, 4) if ci_high_pct is not None else None,
+        "alpha": round(float(alpha), 6),
+        "achieved_confidence": round(achieved_conf, 6),
+        "ci_method": ci_method,
+        "order_lo_idx": int(lo_idx),
+        "order_hi_idx": int(hi_idx),
+    }
+
+
+def compare_nonparametric_ab(
+    sample_a: Sequence[float],
+    sample_b: Sequence[float],
+    *,
+    higher_is_better: bool = True,
+    alpha: float = 0.05,
+    noise_floor_pct: float | None = None,
+    exact_max_n: int = 20,
+) -> dict[str, Any]:
+    """Unified benchstat-style nonparametric A/B gate combining Mann-Whitney U and Hodges-Lehmann CI."""
+    mw = mann_whitney_u_test(sample_a, sample_b, alpha=alpha, exact_max_n=exact_max_n)
+    hl = hodges_lehmann_shift_ci(
+        sample_a, sample_b, higher_is_better=higher_is_better, alpha=alpha, exact_max_n=exact_max_n,
+    )
+    floor = float(noise_floor_pct) if noise_floor_pct is not None else None
+    above_floor = (
+        True
+        if (floor is None or hl["shift_pct"] is None)
+        else (abs(float(hl["shift_pct"])) > max(0.0, floor))
+    )
+
+    if mw["significant"] and hl["shift"] > 0.0 and above_floor:
+        verdict = "STAT_WIN"
+    elif mw["significant"] and hl["shift"] < 0.0 and above_floor:
+        verdict = "STAT_REGRESSION"
+    else:
+        verdict = "NEUTRAL_OR_UNDERPOWERED"
+
+    if hl["shift_pct"] is not None:
+        summary = (
+            f"HL {hl['shift_pct']:+.2f}% ({hl['achieved_confidence']*100:.1f}% CI "
+            f"[{hl['ci_low_pct']:+.2f}%, {hl['ci_high_pct']:+.2f}%], "
+            f"MW p={mw['p_value']:.4f} [{mw['method']}], r_rb={mw['rank_biserial']:+.3f}) -> {verdict}"
+        )
+    else:
+        summary = (
+            f"HL {hl['shift']:+.4f} ({hl['achieved_confidence']*100:.1f}% CI "
+            f"[{hl['ci_low']:+.4f}, {hl['ci_high']:+.4f}], "
+            f"MW p={mw['p_value']:.4f} [{mw['method']}]) -> {verdict}"
+        )
+
+    return {
+        "stat_verdict": verdict,
+        "summary_line": summary,
+        "higher_is_better": bool(higher_is_better),
+        "noise_floor_pct": round(floor, 4) if floor is not None else None,
+        "mann_whitney": mw,
+        "hodges_lehmann": hl,
+    }
+
+
+def evaluate_delta_iqr_drift(
+    history: Sequence[float],
+    candidate: float | Sequence[float],
+    *,
+    higher_is_better: bool = True,
+    k_fence: float = 1.5,
+    min_rel_floor_pct: float = 0.25,
+    min_effect_pct: float = 0.5,
+    trend_threshold_iqr: float = 1.5,
+) -> dict[str, Any]:
+    """Longitudinal delta_iqr Tukey-fence + Theil-Sen drift guard (inspired by bencher MIT).
+
+    Evaluates whether a new candidate measurement (or median of a batch) drifts beyond
+    [Q25 - k_fence * IQR_eff, Q75 + k_fence * IQR_eff] relative to historical runs, and
+    checks the historical series itself for monotonic boiling-frog drift via Theil-Sen slope.
+    """
+    hist = np.asarray(history, dtype=np.float64)
+    if hist.ndim != 1 or hist.size < 4:
+        raise ValueError("history must be a 1D sequence with at least 4 observations")
+    if not bool(np.all(np.isfinite(hist))):
+        raise ValueError("history must contain only finite numbers")
+    if isinstance(candidate, (int, float, np.floating, np.integer)):
+        cand_arr = np.asarray([float(candidate)], dtype=np.float64)
+    else:
+        cand_arr = np.asarray(candidate, dtype=np.float64)
+    if cand_arr.ndim != 1 or cand_arr.size == 0 or not bool(np.all(np.isfinite(cand_arr))):
+        raise ValueError("candidate must be a finite scalar or non-empty 1D sequence")
+
+    cand_val = float(np.median(cand_arr))
+    q25, q50, q75 = (float(x) for x in np.percentile(hist, [25.0, 50.0, 75.0]))
+    iqr = max(0.0, q75 - q25)
+    iqr_eff = max(iqr, abs(q50) * (max(0.0, float(min_rel_floor_pct)) / 100.0), 1e-12)
+
+    lower_fence = q25 - float(k_fence) * iqr_eff
+    upper_fence = q75 + float(k_fence) * iqr_eff
+
+    signed_delta = (cand_val - q50) if higher_is_better else (q50 - cand_val)
+    delta_pct = (signed_delta / abs(q50)) * 100.0 if abs(q50) > 1e-12 else 0.0
+    delta_iqr = signed_delta / iqr_eff
+
+    reg_breach = (cand_val < lower_fence) if higher_is_better else (cand_val > upper_fence)
+    imp_breach = (cand_val > upper_fence) if higher_is_better else (cand_val < lower_fence)
+    if abs(delta_pct) < max(0.0, float(min_effect_pct)):
+        status = "STABLE"
+    elif reg_breach:
+        status = "REGRESSION_DRIFT"
+    elif imp_breach:
+        status = "IMPROVEMENT_SHIFT"
+    else:
+        status = "STABLE"
+
+    # Nonparametric Theil-Sen median pairwise slope over history
+    n = int(hist.size)
+    slopes = [
+        (float(hist[j]) - float(hist[i])) / float(j - i)
+        for i in range(n)
+        for j in range(i + 1, n)
+    ]
+    ts_raw = float(np.median(slopes)) if slopes else 0.0
+    ts_dir = ts_raw if higher_is_better else -ts_raw
+    ts_pct_step = (ts_dir / abs(q50)) * 100.0 if abs(q50) > 1e-12 else 0.0
+    cum_trend_iqr = (ts_dir * float(n - 1)) / iqr_eff
+    long_warn = bool(
+        n >= 5
+        and cum_trend_iqr <= -abs(float(trend_threshold_iqr))
+        and abs(ts_pct_step) * float(n - 1) >= max(1.0, float(min_effect_pct))
+    )
+
+    return {
+        "n_history": n,
+        "higher_is_better": bool(higher_is_better),
+        "history_q25": round(q25, 6),
+        "history_median": round(q50, 6),
+        "history_q75": round(q75, 6),
+        "iqr": round(iqr, 6),
+        "iqr_eff": round(iqr_eff, 6),
+        "lower_fence": round(lower_fence, 6),
+        "upper_fence": round(upper_fence, 6),
+        "candidate_median": round(cand_val, 6),
+        "signed_delta": round(signed_delta, 6),
+        "delta_pct": round(delta_pct, 4),
+        "delta_iqr": round(delta_iqr, 4),
+        "status": status,
+        "regression_detected": bool(status == "REGRESSION_DRIFT"),
+        "theil_sen_slope_pct_per_step": round(ts_pct_step, 4),
+        "cumulative_trend_iqr": round(cum_trend_iqr, 4),
+        "longitudinal_drift_warning": long_warn,
     }

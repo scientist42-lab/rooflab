@@ -1,13 +1,14 @@
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 5b997e9..36a0240 100644
+index 5b997e9..bcee8d1 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
-@@ -192,6 +192,10 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
+@@ -192,6 +192,11 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
      llama_build_and_test(test-batch-alloc.cpp  LABEL behavior  LINK llama)
      llama_build_and_test(test-kv-cache.cpp LABEL behavior)
      target_include_directories(test-kv-cache PRIVATE ${PROJECT_SOURCE_DIR}/src)
 +    llama_build_and_test(test-moe-cache-w4.cpp LABEL behavior LINK ggml)
 +    target_include_directories(test-moe-cache-w4 PRIVATE ${PROJECT_SOURCE_DIR}/src)
++    llama_build_and_test(test-w4-3-shortconv-concat.cpp LABEL behavior LINK ggml)
 +    llama_build_and_test(test-spec-k-controller.cpp LABEL behavior)
 +    llama_build_and_test(test-dfly-spec.cpp LABEL behavior)
      llama_build_and_test(test-chat.cpp  LABEL behavior  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
@@ -506,7 +507,7 @@ index a26322b..e90b94c 100644
      return cases;
  }
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index 9b8d701..4f7a6c8 100644
+index 9b8d701..10d25bb 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
 @@ -2495,6 +2495,69 @@ struct test_swiglu_clamp : public test_case {
@@ -799,7 +800,41 @@ index 9b8d701..4f7a6c8 100644
      for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_Q4_0}) {
          test_cases.emplace_back(new test_get_rows(type, 300*256,   5,         4,   1,   2, false));
          test_cases.emplace_back(new test_get_rows(type,     256,   80000, 70000,   2,   1, false));
-@@ -13346,6 +13606,35 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -12223,6 +12483,33 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+             test_cases.emplace_back(new test_mul_mat_pos(type_a, GGML_TYPE_F32, 1000, n, 1024, {1, 1}, {1, 1}));
+         }
+     }
++    // Wave-4 W4-1 Pascal sm_61 multi-token MMVQ acceptance shapes (M=1..5 across Q4_0, Q8_0, Q4_K, Q6_K):
++    // covers exact Orion E2B/Gemma26B/LFM3/Qwen36/DFlash2 shapes, odd rows (257/2113), non-mod-128 (2112),
++    // tiny K (32/96), padded rows, 3D/4D broadcast batches, and nonzero-mean activations.
++    for (int64_t n : {1, 2, 3, 4, 5}) {
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32,  257, n,   32, {1, 1}, {1, 1}));
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32,  256, n, 1536, {1, 1}, {1, 1}));
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, 2112, n, 2816, {1, 1}, {1, 1}));
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, 2113, n, 1536, {1, 1}, {1, 1}));
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32,   65, n,  256, {3, 2}, {2, 1}));
++        test_cases.emplace_back(new test_mul_mat_pos(GGML_TYPE_Q4_0, GGML_TYPE_F32, 257, n, 1536, {1, 1}, {1, 1}));
++
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32,  257, n,   96, {1, 1}, {1, 1}));
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32,  512, n, 2048, {1, 1}, {1, 1}));
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2113, n, 2048, {1, 1}, {1, 1}));
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32,   65, n,  256, {3, 2}, {2, 1}));
++        test_cases.emplace_back(new test_mul_mat_pos(GGML_TYPE_Q8_0, GGML_TYPE_F32, 257, n, 2048, {1, 1}, {1, 1}));
++
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32,  257, n,  512, {1, 1}, {1, 1}));
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 2112, n, 2816, {1, 1}, {1, 1}));
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32,   65, n,  256, {3, 2}, {2, 1}));
++        test_cases.emplace_back(new test_mul_mat_pos(GGML_TYPE_Q4_K, GGML_TYPE_F32, 257, n, 2048, {1, 1}, {1, 1}));
++
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32,  257, n,  512, {1, 1}, {1, 1}));
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 2113, n, 2048, {1, 1}, {1, 1}));
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32,   65, n,  256, {3, 2}, {2, 1}));
++        test_cases.emplace_back(new test_mul_mat_pos(GGML_TYPE_Q6_K, GGML_TYPE_F32, 257, n, 2048, {1, 1}, {1, 1}));
++    }
+     // CUDA few-row MMQ: 1-3 column groups, 32-row tiles (6170 rows), K = 18 units (uneven over the warps) and 9 units (one unit per ring stage)
+     for (ggml_type type_a : {GGML_TYPE_Q8_0, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K,
+                              GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS}) {
+@@ -13346,6 +13633,35 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {16, 1},  1025,  64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}));
      test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {16, 1}, 16384,   1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
  
@@ -835,7 +870,7 @@ index 9b8d701..4f7a6c8 100644
      // Dense Q8 KV pre-dequantization: both query thresholds and a partial final tile.
      test_cases.emplace_back(new test_flash_attn_ext(64, 64, 1, {8, 1}, 4096, 1024, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false));
      test_cases.emplace_back(new test_flash_attn_ext(64, 64, 1, {8, 1}, 8192,  512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false));
-@@ -13808,6 +14097,21 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -13808,6 +14124,21 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 128, 64,   4, 1, 4));
      test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 32,   8, 1, 4));
  
@@ -2484,10 +2519,10 @@ index 0000000..3faca16
 +}
 diff --git a/tests/test-spec-k-controller.cpp b/tests/test-spec-k-controller.cpp
 new file mode 100644
-index 0000000..7e26e58
+index 0000000..f7454ed
 --- /dev/null
 +++ b/tests/test-spec-k-controller.cpp
-@@ -0,0 +1,485 @@
+@@ -0,0 +1,753 @@
 +#include "speculative.h"
 +
 +#include "ggml.h"
@@ -2961,6 +2996,272 @@ index 0000000..7e26e58
 +    GGML_ASSERT(probed);
 +}
 +
++static void test_w4_2a_qwen36_cold_start_and_graph_guard() {
++    scoped_env_guard g_w4a("ORION_DISABLE_W4_DYNK_GRAPH_GUARD");
++    scoped_env_guard g_w3k("ORION_DISABLE_W3_DYNAMIC_K");
++    set_env_var("ORION_DISABLE_W3_DYNAMIC_K", "0");
++
++    // 1. Legacy Wave-3 behavior (ORION_DISABLE_W4_DYNK_GRAPH_GUARD=1):
++    //    Reproduces exact qwen36 json_agent cold-start failure (0/3 miss triggers immediate drop!)
++    set_env_var("ORION_DISABLE_W4_DYNK_GRAPH_GUARD", "1");
++    GGML_ASSERT(orion_spec_w4_dynk_graph_guard_disabled());
++    const auto cfg_legacy = orion_spec_make_default_k_config_params(
++            COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2, 3, 0, /*w8_active=*/true,
++            /*n_expert=*/256, /*n_used=*/8, /*has_cpu_moe=*/true);
++    GGML_ASSERT(std::fabs(cfg_legacy.step_cost_ratio - 0.090f) < 1e-5f);
++    GGML_ASSERT(cfg_legacy.min_dwell_steps == 2);
++    GGML_ASSERT(cfg_legacy.min_obs_before_drop == 0);
++    GGML_ASSERT(!cfg_legacy.snap_nmax3_no_k2);
++    {
++        orion_spec_k_controller ctrl_red;
++        ctrl_red.init(1, cfg_legacy, /*apply_env=*/false);
++        ctrl_red.begin(0);
++        ctrl_red.on_draft_issued(0, 3);
++        ctrl_red.observe_entropy(0, 0.648f);
++        ctrl_red.on_accept(0, 3, 0);
++        const int32_t k0_legacy = ctrl_red.select_k(0);
++        GGML_ASSERT(k0_legacy < 3); // Confirmed RED reproduction of cold-start hair-trigger drop
++    }
++
++    // 2. W4-2A Guard Enabled (default ORION_DISABLE_W4_DYNK_GRAPH_GUARD=0):
++    set_env_var("ORION_DISABLE_W4_DYNK_GRAPH_GUARD", "0");
++    GGML_ASSERT(!orion_spec_w4_dynk_graph_guard_disabled());
++    const auto cfg_w4 = orion_spec_make_default_k_config_params(
++            COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2, 3, 0, /*w8_active=*/true,
++            /*n_expert=*/256, /*n_used=*/8, /*has_cpu_moe=*/true);
++    GGML_ASSERT(std::fabs(cfg_w4.step_cost_ratio - 0.045f) < 1e-5f);
++    GGML_ASSERT(cfg_w4.min_dwell_steps == 4);
++    GGML_ASSERT(std::fabs(cfg_w4.hysteresis_margin_pct - 8.0f) < 1e-5f);
++    GGML_ASSERT(cfg_w4.min_obs_before_drop == 3);
++    GGML_ASSERT(cfg_w4.snap_nmax3_no_k2);
++
++    // 2a. Replay qwen36 json_agent cold-start (0/3 miss then 81% acceptance): MUST hold K=3 with 0 bounces!
++    {
++        orion_spec_k_controller ctrl;
++        ctrl.init(1, cfg_w4, /*apply_env=*/false);
++        ctrl.begin(0);
++        ctrl.on_draft_issued(0, 3);
++        ctrl.observe_entropy(0, 0.648f);
++        ctrl.on_accept(0, 3, 0);
++        int32_t k = ctrl.select_k(0);
++        GGML_ASSERT(k == 3);
++
++        const int acc_seq[12] = { 3, 3, 2, 3, 3, 2, 3, 3, 2, 3, 3, 3 };
++        for (int t = 0; t < 12; ++t) {
++            ctrl.on_draft_issued(0, k);
++            ctrl.observe_entropy(0, 0.35f);
++            ctrl.on_accept(0, k, std::min(k, acc_seq[t]));
++            k = ctrl.select_k(0);
++            GGML_ASSERT(k == 3);
++        }
++    }
++
++    // 2b. Sustained high-entropy de_prose (8 steps at h=1.40, 0/3 acc): MUST drop cleanly and NEVER land on K=2!
++    {
++        orion_spec_k_controller ctrl;
++        ctrl.init(1, cfg_w4, /*apply_env=*/false);
++        ctrl.begin(0);
++        int32_t k = 3;
++        bool dropped = false;
++        for (int t = 0; t < 8; ++t) {
++            ctrl.on_draft_issued(0, k);
++            ctrl.observe_entropy(0, 1.40f);
++            if (k > 0) {
++                ctrl.on_accept(0, k, 0);
++            }
++            k = ctrl.select_k(0);
++            GGML_ASSERT(k != 2); // snap_nmax3_no_k2 prevents B=3 graph capture thrashing
++            if (k <= 1) {
++                dropped = true;
++            }
++        }
++        GGML_ASSERT(dropped && k <= 1);
++
++        // Recovery back to K=3 when entropy falls and acceptance returns
++        for (int t = 0; t < 16; ++t) {
++            ctrl.observe_entropy(0, 0.12f);
++            if (k > 0) {
++                ctrl.on_draft_issued(0, k);
++                ctrl.on_accept(0, k, k);
++            }
++            k = ctrl.select_k(0);
++            GGML_ASSERT(k != 2);
++        }
++        GGML_ASSERT(k == 3);
++    }
++
++    // 2c. Non-DFlash2 models (lfm24b DSpark, lfm3 dense, gemma4-26b MTP) stay untouched!
++    const auto cfg_lfm24 = orion_spec_make_default_k_config_params(
++            COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK, 3, 0, /*w8_active=*/true,
++            /*n_expert=*/64, /*n_used=*/4, /*has_cpu_moe=*/true);
++    GGML_ASSERT(std::fabs(cfg_lfm24.step_cost_ratio - 0.10f) < 1e-5f);
++    GGML_ASSERT(cfg_lfm24.min_obs_before_drop == 0);
++    GGML_ASSERT(!cfg_lfm24.snap_nmax3_no_k2);
++}
++
++static llama_token ref_greedy_argmax(const float * logits, int32_t n) {
++    if (logits == nullptr || n <= 0) {
++        return 0;
++    }
++    int32_t best = 0;
++    for (int32_t i = 1; i < n; ++i) {
++        if (logits[i] > logits[best]) {
++            best = i;
++        }
++    }
++    return best;
++}
++
++static void test_w4_2b_greedy_argmax_and_host_gap_guards() {
++    scoped_env_guard g_opt("ORION_DISABLE_W4_HOST_GAP_OPT");
++    set_env_var("ORION_DISABLE_W4_HOST_GAP_OPT", "0");
++    GGML_ASSERT(!orion_spec_w4_host_gap_opt_disabled());
++
++    // 1. Null / empty guards
++    GGML_ASSERT(orion_spec_greedy_argmax(nullptr, 10) == 0);
++    const float one_val = -42.0f;
++    GGML_ASSERT(orion_spec_greedy_argmax(&one_val, 0) == 0);
++    GGML_ASSERT(orion_spec_greedy_argmax(&one_val, 1) == 0);
++
++    // 2. Exact lowest-ID tie-breaking across SIMD lane boundaries & non-multiple-of-8/32 sizes
++    const int32_t sizes[] = { 2, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 67, 1023, 248320, 262144 };
++    for (int32_t sz : sizes) {
++        std::vector<float> v(sz, -10.0f);
++        // All equal negative values -> lowest ID (0) must win
++        GGML_ASSERT(orion_spec_greedy_argmax(v.data(), sz) == ref_greedy_argmax(v.data(), sz));
++        GGML_ASSERT(orion_spec_greedy_argmax(v.data(), sz) == 0);
++
++        // Two equal maxima: lowest index must win
++        const int32_t p1 = std::min(sz - 1, (sz > 35) ? 31 : (sz / 2));
++        const int32_t p2 = sz - 1;
++        v[p1] = -0.25f;
++        v[p2] = -0.25f;
++        GGML_ASSERT(orion_spec_greedy_argmax(v.data(), sz) == ref_greedy_argmax(v.data(), sz));
++        GGML_ASSERT(orion_spec_greedy_argmax(v.data(), sz) == p1);
++
++        // Strictly larger value at very last element (odd tail!)
++        v[p2] = -0.125f;
++        GGML_ASSERT(orion_spec_greedy_argmax(v.data(), sz) == ref_greedy_argmax(v.data(), sz));
++        GGML_ASSERT(orion_spec_greedy_argmax(v.data(), sz) == p2);
++    }
++
++    // 3. Special IEEE-754 edge cases (-inf, +inf ties, NaN at index 0 and index > 0)
++    {
++        const float inf = std::numeric_limits<float>::infinity();
++        const float nan = std::numeric_limits<float>::quiet_NaN();
++
++        std::vector<float> all_ninf(97, -inf);
++        GGML_ASSERT(orion_spec_greedy_argmax(all_ninf.data(), 97) == ref_greedy_argmax(all_ninf.data(), 97));
++        GGML_ASSERT(orion_spec_greedy_argmax(all_ninf.data(), 97) == 0);
++
++        all_ninf[73] = -1e30f;
++        GGML_ASSERT(orion_spec_greedy_argmax(all_ninf.data(), 97) == 73);
++
++        all_ninf[19] = inf;
++        all_ninf[80] = inf;
++        GGML_ASSERT(orion_spec_greedy_argmax(all_ninf.data(), 97) == ref_greedy_argmax(all_ninf.data(), 97));
++        GGML_ASSERT(orion_spec_greedy_argmax(all_ninf.data(), 97) == 19);
++
++        std::vector<float> with_nan(97, -5.0f);
++        with_nan[12] = nan;
++        with_nan[45] = 3.5f;
++        with_nan[64] = nan;
++        GGML_ASSERT(orion_spec_greedy_argmax(with_nan.data(), 97) == ref_greedy_argmax(with_nan.data(), 97));
++        GGML_ASSERT(orion_spec_greedy_argmax(with_nan.data(), 97) == 45);
++
++        with_nan[0] = nan;
++        GGML_ASSERT(orion_spec_greedy_argmax(with_nan.data(), 97) == ref_greedy_argmax(with_nan.data(), 97));
++        GGML_ASSERT(orion_spec_greedy_argmax(with_nan.data(), 97) == 0);
++    }
++
++    // 4. Deterministic 248,320-vocab stress test (Qwen3.6 vocab size)
++    {
++        constexpr int32_t V = 248320;
++        std::vector<float> logits(V);
++        uint32_t rng = 0x12345678u;
++        for (int32_t i = 0; i < V; ++i) {
++            rng = rng * 1664525u + 1013904223u;
++            logits[i] = -20.0f + 40.0f * (float) (rng & 0xFFFFu) / 65535.0f;
++        }
++        // Inject an exact tie late in the vocabulary
++        logits[123456] = 25.5f;
++        logits[240000] = 25.5f;
++        const llama_token got = orion_spec_greedy_argmax(logits.data(), V);
++        const llama_token ref = ref_greedy_argmax(logits.data(), V);
++        GGML_ASSERT(got == ref && got == 123456);
++    }
++
++    // 5. Strict greedy fast-path eligibility gate & kill-switch
++    common_params_sampling p;
++    p.temp     = 0.0f;
++    p.top_k    = 1;
++    p.top_p    = 1.0f;
++    p.min_p    = 0.0f;
++    p.n_probs  = 0;
++    GGML_ASSERT(orion_spec_can_use_greedy_fast_path(p, 0));
++
++    // Default temp=0.0 with top_k=40, top_p=0.95, min_p=0.05 (still strictly greedy!)
++    common_params_sampling p_def = p;
++    p_def.top_k = 40;
++    p_def.top_p = 0.95f;
++    p_def.min_p = 0.05f;
++    GGML_ASSERT(orion_spec_can_use_greedy_fast_path(p_def, 0));
++
++    // Non-greedy temperature must be rejected
++    common_params_sampling p_hot = p_def;
++    p_hot.temp = 0.7f;
++    GGML_ASSERT(!orion_spec_can_use_greedy_fast_path(p_hot, 0));
++
++    // Any side-effecting sampler or constraint must be rejected
++    {
++        auto p_bad = p; p_bad.n_probs = 5;            GGML_ASSERT(!orion_spec_can_use_greedy_fast_path(p_bad, 0));
++    }
++    {
++        auto p_bad = p; p_bad.penalty_repeat = 1.1f;  GGML_ASSERT(!orion_spec_can_use_greedy_fast_path(p_bad, 0));
++    }
++    {
++        auto p_bad = p; p_bad.dry_multiplier = 0.8f;  GGML_ASSERT(!orion_spec_can_use_greedy_fast_path(p_bad, 0));
++    }
++    {
++        auto p_bad = p; p_bad.xtc_probability = 0.1f; GGML_ASSERT(!orion_spec_can_use_greedy_fast_path(p_bad, 0));
++    }
++    {
++        auto p_bad = p; p_bad.typ_p = 0.95f;          GGML_ASSERT(!orion_spec_can_use_greedy_fast_path(p_bad, 0));
++    }
++    {
++        auto p_bad = p; p_bad.top_n_sigma = 1.0f;     GGML_ASSERT(!orion_spec_can_use_greedy_fast_path(p_bad, 0));
++    }
++    {
++        auto p_bad = p; p_bad.grammar.grammar = "root ::= \"ok\""; p_bad.grammar.type = COMMON_GRAMMAR_TYPE_USER;
++        GGML_ASSERT(!orion_spec_can_use_greedy_fast_path(p_bad, 0));
++    }
++    {
++        auto p_bad = p; p_bad.logit_bias.push_back({ 42, -10.0f });
++        GGML_ASSERT(!orion_spec_can_use_greedy_fast_path(p_bad, 0));
++    }
++    {
++        auto p_bad = p; p_bad.backend_sampling = true;
++        GGML_ASSERT(!orion_spec_can_use_greedy_fast_path(p_bad, 0));
++    }
++    {
++        auto p_bad = p; p_bad.ignore_eos = true;
++        GGML_ASSERT(!orion_spec_can_use_greedy_fast_path(p_bad, 0));
++    }
++    // Non-zero model suppress tokens must be rejected
++    GGML_ASSERT(!orion_spec_can_use_greedy_fast_path(p, 1));
++
++    // 6. Sampler clone gate (H1): skips clone when !use_ckpt_replay, ALWAYS clones when use_ckpt_replay==true!
++    GGML_ASSERT(!orion_spec_need_sampler_save(/*use_ckpt_replay=*/false, /*host_gap_opt_enabled=*/true));
++    GGML_ASSERT( orion_spec_need_sampler_save(/*use_ckpt_replay=*/true,  /*host_gap_opt_enabled=*/true));
++    GGML_ASSERT( orion_spec_need_sampler_save(/*use_ckpt_replay=*/false, /*host_gap_opt_enabled=*/false));
++    GGML_ASSERT( orion_spec_need_sampler_save(/*use_ckpt_replay=*/true,  /*host_gap_opt_enabled=*/false));
++
++    // Kill-switch ORION_DISABLE_W4_HOST_GAP_OPT=1 disables fast path cleanly
++    set_env_var("ORION_DISABLE_W4_HOST_GAP_OPT", "1");
++    GGML_ASSERT(orion_spec_w4_host_gap_opt_disabled());
++    GGML_ASSERT(!orion_spec_can_use_greedy_fast_path(p, 0));
++}
++
 +} // namespace
 +
 +int main() {
@@ -2970,6 +3271,529 @@ index 0000000..7e26e58
 +    test_clamping_and_n_min();
 +    test_kill_switch_and_env_overrides();
 +    test_online_ewma_hysteresis_and_wakeup();
++    test_w4_2a_qwen36_cold_start_and_graph_guard();
++    test_w4_2b_greedy_argmax_and_host_gap_guards();
 +    std::printf("test-spec-k-controller: ALL TESTS PASSED\n");
 +    return 0;
++}
+diff --git a/tests/test-w4-3-shortconv-concat.cpp b/tests/test-w4-3-shortconv-concat.cpp
+new file mode 100644
+index 0000000..e980c22
+--- /dev/null
++++ b/tests/test-w4-3-shortconv-concat.cpp
+@@ -0,0 +1,515 @@
++// Prove-It TDD unit test for Wave-4 Track W4-3A (concat_non_cont_dim0_small)
++// and Track W4-3B (inkling2_shortconv_fused rollback support).
++//
++// Usage:
++//   ./test-w4-3-shortconv-concat             (runs CPU + CUDA0 bit-exact parity if CUDA0 present)
++//   ./test-w4-3-shortconv-concat --cpu-only  (runs pure CPU graph + reference self-checks only)
++
++#include "ggml.h"
++#include "ggml-alloc.h"
++#include "ggml-backend.h"
++#include "ggml-cpu.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <string>
++#include <vector>
++
++static int g_pass = 0;
++static int g_fail = 0;
++
++static void record_result(const char * name, bool ok, const char * detail = nullptr) {
++    if (ok) {
++        g_pass++;
++        std::printf("[PASS] %s%s%s\n", name, detail ? " - " : "", detail ? detail : "");
++    } else {
++        g_fail++;
++        std::printf("[FAIL] %s%s%s\n", name, detail ? " - " : "", detail ? detail : "");
++    }
++}
++
++static uint32_t lcg_next(uint32_t & s) {
++    s = s * 1664525u + 1013904223u;
++    return s;
++}
++
++static float rand_f32(uint32_t & s) {
++    const float u = (float) (lcg_next(s) >> 8) * (1.0f / 16777216.0f);
++    return (u - 0.5f) * 2.0f;
++}
++
++static ggml_backend_t create_cuda_backend() {
++    ggml_backend_load_all();
++    ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
++    if (!dev) {
++        return nullptr;
++    }
++    return ggml_backend_dev_init(dev, nullptr);
++}
++
++// ============================================================================
++// Part 1: W4-3A non-contiguous dim=0 small-ne0 CONCAT (Qwen3.6 / Inkling-2)
++// ============================================================================
++
++struct concat_case {
++    const char * name;
++    ggml_type    type;
++    int64_t      k_st;     // src0 ne[0] (e.g. 3)
++    int64_t      n_t;      // src1 transposed ne[0] (e.g. 1, 4, 5, 61, 62)
++    int64_t      C;        // ne[1] (e.g. 8192, 2304, 1024, 129, 64)
++    int64_t      S;        // ne[2] (e.g. 1, 2)
++    int64_t      ne3;      // ne[3] (e.g. 1, 2)
++    bool         special_bits;
++};
++
++static bool run_concat_on_backend(
++        ggml_backend_t backend,
++        const concat_case & tc,
++        const std::vector<uint8_t> & h_past,
++        const std::vector<uint8_t> & h_cur,
++        std::vector<uint8_t> & h_out) {
++    const size_t ctx_size = ggml_tensor_overhead() * 16 + ggml_graph_overhead();
++    ggml_init_params params = { ctx_size, nullptr, true };
++    ggml_context * ctx = ggml_init(params);
++    if (!ctx) {
++        return false;
++    }
++
++    // past: [k_st, C, S, ne3] contiguous
++    // cur_raw: [C, n_t, S, ne3] contiguous -> transpose -> [n_t, C, S, ne3] NON-CONTIGUOUS
++    ggml_tensor * past    = ggml_new_tensor_4d(ctx, tc.type, tc.k_st, tc.C, tc.S, tc.ne3);
++    ggml_tensor * cur_raw = ggml_new_tensor_4d(ctx, tc.type, tc.C, tc.n_t, tc.S, tc.ne3);
++    ggml_tensor * cur_t   = ggml_transpose(ctx, cur_raw);
++    ggml_tensor * out     = ggml_concat(ctx, past, cur_t, 0);
++
++    ggml_cgraph * gf = ggml_new_graph(ctx);
++    ggml_build_forward_expand(gf, out);
++
++    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
++    if (!buf) {
++        ggml_free(ctx);
++        return false;
++    }
++
++    ggml_backend_tensor_set(past, h_past.data(), 0, h_past.size());
++    ggml_backend_tensor_set(cur_raw, h_cur.data(), 0, h_cur.size());
++
++    const ggml_status st = ggml_backend_graph_compute(backend, gf);
++    if (st != GGML_STATUS_SUCCESS) {
++        ggml_backend_buffer_free(buf);
++        ggml_free(ctx);
++        return false;
++    }
++
++    h_out.resize(ggml_nbytes(out));
++    ggml_backend_tensor_get(out, h_out.data(), 0, h_out.size());
++
++    ggml_backend_buffer_free(buf);
++    ggml_free(ctx);
++    return true;
++}
++
++static void ref_concat_dim0_transposed(
++        const concat_case & tc,
++        const std::vector<uint8_t> & h_past,
++        const std::vector<uint8_t> & h_cur,
++        std::vector<uint8_t> & h_ref) {
++    const size_t esz = ggml_type_size(tc.type);
++    const int64_t ne0 = tc.k_st + tc.n_t;
++    h_ref.resize((size_t) (ne0 * tc.C * tc.S * tc.ne3) * esz);
++    for (int64_t i3 = 0; i3 < tc.ne3; ++i3) {
++        for (int64_t i2 = 0; i2 < tc.S; ++i2) {
++            for (int64_t i1 = 0; i1 < tc.C; ++i1) {
++                for (int64_t i0 = 0; i0 < ne0; ++i0) {
++                    const size_t dst_off = (size_t) (((i3 * tc.S + i2) * tc.C + i1) * ne0 + i0) * esz;
++                    if (i0 < tc.k_st) {
++                        const size_t src_off = (size_t) (((i3 * tc.S + i2) * tc.C + i1) * tc.k_st + i0) * esz;
++                        std::memcpy(h_ref.data() + dst_off, h_past.data() + src_off, esz);
++                    } else {
++                        const int64_t t = i0 - tc.k_st;
++                        // cur_raw layout: [C, n_t, S, ne3]
++                        const size_t src_off = (size_t) (((i3 * tc.S + i2) * tc.n_t + t) * tc.C + i1) * esz;
++                        std::memcpy(h_ref.data() + dst_off, h_cur.data() + src_off, esz);
++                    }
++                }
++            }
++        }
++    }
++}
++
++static void run_concat_suite(ggml_backend_t cpu_backend, ggml_backend_t cuda_backend) {
++    const concat_case cases[] = {
++        { "concat_qwen36_b1_f32",      GGML_TYPE_F32, 3,  1, 8192, 1, 1, false },
++        { "concat_qwen36_b4_f32",      GGML_TYPE_F32, 3,  4, 8192, 1, 1, false },
++        { "concat_qwen36_b5_f32",      GGML_TYPE_F32, 3,  5, 8192, 1, 1, false },
++        { "concat_qwen36_s2_b4_f32",   GGML_TYPE_F32, 3,  4, 8192, 2, 1, false },
++        { "concat_inkling2_kv_b5_f32", GGML_TYPE_F32, 3,  5, 1024, 1, 1, false },
++        { "concat_inkling2_post_f32",  GGML_TYPE_F32, 3,  5, 2304, 1, 1, false },
++        { "concat_unaligned_c129_f32", GGML_TYPE_F32, 3,  5,  129, 2, 2, true  },
++        { "concat_boundary_ne0_64",    GGML_TYPE_F32, 3, 61,  256, 1, 1, false },
++        { "concat_fallback_ne0_65",    GGML_TYPE_F32, 3, 62,  256, 1, 1, false },
++        { "concat_qwen36_b4_f16",      GGML_TYPE_F16, 3,  4, 2048, 1, 1, false },
++        { "concat_qwen36_b4_i8",       GGML_TYPE_I8,  3,  4, 1024, 2, 1, false },
++        { "concat_qwen36_b4_i64",      GGML_TYPE_I64, 3,  4,  512, 1, 1, false },
++    };
++
++    uint32_t seed = 0x13579BDFu;
++    for (const auto & tc : cases) {
++        const size_t esz = ggml_type_size(tc.type);
++        std::vector<uint8_t> h_past((size_t) (tc.k_st * tc.C * tc.S * tc.ne3) * esz);
++        std::vector<uint8_t> h_cur((size_t) (tc.C * tc.n_t * tc.S * tc.ne3) * esz);
++        for (size_t i = 0; i < h_past.size(); ++i) {
++            h_past[i] = (uint8_t) (lcg_next(seed) >> 24);
++        }
++        for (size_t i = 0; i < h_cur.size(); ++i) {
++            h_cur[i] = (uint8_t) (lcg_next(seed) >> 24);
++        }
++        if (tc.special_bits && tc.type == GGML_TYPE_F32 && h_past.size() >= 16 && h_cur.size() >= 16) {
++            const uint32_t specials[4] = { 0x80000000u, 0x7FC01234u, 0x00000001u, 0xFF800000u };
++            std::memcpy(h_past.data(), specials, sizeof(specials));
++            std::memcpy(h_cur.data(), specials, sizeof(specials));
++        }
++
++        std::vector<uint8_t> h_ref;
++        ref_concat_dim0_transposed(tc, h_past, h_cur, h_ref);
++
++        std::vector<uint8_t> h_cpu;
++        bool ok_cpu = run_concat_on_backend(cpu_backend, tc, h_past, h_cur, h_cpu) &&
++                      h_cpu.size() == h_ref.size() &&
++                      std::memcmp(h_cpu.data(), h_ref.data(), h_ref.size()) == 0;
++        if (!cuda_backend) {
++            record_result(tc.name, ok_cpu, "cpu_ref bit-exact");
++            continue;
++        }
++
++        std::vector<uint8_t> h_gpu;
++        bool ok_gpu = run_concat_on_backend(cuda_backend, tc, h_past, h_cur, h_gpu) &&
++                      h_gpu.size() == h_ref.size() &&
++                      std::memcmp(h_gpu.data(), h_ref.data(), h_ref.size()) == 0;
++        record_result(tc.name, ok_cpu && ok_gpu, "CUDA0 vs CPU 0-bit exact");
++    }
++}
++
++// ============================================================================
++// Part 2: W4-3B Inkling-2 Static & Dynamic Global ShortConv Rollback Graph
++// ============================================================================
++
++struct sc_case {
++    const char * name;
++    int64_t      d_conv;
++    int64_t      C;
++    int64_t      n_t;
++    int64_t      S;
++    int64_t      K_rb;       // 1 => non-rollback CPY, >1 => rollback SET_ROWS (K = n_rs_seq + 1)
++    int64_t      mem_size;   // recurrent memory rows per rollback bank (>= S + head)
++    int64_t      head;       // active sequence head row
++    int64_t      ch_offset;  // channel offset inside wider recurrent state (e.g. 0, 1024, 2048)
++    int64_t      total_ch;   // total conv channels in state row
++    int64_t      n_heads;    // 0 => static, >0 => dynamic Global
++    bool         in_place;   // true => past aliases slot 0 of state directly
++};
++
++static bool run_inkling2_sc_on_backend(
++        ggml_backend_t backend,
++        const sc_case & sc,
++        const std::vector<float> & h_state_init,
++        const std::vector<float> & h_past_sep,
++        const std::vector<float> & h_cur,
++        const std::vector<float> & h_weight,
++        const std::vector<float> & h_dyn,
++        std::vector<float> & h_dst,
++        std::vector<float> & h_state_out) {
++    const int64_t K_st = sc.d_conv - 1;
++    const int64_t n_tokens = sc.n_t * sc.S;
++    const size_t ctx_size = ggml_tensor_overhead() * 128 + ggml_graph_overhead();
++    ggml_init_params params = { ctx_size, nullptr, true };
++    ggml_context * ctx = ggml_init(params);
++    if (!ctx) {
++        return false;
++    }
++
++    // state tensor shape: [K_st * total_ch, mem_size * K_rb]
++    ggml_tensor * state = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K_st * sc.total_ch, sc.mem_size * sc.K_rb);
++    ggml_tensor * cur   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, sc.C, n_tokens);
++    ggml_tensor * w     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, sc.d_conv, sc.C);
++    ggml_tensor * dyn   = sc.n_heads > 0 ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, sc.d_conv * sc.n_heads, n_tokens) : nullptr;
++    ggml_tensor * hist_buf = sc.in_place ? nullptr : ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K_st, sc.total_ch, sc.S);
++
++    ggml_cgraph * gf = ggml_new_graph(ctx);
++
++    ggml_tensor * history = sc.in_place
++        ? ggml_view_3d(ctx, state, K_st, sc.total_ch, sc.S,
++                (size_t) K_st * sizeof(float), state->nb[1], (size_t) sc.head * state->nb[1])
++        : hist_buf;
++
++    // Exact graph sequence from src/models/inkling2.cpp:410-440
++    ggml_tensor * past = ggml_view_3d(ctx, history, K_st, sc.C, sc.S,
++            history->nb[1], history->nb[2], (size_t) sc.ch_offset * history->nb[1]);
++
++    ggml_tensor * x = ggml_transpose(ctx, ggml_reshape_3d(ctx, cur, sc.C, sc.n_t, sc.S));
++    x = ggml_concat(ctx, past, x, 0);
++
++    ggml_tensor * out = ggml_ssm_conv(ctx, x, w);
++    out = ggml_reshape_2d(ctx, out, sc.C, n_tokens);
++
++    if (dyn) {
++        ggml_build_forward_expand(gf, dyn);
++        ggml_tensor * dyn_3d = ggml_reshape_3d(ctx, dyn, sc.d_conv, sc.n_heads, n_tokens);
++        for (int64_t lag = 0; lag < sc.d_conv; ++lag) {
++            ggml_tensor * tap    = ggml_view_3d(ctx, dyn_3d, 1, sc.n_heads, n_tokens,
++                    dyn_3d->nb[1], dyn_3d->nb[2], (size_t) lag * dyn_3d->nb[0]);
++            ggml_tensor * window = ggml_view_3d(ctx, x, sc.n_t, sc.C, sc.S,
++                    x->nb[1], x->nb[2], (size_t) (K_st - lag) * x->nb[0]);
++            window = ggml_cont(ctx, ggml_transpose(ctx, window));
++            window = ggml_reshape_3d(ctx, window, sc.C / sc.n_heads, sc.n_heads, n_tokens);
++            ggml_tensor * term = ggml_reshape_2d(ctx, ggml_mul(ctx, window, tap), sc.C, n_tokens);
++            out = ggml_add(ctx, out, term);
++        }
++    }
++
++    const float scale = 1.0f / std::sqrt((float) ((dyn ? 2 : 1) * sc.d_conv + 1));
++    ggml_tensor * res_out = ggml_scale(ctx, ggml_add(ctx, cur, out), scale);
++    ggml_build_forward_expand(gf, res_out);
++
++    // Exact build_conv_state_store from src/llama-graph.cpp:4472-4531
++    const size_t row_size  = state->nb[1];
++    const size_t cell_offs = (size_t) sc.head * row_size + (size_t) sc.ch_offset * (size_t) K_st * sizeof(float);
++
++    if (sc.K_rb <= 1) {
++        ggml_tensor * last = ggml_view_3d(ctx, x, K_st, sc.C, sc.S,
++                x->nb[1], x->nb[2], (size_t) sc.n_t * sizeof(float));
++        ggml_tensor * cell = ggml_view_2d(ctx, state, K_st * sc.C, sc.S, row_size, cell_offs);
++        ggml_build_forward_expand(gf, ggml_cpy(ctx, last, cell));
++    } else {
++        const int64_t K  = sc.K_rb;
++        const int64_t Kw = std::min(sc.n_t, K);
++        ggml_tensor * s_slot_rev = ggml_arange(ctx, 0.0f, (float) K, 1.0f);
++        s_slot_rev = ggml_scale_bias(ctx, s_slot_rev, -1.0f, (float) (K - 1));
++        s_slot_rev = ggml_cast(ctx, s_slot_rev, GGML_TYPE_I32);
++        ggml_tensor * slot_order = ggml_view_1d(ctx, s_slot_rev, Kw, (size_t) (K - Kw) * sizeof(int32_t));
++        ggml_tensor * windows = ggml_view_4d(ctx, x, K_st, Kw, sc.C, sc.S,
++                sizeof(float), x->nb[1], x->nb[2], (size_t) (sc.n_t - (Kw - 1)) * sizeof(float));
++        ggml_tensor * slots = ggml_view_4d(ctx, state, K_st, K, sc.C, sc.S,
++                (size_t) sc.mem_size * row_size, (size_t) K_st * sizeof(float), row_size, cell_offs);
++        ggml_build_forward_expand(gf, ggml_set_rows(ctx, slots, windows, slot_order));
++    }
++
++    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
++    if (!buf) {
++        ggml_free(ctx);
++        return false;
++    }
++
++    ggml_backend_tensor_set(state, h_state_init.data(), 0, h_state_init.size() * sizeof(float));
++    if (hist_buf) {
++        ggml_backend_tensor_set(hist_buf, h_past_sep.data(), 0, h_past_sep.size() * sizeof(float));
++    }
++    ggml_backend_tensor_set(cur, h_cur.data(), 0, h_cur.size() * sizeof(float));
++    ggml_backend_tensor_set(w, h_weight.data(), 0, h_weight.size() * sizeof(float));
++    if (dyn) {
++        ggml_backend_tensor_set(dyn, h_dyn.data(), 0, h_dyn.size() * sizeof(float));
++    }
++
++    const ggml_status st = ggml_backend_graph_compute(backend, gf);
++    if (st != GGML_STATUS_SUCCESS) {
++        ggml_backend_buffer_free(buf);
++        ggml_free(ctx);
++        return false;
++    }
++
++    h_dst.resize((size_t) (sc.C * n_tokens));
++    h_state_out.resize(h_state_init.size());
++    ggml_backend_tensor_get(res_out, h_dst.data(), 0, h_dst.size() * sizeof(float));
++    ggml_backend_tensor_get(state, h_state_out.data(), 0, h_state_out.size() * sizeof(float));
++
++    ggml_backend_buffer_free(buf);
++    ggml_free(ctx);
++    return true;
++}
++
++static void ref_inkling2_sc(
++        const sc_case & sc,
++        const std::vector<float> & h_state_init,
++        const std::vector<float> & h_past_sep,
++        const std::vector<float> & h_cur,
++        const std::vector<float> & h_weight,
++        const std::vector<float> & h_dyn,
++        std::vector<float> & h_dst,
++        std::vector<float> & h_state_out) {
++    const int64_t K_st = sc.d_conv - 1;
++    const int64_t row_floats = K_st * sc.total_ch;
++    const float scale = 1.0f / std::sqrt((float) ((sc.n_heads > 0 ? 2 : 1) * sc.d_conv + 1));
++    const int64_t head_dim = sc.n_heads > 0 ? (sc.C / sc.n_heads) : sc.C;
++    const int64_t Kw = sc.K_rb > 1 ? std::min(sc.n_t, sc.K_rb) : 1;
++
++    h_dst.assign((size_t) (sc.C * sc.n_t * sc.S), 0.0f);
++    h_state_out = h_state_init;
++
++    for (int64_t s = 0; s < sc.S; ++s) {
++        for (int64_t c = 0; c < sc.C; ++c) {
++            std::vector<float> x((size_t) (K_st + sc.n_t));
++            for (int64_t j = 0; j < K_st; ++j) {
++                if (sc.in_place) {
++                    const size_t idx = (size_t) ((sc.head + s) * row_floats + (sc.ch_offset + c) * K_st + j);
++                    x[(size_t) j] = h_state_init[idx];
++                } else {
++                    const size_t idx = (size_t) (s * row_floats + (sc.ch_offset + c) * K_st + j);
++                    x[(size_t) j] = h_past_sep[idx];
++                }
++            }
++            for (int64_t t = 0; t < sc.n_t; ++t) {
++                const float cur_v = h_cur[(size_t) ((s * sc.n_t + t) * sc.C + c)];
++                x[(size_t) (K_st + t)] = cur_v;
++                float sum = 0.0f;
++                for (int64_t j = 0; j < sc.d_conv; ++j) {
++                    sum = std::fmaf(x[(size_t) (t + j)], h_weight[(size_t) (c * sc.d_conv + j)], sum);
++                }
++                if (sc.n_heads > 0) {
++                    const int64_t h = c / head_dim;
++                    const float * dh = h_dyn.data() + ((s * sc.n_t + t) * sc.n_heads + h) * sc.d_conv;
++                    for (int64_t lag = 0; lag < sc.d_conv; ++lag) {
++                        sum += x[(size_t) (t + K_st - lag)] * dh[lag];
++                    }
++                }
++                h_dst[(size_t) ((s * sc.n_t + t) * sc.C + c)] = (cur_v + sum) * scale;
++            }
++            if (sc.K_rb <= 1) {
++                for (int64_t j = 0; j < K_st; ++j) {
++                    const size_t idx = (size_t) ((sc.head + s) * row_floats + (sc.ch_offset + c) * K_st + j);
++                    h_state_out[idx] = x[(size_t) (sc.n_t + j)];
++                }
++            } else {
++                for (int64_t w = 0; w < Kw; ++w) {
++                    const int64_t k = Kw - 1 - w;
++                    const int64_t col0 = sc.n_t - (Kw - 1) + w;
++                    for (int64_t j = 0; j < K_st; ++j) {
++                        const size_t idx = (size_t) ((k * sc.mem_size + sc.head + s) * row_floats + (sc.ch_offset + c) * K_st + j);
++                        h_state_out[idx] = x[(size_t) (col0 + j)];
++                    }
++                }
++            }
++        }
++    }
++}
++
++static void run_shortconv_suite(ggml_backend_t cpu_backend, ggml_backend_t cuda_backend) {
++    const sc_case cases[] = {
++        // Inkling-2 static rollback (n_rs_seq=4 => K_rb=5): B=1 (Kw=1, sentinel slots 1..4), B=3 (Kw=3), B=5 (Kw=5), B=8 (Kw=5)
++        { "inkling2_sc_static_rb_b1_inplace",  4, 1024, 1, 1, 5, 2, 0,    0, 2048, 0, true  },
++        { "inkling2_sc_static_rb_b3_offset",   4, 2304, 3, 1, 5, 3, 1, 1024, 3328, 0, false },
++        { "inkling2_sc_static_rb_b5_inplace",  4, 2304, 5, 1, 5, 2, 0,    0, 2304, 0, true  },
++        { "inkling2_sc_static_rb_b8_s2",       4, 1024, 8, 2, 5, 4, 1, 1024, 2048, 0, false },
++        // Inkling-2 dynamic Global rollback (C=1024, n_heads=8, d_conv=4, K_rb=5)
++        { "inkling2_sc_dyn_rb_b1_inplace",     4, 1024, 1, 1, 5, 2, 0,    0, 2048, 8, true  },
++        { "inkling2_sc_dyn_rb_b3_offset",      4, 1024, 3, 1, 5, 2, 0, 1024, 2048, 8, false },
++        { "inkling2_sc_dyn_rb_b5_inplace",     4, 1024, 5, 1, 5, 2, 0,    0, 2048, 8, true  },
++        { "inkling2_sc_dyn_rb_b8_s2",          4, 1024, 8, 2, 5, 4, 1,    0, 2048, 8, false },
++        // Non-rollback regression guards (K_rb=1 => CPY tail)
++        { "inkling2_sc_static_norb_b5",        4, 2304, 5, 1, 1, 2, 0,    0, 2304, 0, true  },
++        { "inkling2_sc_dyn_norb_b5",           4, 1024, 5, 1, 1, 2, 0,    0, 2048, 8, true  },
++    };
++
++    uint32_t seed = 0x2468ACE0u;
++    for (const auto & sc : cases) {
++        const int64_t K_st = sc.d_conv - 1;
++        const int64_t row_floats = K_st * sc.total_ch;
++        std::vector<float> h_state_init((size_t) (row_floats * sc.mem_size * sc.K_rb));
++        // Fill with distinct sentinel values so untouched rollback slots & out-of-range channels are audited!
++        for (size_t i = 0; i < h_state_init.size(); ++i) {
++            h_state_init[i] = 77.0f + 0.001f * (float) (i % 997);
++        }
++        // Populate active slot 0 history rows with random values
++        for (int64_t s = 0; s < sc.S; ++s) {
++            for (int64_t c = 0; c < sc.C; ++c) {
++                for (int64_t j = 0; j < K_st; ++j) {
++                    const size_t idx = (size_t) ((sc.head + s) * row_floats + (sc.ch_offset + c) * K_st + j);
++                    h_state_init[idx] = rand_f32(seed);
++                }
++            }
++        }
++        std::vector<float> h_past_sep((size_t) (row_floats * sc.S));
++        for (float & v : h_past_sep) { v = rand_f32(seed); }
++        std::vector<float> h_cur((size_t) (sc.C * sc.n_t * sc.S));
++        for (float & v : h_cur) { v = rand_f32(seed); }
++        std::vector<float> h_weight((size_t) (sc.d_conv * sc.C));
++        for (float & v : h_weight) { v = rand_f32(seed); }
++        std::vector<float> h_dyn((size_t) (sc.n_heads > 0 ? sc.d_conv * sc.n_heads * sc.n_t * sc.S : 0));
++        for (float & v : h_dyn) { v = rand_f32(seed); }
++
++        std::vector<float> ref_dst, ref_state;
++        ref_inkling2_sc(sc, h_state_init, h_past_sep, h_cur, h_weight, h_dyn, ref_dst, ref_state);
++
++        auto max_abs_diff = [](const std::vector<float> & a, const std::vector<float> & b) -> float {
++            if (a.size() != b.size()) {
++                return 1e9f;
++            }
++            float m = 0.0f;
++            for (size_t i = 0; i < a.size(); ++i) {
++                const float d = std::fabs(a[i] - b[i]);
++                if (d > m) { m = d; }
++            }
++            return m;
++        };
++
++        std::vector<float> cpu_dst, cpu_state;
++        bool ok_cpu = run_inkling2_sc_on_backend(cpu_backend, sc, h_state_init, h_past_sep, h_cur, h_weight, h_dyn, cpu_dst, cpu_state);
++        const float d_cpu_dst   = ok_cpu ? max_abs_diff(cpu_dst, ref_dst) : 1e9f;
++        const float d_cpu_state = ok_cpu ? max_abs_diff(cpu_state, ref_state) : 1e9f;
++        const bool cpu_match = ok_cpu && d_cpu_dst <= 1e-5f && d_cpu_state == 0.0f;
++
++        if (!cuda_backend) {
++            char msg[128];
++            std::snprintf(msg, sizeof(msg), "cpu_dst_err=%.2e state_err=%.2e", d_cpu_dst, d_cpu_state);
++            record_result(sc.name, cpu_match, msg);
++            continue;
++        }
++
++        std::vector<float> gpu_dst, gpu_state;
++        bool ok_gpu = run_inkling2_sc_on_backend(cuda_backend, sc, h_state_init, h_past_sep, h_cur, h_weight, h_dyn, gpu_dst, gpu_state);
++        const float d_gpu_dst   = ok_gpu ? max_abs_diff(gpu_dst, ref_dst) : 1e9f;
++        const float d_gpu_state = ok_gpu ? max_abs_diff(gpu_state, ref_state) : 1e9f;
++        // State slots are pure float copies -> MUST be 0-bit exact (memcmp == 0)!
++        const bool state_bit_exact = ok_gpu && gpu_state.size() == ref_state.size() &&
++                                     std::memcmp(gpu_state.data(), ref_state.data(), ref_state.size() * sizeof(float)) == 0;
++        const bool gpu_match = ok_gpu && d_gpu_dst <= 1e-5f && state_bit_exact;
++
++        char msg[128];
++        std::snprintf(msg, sizeof(msg), "gpu_dst_err=%.2e state_bit_exact=%d state_err=%.2e",
++                      d_gpu_dst, state_bit_exact ? 1 : 0, d_gpu_state);
++        record_result(sc.name, cpu_match && gpu_match, msg);
++    }
++}
++
++int main(int argc, char ** argv) {
++    bool cpu_only = false;
++    for (int i = 1; i < argc; ++i) {
++        if (std::string(argv[i]) == "--cpu-only") {
++            cpu_only = true;
++        }
++    }
++
++    ggml_backend_t cpu_backend = ggml_backend_cpu_init();
++    if (!cpu_backend) {
++        std::fprintf(stderr, "failed to initialize CPU backend\n");
++        return 1;
++    }
++
++    ggml_backend_t cuda_backend = cpu_only ? nullptr : create_cuda_backend();
++    std::printf("=== test-w4-3-shortconv-concat (mode=%s) ===\n",
++                cuda_backend ? "CPU+CUDA0" : "CPU-ONLY");
++
++    run_concat_suite(cpu_backend, cuda_backend);
++    run_shortconv_suite(cpu_backend, cuda_backend);
++
++    if (cuda_backend) {
++        ggml_backend_free(cuda_backend);
++    }
++    ggml_backend_free(cpu_backend);
++
++    std::printf("=== SUMMARY: %d passed, %d failed ===\n", g_pass, g_fail);
++    return g_fail == 0 ? 0 : 1;
 +}
