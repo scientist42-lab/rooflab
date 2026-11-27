@@ -885,3 +885,267 @@ def report_to_markdown(report: ModelInspectionReport) -> str:
         )
 
     return "\n".join(lines) + "\n"
+
+
+_NORM_BIAS_TENSOR_RE = re.compile(
+    r"(?:^|\.)(?:.*norm.*|.*bias.*|.*scale.*|rope_freqs)$",
+    re.IGNORECASE,
+)
+
+
+@dataclass
+class ProvenanceTensorComparison:
+    name: str
+    dims: list[int]
+    dtype_a: str
+    dtype_b: str
+    cosine_similarity: float
+    rel_l2_diff: float
+    max_abs_diff: float
+    passed: bool
+
+
+@dataclass
+class DrafterProvenanceReport:
+    path_a: str
+    path_b: str
+    arch_a: str
+    arch_b: str
+    status: str  # PASS, PROVENANCE_MISMATCH, SCHEMA_MISMATCH, INSUFFICIENT_F32_TENSORS
+    compatible: bool
+    n_common_f32_tensors: int
+    n_compared_norm_bias: int
+    n_passed_tensors: int
+    n_failed_tensors: int
+    min_cosine_similarity: float | None
+    max_rel_l2_diff: float | None
+    cos_threshold: float
+    rel_l2_threshold: float
+    summary: str
+    comparisons: list[ProvenanceTensorComparison] = field(default_factory=list)
+    schema_issues: list[str] = field(default_factory=list)
+
+
+def _compare_f32_vectors(va_f32: np.ndarray, vb_f32: np.ndarray) -> tuple[float, float, float, bool]:
+    """Numerically stable cosine similarity, symmetric relative L2, and max abs diff on F32 tensors."""
+    va = va_f32.astype(np.float64, copy=False).ravel()
+    vb = vb_f32.astype(np.float64, copy=False).ravel()
+    if va.size == 0 or va.size != vb.size:
+        return 0.0, 1.0, 0.0, False
+    if not (bool(np.all(np.isfinite(va))) and bool(np.all(np.isfinite(vb)))):
+        return 0.0, 1e9, 1e9, False
+
+    max_abs_diff = float(np.max(np.abs(va - vb)))
+    scale = float(max(np.max(np.abs(va)), np.max(np.abs(vb))))
+    if scale <= 1e-12:
+        return 1.0, 0.0, max_abs_diff, True
+
+    sa = va / scale
+    sb = vb / scale
+    na = float(np.linalg.norm(sa))
+    nb = float(np.linalg.norm(sb))
+    if na <= 1e-12 and nb <= 1e-12:
+        return 1.0, 0.0, max_abs_diff, True
+    if na <= 1e-12 or nb <= 1e-12:
+        return 0.0, 1.0, max_abs_diff, True
+
+    cos = float(np.dot(sa, sb) / (na * nb))
+    cos = max(-1.0, min(1.0, cos))
+    rel_l2 = float(np.linalg.norm(sa - sb) / max(na, nb))
+    return cos, rel_l2, max_abs_diff, True
+
+
+def check_drafter_provenance(
+    path_a: str | Path,
+    path_b: str | Path,
+    *,
+    cos_threshold: float = 0.995,
+    rel_l2_threshold: float = 0.05,
+    include_all_f32_fallback: bool = True,
+    max_tensor_bytes: int = 16 * 1024 * 1024,
+) -> DrafterProvenanceReport:
+    """Verify two GGUF drafters/models share the same parent checkpoint (read-only mmap, 0 VRAM).
+
+    Compares unquantized F32 norm, bias, scale, and RoPE frequency tensors across both GGUFs.
+    Incompatible checkpoints (for example QAT Q4_0 vs non-QAT Q8_0) exhibit divergent F32 norms
+    and are immediately flagged with status='PROVENANCE_MISMATCH' before hybrid splicing or merge.
+    """
+    pa = Path(path_a)
+    pb = Path(path_b)
+    size_a = pa.stat().st_size
+    size_b = pb.stat().st_size
+
+    _, meta_a, tensors_a, off_a = parse_gguf_header(pa)
+    _, meta_b, tensors_b, off_b = parse_gguf_header(pb)
+
+    arch_a = str(meta_a.get("general.architecture", "unknown"))
+    arch_b = str(meta_b.get("general.architecture", "unknown"))
+
+    schema_issues: list[str] = []
+    if arch_a != arch_b:
+        schema_issues.append(f"Architecture mismatch: {arch_a!r} vs {arch_b!r}")
+
+    map_a = {t.name: t for t in tensors_a}
+    map_b = {t.name: t for t in tensors_b}
+    common_names = sorted(set(map_a.keys()) & set(map_b.keys()))
+
+    common_f32: list[tuple[TensorInfo, TensorInfo]] = []
+    for name in common_names:
+        ta = map_a[name]
+        tb = map_b[name]
+        if ta.dims != tb.dims:
+            schema_issues.append(f"Shape mismatch on {name}: {ta.dims} vs {tb.dims}")
+            continue
+        if ta.ggml_type == "F32" and tb.ggml_type == "F32" and ta.n_bytes > 0 and ta.n_bytes <= max_tensor_bytes:
+            common_f32.append((ta, tb))
+
+    if schema_issues:
+        return DrafterProvenanceReport(
+            path_a=str(pa),
+            path_b=str(pb),
+            arch_a=arch_a,
+            arch_b=arch_b,
+            status="SCHEMA_MISMATCH",
+            compatible=False,
+            n_common_f32_tensors=len(common_f32),
+            n_compared_norm_bias=0,
+            n_passed_tensors=0,
+            n_failed_tensors=0,
+            min_cosine_similarity=None,
+            max_rel_l2_diff=None,
+            cos_threshold=cos_threshold,
+            rel_l2_threshold=rel_l2_threshold,
+            summary="; ".join(schema_issues[:4]),
+            comparisons=[],
+            schema_issues=schema_issues,
+        )
+
+    selected = [(ta, tb) for ta, tb in common_f32 if _NORM_BIAS_TENSOR_RE.search(ta.name)]
+    if not selected and include_all_f32_fallback:
+        selected = list(common_f32)
+
+    if not selected:
+        return DrafterProvenanceReport(
+            path_a=str(pa),
+            path_b=str(pb),
+            arch_a=arch_a,
+            arch_b=arch_b,
+            status="INSUFFICIENT_F32_TENSORS",
+            compatible=False,
+            n_common_f32_tensors=0,
+            n_compared_norm_bias=0,
+            n_passed_tensors=0,
+            n_failed_tensors=0,
+            min_cosine_similarity=None,
+            max_rel_l2_diff=None,
+            cos_threshold=cos_threshold,
+            rel_l2_threshold=rel_l2_threshold,
+            summary="No common unquantized F32 norm/bias tensors available for provenance verification.",
+            comparisons=[],
+            schema_issues=[],
+        )
+
+    comparisons: list[ProvenanceTensorComparison] = []
+    with pa.open("rb") as fa, pb.open("rb") as fb:
+        mm_a = mmap.mmap(fa.fileno(), 0, access=mmap.ACCESS_READ) if size_a > 0 else None
+        mm_b = mmap.mmap(fb.fileno(), 0, access=mmap.ACCESS_READ) if size_b > 0 else None
+        try:
+            for ta, tb in selected:
+                sa_start = off_a + ta.offset
+                sb_start = off_b + tb.offset
+                if mm_a is None or mm_b is None or sa_start + ta.n_bytes > size_a or sb_start + tb.n_bytes > size_b:
+                    schema_issues.append(f"Truncated F32 tensor slice for {ta.name}")
+                    continue
+                va = np.frombuffer(mm_a[sa_start : sa_start + ta.n_bytes], dtype=np.float32)
+                vb = np.frombuffer(mm_b[sb_start : sb_start + tb.n_bytes], dtype=np.float32)
+                cos, rel_l2, max_abs, is_finite = _compare_f32_vectors(va, vb)
+                ok = is_finite and (cos >= cos_threshold) and (rel_l2 <= rel_l2_threshold)
+                comparisons.append(
+                    ProvenanceTensorComparison(
+                        name=ta.name,
+                        dims=list(ta.dims),
+                        dtype_a=ta.ggml_type,
+                        dtype_b=tb.ggml_type,
+                        cosine_similarity=round(cos, 6),
+                        rel_l2_diff=round(rel_l2, 6),
+                        max_abs_diff=round(max_abs, 6),
+                        passed=ok,
+                    )
+                )
+        finally:
+            if mm_a is not None:
+                mm_a.close()
+            if mm_b is not None:
+                mm_b.close()
+
+    if schema_issues and not comparisons:
+        return DrafterProvenanceReport(
+            path_a=str(pa),
+            path_b=str(pb),
+            arch_a=arch_a,
+            arch_b=arch_b,
+            status="SCHEMA_MISMATCH",
+            compatible=False,
+            n_common_f32_tensors=len(common_f32),
+            n_compared_norm_bias=0,
+            n_passed_tensors=0,
+            n_failed_tensors=0,
+            min_cosine_similarity=None,
+            max_rel_l2_diff=None,
+            cos_threshold=cos_threshold,
+            rel_l2_threshold=rel_l2_threshold,
+            summary="; ".join(schema_issues[:4]),
+            comparisons=[],
+            schema_issues=schema_issues,
+        )
+
+    n_passed = sum(1 for c in comparisons if c.passed)
+    n_failed = len(comparisons) - n_passed
+    min_cos = min(c.cosine_similarity for c in comparisons)
+    max_rel = max(c.rel_l2_diff for c in comparisons)
+
+    if schema_issues:
+        status = "SCHEMA_MISMATCH"
+        compatible = False
+        summary = "; ".join(schema_issues[:4])
+    elif n_failed > 0:
+        status = "PROVENANCE_MISMATCH"
+        compatible = False
+        worst = max(comparisons, key=lambda c: c.rel_l2_diff)
+        summary = (
+            f"PROVENANCE_MISMATCH across {n_failed}/{len(comparisons)} F32 norm/bias tensors "
+            f"(min_cos={min_cos:.6f} < {cos_threshold} or max_rel_l2={max_rel:.4f} > {rel_l2_threshold}; "
+            f"worst={worst.name} cos={worst.cosine_similarity:.6f} rel_l2={worst.rel_l2_diff:.4f})."
+        )
+    else:
+        status = "PASS"
+        compatible = True
+        summary = (
+            f"PASS: all {len(comparisons)} F32 norm/bias tensors match parent checkpoint "
+            f"(min_cos={min_cos:.6f} >= {cos_threshold}, max_rel_l2={max_rel:.6f} <= {rel_l2_threshold})."
+        )
+
+    return DrafterProvenanceReport(
+        path_a=str(pa),
+        path_b=str(pb),
+        arch_a=arch_a,
+        arch_b=arch_b,
+        status=status,
+        compatible=compatible,
+        n_common_f32_tensors=len(common_f32),
+        n_compared_norm_bias=len(comparisons),
+        n_passed_tensors=n_passed,
+        n_failed_tensors=n_failed,
+        min_cosine_similarity=round(min_cos, 6),
+        max_rel_l2_diff=round(max_rel, 6),
+        cos_threshold=cos_threshold,
+        rel_l2_threshold=rel_l2_threshold,
+        summary=summary,
+        comparisons=comparisons,
+        schema_issues=schema_issues,
+    )
+
+
+def provenance_to_dict(report: DrafterProvenanceReport) -> dict[str, Any]:
+    """Serialize a DrafterProvenanceReport to a JSON-safe dictionary."""
+    return asdict(report)

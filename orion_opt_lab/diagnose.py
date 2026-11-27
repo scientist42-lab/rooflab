@@ -87,6 +87,21 @@ _RE_PROM_LINE = re.compile(
 _RE_LAYER_SUFFIX = re.compile(r"-\d+(?=\b|$)")
 _RE_NODE_SPLIT = re.compile(r"^cpu_split_\d+:node_\d+$")
 
+HOST_GAP_COMPONENT_KEYS: tuple[str, ...] = (
+    "smpl_clone_us",
+    "verify_us",
+    "accept_us",
+    "prompt_cpy_us",
+    "draft_us",
+    "seq_rm_us",
+)
+_RE_W4_HOST_GAP = re.compile(
+    r"\[ORION_W4_HOST_GAP\]\s+evals=(\d+)\s+total_us=([0-9.eE+-]+)\s+"
+    r"smpl_clone_us=([0-9.eE+-]+)\s+verify_us=([0-9.eE+-]+)\s+"
+    r"accept_us=([0-9.eE+-]+)\s+prompt_cpy_us=([0-9.eE+-]+)\s+"
+    r"draft_us=([0-9.eE+-]+)\s+seq_rm_us=([0-9.eE+-]+)"
+)
+
 
 @dataclass(frozen=True)
 class MetaSpan:
@@ -345,6 +360,114 @@ def parse_moe_cache_log(path: str | Path) -> MoeCacheDiag:
             diag.large_hits, diag.large_misses = hits, misses
             diag.large_hit_rate_pct, diag.large_uploaded_mib = hr, up
     return diag
+
+
+def parse_host_gap_log(log_text: str | Path) -> dict[str, Any] | None:
+    """Parse [ORION_W4_HOST_GAP] telemetry lines into eval-weighted microsecond buckets."""
+    if isinstance(log_text, Path):
+        text = log_text.read_text(encoding="utf-8", errors="replace")
+    else:
+        text = str(log_text)
+
+    records: list[dict[str, float]] = []
+    for m in _RE_W4_HOST_GAP.finditer(text):
+        evals = int(m.group(1))
+        if evals <= 0:
+            continue
+        vals = {
+            "evals": float(evals),
+            "total_us": max(0.0, _safe_float(m.group(2), 0.0)),
+            "smpl_clone_us": max(0.0, _safe_float(m.group(3), 0.0)),
+            "verify_us": max(0.0, _safe_float(m.group(4), 0.0)),
+            "accept_us": max(0.0, _safe_float(m.group(5), 0.0)),
+            "prompt_cpy_us": max(0.0, _safe_float(m.group(6), 0.0)),
+            "draft_us": max(0.0, _safe_float(m.group(7), 0.0)),
+            "seq_rm_us": max(0.0, _safe_float(m.group(8), 0.0)),
+        }
+        records.append(vals)
+
+    if not records:
+        return None
+
+    total_evals = int(sum(int(r["evals"]) for r in records))
+    denom = float(max(1, total_evals))
+    avg: dict[str, float] = {}
+    for key in ("total_us",) + HOST_GAP_COMPONENT_KEYS:
+        avg[key] = sum(r[key] * r["evals"] for r in records) / denom
+
+    comp_sum_us = sum(avg[k] for k in HOST_GAP_COMPONENT_KEYS)
+    tot_us = avg["total_us"] if avg["total_us"] > 0.0 else comp_sum_us
+    dom_key = max(HOST_GAP_COMPONENT_KEYS, key=lambda k: avg[k])
+    pct_of_total = {
+        k[:-3]: round(100.0 * avg[k] / max(1e-9, tot_us), 2) if tot_us > 0.0 else 0.0
+        for k in HOST_GAP_COMPONENT_KEYS
+    }
+
+    return {
+        "evals": total_evals,
+        "n_records": len(records),
+        "total_us": round(tot_us, 3),
+        "total_ms": round(tot_us / 1000.0, 4),
+        "smpl_clone_us": round(avg["smpl_clone_us"], 3),
+        "verify_us": round(avg["verify_us"], 3),
+        "accept_us": round(avg["accept_us"], 3),
+        "prompt_cpy_us": round(avg["prompt_cpy_us"], 3),
+        "draft_us": round(avg["draft_us"], 3),
+        "seq_rm_us": round(avg["seq_rm_us"], 3),
+        "components_sum_us": round(comp_sum_us, 3),
+        "dominant_component": dom_key[:-3],
+        "dominant_us": round(avg[dom_key], 3),
+        "pct_of_total": pct_of_total,
+    }
+
+
+def decompose_l4_inter_eval_gap(
+    l4_inter_eval_gap_us: float,
+    host_gap: dict[str, Any],
+) -> dict[str, Any]:
+    """MECE-exact decomposition of L4_inter_eval_gap using [ORION_W4_HOST_GAP] telemetry."""
+    gap_us = max(0.0, float(l4_inter_eval_gap_us))
+    raw_comp_us = {k[:-3]: max(0.0, float(host_gap.get(k, 0.0) or 0.0)) for k in HOST_GAP_COMPONENT_KEYS}
+    raw_sum_us = sum(raw_comp_us.values())
+
+    if raw_sum_us <= 0.0:
+        scale_factor = 1.0
+        scaled_to_fit = False
+        attr_us = {name: 0.0 for name in raw_comp_us}
+        attr_us["other_unattributed"] = gap_us
+        coverage_pct = 0.0
+    elif raw_sum_us <= gap_us:
+        scale_factor = 1.0
+        scaled_to_fit = False
+        attr_us = dict(raw_comp_us)
+        attr_us["other_unattributed"] = max(0.0, gap_us - raw_sum_us)
+        coverage_pct = 100.0 * raw_sum_us / max(1e-9, gap_us)
+    else:
+        scale_factor = gap_us / raw_sum_us if gap_us > 0.0 else 0.0
+        scaled_to_fit = True
+        attr_us = {name: val * scale_factor for name, val in raw_comp_us.items()}
+        attr_us["other_unattributed"] = 0.0
+        coverage_pct = 100.0 if gap_us > 0.0 else 0.0
+
+    conservation_err_us = abs(sum(attr_us.values()) - gap_us)
+    dom_comp = max(raw_comp_us.items(), key=lambda kv: kv[1])[0]
+    return {
+        "l4_inter_eval_gap_ms": round(gap_us / 1000.0, 4),
+        "host_gap_raw_total_ms": round(raw_sum_us / 1000.0, 4),
+        "evals": int(host_gap.get("evals", 0)),
+        "n_records": int(host_gap.get("n_records", 1)),
+        "scaled_to_fit": scaled_to_fit,
+        "scale_factor": round(scale_factor, 4),
+        "coverage_pct": round(coverage_pct, 2),
+        "dominant_component": dom_comp,
+        "raw_us": {name: round(val, 3) for name, val in raw_comp_us.items()},
+        "attributed_ms_per_eval": {name: round(val / 1000.0, 4) for name, val in attr_us.items()},
+        "pct_of_inter_eval_gap": {
+            name: round(100.0 * val / max(1e-9, gap_us), 2) if gap_us > 0.0 else 0.0
+            for name, val in attr_us.items()
+        },
+        "conservation_err_us": conservation_err_us,
+    }
 
 
 def parse_mct1_trace(path: str | Path) -> dict[str, Any]:
@@ -1166,6 +1289,14 @@ def _chi2_crit_per_df(df: int, z: float) -> float:
     return max(1.0, term ** 3)
 
 
+def wilson_hilferty_z(nis: float, df: int) -> float:
+    """Wilson-Hilferty cube-root normal score z_WH for chi-squared NIS (Bar-Shalom et al.)."""
+    d = max(1.0, float(df))
+    ratio = max(0.0, float(nis) / d)
+    v = 2.0 / (9.0 * d)
+    return ((ratio ** (1.0 / 3.0)) - (1.0 - v)) / math.sqrt(v)
+
+
 def _extract_bw_ci_half(raw_silicon: dict[str, Any]) -> tuple[float, float, float, float]:
     """Return (delta_bw_gpu, delta_bw_cpu, delta_beta_h2d, clock_align_bound_ns)."""
     der = raw_silicon.get("derived") or {}
@@ -1217,11 +1348,17 @@ def compute_gray_box_residual(
     """Compare observed steady-state target evals against white-box predict_hybrid_step()."""
     if not eval_diags:
         return {
+            "df": 0,
             "mean_t_obs_ms": 0.0,
             "mean_t_hat_ms": 0.0,
             "mean_residual_ms": 0.0,
+            "mae_ms": 0.0,
+            "median_ape_pct": 0.0,
+            "max_ape_pct": 0.0,
+            "smape_pct": 0.0,
             "unexplained_pct": 0.0,
             "mean_nis": 0.0,
+            "z_wh": 0.0,
             "chi2_95_per_df": _chi2_crit_per_df(1, 1.64485),
             "chi2_99_per_df": _chi2_crit_per_df(1, 2.32635),
             "status": "CALIBRATED",
@@ -1298,7 +1435,19 @@ def compute_gray_box_residual(
     mean_obs = sum(t_walls) / float(n)
     mean_hat = sum(t_hats) / float(n)
     mean_r = sum(residuals) / float(n)
-    mean_nis = sum(nis_vals) / float(n)
+    nis_sum = sum(nis_vals)
+    mean_nis = nis_sum / float(n)
+    z_wh = wilson_hilferty_z(nis_sum, n)
+    abs_errs_us = [abs(r) for r in residuals]
+    mae_ms = (sum(abs_errs_us) / float(n)) / 1000.0
+    ape_pcts = [100.0 * abs(r) / max(1e-6, abs(obs)) for obs, r in zip(t_walls, residuals)]
+    median_ape_pct = statistics.median(ape_pcts)
+    max_ape_pct = max(ape_pcts)
+    smape_pcts = [
+        0.0 if (abs(obs) + abs(hat)) <= 1e-12 else 200.0 * abs(r) / (abs(obs) + abs(hat))
+        for obs, hat, r in zip(t_walls, t_hats, residuals)
+    ]
+    smape_pct = sum(smape_pcts) / float(n)
     unexpl_pct = 100.0 * abs(mean_r) / max(1e-6, mean_obs)
     th95 = _chi2_crit_per_df(n, 1.64485)
     th99 = _chi2_crit_per_df(n, 2.32635)
@@ -1325,11 +1474,17 @@ def compute_gray_box_residual(
         )
 
     return {
+        "df": n,
         "mean_t_obs_ms": round(mean_obs / 1000.0, 3),
         "mean_t_hat_ms": round(mean_hat / 1000.0, 3),
         "mean_residual_ms": round(mean_r / 1000.0, 3),
+        "mae_ms": round(mae_ms, 3),
+        "median_ape_pct": round(median_ape_pct, 2),
+        "max_ape_pct": round(max_ape_pct, 2),
+        "smape_pct": round(smape_pct, 2),
         "unexplained_pct": round(unexpl_pct, 2),
         "mean_nis": round(mean_nis, 3),
+        "z_wh": round(z_wh, 4),
         "chi2_95_per_df": round(th95, 3),
         "chi2_99_per_df": round(th99, 3),
         "status": status,
@@ -1541,6 +1696,7 @@ def diagnose_session(
     trace_path: str | Path,
     metrics_src: str | Path | None = None,
     moe_log_path: str | Path | None = None,
+    host_gap_log_path: str | Path | None = None,
     mct1_path: str | Path | None = None,
     health_json_path: str | Path | dict[str, Any] | None = None,
     live_health: bool = False,
@@ -1570,6 +1726,19 @@ def diagnose_session(
 
     metrics = parse_prometheus_metrics(metrics_src) if metrics_src is not None else None
     moe_log = parse_moe_cache_log(moe_log_path) if moe_log_path is not None else None
+    host_gap: dict[str, Any] | None = None
+    if host_gap_log_path is not None:
+        if isinstance(host_gap_log_path, Path):
+            host_gap = parse_host_gap_log(host_gap_log_path)
+        else:
+            raw_hg = str(host_gap_log_path)
+            is_file = False
+            if "\n" not in raw_hg and len(raw_hg) <= 4096:
+                try:
+                    is_file = Path(raw_hg).is_file()
+                except OSError:
+                    is_file = False
+            host_gap = parse_host_gap_log(Path(raw_hg) if is_file else raw_hg)
     mct1 = parse_mct1_trace(mct1_path) if mct1_path is not None else None
     if isinstance(health_json_path, dict):
         health_snap = dict(health_json_path)
@@ -1690,6 +1859,13 @@ def diagnose_session(
     pct_of_total = {k: round(100.0 * session_buckets[k] / t_tot_denom, 2) for k in MECE_KEYS}
     per_eval_ms = {k: round((session_buckets[k] / float(n_tgt)) / 1000.0, 3) for k in MECE_KEYS}
     sub_per_eval_ms = {k: round((v / float(n_tgt)) / 1000.0, 3) for k, v in session_sub.items()}
+
+    host_gap_decomp: dict[str, Any] | None = None
+    if host_gap is not None:
+        l4_gap_per_eval_us = session_sub["L4_inter_eval_gap"] / float(n_tgt)
+        host_gap_decomp = decompose_l4_inter_eval_gap(l4_gap_per_eval_us, host_gap)
+        for comp_name, comp_ms in host_gap_decomp["attributed_ms_per_eval"].items():
+            sub_per_eval_ms[f"L4_hg_{comp_name}"] = round(float(comp_ms), 4)
 
     # Gray-Box Residual & NIS (Section 6)
     gray_box = compute_gray_box_residual(target_diags, silicon, raw_silicon)
@@ -1974,14 +2150,21 @@ def diagnose_session(
             ))
         elif l4_wall_pct > 10.0:
             sav = round(0.7 * per_eval_ms["L4_control_draft_gap"], 2)
+            l4_evid = f"L4 gap+draft={per_eval_ms['L4_control_draft_gap']:.2f}ms ({l4_wall_pct:.1f}%)"
+            l4_act = "Reduce inter-eval sampling/HTTP/draft overhead."
+            if host_gap_decomp is not None:
+                dom_c = str(host_gap_decomp["dominant_component"])
+                dom_ms = float(host_gap_decomp["attributed_ms_per_eval"].get(dom_c, 0.0))
+                l4_evid = f"{l4_evid}; hg_dom={dom_c}({dom_ms:.2f}ms)"
+                l4_act = f"Target dominant [ORION_W4_HOST_GAP] phase '{dom_c}' (verify ORION_DISABLE_W4_HOST_GAP_OPT=0)."
             raw_levers.append(LeverRecommendation(
                 lever_id="l4_reduce_inter_eval_gap",
                 layer="L4",
                 est_saving_ms_per_eval=sav,
                 est_speedup_x=_sp(sav),
                 effort="CONFIG",
-                evidence=f"L4 gap+draft={per_eval_ms['L4_control_draft_gap']:.2f}ms ({l4_wall_pct:.1f}%)",
-                action="Reduce inter-eval sampling/HTTP/draft overhead.",
+                evidence=l4_evid,
+                action=l4_act,
                 title="Reduce L4 inter-eval and draft overhead",
             ))
     if sub_per_eval_ms["L3_copy_wgt"] > 0.5 and (copy_wgt_pct > 5.0 or l3_trig):
@@ -2100,6 +2283,8 @@ def diagnose_session(
         completeness_notes.append("Hybrid MoE hit rate estimated from bandwidth ratio; pass --moe-log for exact hit_rate_obs.")
     if mct1 is None:
         completeness_notes.append("No --mct1 trace supplied: mrc_policy_gap_pct omitted.")
+    if host_gap_log_path is not None and host_gap is None:
+        completeness_notes.append("host_gap_log_path supplied but contained no [ORION_W4_HOST_GAP] lines.")
     if opaque_graph_count > 0:
         completeness_notes.append(
             "partially_observed (disable CUDA graphs or inspect capture eval for per-op L1 drill-down)"
@@ -2134,6 +2319,7 @@ def diagnose_session(
             "data_completeness": {
                 "has_metrics": metrics is not None,
                 "has_moe_log": moe_log is not None,
+                "has_host_gap_log": host_gap is not None,
                 "has_mct1": mct1 is not None,
                 "has_live_health": bool(live_health or health_json_path is not None),
                 "moe_hit_rate_source": sorted(moe_hr_sources)[0] if moe_hr_sources else "none",
@@ -2146,6 +2332,7 @@ def diagnose_session(
             "per_eval_ms": per_eval_ms,
             "pct_of_total": pct_of_total,
             "sub_buckets_ms_per_eval": sub_per_eval_ms,
+            "l4_host_gap_decomposition": host_gap_decomp,
             "mece_conservation_err_us": mece_err_us,
         },
         "gray_box_residual": gray_box,
@@ -2161,6 +2348,8 @@ def diagnose_session(
                 "prefill_share_pct": prefill_share_pct,
                 "requests_deferred": metrics.requests_deferred if metrics else None,
                 "n_busy_slots_per_decode": metrics.n_busy_slots_per_decode if metrics else None,
+                "host_gap_telemetry": host_gap,
+                "l4_inter_eval_gap_decomposition": host_gap_decomp,
             },
             "L3": {
                 "triggered": l3_trig,
@@ -2243,6 +2432,17 @@ def diagnose_report_to_ascii(report: dict[str, Any], max_width: int = 74) -> str
         border,
         _row(f"MECE WALL-TIME WATERFALL (100.00% conserved, err={wf['mece_conservation_err_us']:.3f} us)"),
         _row(f"  L4 Control/Draft/Gap : {pe['L4_control_draft_gap']:6.2f} ms/ev ({pc['L4_control_draft_gap']:4.1f}%) {_bar20(pc['L4_control_draft_gap'])}"),
+    ]
+    hg_dec = wf.get("l4_host_gap_decomposition")
+    if isinstance(hg_dec, dict):
+        am = hg_dec.get("attributed_ms_per_eval") or {}
+        lines.append(
+            _row(
+                f"     - host_gap: cln={am.get('smpl_clone', 0.0):.2f} ver={am.get('verify', 0.0):.2f} "
+                f"cpy={am.get('prompt_cpy', 0.0):.2f} drf={am.get('draft', 0.0):.2f} oth={am.get('other_unattributed', 0.0):.2f}ms"
+            )
+        )
+    lines.extend([
         _row(f"  L3 MoE Miss + Refill : {pe['L3_moe_miss_refill']:6.2f} ms/ev ({pc['L3_moe_miss_refill']:4.1f}%) {_bar20(pc['L3_moe_miss_refill'])}"),
         _row(f"     - CPU miss excess : {sb['L3_cpu_miss_excess']:6.2f} ms/ev | copy_wgt+DMA: {sb['L3_copy_wgt'] + sb['L3_dma_refill_crit']:.2f} ms/ev"),
         _row(f"  L2 DAG/Sync/IMC Bus  : {pe['L2_dag_sync_imc']:6.2f} ms/ev ({pc['L2_dag_sync_imc']:4.1f}%) {_bar20(pc['L2_dag_sync_imc'])}"),
@@ -2254,8 +2454,9 @@ def diagnose_report_to_ascii(report: dict[str, Any], max_width: int = 74) -> str
         border,
         _row("GRAY-BOX RESIDUAL & NIS ANOMALY GATE"),
         _row(f"  T_obs={gb['mean_t_obs_ms']:.2f}ms vs T_hat={gb['mean_t_hat_ms']:.2f}ms | r={gb['mean_residual_ms']:+.2f}ms ({gb['unexplained_pct']:.1f}%)"),
-        _row(f"  Mean NIS={gb['mean_nis']:.2f} (chi2_99={gb['chi2_99_per_df']:.2f}) -> [{gb['status']}]"),
-    ]
+        _row(f"  NIS={gb['mean_nis']:.2f} z_WH={gb.get('z_wh', 0.0):+.2f} (c99={gb['chi2_99_per_df']:.2f}) -> [{gb['status']}]"),
+        _row(f"  MAE={gb.get('mae_ms', 0.0):.2f}ms MdAPE={gb.get('median_ape_pct', 0.0):.1f}% MaxAPE={gb.get('max_ape_pct', 0.0):.1f}% sMAPE={gb.get('smape_pct', 0.0):.1f}%"),
+    ])
     if gb.get("anti_aliasing_warning"):
         src = gb["primary_residual_source"]
         sv = gb["sub_residuals_ms"][src]

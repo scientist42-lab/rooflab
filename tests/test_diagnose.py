@@ -1,4 +1,4 @@
-"""Deterministic unit tests for `orion-opt-lab diagnose` (11 tests, pure CPU)."""
+"""Deterministic unit tests for `orion-opt-lab diagnose` (16 tests, pure CPU)."""
 
 from __future__ import annotations
 
@@ -16,18 +16,22 @@ from orion_opt_lab.dag_solver import SiliconModel, predict_hybrid_step
 from orion_opt_lab.hw_probe import fit_silicon_parameters
 from orion_opt_lab.diagnose import (
     MECE_KEYS,
+    _chi2_crit_per_df,
     _extract_bw_ci_half,
     _parse_proc_stat_total_and_steal,
     decompose_eval_mece,
+    decompose_l4_inter_eval_gap,
     diagnose_report_to_ascii,
     diagnose_session,
     evaluate_l0_health,
     is_moe_cpu_split,
+    parse_host_gap_log,
     parse_mct1_trace,
     parse_moe_cache_log,
     parse_prof2_trace,
     parse_prometheus_metrics,
     sample_live_host_health,
+    wilson_hilferty_z,
 )
 from tests.test_hw_probe import _make_synthetic_silicon_profile
 
@@ -778,6 +782,168 @@ class TestDiagnoseEngine(unittest.TestCase):
         self.assertEqual(snap_nv["nvml_reason_samples"], [0x04])
         self.assertAlmostEqual(snap_nv["gpu_clock_sm_mhz"], 1392.0, places=2)
         self.assertAlmostEqual(snap_nv["gpu_power_w"], 24.5, places=2)
+
+    def test_wilson_hilferty_z_and_forecast_error_metrics(self) -> None:
+        import math
+
+        # 1) Exact inverse identity with Bar-Shalom et al. Wilson-Hilferty cube-root normal transform
+        for df in (1, 5, 20):
+            for z_ref in (1.64485, 2.32635):
+                crit = _chi2_crit_per_df(df, z_ref)
+                z_calc = wilson_hilferty_z(crit * df, df)
+                self.assertAlmostEqual(z_calc, z_ref, places=6)
+            # Zero residual (nis=0) stays strictly finite and negative
+            z_zero = wilson_hilferty_z(0.0, df)
+            self.assertTrue(math.isfinite(z_zero))
+            self.assertLess(z_zero, 0.0)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sil = _make_p52_silicon()
+            smod = SiliconModel.from_silicon_json(sil)
+            pred = predict_hybrid_step(
+                smod, gpu_bytes=160_000_000.0, cpu_bytes=0.0, n_gpu_launches=1,
+                use_cuda_graph=False, overlap_gpu_cpu=False,
+            )
+            t_hat = float(pred["serial_us"])
+
+            # 2) Calibrated trace with 1 outlier eval: verifies Median APE < Max APE and exact sMAPE
+            multipliers = [1.01, 1.02, 1.01, 1.03, 1.50]  # 4 tight + 1 outlier (after warmup skip)
+            recs = []
+            t = 0.0
+            for tok, mult in enumerate([1.00] + multipliers):
+                dur = t_hat * mult
+                recs.append({
+                    "op_idx": 0, "op_name": "dense-0", "op_type": "MUL_MAT", "backend": "CUDA0",
+                    "host_start_us": t, "host_end_us": t + 40.0,
+                    "gpu_start_us": t, "gpu_end_us": t + dur,
+                    "bytes_read": 160_000_000, "bytes_written": 0, "layer_id": 0, "token_idx": tok,
+                })
+                t += dur + 20.0
+            tr_p = _write_jsonl(root / "wh_err.jsonl", recs)
+            rep = diagnose_session(silicon_path=sil, trace_path=tr_p, skip_warmup_evals=1)
+            gb = rep["gray_box_residual"]
+            self.assertEqual(gb["df"], 5)
+            for key in ("z_wh", "mae_ms", "median_ape_pct", "max_ape_pct", "smape_pct"):
+                self.assertIn(key, gb)
+                self.assertTrue(math.isfinite(float(gb[key])))
+            # Exact expected z_wh consistency with mean_nis
+            self.assertAlmostEqual(gb["z_wh"], wilson_hilferty_z(gb["mean_nis"] * gb["df"], gb["df"]), places=2)
+            # Median APE (~2%) must resist the 1.5x outlier (~33.3% APE -> Max APE)
+            self.assertLess(gb["median_ape_pct"], 5.0)
+            self.assertGreater(gb["max_ape_pct"], 25.0)
+            self.assertLess(gb["median_ape_pct"], gb["max_ape_pct"])
+            self.assertGreater(gb["mae_ms"], 0.0)
+            self.assertGreater(gb["smape_pct"], 0.0)
+            # Check strict JSON allow_nan=False and <=74-col ASCII rendering
+            js = json.dumps(rep, allow_nan=False)
+            self.assertNotIn("\u2014", js)
+            self.assertNotIn("\u2013", js)
+            ascii_out = diagnose_report_to_ascii(rep, max_width=74)
+            self.assertIn("z_WH=", ascii_out)
+            self.assertIn("MdAPE=", ascii_out)
+            for line in ascii_out.splitlines():
+                self.assertLessEqual(len(line), 74)
+                self.assertNotIn("\u2014", line)
+                self.assertNotIn("\u2013", line)
+
+    def test_parse_host_gap_log_and_l4_inter_eval_gap_decomposition(self) -> None:
+        # 1) Empty / non-matching / evals=0 returns None cleanly
+        self.assertIsNone(parse_host_gap_log("random server startup log\nno host gap here\n"))
+        self.assertIsNone(
+            parse_host_gap_log(
+                "[ORION_W4_HOST_GAP] evals=0 total_us=0.0 smpl_clone_us=0.0 verify_us=0.0 "
+                "accept_us=0.0 prompt_cpy_us=0.0 draft_us=0.0 seq_rm_us=0.0\n"
+            )
+        )
+
+        # 2) Multi-line eval-weighted aggregation (100 evals + 300 evals = 400 evals)
+        multi_log = "\n".join([
+            "[ORION_W4_HOST_GAP] evals=100 total_us=1000.0 smpl_clone_us=400.0 verify_us=400.0 accept_us=20.0 prompt_cpy_us=80.0 draft_us=80.0 seq_rm_us=20.0",
+            "[ORION_W4_HOST_GAP] evals=300 total_us=600.0 smpl_clone_us=0.0 verify_us=400.0 accept_us=20.0 prompt_cpy_us=80.0 draft_us=80.0 seq_rm_us=20.0",
+        ])
+        parsed = parse_host_gap_log(multi_log)
+        self.assertIsNotNone(parsed)
+        assert parsed is not None
+        self.assertEqual(parsed["evals"], 400)
+        self.assertEqual(parsed["n_records"], 2)
+        self.assertAlmostEqual(parsed["total_us"], 700.0, places=3)
+        self.assertAlmostEqual(parsed["smpl_clone_us"], 100.0, places=3)
+        self.assertAlmostEqual(parsed["verify_us"], 400.0, places=3)
+        self.assertEqual(parsed["dominant_component"], "verify")
+
+        # 3) Direct decomposition: exact unscaled + scaled-to-fit both conserve gap within <1e-6 us
+        dec_exact = decompose_l4_inter_eval_gap(2000.0, parsed)
+        self.assertFalse(dec_exact["scaled_to_fit"])
+        self.assertAlmostEqual(dec_exact["scale_factor"], 1.0, places=4)
+        self.assertAlmostEqual(dec_exact["attributed_ms_per_eval"]["verify"], 0.4, places=4)
+        self.assertAlmostEqual(dec_exact["attributed_ms_per_eval"]["other_unattributed"], 1.3, places=4)
+        self.assertLess(dec_exact["conservation_err_us"], 1e-6)
+
+        dec_scaled = decompose_l4_inter_eval_gap(350.0, parsed)
+        self.assertTrue(dec_scaled["scaled_to_fit"])
+        self.assertAlmostEqual(dec_scaled["scale_factor"], 0.5, places=4)
+        self.assertAlmostEqual(dec_scaled["attributed_ms_per_eval"]["verify"], 0.2, places=4)
+        self.assertAlmostEqual(dec_scaled["attributed_ms_per_eval"]["other_unattributed"], 0.0, places=4)
+        self.assertLess(dec_scaled["conservation_err_us"], 1e-6)
+
+        # 4) End-to-end diagnose_session(..., host_gap_log_path=...) decomposes L4_inter_eval_gap
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sil = _make_p52_silicon()
+            recs = []
+            t = 0.0
+            # 5 target evals of 2.0 ms each with 3.0 ms inter-eval gap between consecutive evals
+            for tok in range(5):
+                recs.append({
+                    "op_idx": 0, "op_name": "attn-0", "op_type": "MUL_MAT", "backend": "CUDA0",
+                    "host_start_us": t, "host_end_us": t + 50.0,
+                    "gpu_start_us": t, "gpu_end_us": t + 2000.0,
+                    "bytes_read": 150_000_000, "bytes_written": 32768, "layer_id": 0, "token_idx": tok,
+                })
+                t += 5000.0  # 2000 us compute + 3000 us inter-eval gap
+            tr_p = _write_jsonl(root / "hg_trace.jsonl", recs)
+            hg_p = root / "server_host_gap.log"
+            hg_p.write_text(
+                "[ORION_W4_HOST_GAP] evals=148 total_us=1420.0 smpl_clone_us=520.0 verify_us=640.0 "
+                "accept_us=25.0 prompt_cpy_us=120.0 draft_us=95.0 seq_rm_us=20.0\n",
+                encoding="utf-8",
+            )
+            rep = diagnose_session(
+                silicon_path=sil, trace_path=tr_p, host_gap_log_path=hg_p, skip_warmup_evals=1,
+            )
+            wf = rep["mece_waterfall"]
+            self.assertLess(wf["mece_conservation_err_us"], 1e-6)
+            self.assertTrue(rep["trace_summary"]["data_completeness"]["has_host_gap_log"])
+            self.assertEqual(rep["primary_verdict"], "L4_CONTROL_BOUND")
+            hg_dec = wf["l4_host_gap_decomposition"]
+            self.assertIsNotNone(hg_dec)
+            self.assertEqual(hg_dec["dominant_component"], "verify")
+            self.assertFalse(hg_dec["scaled_to_fit"])
+            self.assertLess(hg_dec["conservation_err_us"], 1e-6)
+            # 4 analyzed target evals have 3 inter-eval gaps of 3.0 ms -> 2.25 ms/eval average
+            self.assertAlmostEqual(wf["sub_buckets_ms_per_eval"]["L4_inter_eval_gap"], 2.25, places=3)
+            self.assertAlmostEqual(wf["sub_buckets_ms_per_eval"]["L4_hg_smpl_clone"], 0.52, places=3)
+            self.assertAlmostEqual(wf["sub_buckets_ms_per_eval"]["L4_hg_verify"], 0.64, places=3)
+            self.assertAlmostEqual(wf["sub_buckets_ms_per_eval"]["L4_hg_other_unattributed"], 0.83, places=3)
+            self.assertEqual(rep["layers"]["L4"]["host_gap_telemetry"]["evals"], 148)
+            # Lever evidence reflects dominant host-gap phase
+            l4_lev = next(lv for lv in rep["top_levers"] if lv["lever_id"] == "l4_reduce_inter_eval_gap")
+            self.assertIn("hg_dom=verify", l4_lev["evidence"])
+            # Layer-0 health_status enum strictly stays in ("PASS", "WARN", "FAIL")
+            self.assertIn(rep["layers"]["L0"]["health_status"], ("PASS", "WARN", "FAIL"))
+            # ASCII box stays <=74 cols and includes host_gap decomposition line
+            ascii_out = diagnose_report_to_ascii(rep, max_width=74)
+            self.assertIn("host_gap:", ascii_out)
+            for line in ascii_out.splitlines():
+                self.assertLessEqual(len(line), 74)
+                self.assertNotIn("\u2014", line)
+                self.assertNotIn("\u2013", line)
+            # Strict RFC 8259 JSON serialization
+            js = json.dumps(rep, allow_nan=False)
+            self.assertNotIn("\u2014", js)
+            self.assertNotIn("\u2013", js)
+            self.assertNotIn("/home/", js)
 
 
 if __name__ == "__main__":

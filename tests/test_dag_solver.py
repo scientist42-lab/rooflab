@@ -20,6 +20,8 @@ from orion_opt_lab.dag_solver import (
     karp_max_cycle_mean,
     loggp_control_us,
     min_buffer_depth,
+    multiplicative_tdp_overlap_us,
+    occupancy_logged_bytes_dedup,
     pcie_transfer_us,
     predict_hybrid_step,
     solve_dag_cpm,
@@ -180,7 +182,7 @@ class TestDagSolverLaws2And3(unittest.TestCase):
         self.assertAlmostEqual(l4.beta_h2d_pageable_gbps, 4.24, places=2)
         self.assertGreater(l4.gpu_quant_tops, 200.0)
 
-        # 12 GB uncached S1b pageable staging -> ~1.67 s at sqrt(12.13 * 4.24) = 7.17 GB/s vs ~0.99 s pinned
+        # 12 GB uncached S1b staging -> ~1.61 s at serial harmonic 1/(1/12.13 + 1/19.5) = 7.48 GB/s vs ~0.99 s pinned
         t_pag = stage_wgt_transfer_us(12e9, l4, n_stages=60, pinned=False)
         t_pin = stage_wgt_transfer_us(12e9, l4, n_stages=60, pinned=True)
         self.assertGreater(t_pag, 1.5e6)
@@ -236,6 +238,59 @@ class TestDagSolverLaws2And3(unittest.TestCase):
         # Expected t_cpu_solo ~ 1e9/20.315e9*1e6 + 30*95 = 52075 us (>> 32927 us peak)
         self.assertGreater(part_ovl["t_cpu_solo_us"], 51000.0)
         self.assertGreater(part_ovl["overlapped_us"], full_ovl["overlapped_us"] + 20000.0)
+
+    def test_v31_serial_harmonic_vs_pipelined_stage_wgt(self) -> None:
+        l4 = SiliconModel(
+            profile_id="sm_89", bw_cpu_gbps=65.5, bw_cpu_copy_gbps=48.668,
+            beta_h2d_gbps=12.126, beta_h2d_pageable_gbps=4.243, alpha_us=7.5, t_sync_us=2.0,
+        )
+        # Serial harmonic: bw_bounce = 0.5*48.668 = 24.334 -> beta_harm = 1/(1/12.126 + 1/24.334) = 8.093 GB/s
+        t_serial = stage_wgt_transfer_us(12.08e9, l4, n_stages=92, pinned=False, pipelined=False)
+        t_pipe = stage_wgt_transfer_us(12.08e9, l4, n_stages=92, pinned=False, pipelined=True)
+        t_chunked = stage_wgt_transfer_us(
+            12.08e9, l4, n_stages=92, pinned=False, pipelined=True, chunk_bytes=4 * 1024 * 1024,
+        )
+        t_full_chunk = stage_wgt_transfer_us(
+            12.08e9, l4, n_stages=92, pinned=False, pipelined=True, chunk_bytes=1e12,
+        )
+        t_pin = stage_wgt_transfer_us(12.08e9, l4, n_stages=92, pinned=True)
+        self.assertAlmostEqual(t_serial, 1493900.0, delta=2500.0)
+        # Exact pipeline identity: chunk_bytes >= stage size collapses identically to serial harmonic
+        self.assertAlmostEqual(t_full_chunk, t_serial, places=2)
+        # Strict physical ordering: pinned <= pipelined < chunked < serial harmonic
+        self.assertLessEqual(t_pin, t_pipe + 1e-6)
+        self.assertLess(t_pipe, t_chunked)
+        self.assertLess(t_chunked, t_serial)
+
+    def test_v31_multiplicative_tdp_overlap_and_occupancy_alias(self) -> None:
+        # Exact symmetric case: t_g=40ms, t_c=50ms, s_g=s_c=0.80 -> 50 + 40*(0.2/0.8) = 60.0 ms (v3 additive was 58.0 ms)
+        self.assertAlmostEqual(multiplicative_tdp_overlap_us(40000.0, 50000.0, 0.80, 0.80, True), 60000.0, places=2)
+        # Symmetric severe droop: s_g=s_c=0.70 -> 50 + 40*(0.3/0.7) = 67.143 ms (v3 additive was 62.0 ms)
+        self.assertAlmostEqual(multiplicative_tdp_overlap_us(40000.0, 50000.0, 0.70, 0.70, True), 67142.857, places=2)
+        # Slack-hidden GPU droop: s_c=1.0, s_g=0.85 -> GPU finishes at 47.06ms < 50ms -> zero TDP tax
+        self.assertAlmostEqual(multiplicative_tdp_overlap_us(40000.0, 50000.0, 0.85, 1.00, True), 50000.0, places=2)
+        # Shared TDP off -> exact max(t_g, t_c)
+        self.assertAlmostEqual(multiplicative_tdp_overlap_us(40000.0, 50000.0, 0.70, 0.70, False), 50000.0, places=2)
+
+        # End-to-end predict_hybrid_step check with partial GPU shadow + shared TDP
+        laptop = SiliconModel(
+            profile_id="sm_61_tdp", bw_cpu_gbps=20.0, bw_gpu_gbps=100.0,
+            shared_tdp_detected=True, gpu_clock_ret_both=0.80, cpu_clock_ret_both=0.80,
+        )
+        # gpu_bytes=4e9 -> 40ms GPU; cpu_bytes=1e9 -> 50ms CPU; full shadow -> t_tdp=10ms, overlapped=60ms
+        full = predict_hybrid_step(laptop, gpu_bytes=4e9, cpu_bytes=1e9, gpu_overlap_shadow_frac=1.0, overlap_gpu_cpu=True)
+        self.assertAlmostEqual(full["t_tdp_us"], 10000.0, places=1)
+        self.assertAlmostEqual(full["overlapped_us"], 60000.0, places=1)
+        # Half shadow: 20ms serial GPU + 20ms shadow GPU overlapping 50ms CPU -> t_tdp = 20*(0.2/0.8) = 5ms, total = 75ms
+        half = predict_hybrid_step(laptop, gpu_bytes=4e9, cpu_bytes=1e9, gpu_overlap_shadow_frac=0.5, overlap_gpu_cpu=True)
+        self.assertAlmostEqual(half["t_tdp_us"], 5000.0, places=1)
+        self.assertAlmostEqual(half["overlapped_us"], 75000.0, places=1)
+
+        # Classical Occupancy alias parity & correlation sign convention (gamma=0 indep, gamma=0.95 correlated)
+        self.assertEqual(occupancy_logged_bytes_dedup(4, 128, 8, 0.31), cc_logged_bytes_dedup(4, 128, 8, 0.31))
+        d_indep, _ = occupancy_logged_bytes_dedup(4, 128, 8, gamma=0.0)
+        d_corr, _ = occupancy_logged_bytes_dedup(4, 128, 8, gamma=0.95)
+        self.assertGreater(d_indep, d_corr)
 
 
 if __name__ == "__main__":

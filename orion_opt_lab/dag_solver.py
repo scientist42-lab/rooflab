@@ -1,10 +1,17 @@
 """Laws 1-3: Coupled Resource, Contention, and Max-Plus Critical-Path DAG Solver.
 
-Parameterized directly from Layer 0 `silicon_profile.json` measurements:
+Explicit two-layer parameterization (System Model v3.1):
+  - Layer 0 (`SiliconModel`): Pure silicon constants measured by micro-probes
+    (`silicon_profile.json`), with zero LLM trace fitting.
+  - Layer 1 (kernel/arch priors): First-principles attainment (`gpu_mem_attainment`),
+    small-op non-overlapping floor (`T_nOL`), CPU split barrier, and Classical
+    Occupancy correlation (`gamma`).
   - Law 2: Exact periodic Max-Plus cycle mean (Dinkelbach/Lawler cycle-ratio for
     delays h >= 0), finite-DAG CPM, Theorem 1 overlap, and Theorem 2 buffer depth.
   - Law 3: Coupled IMC+PCIe-DMA contention (`k_cpu_dma`, `k_dma_cpu`), PCIe
-    `alpha + size/beta`, UMA sub-additive pool scaling, and shared-TDP slowdown.
+    `alpha + size/beta`, Jacob-Ng-Wang two-stage `copy_wgt` staging (serial
+    harmonic default + optional chunked pipeline), UMA sub-additive pool scaling,
+    and exact piecewise multiplicative shared-TDP slowdown.
 """
 
 from __future__ import annotations
@@ -322,7 +329,36 @@ def effective_pool_bw(solo_bw_gbps: float, active_consumers: int, alpha_pool: fl
 
 
 def thermal_penalty_us(obs_us: float, f_obs_mhz: float, f_nom_mhz: float, beta_freq: float = 1.0) -> float:
+    """Exact inverse thermal penalty from observed duration: t_obs - t_nom = t_obs * (1 - s)."""
     return 0.0 if (f_nom_mhz <= 1e-6 or obs_us <= 0.0) else obs_us * max(0.0, 1.0 - f_obs_mhz / f_nom_mhz) * max(0.0, beta_freq)
+
+
+def multiplicative_tdp_overlap_us(
+    t_gpu_shadow_us: float,
+    t_cpu_eff_us: float,
+    gpu_clock_ret_both: float = 1.0,
+    cpu_clock_ret_both: float = 1.0,
+    shared_tdp_detected: bool = True,
+) -> float:
+    """Exact piecewise-constant multiplicative clock-retention integral for concurrent CPU+GPU.
+
+    While both engines execute concurrently, GPU advances at rate s_g and CPU at rate s_c.
+    The overlap window ends at T_ovl = min(t_g / s_g, t_c / s_c); remaining solo work then
+    completes at nominal rate 1.0. Guaranteed >= max(t_g, t_c) for all s_g, s_c in (0, 1].
+    """
+    t_g = max(0.0, float(t_gpu_shadow_us))
+    t_c = max(0.0, float(t_cpu_eff_us))
+    base = max(t_g, t_c)
+    if not shared_tdp_detected or t_g <= 0.0 or t_c <= 0.0:
+        return base
+    s_g = max(0.1, min(1.0, float(gpu_clock_ret_both)))
+    s_c = max(0.1, min(1.0, float(cpu_clock_ret_both)))
+    if s_g >= 1.0 and s_c >= 1.0:
+        return base
+    t_ovl = min(t_g / s_g, t_c / s_c)
+    rem_g = max(0.0, t_g - s_g * t_ovl)
+    rem_c = max(0.0, t_c - s_c * t_ovl)
+    return max(base, t_ovl + rem_g + rem_c)
 
 
 def pcie_transfer_us(size_bytes: float, model: SiliconModel, *, direction: str = "h2d", cpu_concurrent: bool = False, n_transfers: int = 1) -> float:
@@ -355,10 +391,13 @@ def cc_logged_bytes_dedup(
     experts_active: int = 8,
     gamma: float = 0.31,
 ) -> tuple[float, float]:
-    """Return (mem_dedup_ratio, compute_mult) for ggml's min(E, B*k) logged MUL_MAT_ID bytes.
+    """Return (mem_dedup_ratio, compute_mult) via Classical Occupancy (Mitzenmacher & Upfal Ch. 5).
 
-    At small B (B*k < E), ggml logs B*k linear expert bytes whereas DRAM reads only E_unique(B).
-    At large B (B*k >= E), ggml caps logged bytes at the full table E while compute still executes B*k.
+    Models ggml's min(E, B*k) logged MUL_MAT_ID bytes:
+      - At small B (B*k < E), ggml logs B*k linear expert bytes whereas DRAM reads E_unique(B).
+      - At large B (B*k >= E), ggml caps logged bytes at E while compute still executes B*k.
+    Convention: `gamma` in [0, 0.95] is routing correlation strength (0 = independent occupancy,
+    1 = identical expert set), so the independence weight is `(1 - gamma)`.
     """
     b = max(1, int(batch_size))
     e_cnt = max(1, int(expert_count))
@@ -374,8 +413,15 @@ def cc_logged_bytes_dedup(
     return (mem_ratio, comp_mult)
 
 
+occupancy_logged_bytes_dedup = cc_logged_bytes_dedup
+
+
 def gpu_mem_attainment(model: SiliconModel, batch_size: int, n_gpu_launches: int) -> float:
-    """First-principles GPU memory bandwidth attainment eta_gpu_mem(B, arch) from Layer-0 geometry."""
+    """Layer-1 architecture/kernel prior: GPU memory bandwidth attainment eta_gpu_mem(B, arch).
+
+    Scales Layer-0 `bw_gpu_gbps` (`peak_read_gbps`) for quantized MMVQ/MMQ warp dequantization,
+    non-128B block alignment, and L2 cache residency across Pascal/Turing/Ampere+ geometries.
+    """
     if n_gpu_launches <= 8 or model.gpu_cc_major <= 0:
         return 1.0
     b_int = max(1, int(batch_size))
@@ -403,20 +449,44 @@ def stage_wgt_transfer_us(
     *,
     n_stages: int = 1,
     pinned: bool = False,
+    pipelined: bool = False,
+    chunk_bytes: float = 0.0,
 ) -> float:
-    """Predict S1b copy_wgt PCIe staging latency using Layer-0 pinned vs pageable H2D constants."""
+    """Predict S1b copy_wgt PCIe staging latency via Jacob-Ng-Wang two-stage bounce physics.
+
+    Host mmap -> pinned bounce ring transfers 2*S DRAM bytes (1R+1W), so payload bounce rate
+    is bw_bounce = 0.5 * bw_cpu_copy_gbps.
+      - pinned=True: direct PCIe H2D at beta_h2d_gbps.
+      - pinned=False, pipelined=False (default): exact serial harmonic sum
+        beta_serial = 1 / (1/beta_pin + 1/bw_bounce).
+      - pinned=False, pipelined=True: double-buffered chunk pipeline at
+        beta_pipe = min(beta_pin, bw_bounce), plus exact fill/drain when chunk_bytes > 0.
+    """
     if stage_wgt_bytes <= 0.0 or model.is_uma:
         return 0.0
+    stages = float(max(1, int(n_stages)))
+    fixed_us = stages * (model.alpha_us + model.t_sync_us)
     beta_pin = max(0.1, model.beta_h2d_gbps)
     if pinned:
-        beta_stage = beta_pin
-    elif model.beta_h2d_pageable_gbps > 0.5:
-        # Unregistered mmap staging through pinned bounce ring sits at geometric mean of pin & pageable H2D
-        beta_stage = math.sqrt(beta_pin * model.beta_h2d_pageable_gbps)
+        return fixed_us + (stage_wgt_bytes / 1e9) / beta_pin * 1e6
+    cpu_copy = model.bw_cpu_copy_gbps if model.bw_cpu_copy_gbps > 0.1 else model.bw_cpu_gbps
+    if cpu_copy > 0.1:
+        bw_bounce = max(0.1, 0.5 * cpu_copy)
+        if pipelined:
+            beta_pipe = min(beta_pin, bw_bounce)
+            xfer_us = (stage_wgt_bytes / 1e9) / beta_pipe * 1e6
+            if chunk_bytes > 0.0:
+                s_avg = stage_wgt_bytes / stages
+                c_eff = min(s_avg, float(chunk_bytes))
+                fill_drain_s = (c_eff / 1e9) * ((1.0 / beta_pin) + (1.0 / bw_bounce) - (1.0 / beta_pipe))
+                xfer_us += stages * fill_drain_s * 1e6
+            return fixed_us + xfer_us
+        beta_stage = 1.0 / ((1.0 / beta_pin) + (1.0 / bw_bounce))
+    elif model.beta_h2d_pageable_gbps > 0.1:
+        beta_stage = model.beta_h2d_pageable_gbps
     else:
-        bw_bounce = 0.55 * max(1.0, model.bw_cpu_copy_gbps or model.bw_cpu_gbps)
-        beta_stage = (beta_pin * bw_bounce) / max(0.1, beta_pin + bw_bounce)
-    return float(max(1, int(n_stages))) * (model.alpha_us + model.t_sync_us) + (stage_wgt_bytes / 1e9) / max(0.1, beta_stage) * 1e6
+        beta_stage = beta_pin
+    return fixed_us + (stage_wgt_bytes / 1e9) / max(0.1, beta_stage) * 1e6
 
 
 def predict_hybrid_step(
@@ -506,12 +576,22 @@ def predict_hybrid_step(
     )
     t_pcie_tot = t_pcie + t_sync_handoff
     t_ctrl = loggp_control_us(n_gpu_launches, model, use_cuda_graph=use_cuda_graph)
-    t_tdp = (min(t_gpu, t_cpu_eff) * max(0.0, 1.0 - min(model.cpu_clock_ret_both, model.gpu_clock_ret_both))) if (overlap_gpu_cpu and model.shared_tdp_detected and t_gpu > 0.0 and t_cpu_eff > 0.0) else 0.0
 
-    # 4. Partial GPU shadow overlap: serial attention/LM-head stays outside max(t_gpu_shadow, t_cpu_eff)
+    # 4. Partial GPU shadow overlap + exact piecewise multiplicative shared-TDP slowdown
     sh_frac = max(0.0, min(1.0, float(gpu_overlap_shadow_frac)))
     t_gpu_shadow = t_gpu * sh_frac
     t_gpu_serial = t_gpu - t_gpu_shadow
+    if overlap_gpu_cpu and model.shared_tdp_detected and t_gpu_shadow > 0.0 and t_cpu_eff > 0.0:
+        t_ovl_both = multiplicative_tdp_overlap_us(
+            t_gpu_shadow,
+            t_cpu_eff,
+            gpu_clock_ret_both=model.gpu_clock_ret_both,
+            cpu_clock_ret_both=model.cpu_clock_ret_both,
+            shared_tdp_detected=True,
+        )
+        t_tdp = max(0.0, t_ovl_both - max(t_gpu_shadow, t_cpu_eff))
+    else:
+        t_tdp = 0.0
 
     serial = t_gpu + t_cpu_solo + t_pcie_tot + t_dma + t_copy_wgt + t_ctrl
     overlapped = (

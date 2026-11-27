@@ -22,7 +22,7 @@ import subprocess
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 import numpy as np
 
@@ -599,3 +599,199 @@ def binary_sha256(path: str | Path) -> dict[str, Any]:
             h.update(chunk)
             size += len(chunk)
     return {"path": str(p), "size_bytes": size, "sha256": h.hexdigest()}
+
+
+def compute_forecast_metrics(
+    obs: Sequence[float],
+    pred: Sequence[float],
+    naive_scale: float | None = None,
+) -> dict[str, Any]:
+    """Compute Hyndman & Athanasopoulos forecast accuracy metrics (MAE, MAPE, Median/Max APE, sMAPE, MASE).
+
+    Companion metrics to MAPE guard against small-denominator inflation (e.g. fast dense models
+    dominating cross-model MAPE while Median APE and sMAPE reflect typical relative error).
+    """
+    y_obs = np.asarray(obs, dtype=np.float64)
+    y_pred = np.asarray(pred, dtype=np.float64)
+    if y_obs.ndim != 1 or y_pred.ndim != 1 or y_obs.size == 0 or y_obs.size != y_pred.size:
+        raise ValueError("obs and pred must be 1D sequences of equal length >= 1")
+    if not (bool(np.all(np.isfinite(y_obs))) and bool(np.all(np.isfinite(y_pred)))):
+        raise ValueError("obs and pred must contain only finite numbers")
+
+    n = int(y_obs.size)
+    abs_err = np.abs(y_obs - y_pred)
+    mae = float(np.mean(abs_err))
+
+    # APE metrics on non-zero denominators (plus exact 0/0 -> 0.0)
+    nz_mask = np.abs(y_obs) > 1e-12
+    zero_exact_mask = (~nz_mask) & (abs_err <= 1e-12)
+    ape_vals: list[float] = []
+    if bool(np.any(nz_mask)):
+        ape_vals.extend(((abs_err[nz_mask] / np.abs(y_obs[nz_mask])) * 100.0).tolist())
+    if bool(np.any(zero_exact_mask)):
+        ape_vals.extend([0.0] * int(np.sum(zero_exact_mask)))
+
+    if ape_vals:
+        ape_arr = np.asarray(ape_vals, dtype=np.float64)
+        mape_pct: float | None = float(np.mean(ape_arr))
+        median_ape_pct: float | None = float(np.median(ape_arr))
+        max_ape_pct: float | None = float(np.max(ape_arr))
+    else:
+        mape_pct = None
+        median_ape_pct = None
+        max_ape_pct = None
+
+    # Symmetric MAPE (Hyndman & Athanasopoulos 0..200% scale)
+    denom_sum = np.abs(y_obs) + np.abs(y_pred)
+    smape_terms = np.where(denom_sum > 1e-12, (200.0 * abs_err) / np.where(denom_sum > 1e-12, denom_sum, 1.0), 0.0)
+    smape_pct = float(np.mean(smape_terms))
+
+    # Mean Absolute Scaled Error (Hyndman & Athanasopoulos 2006)
+    scale_used: float | None = None
+    mase: float | None = None
+    if naive_scale is not None:
+        if not math.isfinite(float(naive_scale)) or float(naive_scale) <= 0.0:
+            raise ValueError("naive_scale must be finite and strictly positive")
+        scale_used = float(naive_scale)
+        mase = mae / scale_used
+    elif n >= 2:
+        rw_scale = float(np.mean(np.abs(np.diff(y_obs))))
+        if rw_scale > 1e-12:
+            scale_used = rw_scale
+            mase = mae / scale_used
+        elif mae <= 1e-12:
+            scale_used = 0.0
+            mase = 0.0
+    elif mae <= 1e-12:
+        mase = 0.0
+
+    return {
+        "n": n,
+        "mae": round(mae, 6),
+        "mape_pct": round(mape_pct, 6) if mape_pct is not None else None,
+        "median_ape_pct": round(median_ape_pct, 6) if median_ape_pct is not None else None,
+        "max_ape_pct": round(max_ape_pct, 6) if max_ape_pct is not None else None,
+        "smape_pct": round(smape_pct, 6),
+        "mase": round(mase, 6) if mase is not None else None,
+        "naive_scale": round(scale_used, 6) if scale_used is not None else None,
+    }
+
+
+def adaptive_ab_decision(
+    pair_deltas: Sequence[float],
+    max_pairs: int = 7,
+    *,
+    min_pairs: int = 3,
+    noise_floor_pct: float = 0.0,
+    min_effect_pct: float = 0.5,
+) -> dict[str, Any]:
+    """Group-sequential paired A/B gate recommending STOP_WIN, STOP_LOSS, EXTEND_TO_5, EXTEND_TO_7, or STOP_NEUTRAL.
+
+    Takes paired relative percentage deltas (positive = improvement, negative = regression) and
+    applies exact two-tailed Student-t 95% confidence bounds with staged pair escalation (3 -> 5 -> 7).
+    """
+    arr = np.asarray(pair_deltas, dtype=np.float64)
+    if arr.ndim != 1 or arr.size == 0:
+        raise ValueError("pair_deltas must be a non-empty 1D sequence")
+    if not bool(np.all(np.isfinite(arr))):
+        raise ValueError("pair_deltas must contain only finite numbers")
+    if max_pairs < 1 or min_pairs < 1:
+        raise ValueError("max_pairs and min_pairs must be >= 1")
+
+    n = int(arr.size)
+    wins = int(np.sum(arr > 0.0))
+    losses = int(np.sum(arr < 0.0))
+    mean_d = float(np.mean(arr))
+    median_d = float(np.median(arr))
+    floor = max(0.0, float(noise_floor_pct))
+    equiv_band = max(float(min_effect_pct), floor)
+
+    def _extend_choice(cur_n: int, cap_n: int) -> tuple[str, int]:
+        if cur_n >= cap_n:
+            return "STOP_NEUTRAL", cur_n
+        if cur_n < 5 and cap_n >= 5:
+            return "EXTEND_TO_5", 5
+        if cur_n < 7 and cap_n >= 7:
+            return "EXTEND_TO_7", 7
+        if cur_n < 5:
+            return "EXTEND_TO_5", cap_n
+        return "EXTEND_TO_7", cap_n
+
+    if n < 2:
+        decision, rec_n = _extend_choice(n, max_pairs)
+        return {
+            "decision": decision,
+            "reason": f"Only N={n} pair collected (below min_pairs={min_pairs}); collect more pairs.",
+            "n_pairs": n,
+            "max_pairs": int(max_pairs),
+            "recommended_total_pairs": int(rec_n),
+            "wins": wins,
+            "losses": losses,
+            "mean_delta_pct": round(mean_d, 4),
+            "median_delta_pct": round(median_d, 4),
+            "std_delta_pct": 0.0,
+            "sem_delta_pct": 0.0,
+            "t_ci95_low_pct": None,
+            "t_ci95_high_pct": None,
+            "half_width_pct": None,
+            "perm_p_two_sided": 1.0,
+            "noise_floor_pct": round(floor, 4),
+            "min_effect_pct": round(float(min_effect_pct), 4),
+        }
+
+    std_d = float(np.std(arr, ddof=1))
+    sem_d = std_d / math.sqrt(n)
+    t_crit = t_critical_95(n - 1)
+    hw = t_crit * sem_d
+    ci_lo = mean_d - hw
+    ci_hi = mean_d + hw
+    perm_p = _exact_or_mc_signflip_p(arr)
+
+    if n < min_pairs:
+        decision, rec_n = _extend_choice(n, max_pairs)
+        reason = f"Below min_pairs ({n} < {min_pairs}); extend to N={rec_n} pairs before deciding."
+    elif ci_lo > 0.0 and mean_d > floor:
+        decision = "STOP_WIN"
+        rec_n = n
+        reason = f"Resolved win at N={n} (95% t-CI [{ci_lo:+.2f}%, {ci_hi:+.2f}%], mean={mean_d:+.2f}%)."
+    elif ci_hi < 0.0 and abs(mean_d) > floor:
+        decision = "STOP_LOSS"
+        rec_n = n
+        reason = f"Resolved regression at N={n} (95% t-CI [{ci_lo:+.2f}%, {ci_hi:+.2f}%], mean={mean_d:+.2f}%)."
+    elif n >= max_pairs:
+        decision = "STOP_NEUTRAL"
+        rec_n = n
+        reason = f"Reached max_pairs={max_pairs} with 95% t-CI [{ci_lo:+.2f}%, {ci_hi:+.2f}%] unresolved."
+    elif max(abs(ci_lo), abs(ci_hi)) < equiv_band:
+        decision = "STOP_NEUTRAL"
+        rec_n = n
+        reason = (
+            f"Bounded within equivalence band +/-{equiv_band:.2f}% at N={n} "
+            f"(95% t-CI [{ci_lo:+.2f}%, {ci_hi:+.2f}%])."
+        )
+    else:
+        decision, rec_n = _extend_choice(n, max_pairs)
+        reason = (
+            f"Ambiguous at N={n} (95% t-CI [{ci_lo:+.2f}%, {ci_hi:+.2f}%], "
+            f"half_width={hw:.2f}%); escalate to N={rec_n} pairs."
+        )
+
+    return {
+        "decision": decision,
+        "reason": reason,
+        "n_pairs": n,
+        "max_pairs": int(max_pairs),
+        "recommended_total_pairs": int(rec_n),
+        "wins": wins,
+        "losses": losses,
+        "mean_delta_pct": round(mean_d, 4),
+        "median_delta_pct": round(median_d, 4),
+        "std_delta_pct": round(std_d, 4),
+        "sem_delta_pct": round(sem_d, 4),
+        "t_ci95_low_pct": round(ci_lo, 4),
+        "t_ci95_high_pct": round(ci_hi, 4),
+        "half_width_pct": round(hw, 4),
+        "perm_p_two_sided": round(perm_p, 4),
+        "noise_floor_pct": round(floor, 4),
+        "min_effect_pct": round(float(min_effect_pct), 4),
+    }
