@@ -1406,3 +1406,148 @@ def evaluate_delta_iqr_drift(
         "cumulative_trend_iqr": round(cum_trend_iqr, 4),
         "longitudinal_drift_warning": long_warn,
     }
+
+
+def _normalize_pair_order(order: str) -> str:
+    tok = str(order).strip().upper().replace(" ", "")
+    if tok in ("AB", "OFF->ON", "OFF_ON", "OFFON"):
+        return "AB"
+    if tok in ("BA", "ON->OFF", "ON_OFF", "ONOFF"):
+        return "BA"
+    raise ValueError(f"Unsupported pair order label: {order!r} (expected AB/BA or OFF->ON/ON->OFF)")
+
+
+def build_balanced_ab_schedule(
+    n_pairs: int = 4,
+    *,
+    start_with: str = "AB",
+) -> dict[str, Any]:
+    """Generate a symmetric counterbalanced A/B execution schedule (e.g. AB/BA/BA/AB).
+
+    For even n_pairs, tiles the 4-pair palindrome [AB, BA, BA, AB] (or its mirror),
+    guaranteeing exact 50/50 first-arm balance and zero linear trend bias for multiples of 4.
+    For odd n_pairs (e.g. 3-pair AB/BA/AB), flags first_arm_imbalance_warning=True so callers
+    see the residual first-arm exposure before running benchmarks.
+    """
+    n = int(n_pairs)
+    if n < 1:
+        raise ValueError("n_pairs must be >= 1")
+    first = _normalize_pair_order(start_with)
+    second = "BA" if first == "AB" else "AB"
+
+    if n % 2 == 0:
+        cycle = (first, second, second, first)
+        orders = [cycle[i % 4] for i in range(n)]
+    else:
+        orders = [first if (i % 2 == 0) else second for i in range(n)]
+
+    arm_pairs = [("OFF", "ON") if o == "AB" else ("ON", "OFF") for o in orders]
+    n_ab = sum(1 for o in orders if o == "AB")
+    n_ba = n - n_ab
+    balanced = bool(n_ab == n_ba)
+    max_cnt = max(n_ab, n_ba)
+    bal_ratio = float(min(n_ab, n_ba)) / float(max_cnt) if max_cnt > 0 else 1.0
+
+    # Linear trend orthogonality score: sum_k s_k * (k - (n-1)/2) where s_k = +1 (AB) / -1 (BA).
+    # Equals 0.0 exactly on symmetric palindromes like AB/BA/BA/AB (n % 4 == 0).
+    mid = 0.5 * float(n - 1)
+    linear_score = sum((1.0 if o == "AB" else -1.0) * (float(i) - mid) for i, o in enumerate(orders))
+
+    warning_msg: str | None = None
+    if not balanced:
+        dominant = "OFF" if n_ab > n_ba else "ON"
+        warning_msg = (
+            f"Odd n_pairs={n} creates first-arm imbalance ({n_ab} AB vs {n_ba} BA; "
+            f"{dominant} runs first {max_cnt}/{n} times). Prefer even n_pairs=4 (AB/BA/BA/AB)."
+        )
+
+    return {
+        "n_pairs": n,
+        "orders": orders,
+        "arm_pairs": arm_pairs,
+        "schedule_str": "/".join(orders),
+        "n_ab_first": n_ab,
+        "n_ba_first": n_ba,
+        "first_arm_balance_ratio": round(bal_ratio, 4),
+        "first_arm_balanced": balanced,
+        "first_arm_imbalance_warning": not balanced,
+        "linear_trend_balance_score": round(linear_score, 4),
+        "warning": warning_msg,
+    }
+
+
+def check_first_arm_position_bias(
+    pair_deltas_pct: Sequence[float],
+    pair_orders: Sequence[str],
+    *,
+    bias_warn_threshold_pct: float = 1.0,
+) -> dict[str, Any]:
+    """Quantify within-pair first-arm position bias by contrasting AB vs BA pair deltas.
+
+    If running first inside a pair incurs a systematic penalty p% (cold page cache, thermal
+    step, or frequency ramp), AB pairs (OFF first) shift by +p% while BA pairs (ON first)
+    shift by -p%. Thus (mean_AB - mean_BA) / 2 estimates the within-pair position effect,
+    and 0.5 * (mean_AB + mean_BA) gives the order-debiased effect estimate.
+    """
+    deltas = np.asarray(pair_deltas_pct, dtype=np.float64)
+    if deltas.ndim != 1 or deltas.size < 2 or len(pair_orders) != deltas.size:
+        raise ValueError("pair_deltas_pct and pair_orders must have equal length >= 2")
+    if not bool(np.all(np.isfinite(deltas))):
+        raise ValueError("pair_deltas_pct must contain only finite numbers")
+
+    norm_orders = [_normalize_pair_order(o) for o in pair_orders]
+    ab_vals = np.asarray([float(d) for d, o in zip(deltas, norm_orders) if o == "AB"], dtype=np.float64)
+    ba_vals = np.asarray([float(d) for d, o in zip(deltas, norm_orders) if o == "BA"], dtype=np.float64)
+
+    n_ab = int(ab_vals.size)
+    n_ba = int(ba_vals.size)
+    raw_mean = float(np.mean(deltas))
+    first_arm_balanced = bool(n_ab == n_ba)
+
+    if n_ab == 0 or n_ba == 0:
+        return {
+            "n_pairs": int(deltas.size),
+            "n_ab": n_ab,
+            "n_ba": n_ba,
+            "first_arm_balanced": False,
+            "mean_ab_delta_pct": round(float(np.mean(ab_vals)), 4) if n_ab > 0 else None,
+            "mean_ba_delta_pct": round(float(np.mean(ba_vals)), 4) if n_ba > 0 else None,
+            "ab_minus_ba_gap_pct": None,
+            "within_pair_position_effect_pct": None,
+            "raw_mean_delta_pct": round(raw_mean, 4),
+            "debiased_mean_delta_pct": None,
+            "induced_schedule_bias_pct": None,
+            "position_bias_warning": True,
+            "schedule_imbalance_contaminated": True,
+            "note": "Single-order schedule (all AB or all BA) cannot separate position bias from treatment effect.",
+        }
+
+    mean_ab = float(np.mean(ab_vals))
+    mean_ba = float(np.mean(ba_vals))
+    gap = mean_ab - mean_ba
+    pos_eff = 0.5 * gap
+    debiased = 0.5 * (mean_ab + mean_ba)
+    induced_bias = raw_mean - debiased
+    bias_warn = bool(abs(pos_eff) >= max(0.0, float(bias_warn_threshold_pct)))
+    imbalance_contam = bool(bias_warn and not first_arm_balanced)
+
+    return {
+        "n_pairs": int(deltas.size),
+        "n_ab": n_ab,
+        "n_ba": n_ba,
+        "first_arm_balanced": first_arm_balanced,
+        "mean_ab_delta_pct": round(mean_ab, 4),
+        "mean_ba_delta_pct": round(mean_ba, 4),
+        "ab_minus_ba_gap_pct": round(gap, 4),
+        "within_pair_position_effect_pct": round(pos_eff, 4),
+        "raw_mean_delta_pct": round(raw_mean, 4),
+        "debiased_mean_delta_pct": round(debiased, 4),
+        "induced_schedule_bias_pct": round(induced_bias, 4),
+        "position_bias_warning": bias_warn,
+        "schedule_imbalance_contaminated": imbalance_contam,
+        "note": (
+            "Significant first-arm position bias detected under imbalanced schedule; re-run with AB/BA/BA/AB."
+            if imbalance_contam
+            else ("Position effect detected but cancelled by balanced 50/50 schedule." if bias_warn else "Position effect within threshold.")
+        ),
+    }

@@ -702,6 +702,117 @@ def stage_wgt_transfer_us(
     return fixed_us + (stage_wgt_bytes / 1e9) / max(0.1, beta_stage) * 1e6
 
 
+def moe_router_sync_us(
+    model: SiliconModel,
+    *,
+    n_moe_router_syncs: int,
+    n_experts: int = 128,
+    slot_map_elem_bytes: int = 4,
+) -> float:
+    """Pure Layer-0 MoE router D2H + sync + slot_map H2D + cold-launch restart latency (us).
+
+    Formula per MoE layer boundary (zero fitted parameters):
+        (d2h_flag_us + t_sync_us)
+      + (alpha_us + slot_map_bytes / beta_h2d_gbps)
+      + l_plus_or_us
+    Returns 0.0 on UMA platforms or when n_moe_router_syncs <= 0.
+    """
+    n_syncs = int(n_moe_router_syncs)
+    if n_syncs <= 0 or model.is_uma:
+        return 0.0
+    slot_map_bytes = float(max(1, int(n_experts))) * float(max(1, int(slot_map_elem_bytes)))
+    per_layer_us = (
+        (model.d2h_flag_us + model.t_sync_us)
+        + (model.alpha_us + (slot_map_bytes / 1e9) / max(0.1, model.beta_h2d_gbps) * 1e6)
+        + model.l_plus_or_us
+    )
+    return float(n_syncs) * per_layer_us
+
+
+def predict_long_context_kv_scan_us(
+    model: SiliconModel,
+    *,
+    ctx_len: int,
+    n_kv_layers_gpu: int = 0,
+    n_kv_layers_cpu: int = 0,
+    n_kv_heads: int = 8,
+    head_dim: int = 128,
+    bytes_per_elem: float = 2.0,
+    swa_window: int | None = None,
+    n_swa_layers_gpu: int = 0,
+    batch_size: int = 1,
+    bt_verify_split: int | None = None,
+    l3_cache_bytes: float = 9_437_184.0,
+    gpu_kv_bw_eff: float = 0.85,
+    cpu_kv_bw_eff: float = 0.85,
+) -> dict[str, Any]:
+    """Analytical O(L) long-context KV-cache memory scan roofline across GPU GDDR + CPU DDR.
+
+    Computes exact K+V bytes scanned per step:
+        bytes_per_tok_layer = 2 * n_kv_heads * head_dim * bytes_per_elem
+    Splits global KV across GPU and CPU (Hybrid-ISWA / offloaded global KV) and caps optional
+    sliding-window (SWA) GPU layers at min(ctx_len, swa_window).
+
+    When bt_verify_split == 1 and batch_size > 1, models and flags the BT=1 B*L re-read bug
+    where CPU FlashAttention scans the full CPU KV working set once per query token instead of
+    tiling across the speculative verify batch.
+    """
+    L = max(0, int(ctx_len))
+    b_int = max(1, int(batch_size))
+    n_lg = max(0, int(n_kv_layers_gpu))
+    n_lc = max(0, int(n_kv_layers_cpu))
+    n_lswa = max(0, int(n_swa_layers_gpu))
+    h_kv = max(0, int(n_kv_heads))
+    hd = max(0, int(head_dim))
+    bpe = max(0.0, float(bytes_per_elem))
+
+    bytes_per_tok_layer = 2.0 * float(h_kv) * float(hd) * bpe
+    eff_swa_len = min(L, max(0, int(swa_window))) if swa_window is not None else L
+
+    gpu_global_bytes = float(n_lg) * float(L) * bytes_per_tok_layer
+    gpu_swa_bytes = float(n_lswa) * float(eff_swa_len) * bytes_per_tok_layer
+    gpu_kv_bytes = gpu_global_bytes + gpu_swa_bytes
+
+    cpu_kv_bytes_1tok = float(n_lc) * float(L) * bytes_per_tok_layer
+    if bt_verify_split is not None and int(bt_verify_split) > 0 and b_int > int(bt_verify_split):
+        cpu_reread_mult = float(math.ceil(float(b_int) / float(int(bt_verify_split))))
+    else:
+        cpu_reread_mult = 1.0
+    bt1_reread_bug = bool(bt_verify_split == 1 and b_int > 1 and cpu_kv_bytes_1tok > 0.0)
+    cpu_kv_bytes_total = cpu_kv_bytes_1tok * cpu_reread_mult
+
+    bw_gpu_kv = max(0.1, model.bw_gpu_gbps * max(0.05, min(1.0, float(gpu_kv_bw_eff))))
+    bw_cpu_base = (
+        model.bw_cpu_knee_gbps
+        if (model.bw_cpu_knee_gbps is not None and model.bw_cpu_knee_gbps > 0.1)
+        else model.bw_cpu_gbps
+    )
+    bw_cpu_kv = max(0.1, bw_cpu_base * max(0.05, min(1.0, float(cpu_kv_bw_eff))))
+
+    t_gpu_kv_us = (gpu_kv_bytes / 1e9) / bw_gpu_kv * 1e6 if gpu_kv_bytes > 0.0 else 0.0
+    t_cpu_kv_tiled_us = (cpu_kv_bytes_1tok / 1e9) / bw_cpu_kv * 1e6 if cpu_kv_bytes_1tok > 0.0 else 0.0
+    t_cpu_kv_us = (cpu_kv_bytes_total / 1e9) / bw_cpu_kv * 1e6 if cpu_kv_bytes_total > 0.0 else 0.0
+    bt1_excess_us = max(0.0, t_cpu_kv_us - t_cpu_kv_tiled_us)
+
+    return {
+        "ctx_len": L,
+        "batch_size": b_int,
+        "bytes_per_tok_layer": round(bytes_per_tok_layer, 3),
+        "gpu_kv_bytes": round(gpu_kv_bytes, 1),
+        "cpu_kv_bytes_1tok": round(cpu_kv_bytes_1tok, 1),
+        "cpu_kv_bytes_total": round(cpu_kv_bytes_total, 1),
+        "cpu_kv_reread_mult": round(cpu_reread_mult, 3),
+        "cpu_kv_exceeds_l3": bool(cpu_kv_bytes_1tok > max(0.0, float(l3_cache_bytes))),
+        "bt_verify_split": int(bt_verify_split) if bt_verify_split is not None else None,
+        "bt1_reread_bug": bt1_reread_bug,
+        "t_gpu_kv_us": round(t_gpu_kv_us, 3),
+        "t_cpu_kv_us": round(t_cpu_kv_us, 3),
+        "t_cpu_kv_tiled_us": round(t_cpu_kv_tiled_us, 3),
+        "bt1_excess_cpu_kv_us": round(bt1_excess_us, 3),
+        "t_total_kv_us": round(t_gpu_kv_us + t_cpu_kv_us, 3),
+    }
+
+
 def predict_hybrid_step(
     model: SiliconModel, *, gpu_bytes: float, cpu_bytes: float, pcie_act_bytes: float = 0.0,
     n_pcie_xfers: int = 0, dma_upload_bytes: float = 0.0, n_dma_uploads: int = 0,
@@ -711,8 +822,10 @@ def predict_hybrid_step(
     cpu_compute_bytes: float = 0.0, stage_wgt_bytes: float = 0.0, n_wgt_stages: int = 0,
     stage_pinned: bool = False, gpu_overlap_shadow_frac: float = 1.0, cpu_split_barrier_us: float = 95.0,
     quant_type: str | None = None, use_instruction_roofline: bool = False,
+    n_moe_router_syncs: int = 0, n_experts: int = 128,
+    kv_scan: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Predict coupled hybrid CPU+GPU step time using System Model v3.1/v3.2 Layer-0/1 physics."""
+    """Predict coupled hybrid CPU+GPU step time using System Model v3.1/v3.2/v3.3 Layer-0/1 physics."""
     bw_gpu, bw_cpu = model.bw_gpu_gbps, model.bw_cpu_gbps
     if overlap_gpu_cpu and gpu_bytes > 0.0 and cpu_bytes > 0.0:
         if model.is_uma:
@@ -757,7 +870,9 @@ def predict_hybrid_step(
             else:
                 peak_eff_tops = 0.40 * model.gpu_quant_tops * (b_eff / (b_eff + 40.0))
             t_gpu_comp = (gpu_flops / 1e12) / max(0.05, peak_eff_tops) * 1e6
-    t_gpu = max(t_gpu_mem, t_gpu_comp) + t_gpu_small
+    t_kv_gpu = max(0.0, float(kv_scan.get("t_gpu_kv_us", 0.0))) if kv_scan else 0.0
+    t_kv_cpu = max(0.0, float(kv_scan.get("t_cpu_kv_us", 0.0))) if kv_scan else 0.0
+    t_gpu = max(t_gpu_mem, t_gpu_comp) + t_gpu_small + t_kv_gpu
 
     # 2. CPU-MoE B_k20 loaded-latency knee + split barrier + AVX2 prefill compute roofline
     if n_cpu_splits >= 2 and cpu_bytes > 0.0:
@@ -773,11 +888,11 @@ def predict_hybrid_step(
             cpu_flops = 2.0 * (cpu_compute_bytes / max(0.25, float(bytes_per_weight)))
             cpu_tops_eff = max(0.05, float(phys_c) * 0.042)
             t_cpu_comp = (cpu_flops / 1e12) / cpu_tops_eff * 1e6
-        t_cpu_solo = float(n_cpu_splits) * max(0.0, float(cpu_split_barrier_us)) + max(t_cpu_mem, t_cpu_comp)
+        t_cpu_solo = float(n_cpu_splits) * max(0.0, float(cpu_split_barrier_us)) + max(t_cpu_mem, t_cpu_comp) + t_kv_cpu
     else:
-        t_cpu_solo = (max(0.0, cpu_bytes) / 1e9) / max(0.1, bw_cpu) * 1e6
+        t_cpu_solo = (max(0.0, cpu_bytes) / 1e9) / max(0.1, bw_cpu) * 1e6 + t_kv_cpu
 
-    # 3. DMA + IMC contention + S1b copy_wgt staging
+    # 3. DMA + IMC contention + S1b copy_wgt staging + opt-in v3.3 MoE router sync
     dma_ovl = (dma_upload_bytes > 0.0) and (not defer_dma_after_cpu) and (cpu_bytes > 0.0)
     t_dma = pcie_transfer_us(dma_upload_bytes, model, direction="h2d", cpu_concurrent=dma_ovl, n_transfers=n_dma_uploads)
     k_cd = max(0.1, min(1.0, model.k_cpu_dma))
@@ -795,7 +910,12 @@ def predict_hybrid_step(
         if (n_pcie_xfers >= 2 and not model.is_uma and n_cpu_splits >= 2)
         else 0.0
     )
-    t_pcie_tot = t_pcie + t_sync_handoff
+    t_sync_router = moe_router_sync_us(
+        model,
+        n_moe_router_syncs=n_moe_router_syncs,
+        n_experts=n_experts,
+    )
+    t_pcie_tot = t_pcie + t_sync_handoff + t_sync_router
     t_ctrl = loggp_control_us(n_gpu_launches, model, use_cuda_graph=use_cuda_graph)
 
     # 4. Partial GPU shadow overlap + exact piecewise multiplicative shared-TDP slowdown
@@ -821,12 +941,15 @@ def predict_hybrid_step(
     return {
         "t_gpu_us": round(t_gpu, 3), "t_gpu_mem_us": round(t_gpu_mem, 3),
         "t_gpu_comp_us": round(t_gpu_comp, 3), "t_gpu_small_us": round(t_gpu_small, 3),
+        "t_kv_scan_gpu_us": round(t_kv_gpu, 3), "t_kv_scan_cpu_us": round(t_kv_cpu, 3),
+        "t_kv_scan_total_us": round(t_kv_gpu + t_kv_cpu, 3),
         "eta_gpu_mem": round(eta_mem, 4),
         "eta_source": str(eta_det["source"]),
         "quant_type": eta_det["quant_norm"],
         "eta_primary_limiter": str(eta_det["primary_limiter"]),
         "t_cpu_solo_us": round(t_cpu_solo, 3), "t_cpu_eff_us": round(t_cpu_eff, 3),
         "imc_penalty_us": round(imc_pen, 3), "t_pcie_act_us": round(t_pcie_tot, 3),
+        "t_sync_router_us": round(t_sync_router, 3),
         "t_dma_us": round(t_dma, 3), "exposed_dma_us": round(exposed_dma, 3),
         "t_copy_wgt_us": round(t_copy_wgt, 3),
         "t_ctrl_us": round(t_ctrl, 3), "t_tdp_us": round(t_tdp, 3),

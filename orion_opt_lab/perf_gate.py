@@ -24,6 +24,7 @@ Flags physical bottlenecks directly for optimization agents:
 from __future__ import annotations
 
 import math
+import os
 import resource
 import shutil
 import statistics
@@ -32,9 +33,9 @@ import threading
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
-from .stats_gate import sample_telemetry
+from .stats_gate import build_balanced_ab_schedule, sample_telemetry
 
 DEFAULT_PERF_EVENTS = (
     "cycles:u",
@@ -739,3 +740,222 @@ def perf_report_to_dict(rep: PerfGateReport) -> dict[str, Any]:
 
 def context_ladder_to_dict(rep: ContextLadderReport) -> dict[str, Any]:
     return _sanitize_finite(asdict(rep))
+
+
+# ---------------------------------------------------------------------------
+# Tier-1 / Tier-2 Measurement Funnel, Context Ladder, Prefill Sweep & Page Cache
+# ---------------------------------------------------------------------------
+
+FULL_CONTEXT_LADDER_POINTS: tuple[int, ...] = (
+    512,
+    1024,
+    2048,
+    4096,
+    8192,
+    16384,
+    32768,
+    65536,
+    131072,
+    262144,
+)
+DEFAULT_PREFILL_SWEEP: tuple[int, ...] = (64, 128, 512, 2048, 8192)
+MIN_WARMUP_TOKENS_T2_FLOOR: int = 128
+DEFAULT_VRAM_POLL_INTERVAL_MS: int = 500
+MIN_SAFE_VRAM_POLL_INTERVAL_MS: int = 250
+
+
+def build_context_ladder(
+    ctx_size: int,
+    *,
+    include_edge_95pct: bool = True,
+    min_edge_gap_tokens: int = 64,
+) -> list[int]:
+    """Generate logarithmic context ladder points capped at ctx_size plus the 95% ctx edge.
+
+    Covers [512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144].
+    When include_edge_95pct=True (default), caps points at int(0.95 * ctx_size) and appends
+    the 95% context edge so every prompt leaves 5% generation headroom inside ctx_size.
+    """
+    c = int(ctx_size)
+    if c <= 0:
+        raise ValueError("ctx_size must be positive")
+    if include_edge_95pct:
+        edge_95 = max(1, int(math.floor(0.95 * float(c))))
+        pts = [p for p in FULL_CONTEXT_LADDER_POINTS if p <= edge_95]
+        if not pts or (edge_95 - pts[-1]) >= max(1, int(min_edge_gap_tokens)):
+            if edge_95 not in pts:
+                pts.append(edge_95)
+        return pts
+    return [p for p in FULL_CONTEXT_LADDER_POINTS if p <= c]
+
+
+def build_prefill_sweep(
+    max_prompt_tokens: int | None = None,
+    *,
+    sweep: Sequence[int] = DEFAULT_PREFILL_SWEEP,
+) -> list[int]:
+    """Build standard prefill batch/length sweep [64, 128, 512, 2048, 8192], optionally capped."""
+    pts = sorted({int(x) for x in sweep if int(x) > 0})
+    if max_prompt_tokens is not None:
+        cap = int(max_prompt_tokens)
+        if cap <= 0:
+            raise ValueError("max_prompt_tokens must be positive")
+        pts = [p for p in pts if p <= cap]
+        if not pts:
+            pts = [cap]
+    return pts
+
+
+def read_proc_majflt(
+    pid: int | None = None,
+    *,
+    stat_path: str | Path | None = None,
+) -> int | None:
+    """Read per-process cumulative major page faults (field 12, majflt) from /proc/<pid>/stat.
+
+    Handles spaces and parentheses inside the comm field safely by splitting after the final ')'.
+    Returns None cleanly if the process exited or /proc is unavailable.
+    """
+    if stat_path is not None:
+        p = Path(stat_path)
+    else:
+        target_pid = os.getpid() if pid is None else int(pid)
+        if target_pid <= 0:
+            return None
+        p = Path(f"/proc/{target_pid}/stat")
+    try:
+        raw = p.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    rparen = raw.rfind(")")
+    if rparen < 0:
+        return None
+    fields = raw[rparen + 1 :].strip().split()
+    # Field 3 (state) is fields[0]; Field 12 (majflt) is fields[9] per Linux proc(5).
+    if len(fields) <= 9:
+        return None
+    try:
+        val = int(fields[9])
+    except ValueError:
+        return None
+    return max(0, val)
+
+
+def check_page_cache_headroom(
+    model_gib: float,
+    cache_ram_gib: float,
+    avail_ram_gib: float,
+    *,
+    os_overhead_gib: float = 1.0,
+    safe_margin_gib: float = 2.0,
+) -> dict[str, Any]:
+    """Assess host page-cache residency headroom for mmap model weights + prompt cache RAM.
+
+    Flags THRASH_RISK whenever model_gib + cache_ram_gib + os_overhead_gib > avail_ram_gib
+    so cold mmap page eviction / majflt stalls are caught before running A/B benchmarks.
+    """
+    m = max(0.0, float(model_gib))
+    c = max(0.0, float(cache_ram_gib))
+    a = max(0.0, float(avail_ram_gib))
+    ov = max(0.0, float(os_overhead_gib))
+    margin = max(0.0, float(safe_margin_gib))
+
+    required = m + c + ov
+    headroom = a - required
+    deficit = max(0.0, -headroom)
+    res_frac = 1.0 if m <= 1e-9 else max(0.0, min(1.0, (a - c - ov) / m))
+
+    if headroom < 0.0:
+        status = "THRASH_RISK"
+    elif headroom < margin:
+        status = "TIGHT"
+    else:
+        status = "OK"
+
+    rec_cache = max(0.0, min(c, a - m - ov - margin))
+    return {
+        "model_gib": round(m, 3),
+        "cache_ram_gib": round(c, 3),
+        "avail_ram_gib": round(a, 3),
+        "os_overhead_gib": round(ov, 3),
+        "required_gib": round(required, 3),
+        "headroom_gib": round(headroom, 3),
+        "deficit_gib": round(deficit, 3),
+        "estimated_resident_fraction": round(res_frac, 4),
+        "status": status,
+        "thrash_risk": bool(status == "THRASH_RISK"),
+        "recommended_cache_ram_gib": round(rec_cache, 2),
+    }
+
+
+def build_measurement_funnel_config(
+    tier: str = "tier1",
+    *,
+    ctx_size: int = 32768,
+    n_pairs: int | None = None,
+    warmup_tokens: int = MIN_WARMUP_TOKENS_T2_FLOOR,
+    vram_poll_interval_ms: int = DEFAULT_VRAM_POLL_INTERVAL_MS,
+    temp_vendor_probe: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build standardized Tier-1 (fast A/B gate) or Tier-2 (deep scaling) funnel configuration."""
+    t_norm = str(tier).strip().lower()
+    if t_norm in ("tier1", "tier_1", "1", "fast", "gate"):
+        tier_key = "tier1_fast_gate"
+        default_pairs = 4
+        ctx_pts = [p for p in (512, 4096) if p <= max(1, int(0.95 * ctx_size))] or [max(1, int(0.95 * ctx_size))]
+        prefill_pts = build_prefill_sweep(max_prompt_tokens=min(512, max(64, int(0.95 * ctx_size))))
+        default_vendor_probe = {
+            "enabled": True,
+            "pairs": 2,
+            "schedule": build_balanced_ab_schedule(2)["schedule_str"],
+            "temperature": 0.1,
+            "top_k": 50,
+            "seed": 42,
+            "preserve_gguf_repeat_penalty": True,
+            "purpose": "Exercise non-greedy vendor temp>0 & penalty/softmax hot paths",
+        }
+    elif t_norm in ("tier2", "tier_2", "2", "deep", "characterization"):
+        tier_key = "tier2_deep_characterization"
+        default_pairs = 4
+        ctx_pts = build_context_ladder(ctx_size, include_edge_95pct=True)
+        prefill_pts = build_prefill_sweep(max_prompt_tokens=max(64, int(0.95 * ctx_size)))
+        default_vendor_probe = {
+            "enabled": True,
+            "pairs": 4,
+            "schedule": build_balanced_ab_schedule(4)["schedule_str"],
+            "temperature": 0.7,
+            "top_k": 40,
+            "seed": 42,
+            "preserve_gguf_repeat_penalty": True,
+            "purpose": "Full non-greedy vendor sampling + long-context KV + majflt characterization",
+        }
+    else:
+        raise ValueError(f"Unsupported funnel tier: {tier!r} (expected 'tier1' or 'tier2')")
+
+    pairs_eff = int(default_pairs if n_pairs is None else n_pairs)
+    sched = build_balanced_ab_schedule(pairs_eff)
+    req_warmup = int(warmup_tokens)
+    eff_warmup = max(MIN_WARMUP_TOKENS_T2_FLOOR, req_warmup)
+    poll_ms = int(vram_poll_interval_ms)
+    if poll_ms <= 0:
+        raise ValueError("vram_poll_interval_ms must be positive")
+
+    vp = dict(default_vendor_probe)
+    if temp_vendor_probe:
+        vp.update(temp_vendor_probe)
+
+    return {
+        "tier": tier_key,
+        "ctx_size": int(ctx_size),
+        "ab_schedule": sched,
+        "context_ladder": ctx_pts,
+        "prefill_sweep": prefill_pts,
+        "warmup_tokens": eff_warmup,
+        "warmup_t2_floor_tokens": MIN_WARMUP_TOKENS_T2_FLOOR,
+        "warmup_clamped_to_t2_floor": bool(req_warmup < MIN_WARMUP_TOKENS_T2_FLOOR),
+        "vram_poll_interval_ms": poll_ms,
+        "observer_safe_polling": bool(poll_ms >= MIN_SAFE_VRAM_POLL_INTERVAL_MS),
+        "collect_proc_majflt": True,
+        "check_page_cache_headroom": True,
+        "temp_vendor_probe": vp,
+    }
