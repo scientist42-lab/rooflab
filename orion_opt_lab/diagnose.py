@@ -625,6 +625,11 @@ def _classify_evals(
         has_moe_cpu = any(is_moe_cpu_split(e, l_gpu_moe) for e in evs)
         max_moe_cpu_b = max((e.bytes_read for e in evs if is_moe_cpu_split(e, l_gpu_moe)), default=0)
         has_graph = any(e.op_type == "CUDA_GRAPH_REPLAY" for e in evs)
+        has_output_proj = any(
+            ("output" in e.op_name.lower() or "lm_head" in e.op_name.lower())
+            and e.op_type in ("MUL_MAT", "MUL_MAT_ID")
+            for e in evs
+        )
         meta_by_tok[tok] = {
             "token_idx": tok,
             "start_us": t_s,
@@ -633,7 +638,9 @@ def _classify_evals(
             "n_layers": len(layers),
             "has_moe_cpu": has_moe_cpu,
             "max_moe_cpu_bytes": max_moe_cpu_b,
+            "has_output_proj": has_output_proj,
             "opaque_graph": has_graph,
+            "batch_size": 1,
             "kind": "target_decode_verify",
         }
 
@@ -647,6 +654,9 @@ def _classify_evals(
     ]
     med_target = statistics.median(large_durs) if large_durs else 0.0
     first_tok = min(meta_by_tok.keys())
+
+    # Pass 1: tag draft evals so non-draft unit batch stride excludes drafter shapes
+    prelim_non_draft: list[int] = []
     for tok, info in meta_by_tok.items():
         if (
             max_layers >= 4
@@ -657,7 +667,17 @@ def _classify_evals(
             and info["dur_us"] < 0.35 * med_target
         ):
             info["kind"] = "draft_eval"
-        elif (
+        else:
+            prelim_non_draft.append(tok)
+
+    unit_sp0 = infer_session_sp0_unit_bytes(eval_events, prelim_non_draft) if prelim_non_draft else 0
+
+    # Pass 2: classify target_prefill vs target_decode_verify (hybrid MoE + dense GPU)
+    for tok in prelim_non_draft:
+        info = meta_by_tok[tok]
+        b_est = infer_eval_batch_size(eval_events[tok], unit_sp0_bytes=unit_sp0)
+        info["batch_size"] = b_est
+        is_moe_prefill = (
             info["max_moe_cpu_bytes"] > 100 * 1024 * 1024
             and (med_target <= 0.0 or info["dur_us"] > 2.0 * med_target)
         ) or (
@@ -666,7 +686,20 @@ def _classify_evals(
             and med_target > 0.0
             and info["dur_us"] > 3.0 * med_target
             and info["max_moe_cpu_bytes"] > 100 * 1024 * 1024
-        ):
+        )
+        is_dense_prefill = (
+            not info["has_moe_cpu"]
+            and (
+                b_est > 8
+                or (
+                    max_layers >= 8
+                    and info["n_layers"] > 0.35 * max_layers
+                    and info["n_layers"] < 0.80 * max_layers
+                    and not info["has_output_proj"]
+                )
+            )
+        )
+        if is_moe_prefill or is_dense_prefill:
             info["kind"] = "target_prefill"
         else:
             info["kind"] = "target_decode_verify"
@@ -918,9 +951,23 @@ def decompose_eval_mece(
         g_start = prev_ev.end_us if prev_ev is not None else t_start
         if g_end <= g_start:
             continue
-        dt_wgt = _interval_overlap_len(g_start, g_end, wgt_ivs)
-        rem_segs = _subtract_intervals([(g_start, g_end)], wgt_ivs)
-        dt_sync_meta = sum(_interval_overlap_len(s, e, sync_meta_ivs) for s, e in rem_segs)
+        # Only attribute copy_wgt / sync meta spans on true split or backend boundaries;
+        # host copy_wgt of split i runs asynchronously while split i-1 drains on GPU, so
+        # intra-split GPU launch gaps must remain L2_launch_ctrl (not L3_copy_wgt).
+        is_intra_split_gap = (
+            prev_ev is not None
+            and prev_ev.split_id >= 0
+            and next_ev.split_id >= 0
+            and prev_ev.split_id == next_ev.split_id
+            and prev_ev.backend == next_ev.backend
+        )
+        if is_intra_split_gap:
+            dt_wgt = 0.0
+            dt_sync_meta = 0.0
+        else:
+            dt_wgt = _interval_overlap_len(g_start, g_end, wgt_ivs)
+            rem_segs = _subtract_intervals([(g_start, g_end)], wgt_ivs)
+            dt_sync_meta = sum(_interval_overlap_len(s, e, sync_meta_ivs) for s, e in rem_segs)
         dt_wgt = min(gap_us, dt_wgt)
         dt_sync_meta = min(max(0.0, gap_us - dt_wgt), dt_sync_meta)
         dt_rem = max(0.0, gap_us - dt_wgt - dt_sync_meta)
@@ -1167,11 +1214,22 @@ def decompose_eval_mece(
             gpu_weight_bytes += br
         else:
             n_small_gpu_ops += 1
-        if has_shexp_ops:
-            if (ev.op_type == "MUL_MAT_ID" and ev.split_id in dual_gpu_splits) or any(
+        # Dual-dispatch GPU MoE splits overlap concurrent CPU MoE splits even on
+        # architectures without a dense shared expert (has_shexp_ops=False).
+        in_dual_gpu_shadow = (
+            ev.op_type == "MUL_MAT_ID"
+            and (
+                (bool(dual_gpu_splits) and ev.split_id in dual_gpu_splits)
+                or (not dual_gpu_splits and ev.layer_id in dual_layers)
+            )
+        )
+        if in_dual_gpu_shadow or (
+            has_shexp_ops
+            and any(
                 tok in ev.op_name.lower() for tok in ("shexp", "shared_expert", "ffn_gate", "ffn_up", "ffn_down")
-            ):
-                gpu_shadow_bytes += br + bw
+            )
+        ):
+            gpu_shadow_bytes += br + bw
 
     cpu_bytes = 0.0
     cpu_compute_bytes = 0.0
@@ -1202,6 +1260,7 @@ def decompose_eval_mece(
 
     dma_bytes = sum(float(ev.bytes_read) for ev in seg_events if ev.backend == "dma")
     n_dma = sum(1 for ev in seg_events if ev.backend == "dma")
+    n_wgt_stages = sum(1 for m in meta if m.phase == "copy_wgt" and m.duration_us > 0.0)
     opaque_graph = any(ev.op_type == "CUDA_GRAPH_REPLAY" for ev in seg_events)
     copy_inp_splits = {m.split_id for m in meta if m.phase == "copy_inp" and m.split_id >= 0}
     n_pcie_xfers = sum(1 for m in meta if m.phase == "copy_inp")
@@ -1220,11 +1279,15 @@ def decompose_eval_mece(
     dma_cpu_ovl = sum(_interval_overlap_len(s, e, cpu_ivs) for s, e in dma_ivs)
     overlap_gpu_cpu = rep.t_overlap_us > 0.05 * min(busy_gpu, busy_cpu) if (busy_gpu > 0.0 and busy_cpu > 0.0) else False
     defer_dma_after_cpu = (dma_cpu_ovl < 0.15 * dma_busy) if dma_busy > 0.0 else True
+    # Deferred mmap host-weight MoE cache refills pass through Jacob-Ng-Wang two-stage copy_wgt bounce
+    stage_wgt_replaces_dma = bool(n_wgt_stages > 0 and dma_bytes > 0.0 and defer_dma_after_cpu)
+    stage_wgt_bytes = dma_bytes if stage_wgt_replaces_dma else 0.0
 
+    has_dual_gpu_moe_shadow = bool(dual_gpu_splits or dual_layers) and gpu_shadow_bytes > 0.0
     if overlap_gpu_cpu:
         if n_gpu_launches <= 8:
             gpu_overlap_shadow_frac = 1.0
-        elif has_shexp_ops:
+        elif has_shexp_ops or has_dual_gpu_moe_shadow:
             gpu_overlap_shadow_frac = _clamp(gpu_shadow_bytes / max(1.0, gpu_bytes), 0.18, 0.45)
         else:
             gpu_overlap_shadow_frac = 0.08 if b_est > 1 else 0.03
@@ -1264,6 +1327,9 @@ def decompose_eval_mece(
             "n_pcie_xfers": n_pcie_xfers,
             "dma_upload_bytes": dma_bytes,
             "n_dma_uploads": n_dma,
+            "stage_wgt_bytes": stage_wgt_bytes,
+            "n_wgt_stages": n_wgt_stages,
+            "stage_wgt_replaces_dma": stage_wgt_replaces_dma,
             "n_gpu_launches": n_gpu_launches,
             "n_small_gpu_ops": n_small_gpu_ops,
             "n_cpu_splits": n_cpu_splits,
@@ -1389,6 +1455,11 @@ def compute_gray_box_residual(
         wc = d["workload_counters"]
         ovl = bool(wc["overlap_gpu_cpu"])
         ovl_any = ovl_any or ovl
+        stg_bytes = float(wc.get("stage_wgt_bytes", 0.0) or 0.0)
+        stg_n = int(wc.get("n_wgt_stages", 0) or 0)
+        stg_replaces = bool(wc.get("stage_wgt_replaces_dma", False))
+        eff_dma_bytes = 0.0 if (stg_replaces and stg_bytes > 0.0) else wc["dma_upload_bytes"]
+        eff_n_dma = 0 if (stg_replaces and stg_bytes > 0.0) else wc["n_dma_uploads"]
         pred = predict_hybrid_step(
             silicon,
             gpu_bytes=wc["gpu_bytes"],
@@ -1397,8 +1468,10 @@ def compute_gray_box_residual(
             cpu_compute_bytes=wc.get("cpu_compute_bytes", 0.0),
             pcie_act_bytes=wc["pcie_act_bytes"],
             n_pcie_xfers=wc["n_pcie_xfers"],
-            dma_upload_bytes=wc["dma_upload_bytes"],
-            n_dma_uploads=wc["n_dma_uploads"],
+            dma_upload_bytes=eff_dma_bytes,
+            n_dma_uploads=eff_n_dma,
+            stage_wgt_bytes=stg_bytes,
+            n_wgt_stages=stg_n,
             n_gpu_launches=wc["n_gpu_launches"],
             n_small_gpu_ops=wc.get("n_small_gpu_ops", 0),
             n_cpu_splits=wc.get("n_cpu_splits", 0),
@@ -1414,7 +1487,9 @@ def compute_gray_box_residual(
 
         dt_gpu = float(pred["t_gpu_us"]) * (d_gpu_bw / max(0.1, silicon.bw_gpu_gbps))
         dt_cpu = float(pred["t_cpu_eff_us"]) * (d_cpu_bw / max(0.1, silicon.bw_cpu_gbps))
-        dt_dma = float(pred["t_dma_us"]) * (d_beta_bw / max(0.1, silicon.beta_h2d_gbps))
+        dt_dma = (float(pred["t_dma_us"]) + float(pred.get("t_copy_wgt_us", 0.0))) * (
+            d_beta_bw / max(0.1, silicon.beta_h2d_gbps)
+        )
         sigma_model = math.sqrt(dt_gpu ** 2 + dt_cpu ** 2 + dt_dma ** 2 + (0.04 * max(1.0, t_hat)) ** 2)
         s_var = max(1e-6, sigma_model ** 2 + sigma_meas ** 2)
         nis_e = (r_e ** 2) / s_var
@@ -1473,6 +1548,18 @@ def compute_gray_box_residual(
             "do not refit bw_gpu or bw_cpu."
         )
 
+    # ORION_CUDA_PROFILE=2 wraps each non-graph GPU op in 2x cudaEventRecord (~0.89 us/op).
+    # Report this purely as diagnostic context (never added to production t_hat) so trace
+    # ctrl_launch deltas stay transparent without refitting Layer-0 silicon constants.
+    prof2_bracket_us_per_op = 0.89
+    prof2_bracket_vals = [
+        0.0
+        if bool(d["workload_counters"].get("use_cuda_graph"))
+        else float(d["workload_counters"].get("n_gpu_launches", 0) or 0) * prof2_bracket_us_per_op
+        for d in eval_diags
+    ]
+    prof2_bracket_est_ms = round((sum(prof2_bracket_vals) / float(n)) / 1000.0, 3)
+
     return {
         "df": n,
         "mean_t_obs_ms": round(mean_obs / 1000.0, 3),
@@ -1492,6 +1579,11 @@ def compute_gray_box_residual(
         "primary_residual_source": primary_src,
         "anti_aliasing_warning": warn_msg,
         "overlap_gpu_cpu_any": ovl_any,
+        "prof2_event_bracket_est_ms": prof2_bracket_est_ms,
+        "prof2_event_bracket_note": (
+            "Diagnostic-only estimate (~0.89 us/op for 2x cudaEventRecord in prof2 stream traces); "
+            "excluded from production t_hat."
+        ),
         "sub_residuals_note": (
             "Orthogonal per-domain deltas (non-additive under overlap_gpu_cpu=True)"
             if ovl_any
@@ -1780,8 +1872,18 @@ def diagnose_session(
         or (inf["kind"] == "draft_eval" and inf["start_us"] >= sel_t0 - 1e-6 and inf["end_us"] <= sel_t1 + 1e-6)
     ]
     sel_toks.sort(key=lambda t: (eval_info[t]["start_us"], eval_info[t]["end_us"]))
+    sel_tok_set = set(sel_toks)
+    excluded_eval_ivs = [
+        (float(inf["start_us"]), float(inf["end_us"]))
+        for tok, inf in eval_info.items()
+        if tok not in sel_tok_set and float(inf["end_us"]) > float(inf["start_us"])
+    ]
+    sel_target_durs = [float(eval_info[t]["dur_us"]) for t in sel_target_toks if float(eval_info[t]["dur_us"]) > 0.0]
+    med_sel_dur_us = statistics.median(sel_target_durs) if sel_target_durs else 0.0
+    decode_idle_cut_us = max(200_000.0, 5.0 * med_sel_dur_us)
+
     s_0 = eval_info[sel_toks[0]]["start_us"]
-    t_total_us = max(0.0, max(eval_info[t]["end_us"] for t in sel_toks) - s_0)
+    raw_span_us = max(0.0, max(eval_info[t]["end_us"] for t in sel_toks) - s_0)
 
     # Outer session overlap-safe partition (Section 4.1)
     session_buckets = {k: 0.0 for k in MECE_KEYS}
@@ -1796,6 +1898,7 @@ def diagnose_session(
         "L2_imc_bus_cont": 0.0,
     }
     hi = s_0
+    excluded_span_us = 0.0
     inter_eval_overlap_us = 0.0
     target_diags: list[dict[str, Any]] = []
     draft_durs_us: list[float] = []
@@ -1812,8 +1915,13 @@ def diagnose_session(
         s_j, f_j = float(inf["start_us"]), float(inf["end_us"])
         if s_j > hi:
             gap_j = s_j - hi
-            session_buckets["L4_control_draft_gap"] += gap_j
-            session_sub["L4_inter_eval_gap"] += gap_j
+            has_excluded_between = any(es < s_j - 1e-6 and ee > hi + 1e-6 for es, ee in excluded_eval_ivs)
+            is_decode_idle_pause = (eval_kind == "decode" and gap_j > decode_idle_cut_us)
+            if has_excluded_between or is_decode_idle_pause:
+                excluded_span_us += gap_j
+            else:
+                session_buckets["L4_control_draft_gap"] += gap_j
+                session_sub["L4_inter_eval_gap"] += gap_j
             hi = s_j
         ovl_j = max(0.0, min(f_j, hi) - s_j)
         inter_eval_overlap_us += ovl_j
@@ -1850,6 +1958,7 @@ def diagnose_session(
         for sk in ("L3_cpu_miss_excess", "L3_copy_wgt", "L3_dma_refill_crit", "L2_copy_inp_sync", "L2_launch_ctrl", "L2_imc_bus_cont"):
             session_sub[sk] += ed["sub_buckets_us"][sk] * w_j
 
+    t_total_us = max(0.0, raw_span_us - excluded_span_us)
     mece_err_us = abs(sum(session_buckets.values()) - t_total_us)
     n_tgt = max(1, len(target_diags))
     target_durs_us = [float(d["t_eval_us"]) for d in target_diags]
@@ -2312,6 +2421,7 @@ def diagnose_session(
             "median_batch_size": int(statistics.median([int(d.get("batch_size", 1)) for d in target_diags])) if target_diags else 1,
             "opaque_cuda_graph_replays": opaque_graph_count,
             "t_total_ms": round(t_total_us / 1000.0, 3),
+            "excluded_span_ms": round(excluded_span_us / 1000.0, 3),
             "mean_target_eval_ms": round(mean_tgt_ms, 3),
             "median_target_eval_ms": round(med_tgt_ms, 3),
             "inter_eval_overlap_us": round(inter_eval_overlap_us, 3),
@@ -2333,6 +2443,7 @@ def diagnose_session(
             "pct_of_total": pct_of_total,
             "sub_buckets_ms_per_eval": sub_per_eval_ms,
             "l4_host_gap_decomposition": host_gap_decomp,
+            "excluded_inter_segment_ms": round(excluded_span_us / 1000.0, 3),
             "mece_conservation_err_us": mece_err_us,
         },
         "gray_box_residual": gray_box,
