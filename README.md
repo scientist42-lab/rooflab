@@ -39,21 +39,6 @@ All 4 consolidated publication figures are rendered deterministically via [scrip
 
 *Figure 4.* **Multi-context scaling across all 6 production models and cross-hardware performance tradeoffs (ThinkPad P52 vs. Strix Halo vs. RTX 3090).** **(a)** Logarithmic multi-context decode throughput (`512` to `128K` tokens) for all 6 production presets sharing a single top legend with panel b; filled markers show verified bare-metal P52 live measurements (`512`-token anchors across all 6 presets plus the `10K` Qwen3.6 anchor), while dashed curves with open markers show analytical System Model v3.3 KV-bandwidth projections (automatically replaced by solid live curves when `--data-dir` supplies `opus_audit_context_ladder.json`). The vertical dotted line marks the `9 MiB` i7-8850H L3 cache boundary (`~4K` global KV on Inkling-2), beyond which `W5-11` CPU FlashAttention `BT` query tiling collapses speculative verify DDR4 KV re-reads from `3x` to `1x` (`-41` to `-228 ms/eval`). **(b)** Logarithmic multi-context prefill throughput (`pp`, `tok/s`) with iso-TTFT reference contours (`10 s`, `1 min`, `10 min`) exposing the `O(L^2)` compute wall for cold `128K` prompts and motivating persistent KV prefix caching. **(c)** Cross-hardware decode throughput comparing live bare-metal ThinkPad P52 (solid blue) against analytical roofline projections for AMD Strix Halo `128 GiB` UMA (hatched ochre ranges) and NVIDIA RTX 3090 `24 GiB` GDDR6X (hatched teal ranges). **(d)** Log-scale cross-hardware prefill (`pp512`) and `16K` TTFT illustrating the `10x` to `60x` MoE prefill jump when moving from 45 W AVX2 CPU-MoE to full-GPU tensor compute, alongside the live bare-metal `W5-9` `O(k)` penalty sampler rescue (`43.7x` faster `verify_us` on LFM3 greedy and `+7.60%` live-chat `T=0.1` throughput to `29.69 tok/s` on LFM2.5-24B, `100% BIT_EXACT`).
 
-<details>
-<summary><b>Supplementary Diagrams: Architecture Stack, Hardware Limits & Multi-Hardware Scaling (RTX 3090 / Strix Halo)</b></summary>
-
-#### Wave 3 Optimization Architecture & Remaining Hardware Limits
-![Workstation Orion Wave 3 Optimization Architecture & Hardware Limits](assets/orion-wave3-architecture-diagram.png)
-
-#### Multi-Hardware Roofline Scaling (Orion -> RTX 3090 -> Strix Halo 128 GB)
-![Multi-Hardware Local LLM Roofline & Scaling Projection](assets/orion-multi-hardware-roofline.png)
-
-#### Per-Model Stage Curves & Live CLI Scorecard
-![Workstation Orion 6-Model Decode Growth Curves](assets/orion-decode-growth-curves.png)
-![Workstation Orion Live Audited Terminal Summary (Cand 1..9 + Wave 2 + Wave 3 COMPLETE)](assets/orion-reddit-terminal.png)
-
-</details>
-
 ## Campaign Status: Cand 1..9 + Wave 2 + Wave 3 COMPLETE
 
 - **SHA-256 Experiment Ledger ([ledger/LEDGER.md](ledger/LEDGER.md)):** **`51` hash-chained runs** (`#0..50`, `ok: true`, head `4125dbf334`), enforcing `0%` quality loss, `< 3,900 MiB` VRAM, and `0 kB` swap.
