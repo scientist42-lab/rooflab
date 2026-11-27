@@ -4,17 +4,33 @@
 
 Built during a systematic, strictly lossless (`0%` quality loss, `0 kB` swap) optimization campaign squeezing modern 24B-35B sparse MoE models and 128K-256K contexts onto a 2018 Lenovo ThinkPad P52 (`i7-8850H` 6C AVX2 @ `30.37 GB/s` peak / `34.5 GB/s` saturated DDR4 + NVIDIA Quadro P1000 Mobile `4 GiB` `sm_61` @ `82.41 GB/s` copy / `88.09 GB/s` read GDDR5, `hw-probe v2`, `E_mem = 0.968`), validated across **3 discrete PCIe GPU generations (`Quadro P1000 sm_61`, `Tesla T4 sm_75`, `NVIDIA L4 sm_89`)**, and engineered to transfer cleanly to **RTX 3090 (`24 GiB` `sm_86`)** and **AMD Strix Halo (`128 GiB` `gfx1151` UMA)**.
 
-![Workstation Orion Live Audited Terminal Summary (Cand 1..9 + Wave 2 COMPLETE)](assets/orion-reddit-terminal.png)
+## Visual Summary & Architecture Gallery
 
-## Wave 3 Architecture, Gains & Remaining Hardware Walls
+| # | Diagram | Focus |
+|---:|---|---|
+| 1 | [Live Campaign Scorecard](#1-live-campaign-scorecard-cand-19--wave-2--wave-3) | Executive CLI summary across all 6 models, `B=1` bus bars, test gates, and 51-run ledger |
+| 2 | [Chronological Improvement Timeline](#2-chronological-improvement-timeline-nov-23---nov-27-2026) | Time-axis speedup progression (Nov 23 -> Nov 27), honest reverts, and MAPE convergence |
+| 3 | [Per-Model Decode Curves](#3-per-model-decode-curves-vs-physical-hardware-walls) | Stage-by-stage per-model decode growth vs. Wall 1 (`B=1` bus) and Wall 2 (speculative ceiling) |
+| 4 | [Wave 3 Architecture & Hardware Limits](#4-wave-3-optimization-architecture--remaining-hardware-limits) | Lossless CPU/PCIe/GPU execution pipeline plus all remaining physical silicon walls |
+| 5 | [Multi-Hardware Roofline Scaling](#5-multi-hardware-roofline-scaling-orion---rtx-3090---strix-halo-128-gb) | Transferring the exact same lossless principles to RTX 3090 (`24 GiB`) and Strix Halo (`128 GiB`) |
 
-![Workstation Orion Wave 3 Optimization Architecture & Hardware Limits](assets/orion-wave3-architecture-diagram.png)
+### 1. Live Campaign Scorecard (Cand 1..9 + Wave 2 + Wave 3)
 
-## Audited Decode Growth Curves vs. Physical Hardware Walls
+![Workstation Orion Live Audited Terminal Summary (Cand 1..9 + Wave 2 + Wave 3 COMPLETE)](assets/orion-reddit-terminal.png)
+
+### 2. Chronological Improvement Timeline (Nov 23 -> Nov 27, 2026)
+
+![Workstation Orion Chronological Improvement Timeline (Nov 23 -> Nov 27, 2026)](assets/orion-chronological-timeline.png)
+
+### 3. Per-Model Decode Curves vs. Physical Hardware Walls
 
 ![Workstation Orion 6-Model Decode Growth Curves](assets/orion-decode-growth-curves.png)
 
-## Multi-Hardware Roofline Scaling (Orion -> RTX 3090 -> AMD Strix Halo 128 GB)
+### 4. Wave 3 Optimization Architecture & Remaining Hardware Limits
+
+![Workstation Orion Wave 3 Optimization Architecture & Hardware Limits](assets/orion-wave3-architecture-diagram.png)
+
+### 5. Multi-Hardware Roofline Scaling (Orion -> RTX 3090 -> Strix Halo 128 GB)
 
 ![Multi-Hardware Local LLM Roofline & Scaling Projection](assets/orion-multi-hardware-roofline.png)
 
