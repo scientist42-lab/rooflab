@@ -15,6 +15,7 @@ All primary figures are rendered at `300 DPI` (plus lossless vector `.svg` in `a
 | [Figure 3](#figure-3-system-model-v3-validation--sparse-moe-miss-rate-scaling) | System Model v3 & `1.19M`-Token MoE MRC | P52 MAPE `85.07% -> 4.46%`, Colab `49.40% -> 15.08%`, calibrated `w4_s3fifo` gammas |
 | [Figure 4](#figure-4-speculative-drafter-adaptation-w14--ct-4a--dfly--kld-falsification) | Speculative Drafters & KLD Falsification | `W14` `r=8` Pareto, `CT-4A` `54/54` exact, `DFly` `h1..h6`, `Gemma-4` router-F32 falsified |
 | [Figure 5](#figure-5-6-layer-system-model-v3-equations--gray-box-residual-diagnostics) | 6-Layer System Model v3 & Residual Map | All 6 layer equations (`L0..L5`), P52 `T_obs` vs `T_hat` (`4.46%` MAPE), cross-GPU error collapse |
+| [Figure 6](#figure-6-system-model-v3-worked-example-formula--substituted--live-measured) | System Model v3 Worked Example (`L0..L5`) | Step-by-step Formula -> Plugged-in `Qwen3.6-35B` P52 values -> Live measured verification (`1.98%` MAPE) |
 
 ### Figure 1: Chronological Optimization Trajectory & Hypothesis Discipline
 
@@ -35,6 +36,10 @@ All primary figures are rendered at `300 DPI` (plus lossless vector `.svg` in `a
 ### Figure 5: 6-Layer System Model v3 Equations & Gray-Box Residual Diagnostics
 
 ![Figure 5: Orion 6-Layer First-Principles System Model v3 Equations & Gray-Box Residual Diagnostics](assets/figures/fig5_system_model_equations_and_residuals.png)
+
+### Figure 6: System Model v3 Worked Example (Formula -> Substituted -> Live Measured)
+
+![Figure 6: Orion System Model v3 Worked Example (Formula -> Plugged-In -> Live Measured)](assets/figures/fig6_system_model_worked_examples.png)
 
 <details>
 <summary><b>Supplementary Diagrams: Architecture Stack, Hardware Limits & Multi-Hardware Scaling (RTX 3090 / Strix Halo)</b></summary>
