@@ -4,35 +4,47 @@
 
 Built during a systematic, strictly lossless (`0%` quality loss, `0 kB` swap) optimization campaign squeezing modern 24B-35B sparse MoE models and 128K-256K contexts onto a 2018 Lenovo ThinkPad P52 (`i7-8850H` 6C AVX2 @ `30.37 GB/s` peak / `34.5 GB/s` saturated DDR4 + NVIDIA Quadro P1000 Mobile `4 GiB` `sm_61` @ `82.41 GB/s` copy / `88.09 GB/s` read GDDR5, `hw-probe v2`, `E_mem = 0.968`), validated across **3 discrete PCIe GPU generations (`Quadro P1000 sm_61`, `Tesla T4 sm_75`, `NVIDIA L4 sm_89`)**, and engineered to transfer cleanly to **RTX 3090 (`24 GiB` `sm_86`)** and **AMD Strix Halo (`128 GiB` `gfx1151` UMA)**.
 
-## Visual Summary & Architecture Gallery
+## Scientific Figures & Empirical Validation Suite
 
-| # | Diagram | Focus |
-|---:|---|---|
-| 1 | [Live Campaign Scorecard](#1-live-campaign-scorecard-cand-19--wave-2--wave-3) | Executive CLI summary across all 6 models, `B=1` bus bars, test gates, and 51-run ledger |
-| 2 | [Chronological Improvement Timeline](#2-chronological-improvement-timeline-nov-23---nov-27-2026) | Time-axis speedup progression (Nov 23 -> Nov 27), honest reverts, and MAPE convergence |
-| 3 | [Per-Model Decode Curves](#3-per-model-decode-curves-vs-physical-hardware-walls) | Stage-by-stage per-model decode growth vs. Wall 1 (`B=1` bus) and Wall 2 (speculative ceiling) |
-| 4 | [Wave 3 Architecture & Hardware Limits](#4-wave-3-optimization-architecture--remaining-hardware-limits) | Lossless CPU/PCIe/GPU execution pipeline plus all remaining physical silicon walls |
-| 5 | [Multi-Hardware Roofline Scaling](#5-multi-hardware-roofline-scaling-orion---rtx-3090---strix-halo-128-gb) | Transferring the exact same lossless principles to RTX 3090 (`24 GiB`) and Strix Halo (`128 GiB`) |
+All primary figures are rendered at `300 DPI` (plus lossless vector `.svg` in `assets/figures/`) on a clean publication canvas using an Okabe-Ito colorblind-safe palette, real `95%` Student-`t` confidence intervals, `+/- 1 SE` error bars, and zero cherry-picking (`39 KEPT` vs. `12 REVERTED/DISPROVEN` across `51` SHA-256 ledger runs).
 
-### 1. Live Campaign Scorecard (Cand 1..9 + Wave 2 + Wave 3)
+| Figure | Focus | Key Evidence |
+|---|---|---|
+| [Figure 1](#figure-1-chronological-optimization-trajectory--hypothesis-discipline) | Chronological Progression (`Nov 23 -> Nov 27`) | `1.46x..2.86x` decode, `1.25x..8.1x` prefill, `39/51` kept vs. `12/51` killed |
+| [Figure 2](#figure-2-wave-3-controlled-alternating-ab-statistics--memory-invariants) | Bare-Metal P52 Wave-3 A/B Gate & VRAM | Forest plot (`95%` Student-`t` CI), domain heatmap, `< 3,900 MiB` VRAM, `0 kB` swap |
+| [Figure 3](#figure-3-system-model-v3-validation--sparse-moe-miss-rate-scaling) | System Model v3 & `1.19M`-Token MoE MRC | P52 MAPE `85.07% -> 4.46%`, Colab `49.40% -> 15.08%`, calibrated `w4_s3fifo` gammas |
+| [Figure 4](#figure-4-speculative-drafter-adaptation-w14--ct-4a--dfly--kld-falsification) | Speculative Drafters & KLD Falsification | `W14` `r=8` Pareto, `CT-4A` `54/54` exact, `DFly` `h1..h6`, `Gemma-4` router-F32 falsified |
 
-![Workstation Orion Live Audited Terminal Summary (Cand 1..9 + Wave 2 + Wave 3 COMPLETE)](assets/orion-reddit-terminal.png)
+### Figure 1: Chronological Optimization Trajectory & Hypothesis Discipline
 
-### 2. Chronological Improvement Timeline (Nov 23 -> Nov 27, 2026)
+![Figure 1: Workstation Orion Chronological Optimization Trajectory & Scientific Gate Discipline](assets/figures/fig1_campaign_timeline.png)
 
-![Workstation Orion Chronological Improvement Timeline (Nov 23 -> Nov 27, 2026)](assets/orion-chronological-timeline.png)
+### Figure 2: Wave-3 Controlled Alternating A/B Statistics & Memory Invariants
 
-### 3. Per-Model Decode Curves vs. Physical Hardware Walls
+![Figure 2: Bare-Metal Workstation Orion Wave-3 Controlled A/B Statistics & Memory Invariants](assets/figures/fig2_wave3_ab_and_vram.png)
 
-![Workstation Orion 6-Model Decode Growth Curves](assets/orion-decode-growth-curves.png)
+### Figure 3: System Model v3 Validation & Sparse-MoE Miss-Rate Scaling
 
-### 4. Wave 3 Optimization Architecture & Remaining Hardware Limits
+![Figure 3: First-Principles System Model v3 Validation & Calibrated Sparse-MoE Miss-Rate Scaling](assets/figures/fig3_system_model_and_mrc.png)
 
+### Figure 4: Speculative Drafter Adaptation (W14 / CT-4A / DFly) & KLD Falsification
+
+![Figure 4: Speculative Drafter Adaptation & Empirical KLD Falsification](assets/figures/fig4_speculation_lora_dfly_kld.png)
+
+<details>
+<summary><b>Supplementary Diagrams: Architecture Stack, Hardware Limits & Multi-Hardware Scaling (RTX 3090 / Strix Halo)</b></summary>
+
+#### Wave 3 Optimization Architecture & Remaining Hardware Limits
 ![Workstation Orion Wave 3 Optimization Architecture & Hardware Limits](assets/orion-wave3-architecture-diagram.png)
 
-### 5. Multi-Hardware Roofline Scaling (Orion -> RTX 3090 -> Strix Halo 128 GB)
-
+#### Multi-Hardware Roofline Scaling (Orion -> RTX 3090 -> Strix Halo 128 GB)
 ![Multi-Hardware Local LLM Roofline & Scaling Projection](assets/orion-multi-hardware-roofline.png)
+
+#### Per-Model Stage Curves & Live CLI Scorecard
+![Workstation Orion 6-Model Decode Growth Curves](assets/orion-decode-growth-curves.png)
+![Workstation Orion Live Audited Terminal Summary (Cand 1..9 + Wave 2 + Wave 3 COMPLETE)](assets/orion-reddit-terminal.png)
+
+</details>
 
 ## Campaign Status: Cand 1..9 + Wave 2 + Wave 3 COMPLETE
 
