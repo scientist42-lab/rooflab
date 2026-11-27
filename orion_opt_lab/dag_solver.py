@@ -1,11 +1,12 @@
 """Laws 1-3: Coupled Resource, Contention, and Max-Plus Critical-Path DAG Solver.
 
-Explicit two-layer parameterization (System Model v3.1):
+Explicit two-layer parameterization (System Model v3.1 / v3.2):
   - Layer 0 (`SiliconModel`): Pure silicon constants measured by micro-probes
     (`silicon_profile.json`), with zero LLM trace fitting.
-  - Layer 1 (kernel/arch priors): First-principles attainment (`gpu_mem_attainment`),
+  - Layer 1 (kernel/arch priors): First-principles attainment (`gpu_mem_attainment`,
+    upgraded in v3.2 with Ding & Williams SC19 Instruction Roofline `eta_q(B)`),
     small-op non-overlapping floor (`T_nOL`), CPU split barrier, and Classical
-    Occupancy correlation (`gamma`).
+    Occupancy / XShare skewed occupancy with multiplicative `(gamma_skew, gamma_temporal)`.
   - Law 2: Exact periodic Max-Plus cycle mean (Dinkelbach/Lawler cycle-ratio for
     delays h >= 0), finite-DAG CPM, Theorem 1 overlap, and Theorem 2 buffer depth.
   - Law 3: Coupled IMC+PCIe-DMA contention (`k_cpu_dma`, `k_dma_cpu`), PCIe
@@ -21,6 +22,8 @@ import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
+
+from .instruction_roofline import GPU_ARCH_SPECS, QUANT_KERNEL_SPECS, predict_instruction_roofline
 
 
 @dataclass(frozen=True)
@@ -385,20 +388,110 @@ def loggp_control_us(n_gpu_launches: int, model: SiliconModel, *, use_cuda_graph
     return float(k) * model.t_launch_us
 
 
+def xshare_skewed_occupancy(
+    batch_size: int,
+    expert_count: int = 128,
+    experts_active: int = 8,
+    *,
+    expert_probs: Sequence[float] | None = None,
+    gamma_skew: float = 0.0,
+    gamma_temporal: float = 0.28,
+) -> dict[str, Any]:
+    """XShare skewed occupancy & multiplicative (gamma_skew, gamma_temporal) decomposition.
+
+    Implements Vankov et al. (2026) uniform baseline E_unif = E*(1 - (1 - k/E)^B),
+    skewed extension E_skew = sum_i [1 - (1 - p_i)^B], and exact multiplicative identity:
+      (1 - gamma_total) = (1 - gamma_skew) * (1 - gamma_temporal).
+    """
+    b = max(1, int(batch_size))
+    e_cnt = max(1, int(expert_count))
+    k_act = max(1, min(e_cnt, int(experts_active)))
+    logged_slots = float(min(e_cnt, b * k_act))
+    comp_mult = float(b * k_act) / max(1.0, logged_slots)
+
+    if b <= 1 or e_cnt <= 1:
+        g_t = max(0.0, min(0.95, float(gamma_temporal)))
+        g_s = max(0.0, min(0.95, float(gamma_skew))) if not expert_probs else 0.0
+        g_tot = 1.0 - (1.0 - g_s) * (1.0 - g_t)
+        return {
+            "e_unif": float(k_act),
+            "e_skew": float(k_act),
+            "e_eff": float(k_act),
+            "gamma_skew": round(g_s, 6),
+            "gamma_temporal": round(g_t, 6),
+            "gamma_total": round(g_tot, 6),
+            "mem_dedup_ratio": 1.0,
+            "compute_mult": 1.0,
+            "used_empirical_probs": bool(expert_probs),
+        }
+
+    p_hit = min(1.0, float(k_act) / float(e_cnt))
+    e_unif = float(e_cnt) * (1.0 - (1.0 - p_hit) ** float(b))
+
+    used_emp = False
+    if expert_probs is not None:
+        raw_w = [float(x) for x in expert_probs if math.isfinite(float(x)) and float(x) > 0.0]
+        w_sum = sum(raw_w)
+        if raw_w and w_sum > 0.0:
+            used_emp = True
+            probs = [min(1.0, float(k_act) * (w / w_sum)) for w in raw_w]
+            e_skew = sum(1.0 - (1.0 - p) ** float(b) for p in probs)
+            e_skew = max(float(k_act), min(e_unif, e_skew))
+            denom = e_unif - float(k_act)
+            g_skew = max(0.0, min(0.95, (e_unif - e_skew) / denom)) if denom > 1e-9 else 0.0
+        else:
+            g_skew = max(0.0, min(0.95, float(gamma_skew)))
+            e_skew = float(k_act) + (1.0 - g_skew) * max(0.0, e_unif - float(k_act))
+    else:
+        g_skew = max(0.0, min(0.95, float(gamma_skew)))
+        e_skew = float(k_act) + (1.0 - g_skew) * max(0.0, e_unif - float(k_act))
+
+    g_temp = max(0.0, min(0.95, float(gamma_temporal)))
+    g_total = 1.0 - (1.0 - g_skew) * (1.0 - g_temp)
+    e_eff = float(k_act) + (1.0 - g_total) * max(0.0, e_unif - float(k_act))
+    mem_ratio = max(0.25, min(1.0, e_eff / max(1.0, logged_slots)))
+    return {
+        "e_unif": round(e_unif, 4),
+        "e_skew": round(e_skew, 4),
+        "e_eff": round(e_eff, 4),
+        "gamma_skew": round(g_skew, 6),
+        "gamma_temporal": round(g_temp, 6),
+        "gamma_total": round(g_total, 6),
+        "mem_dedup_ratio": round(mem_ratio, 6),
+        "compute_mult": round(comp_mult, 6),
+        "used_empirical_probs": used_emp,
+    }
+
+
 def cc_logged_bytes_dedup(
     batch_size: int,
     expert_count: int = 128,
     experts_active: int = 8,
     gamma: float = 0.31,
+    *,
+    expert_probs: Sequence[float] | None = None,
+    gamma_skew: float | None = None,
+    gamma_temporal: float | None = None,
 ) -> tuple[float, float]:
-    """Return (mem_dedup_ratio, compute_mult) via Classical Occupancy (Mitzenmacher & Upfal Ch. 5).
+    """Return (mem_dedup_ratio, compute_mult) via Classical / XShare Skewed Occupancy.
 
     Models ggml's min(E, B*k) logged MUL_MAT_ID bytes:
-      - At small B (B*k < E), ggml logs B*k linear expert bytes whereas DRAM reads E_unique(B).
-      - At large B (B*k >= E), ggml caps logged bytes at E while compute still executes B*k.
-    Convention: `gamma` in [0, 0.95] is routing correlation strength (0 = independent occupancy,
-    1 = identical expert set), so the independence weight is `(1 - gamma)`.
+      - Default (expert_probs=None, gamma_skew=None, gamma_temporal=None): exact v3.1
+        Classical Occupancy with correlation strength `gamma` in [0, 0.95].
+      - v3.2 opt-in: pass `expert_probs` and/or `(gamma_skew, gamma_temporal)` for
+        XShare skewed occupancy sum_i [1 - (1 - p_i)^B] with multiplicative gamma.
     """
+    if expert_probs is not None or gamma_skew is not None or gamma_temporal is not None:
+        res = xshare_skewed_occupancy(
+            batch_size,
+            expert_count=expert_count,
+            experts_active=experts_active,
+            expert_probs=expert_probs,
+            gamma_skew=0.0 if gamma_skew is None else float(gamma_skew),
+            gamma_temporal=float(gamma) if gamma_temporal is None else float(gamma_temporal),
+        )
+        return (float(res["mem_dedup_ratio"]), float(res["compute_mult"]))
+
     b = max(1, int(batch_size))
     e_cnt = max(1, int(expert_count))
     k_act = max(1, int(experts_active))
@@ -416,31 +509,151 @@ def cc_logged_bytes_dedup(
 occupancy_logged_bytes_dedup = cc_logged_bytes_dedup
 
 
-def gpu_mem_attainment(model: SiliconModel, batch_size: int, n_gpu_launches: int) -> float:
-    """Layer-1 architecture/kernel prior: GPU memory bandwidth attainment eta_gpu_mem(B, arch).
+def _normalize_quant_type(quant_type: str | None) -> str | None:
+    if quant_type is None:
+        return None
+    q = str(quant_type).strip().upper()
+    if not q:
+        return None
+    if q in QUANT_KERNEL_SPECS:
+        return q
+    if q in ("F32", "FP32"):
+        return "FP32"
+    if "Q8" in q:
+        return "Q8_0"
+    if "Q6_K" in q or "Q6K" in q:
+        return "Q6_K"
+    if "Q4_K" in q or "Q4K" in q or "Q5_K" in q or "Q5K" in q:
+        return "Q4_K"
+    if "Q4_0" in q or "Q4_1" in q or "IQ4" in q:
+        return "Q4_0"
+    return "Q4_K"
 
-    Scales Layer-0 `bw_gpu_gbps` (`peak_read_gbps`) for quantized MMVQ/MMQ warp dequantization,
-    non-128B block alignment, and L2 cache residency across Pascal/Turing/Ampere+ geometries.
+
+def _resolve_roofline_arch(model: SiliconModel) -> str | None:
+    pid = str(model.profile_id or "").lower()
+    for arch in ("sm_61", "sm_75", "sm_89"):
+        if arch in pid:
+            return arch
+    cc = int(model.gpu_cc_major or 0)
+    if cc <= 0:
+        return None
+    if cc <= 6:
+        return "sm_61"
+    if cc == 7:
+        return "sm_75"
+    return "sm_89"
+
+
+def gpu_mem_attainment_details(
+    model: SiliconModel,
+    batch_size: int,
+    n_gpu_launches: int,
+    *,
+    quant_type: str | None = None,
+    use_instruction_roofline: bool = False,
+) -> dict[str, Any]:
+    """Layer-1 GPU memory bandwidth attainment eta_gpu_mem(B, arch, quant) with source metadata.
+
+    - Default (`quant_type=None, use_instruction_roofline=False`): exact v3.1 architecture prior.
+    - v3.2 opt-in (`quant_type` provided or `use_instruction_roofline=True`): derives eta_q(B)
+      analytically via Ding & Williams (SC19) Instruction Roofline (`instruction_roofline.py`).
     """
     if n_gpu_launches <= 8 or model.gpu_cc_major <= 0:
-        return 1.0
+        return {
+            "eta": 1.0,
+            "source": "bypass_low_launch_or_cpu",
+            "arch": None,
+            "quant_norm": _normalize_quant_type(quant_type),
+            "primary_limiter": "NONE",
+            "r_inst_headroom": None,
+            "unpack_share_pct": None,
+        }
     b_int = max(1, int(batch_size))
     cc = model.gpu_cc_major
+
+    if quant_type is not None or use_instruction_roofline:
+        arch = _resolve_roofline_arch(model)
+        q_norm = _normalize_quant_type(quant_type or "Q4_K")
+        if arch in GPU_ARCH_SPECS and q_norm in QUANT_KERNEL_SPECS:
+            if cc <= 6:
+                b_eval = min(b_int, 8)
+                ir = predict_instruction_roofline(arch, q_norm, batch_size=b_eval)
+                eta_ir = ir.eta_pred
+                # Stock Pascal DP4A MMQ (__launch_bounds__(256, 2) in mmq-config-pascal-dp4a.cuh)
+                # caps quantized B=2..8 tiles at 16 active warps/SM (2 blocks * 8 warps).
+                if b_eval >= 2 and q_norm != "FP32" and ir.active_warps_per_sm > 16 and ir.eta_occ > 1e-9:
+                    occ_cap = min(1.0, 16.0 / max(1e-9, ir.w_min_latency_hiding))
+                    if occ_cap < ir.eta_occ:
+                        mem_cap = ir.eta_mem_ceiling * (occ_cap / ir.eta_occ)
+                        eta_ir = min(
+                            mem_cap,
+                            ir.r_inst_headroom,
+                            (mem_cap ** -4.0 + ir.r_inst_headroom ** -4.0) ** -0.25,
+                        )
+                eta = max(0.52, eta_ir) if b_int > 8 else eta_ir
+            else:
+                # Tensor-Core GPUs (sm_75/sm_89): anchor B=1 on exact MMVQ Instruction Roofline,
+                # then scale smoothly to L2/Tensor-Core wide-batch ceiling for B>=2.
+                ir = predict_instruction_roofline(arch, q_norm, batch_size=1)
+                s_b = max(0.0, min(1.0, math.log2(max(1.0, float(b_int))) / 6.0))
+                eta_hi = 0.88 if cc == 7 else (1.15 if model.gpu_l2_bytes >= 16_000_000 else 0.96)
+                eta = ir.eta_pred + (eta_hi - ir.eta_pred) * s_b
+            return {
+                "eta": round(float(eta), 4),
+                "source": "v32_instruction_roofline",
+                "arch": arch,
+                "quant_norm": q_norm,
+                "primary_limiter": ir.primary_limiter,
+                "r_inst_headroom": ir.r_inst_headroom,
+                "unpack_share_pct": ir.unpack_share_pct,
+            }
+
     if cc <= 6:
         # Pascal sm_61 (no Tensor Cores): MMVQ at B=1 (~0.68), small-M MMQ dip at B=4..8 (~0.44), wider at B>8
         if b_int == 1:
-            return 0.68
-        if b_int <= 8:
+            eta_v31 = 0.68
+        elif b_int <= 8:
             t_m = min(1.0, (float(b_int) - 1.0) / 3.0)
-            return 0.68 - 0.24 * t_m
-        return 0.52
-    s_b = max(0.0, min(1.0, math.log2(max(1.0, float(b_int))) / 6.0))
-    if cc == 7:
-        # Turing sm_75 (40 SMs, 4 MiB L2)
-        return 0.64 + (0.88 - 0.64) * s_b
-    # Ampere/Ada+ sm_80/89 (large L2 >= 16 MiB captures small-working-set reuse)
-    eta_hi = 1.15 if model.gpu_l2_bytes >= 16_000_000 else 0.96
-    return 0.78 + (eta_hi - 0.78) * s_b
+            eta_v31 = 0.68 - 0.24 * t_m
+        else:
+            eta_v31 = 0.52
+    else:
+        s_b = max(0.0, min(1.0, math.log2(max(1.0, float(b_int))) / 6.0))
+        if cc == 7:
+            eta_v31 = 0.64 + (0.88 - 0.64) * s_b
+        else:
+            eta_hi = 1.15 if model.gpu_l2_bytes >= 16_000_000 else 0.96
+            eta_v31 = 0.78 + (eta_hi - 0.78) * s_b
+    return {
+        "eta": float(eta_v31),
+        "source": "v31_arch_prior",
+        "arch": _resolve_roofline_arch(model),
+        "quant_norm": None,
+        "primary_limiter": "ARCH_PRIOR",
+        "r_inst_headroom": None,
+        "unpack_share_pct": None,
+    }
+
+
+def gpu_mem_attainment(
+    model: SiliconModel,
+    batch_size: int,
+    n_gpu_launches: int,
+    *,
+    quant_type: str | None = None,
+    use_instruction_roofline: bool = False,
+) -> float:
+    """Layer-1 architecture/kernel prior: GPU memory bandwidth attainment eta_gpu_mem(B, arch, quant)."""
+    return float(
+        gpu_mem_attainment_details(
+            model,
+            batch_size,
+            n_gpu_launches,
+            quant_type=quant_type,
+            use_instruction_roofline=use_instruction_roofline,
+        )["eta"]
+    )
 
 
 def stage_wgt_transfer_us(
@@ -497,8 +710,9 @@ def predict_hybrid_step(
     bytes_per_weight: float = 0.62, n_small_gpu_ops: int = 0, n_cpu_splits: int = 0,
     cpu_compute_bytes: float = 0.0, stage_wgt_bytes: float = 0.0, n_wgt_stages: int = 0,
     stage_pinned: bool = False, gpu_overlap_shadow_frac: float = 1.0, cpu_split_barrier_us: float = 95.0,
+    quant_type: str | None = None, use_instruction_roofline: bool = False,
 ) -> dict[str, Any]:
-    """Predict coupled hybrid CPU+GPU step time using System Model v3 Layer-0 physics."""
+    """Predict coupled hybrid CPU+GPU step time using System Model v3.1/v3.2 Layer-0/1 physics."""
     bw_gpu, bw_cpu = model.bw_gpu_gbps, model.bw_cpu_gbps
     if overlap_gpu_cpu and gpu_bytes > 0.0 and cpu_bytes > 0.0:
         if model.is_uma:
@@ -517,7 +731,14 @@ def predict_hybrid_step(
     w_bytes = float(gpu_weight_bytes) if gpu_weight_bytes is not None else max(0.0, gpu_bytes)
 
     # 1. GPU memory attainment + FLOPS compute roofline + non-GEMM small-op execution floor
-    eta_mem = gpu_mem_attainment(model, b_int, n_gpu_launches)
+    eta_det = gpu_mem_attainment_details(
+        model,
+        b_int,
+        n_gpu_launches,
+        quant_type=quant_type,
+        use_instruction_roofline=use_instruction_roofline,
+    )
+    eta_mem = float(eta_det["eta"])
     t_gpu_mem = (max(0.0, gpu_bytes) / 1e9) / max(0.1, bw_gpu * eta_mem) * 1e6
     t_gpu_comp = 0.0
     t_gpu_small = 0.0
@@ -601,6 +822,9 @@ def predict_hybrid_step(
         "t_gpu_us": round(t_gpu, 3), "t_gpu_mem_us": round(t_gpu_mem, 3),
         "t_gpu_comp_us": round(t_gpu_comp, 3), "t_gpu_small_us": round(t_gpu_small, 3),
         "eta_gpu_mem": round(eta_mem, 4),
+        "eta_source": str(eta_det["source"]),
+        "quant_type": eta_det["quant_norm"],
+        "eta_primary_limiter": str(eta_det["primary_limiter"]),
         "t_cpu_solo_us": round(t_cpu_solo, 3), "t_cpu_eff_us": round(t_cpu_eff, 3),
         "imc_penalty_us": round(imc_pen, 3), "t_pcie_act_us": round(t_pcie_tot, 3),
         "t_dma_us": round(t_dma, 3), "exposed_dma_us": round(exposed_dma, 3),

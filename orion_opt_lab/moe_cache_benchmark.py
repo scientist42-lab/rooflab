@@ -2,12 +2,15 @@
 
 Zero external dependencies beyond stdlib + numpy.
 
-Provides verified offline simulators for five expert-cache replacement policies:
+Provides verified offline simulators for six expert-cache replacement policies:
   - LRU (recency baseline)
   - S3-FIFO (Yang et al., SOSP 2023: Small + Main + Ghost FIFO with 2-bit freq)
   - SIEVE (Zhang et al., NSDI 2024: single FIFO hand + 1-bit visited flag)
   - Least-Stale (SpecMD-style MRU eviction, Hoang et al. 2026)
-  - Belady MIN Oracle (Belady 1966: exact O(N log C) lookahead upper bound)
+  - ClassLRU+W4 (Orion 12-class retained-CRF + Wave-2 W4 one-hit filter, 3-state
+    ghost ring, and W-TinyLFU value-vs-victim admission guard)
+  - Belady MIN Oracle (Belady 1966: exact O(N log C) lookahead upper bound with
+    optimal bypass so it dominates both demand-fetch and admission-bypass policies)
 
 Also provides MCT1 binary routing trace I/O and XShare skewed-occupancy gamma
 decomposition separating static Zipfian routing skew (gamma_skew) from true
@@ -394,8 +397,191 @@ def simulate_sieve(stream: Sequence[int], capacity: int) -> dict[str, Any]:
     return _format_sim_result("sieve", cap, len(stream), hits, evictions)
 
 
-def simulate_belady_min(stream: Sequence[int], capacity: int) -> dict[str, Any]:
-    """Exact Belady MIN offline optimal lookahead oracle in O(N log C) time."""
+def simulate_class_lru_w4(
+    stream: Sequence[int],
+    capacity: int,
+    *,
+    w4_guard: bool = True,
+    admit_margin: float = 1.0,
+    ghost_margin: float = 0.5,
+    reset_mult: int = 8,
+    half_life: float = 128.0,
+    clock_stride: int = 1,
+) -> dict[str, Any]:
+    """Clean-room Python port of Orion's 12-class retained-CRF ClassLRU + Wave-2 W4 guard.
+
+    Mirrors src/llama-moe-cache-policy.h:
+      - 12 logarithmic class LRU lists (`class = clamp(floor(log2(CRF)), 0, 11)`).
+      - Continuous exponentially-decayed CRF (`half_life = 128` logical token steps)
+        retained across evictions.
+      - Victim selection across class LRU heads maximizing `age / 2^class`.
+      - Wave-2 W4 admission guard (when `w4_guard=True`): 4-bit aging frequency sketch,
+        3-state O(1) circular ghost ring, Rule 1 one-hit scan filter, and Rule 2
+        W-TinyLFU candidate-vs-victim value guard with ghost discount (`ghost_margin`).
+    """
+    cap = _validate_capacity(capacity)
+    n_class = 12
+    hl = max(1.0, float(half_life))
+    stride = max(1, int(clock_stride))
+    inv_stride = 1.0 / float(stride)
+    freq_reset_period = max(256, int(reset_mult) * cap)
+
+    class_lists: list[OrderedDict[int, None]] = [OrderedDict() for _ in range(n_class)]
+    key_class: dict[int, int] = {}
+    crf: dict[int, float] = {}
+    last_use: dict[int, float] = {}
+    tiny_freq: dict[int, int] = {}
+
+    ghost_cap = max(2 * cap, 64)
+    ghost_ring: list[int] = [-1] * ghost_cap
+    ghost_head = 0
+    in_ghost: dict[int, int] = {}  # 0=absent, 1=active ghost, 2=tombstone in ring
+
+    hits = 0
+    evictions = 0
+    admit_rejected = 0
+    freq_ops = 0
+
+    def _push_ghost(k: int) -> None:
+        nonlocal ghost_head
+        st = in_ghost.get(k, 0)
+        if st == 1:
+            return
+        if st == 2:
+            in_ghost[k] = 1
+            return
+        old = ghost_ring[ghost_head]
+        if old >= 0:
+            in_ghost.pop(old, None)
+        ghost_ring[ghost_head] = k
+        in_ghost[k] = 1
+        ghost_head = (ghost_head + 1) % ghost_cap
+
+    def _clear_ghost(k: int) -> None:
+        if in_ghost.get(k, 0) == 1:
+            in_ghost[k] = 2
+
+    def _decayed_crf(k: int, now: float) -> float:
+        lu = last_use.get(k)
+        if lu is None:
+            return 0.0
+        dt = now - lu
+        if dt <= 0.0:
+            return crf.get(k, 0.0)
+        return crf.get(k, 0.0) * (2.0 ** (-dt / hl))
+
+    def _class_of(v: float) -> int:
+        if v <= 1.0:
+            return 0
+        c = int(math.log2(v))
+        return n_class - 1 if c >= n_class else (0 if c < 0 else c)
+
+    def _pick_victim(now: float) -> tuple[int, int]:
+        best_k = -1
+        best_c = -1
+        best_score = -1.0
+        for c in range(n_class):
+            od = class_lists[c]
+            if not od:
+                continue
+            cand_k = next(iter(od))
+            age = max(0.0, now - last_use.get(cand_k, 0.0))
+            score = math.ldexp(age, -c)
+            if score > best_score:
+                best_score = score
+                best_k = cand_k
+                best_c = c
+        return best_k, best_c
+
+    for idx, key in enumerate(stream):
+        now = float(idx) * inv_stride
+
+        # Update retained CRF and 4-bit aging frequency sketch
+        prev_c = _decayed_crf(key, now)
+        new_crf = prev_c + 1.0
+        crf[key] = new_crf
+        last_use[key] = now
+
+        tf = tiny_freq.get(key, 0)
+        if tf < 15:
+            tf += 1
+            tiny_freq[key] = tf
+        freq_ops += 1
+        if freq_ops >= freq_reset_period:
+            freq_ops = 0
+            for tk in list(tiny_freq.keys()):
+                nv = tiny_freq[tk] >> 1
+                if nv > 0:
+                    tiny_freq[tk] = nv
+                else:
+                    del tiny_freq[tk]
+
+        cur_c = key_class.get(key)
+        if cur_c is not None:
+            hits += 1
+            tgt_c = _class_of(new_crf)
+            if tgt_c == cur_c:
+                class_lists[cur_c].move_to_end(key)
+            else:
+                del class_lists[cur_c][key]
+                class_lists[tgt_c][key] = None
+                key_class[key] = tgt_c
+            continue
+
+        # Cache miss
+        if len(key_class) < cap:
+            tgt_c = _class_of(new_crf)
+            if w4_guard:
+                _clear_ghost(key)
+            class_lists[tgt_c][key] = None
+            key_class[key] = tgt_c
+            continue
+
+        is_ghost = w4_guard and (in_ghost.get(key, 0) == 1)
+
+        # Rule 1 (S3-FIFO one-hit scan filter)
+        if w4_guard and tf <= 1 and not is_ghost:
+            _push_ghost(key)
+            admit_rejected += 1
+            continue
+
+        vkey, vc = _pick_victim(now)
+        # Rule 2 (W-TinyLFU value-vs-victim guard with ghost discount)
+        if w4_guard and vkey >= 0:
+            vic_val = _decayed_crf(vkey, now)
+            eff_margin = (float(admit_margin) * float(ghost_margin)) if is_ghost else float(admit_margin)
+            if new_crf < vic_val * eff_margin:
+                _push_ghost(key)
+                admit_rejected += 1
+                continue
+
+        if vkey >= 0:
+            if w4_guard:
+                _push_ghost(vkey)
+            del class_lists[vc][vkey]
+            del key_class[vkey]
+            evictions += 1
+
+        if w4_guard:
+            _clear_ghost(key)
+        tgt_c = _class_of(new_crf)
+        class_lists[tgt_c][key] = None
+        key_class[key] = tgt_c
+
+    res = _format_sim_result("class_lru_w4", cap, len(stream), hits, evictions)
+    res["admit_rejected"] = int(admit_rejected)
+    res["uploads"] = int(res["misses"] - admit_rejected)
+    return res
+
+
+def simulate_belady_min(stream: Sequence[int], capacity: int, *, allow_bypass: bool = True) -> dict[str, Any]:
+    """Exact Belady MIN offline optimal lookahead oracle in O(N log C) time.
+
+    With allow_bypass=True (default), an incoming miss whose next use lies strictly further
+    than every cached entry (e.g. a one-hit wonder with next_use=INF) bypasses the cache
+    rather than evicting a useful entry, guaranteeing Belady MIN dominates BOTH demand-fetch
+    and admission-bypass policies (such as W-TinyLFU / ClassLRU+W4).
+    """
     cap = _validate_capacity(capacity)
     n = len(stream)
     inf = n + 1
@@ -422,13 +608,21 @@ def simulate_belady_min(stream: Sequence[int], capacity: int) -> dict[str, Any]:
             continue
 
         if len(cached) >= cap:
+            # Clean lazy-invalidated heap top to inspect exact furthest cached entry
             while max_heap:
-                neg_n, cand = heapq.heappop(max_heap)
+                neg_n, cand = max_heap[0]
                 if cand in cached and latest_next.get(cand) == -neg_n:
-                    cached.remove(cand)
-                    del latest_next[cand]
-                    evictions += 1
                     break
+                heapq.heappop(max_heap)
+            if max_heap:
+                furthest_next = -max_heap[0][0]
+                if allow_bypass and nu >= furthest_next:
+                    # Incoming key is no closer than any cached entry: optimal bypass
+                    continue
+                _, victim = heapq.heappop(max_heap)
+                cached.remove(victim)
+                del latest_next[victim]
+                evictions += 1
 
         cached.add(key)
         latest_next[key] = nu
@@ -437,15 +631,21 @@ def simulate_belady_min(stream: Sequence[int], capacity: int) -> dict[str, Any]:
     return _format_sim_result("belady_min", cap, n, hits, evictions)
 
 
-def run_eviction_showdown(stream: Sequence[int], capacity: int) -> dict[str, Any]:
-    """Run all 5 policies on one access stream and report Bacon-style oracle gap metrics."""
+def run_eviction_showdown(
+    stream: Sequence[int],
+    capacity: int,
+    *,
+    clock_stride: int = 1,
+) -> dict[str, Any]:
+    """Run all 6 policies on one access stream and report Bacon-style oracle gap metrics."""
     cap = _validate_capacity(capacity)
     results = {
         "lru": simulate_lru(stream, cap),
         "s3_fifo": simulate_s3_fifo(stream, cap),
         "sieve": simulate_sieve(stream, cap),
         "least_stale": simulate_least_stale(stream, cap),
-        "belady_min": simulate_belady_min(stream, cap),
+        "class_lru_w4": simulate_class_lru_w4(stream, cap, clock_stride=clock_stride),
+        "belady_min": simulate_belady_min(stream, cap, allow_bypass=True),
     }
     lru_misses = results["lru"]["misses"]
     bel_misses = results["belady_min"]["misses"]
@@ -460,7 +660,7 @@ def run_eviction_showdown(stream: Sequence[int], capacity: int) -> dict[str, Any
             closed = 0.0
         st["oracle_gap_closed_pct"] = round(closed, 2)
 
-    online_names = ("lru", "s3_fifo", "sieve", "least_stale")
+    online_names = ("lru", "s3_fifo", "sieve", "least_stale", "class_lru_w4")
     best_online = max(online_names, key=lambda p: results[p]["hits"])
     oracle_reduction_x = round(float(lru_misses) / float(bel_misses), 4) if bel_misses > 0 else 1.0
 
@@ -594,10 +794,13 @@ def benchmark_mct1_trace(
         stream = stream[: int(max_pooled_accesses)]
     total_unique_slots = max(1, n_obs_layers * n_exp)
 
+    pooled_stride = max(1, n_obs_layers * max(1, trace.n_expert_used))
     pooled_by_ratio: dict[str, Any] = {}
     for r in cache_ratios:
         cap = max(1, int(round(float(r) * total_unique_slots)))
-        pooled_by_ratio[f"{int(round(r * 100))}pct"] = run_eviction_showdown(stream, capacity=cap)
+        pooled_by_ratio[f"{int(round(r * 100))}pct"] = run_eviction_showdown(
+            stream, capacity=cap, clock_stride=pooled_stride,
+        )
 
     by_layer = extract_layer_token_experts(trace)
     # Sample representative early, middle, and late layers for fast per-layer & occupancy summary

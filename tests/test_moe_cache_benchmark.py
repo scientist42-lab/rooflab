@@ -21,6 +21,7 @@ from orion_opt_lab.moe_cache_benchmark import (
     read_mct1_trace,
     run_eviction_showdown,
     simulate_belady_min,
+    simulate_class_lru_w4,
     simulate_least_stale,
     simulate_lru,
     simulate_s3_fifo,
@@ -47,6 +48,10 @@ class TestMoECacheSimulators(unittest.TestCase):
 
         for cap in (4, 8, 16, 32):
             res = run_eviction_showdown(stream, capacity=cap)
+            self.assertEqual(
+                set(res["policies"].keys()),
+                {"lru", "s3_fifo", "sieve", "least_stale", "class_lru_w4", "belady_min"},
+            )
             belady_hits = res["policies"]["belady_min"]["hits"]
             for name, stats in res["policies"].items():
                 self.assertEqual(stats["hits"] + stats["misses"], len(stream))
@@ -57,9 +62,9 @@ class TestMoECacheSimulators(unittest.TestCase):
                 )
             json.dumps(res, allow_nan=False)
 
-    def test_s3_fifo_and_sieve_resist_scan_pollution_vs_lru(self) -> None:
+    def test_s3_fifo_sieve_and_class_lru_w4_resist_scan_pollution_vs_lru(self) -> None:
         # Classic scan-pollution workload: 8 hot experts repeatedly accessed,
-        # interrupted by a burst of 20 one-hit-wonder cold experts; cache cap=10.
+        # interrupted by a burst of 12 one-hit-wonder cold experts; cache cap=10.
         hot_set = list(range(8))
         stream: list[int] = []
         next_cold = 100
@@ -75,11 +80,35 @@ class TestMoECacheSimulators(unittest.TestCase):
         lru = simulate_lru(stream, capacity=10)
         s3 = simulate_s3_fifo(stream, capacity=10)
         sieve = simulate_sieve(stream, capacity=10)
+        w4 = simulate_class_lru_w4(stream, capacity=10, w4_guard=True)
         bel = simulate_belady_min(stream, capacity=10)
 
         self.assertGreater(s3["hit_rate_pct"], lru["hit_rate_pct"] + 5.0)
         self.assertGreater(sieve["hit_rate_pct"], lru["hit_rate_pct"] + 3.0)
+        self.assertGreater(w4["hit_rate_pct"], lru["hit_rate_pct"] + 10.0)
+        self.assertGreater(w4["admit_rejected"], 100)
+        self.assertLess(w4["uploads"], lru["misses"] * 0.5)
+        self.assertGreaterEqual(bel["hit_rate_pct"], w4["hit_rate_pct"])
         self.assertGreaterEqual(bel["hit_rate_pct"], s3["hit_rate_pct"])
+
+    def test_class_lru_w4_retained_crf_and_ghost_rescue_on_zipf_shift(self) -> None:
+        # Small-universe skewed MoE workload (64 experts, cap=12) with one-hit tail noise:
+        # retained CRF + W4 admission guard must beat plain LRU and avoid scan evictions.
+        rng = np.random.default_rng(314)
+        e_cnt = 64
+        probs = np.array([1.0 / ((i + 1) ** 1.15) for i in range(e_cnt)], dtype=np.float64)
+        probs /= probs.sum()
+        stream = rng.choice(e_cnt, size=3000, p=probs).tolist()
+
+        lru = simulate_lru(stream, capacity=12)
+        s3 = simulate_s3_fifo(stream, capacity=12)
+        w4 = simulate_class_lru_w4(stream, capacity=12, w4_guard=True, clock_stride=4)
+        bel = simulate_belady_min(stream, capacity=12)
+
+        self.assertGreater(w4["hit_rate_pct"], lru["hit_rate_pct"] + 5.0)
+        self.assertGreaterEqual(w4["hit_rate_pct"], s3["hit_rate_pct"] - 1.0)
+        self.assertGreaterEqual(bel["hit_rate_pct"], w4["hit_rate_pct"])
+        json.dumps(w4, allow_nan=False)
 
     def test_least_stale_beats_lru_on_cyclic_thrash_loop(self) -> None:
         # Classic Belady/MRU cyclic loop of length C+1 = 5 with capacity C = 4:
