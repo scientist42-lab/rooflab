@@ -11,6 +11,9 @@ Provides:
   - Nonparametric Mann-Whitney U test (exact DP for small N + tie-corrected normal)
     and Hodges-Lehmann median shift with distribution-free Moses CI (benchstat style).
   - Longitudinal delta_iqr Tukey-fence + Theil-Sen drift guard (bencher style).
+  - Tofallis (2015) log-accuracy ratio + Hoefler & Belli (SC15) geomean ratio.
+  - Ljung-Box (1978) residual whiteness test with pure-stdlib chi-squared p-value
+    and Bartlett effective degrees of freedom (N_eff).
   - Minimal Detectable Effect (MDE_95%) and required pair-count estimator.
   - Thermal drift detector (linear slope across sequential pair indices).
   - A/A Null-Calibration analyzer to measure the true hardware noise floor before tuning.
@@ -604,15 +607,185 @@ def binary_sha256(path: str | Path) -> dict[str, Any]:
     return {"path": str(p), "size_bytes": size, "sha256": h.hexdigest()}
 
 
+def compute_log_accuracy_metrics(
+    pred: Sequence[float],
+    obs: Sequence[float],
+    *,
+    underpredict_threshold: float = -0.02,
+) -> dict[str, Any]:
+    """Compute Tofallis (2015) Log-Accuracy Ratio & Hoefler-Belli (SC15) GeoMean metrics.
+
+    Uses ln(pred / obs), which is scale-symmetric across multiplicative over- and under-prediction
+    and avoids MAPE's systematic bias toward underpredicting models.
+    """
+    y_pred = np.asarray(pred, dtype=np.float64)
+    y_obs = np.asarray(obs, dtype=np.float64)
+    if y_pred.ndim != 1 or y_obs.ndim != 1 or y_obs.size == 0 or y_obs.size != y_pred.size:
+        raise ValueError("pred and obs must be 1D sequences of equal length >= 1")
+    if not (bool(np.all(np.isfinite(y_pred))) and bool(np.all(np.isfinite(y_obs)))):
+        raise ValueError("pred and obs must contain only finite numbers")
+    if bool(np.any(y_pred <= 0.0)) or bool(np.any(y_obs <= 0.0)):
+        raise ValueError("pred and obs must be strictly positive for log-accuracy ratios")
+
+    n = int(y_obs.size)
+    log_r = np.log(y_pred / y_obs)
+    abs_log_r = np.abs(log_r)
+
+    mean_lr = float(np.mean(log_r))
+    geomean_r = float(math.exp(mean_lr))
+    med_abs_lr = float(np.median(abs_log_r))
+    p90_abs_lr = float(np.percentile(abs_log_r, 90.0))
+    rms_lr = float(math.sqrt(float(np.mean(log_r * log_r))))
+    med_log_acc_pct = (math.exp(med_abs_lr) - 1.0) * 100.0
+    signed_bias_pct = (geomean_r - 1.0) * 100.0
+    frac_under = float(np.mean(log_r < 0.0))
+    under_flag = bool((mean_lr < float(underpredict_threshold)) and (frac_under >= 0.5))
+
+    return {
+        "n": n,
+        "mean_log_ratio": round(mean_lr, 6),
+        "geomean_ratio": round(geomean_r, 6),
+        "median_abs_log_ratio": round(med_abs_lr, 6),
+        "p90_abs_log_ratio": round(p90_abs_lr, 6),
+        "rms_log_ratio": round(rms_lr, 6),
+        "median_log_acc_pct": round(med_log_acc_pct, 4),
+        "signed_bias_pct": round(signed_bias_pct, 4),
+        "frac_underpredict": round(frac_under, 4),
+        "underpredict_bias_flag": under_flag,
+    }
+
+
+def _gammaincc(a: float, x: float) -> float:
+    """Upper regularized incomplete gamma Q(a, x) = Gamma(a, x) / Gamma(a) (exact to <1e-13)."""
+    if a <= 0.0:
+        raise ValueError("shape parameter a must be > 0")
+    if x <= 0.0:
+        return 1.0
+    lg_a = math.lgamma(a)
+    if x < a + 1.0:
+        # Series expansion for lower regularized P(a, x)
+        ap = a
+        term = 1.0 / a
+        total = term
+        for _ in range(500):
+            ap += 1.0
+            term *= x / ap
+            total += term
+            if abs(term) <= abs(total) * 1e-15:
+                break
+        p_val = total * math.exp(-x + a * math.log(x) - lg_a)
+        return max(0.0, min(1.0, 1.0 - p_val))
+    # Modified Lentz continued fraction for upper regularized Q(a, x)
+    fpmin = 1e-300
+    b = x + 1.0 - a
+    c = 1.0 / fpmin
+    d = 1.0 / (b if abs(b) > fpmin else fpmin)
+    h = d
+    for i in range(1, 500):
+        an = -float(i) * (float(i) - a)
+        b += 2.0
+        d = an * d + b
+        if abs(d) < fpmin:
+            d = fpmin
+        c = b + an / c
+        if abs(c) < fpmin:
+            c = fpmin
+        d = 1.0 / d
+        delta = d * c
+        h *= delta
+        if abs(delta - 1.0) <= 1e-15:
+            break
+    q_val = math.exp(-x + a * math.log(x) - lg_a) * h
+    return max(0.0, min(1.0, q_val))
+
+
+def _chi2_sf(q_stat: float, df: int) -> float:
+    """Exact upper-tail survival probability P(chi^2_df >= q_stat) via regularized incomplete gamma."""
+    if df <= 0:
+        raise ValueError("df must be >= 1")
+    if q_stat <= 0.0:
+        return 1.0
+    return _gammaincc(0.5 * float(df), 0.5 * float(q_stat))
+
+
+def ljung_box_whiteness_test(
+    residuals: Sequence[float],
+    max_lag: int | None = None,
+    *,
+    alpha: float = 0.05,
+) -> dict[str, Any]:
+    """Ljung-Box (1978) portmanteau whiteness test + Bartlett effective sample size N_eff.
+
+    Uses pure-stdlib upper regularized incomplete gamma for exact chi-squared p-values.
+    """
+    arr = np.asarray(residuals, dtype=np.float64)
+    if arr.ndim != 1 or arr.size < 3:
+        raise ValueError("residuals must be a 1D sequence of length >= 3")
+    if not bool(np.all(np.isfinite(arr))):
+        raise ValueError("residuals must contain only finite numbers")
+    if not (0.0 < float(alpha) < 1.0):
+        raise ValueError("alpha must lie strictly in (0, 1)")
+
+    n = int(arr.size)
+    h = min(10, max(1, n // 5)) if max_lag is None else int(max_lag)
+    if h < 1 or h >= n:
+        raise ValueError(f"max_lag must satisfy 1 <= max_lag < len(residuals) (got {h} for n={n})")
+
+    centered = arr - float(np.mean(arr))
+    denom = float(np.sum(centered * centered))
+    if denom <= 1e-15:
+        return {
+            "n": n,
+            "q_stat": 0.0,
+            "df": h,
+            "p_value": 1.0,
+            "alpha": round(float(alpha), 6),
+            "rho_1": 0.0,
+            "autocorrelations": [0.0] * h,
+            "bartlett_n_eff": float(n),
+            "white_noise_pass": True,
+            "autocorrelation_warning": False,
+        }
+
+    rhos: list[float] = []
+    q_sum = 0.0
+    for k in range(1, h + 1):
+        num = float(np.sum(centered[k:] * centered[:-k]))
+        rk = num / denom
+        rhos.append(rk)
+        q_sum += (rk * rk) / float(n - k)
+
+    q_stat = float(n * (n + 2)) * q_sum
+    p_val = _chi2_sf(q_stat, h)
+    rho_1 = rhos[0]
+    rho_pos = max(0.0, min(0.999, rho_1))
+    n_eff = max(1.0, float(n) * (1.0 - rho_pos) / (1.0 + rho_pos))
+    white_pass = bool(p_val >= float(alpha))
+    ac_warn = bool((not white_pass) or (rho_1 > 0.25 and n_eff < 0.70 * float(n)))
+
+    return {
+        "n": n,
+        "q_stat": round(q_stat, 6),
+        "df": h,
+        "p_value": round(p_val, 6),
+        "alpha": round(float(alpha), 6),
+        "rho_1": round(rho_1, 6),
+        "autocorrelations": [round(r, 6) for r in rhos],
+        "bartlett_n_eff": round(n_eff, 4),
+        "white_noise_pass": white_pass,
+        "autocorrelation_warning": ac_warn,
+    }
+
+
 def compute_forecast_metrics(
     obs: Sequence[float],
     pred: Sequence[float],
     naive_scale: float | None = None,
 ) -> dict[str, Any]:
-    """Compute Hyndman & Athanasopoulos forecast accuracy metrics (MAE, MAPE, Median/Max APE, sMAPE, MASE).
+    """Compute Hyndman & Athanasopoulos forecast accuracy metrics + Tofallis log-accuracy keys.
 
     Companion metrics to MAPE guard against small-denominator inflation (e.g. fast dense models
-    dominating cross-model MAPE while Median APE and sMAPE reflect typical relative error).
+    dominating cross-model MAPE) and underprediction bias (Tofallis 2015; Hoefler & Belli SC15).
     """
     y_obs = np.asarray(obs, dtype=np.float64)
     y_pred = np.asarray(pred, dtype=np.float64)
@@ -668,6 +841,31 @@ def compute_forecast_metrics(
     elif mae <= 1e-12:
         mase = 0.0
 
+    # Additive Tofallis (2015) log-accuracy & Hoefler-Belli (SC15) geomean summary keys
+    if bool(np.all(y_obs > 0.0)) and bool(np.all(y_pred > 0.0)):
+        log_m = compute_log_accuracy_metrics(y_pred, y_obs)
+        log_keys: dict[str, Any] = {
+            "mean_log_ratio": log_m["mean_log_ratio"],
+            "geomean_ratio": log_m["geomean_ratio"],
+            "median_abs_log_ratio": log_m["median_abs_log_ratio"],
+            "p90_abs_log_ratio": log_m["p90_abs_log_ratio"],
+            "rms_log_ratio": log_m["rms_log_ratio"],
+            "median_log_acc_pct": log_m["median_log_acc_pct"],
+            "signed_bias_pct": log_m["signed_bias_pct"],
+            "underpredict_bias_flag": log_m["underpredict_bias_flag"],
+        }
+    else:
+        log_keys = {
+            "mean_log_ratio": None,
+            "geomean_ratio": None,
+            "median_abs_log_ratio": None,
+            "p90_abs_log_ratio": None,
+            "rms_log_ratio": None,
+            "median_log_acc_pct": None,
+            "signed_bias_pct": None,
+            "underpredict_bias_flag": False,
+        }
+
     return {
         "n": n,
         "mae": round(mae, 6),
@@ -677,6 +875,7 @@ def compute_forecast_metrics(
         "smape_pct": round(smape_pct, 6),
         "mase": round(mase, 6) if mase is not None else None,
         "naive_scale": round(scale_used, 6) if scale_used is not None else None,
+        **log_keys,
     }
 
 

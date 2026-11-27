@@ -1,7 +1,8 @@
-"""NVBench-inspired L2-flushing CUDA microbenchmark generator and multi-arch PTX occupancy analyzer."""
+"""NVBench-inspired L2-flushing & Graph-Chain CUDA microbenchmark generator and multi-arch PTX occupancy analyzer."""
 
 from __future__ import annotations
 
+import json
 import math
 import re
 from dataclasses import asdict, dataclass
@@ -126,14 +127,17 @@ def parse_ptxas_output(text: str, threads_per_block: int = 128, arch: str = "sm_
     return out
 
 
-NVBENCH_LITE_CUH = r'''// orion_nvbench_lite.cuh - Zero-dependency NVBench-style L2-flushing CUDA microbenchmark header.
-// Prevents fake warm-L2 speedups by flushing 2x device L2 cache before every timed iteration,
-// applies adaptive stopping on relative standard error (stdrel <= target_stdrel), and emits JSON.
+NVBENCH_LITE_CUH = r'''// orion_nvbench_lite.cuh - Zero-dependency NVBench-style L2-flushing & Graph-Chain CUDA microbenchmark header.
+// Inspired by NVIDIA/nvbench l2flush.cuh (Apache-2.0).
+// Prevents both fake warm-L2 speedups (via 2x L2 cache flush before every timed iteration) AND
+// isolated cold-L2 vs full-graph inversions (via Quant->GEMM->Norm CUDA Graph chain replay where
+// weights stream cold from DRAM/GDDR while producer activations stay warm in L2).
 #pragma once
 
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <vector>
 
@@ -157,6 +161,16 @@ struct BenchResult {
     double stdrel          = 0.0;
     double eff_bw_gbs      = 0.0;
     double bus_util_pct    = 0.0;
+};
+
+struct ChainBenchResult {
+    BenchResult cold_l2_gemm;       // Isolated: 2x L2 flush -> GEMM (weights + activations cold)
+    BenchResult warm_l2_chain_str;  // Stream: 2x L2 flush -> [Quant -> GEMM -> Norm] (weights cold, act warm)
+    BenchResult warm_l2_chain_grp;  // CUDA Graph: 2x L2 flush -> cudaGraphLaunch([Quant -> GEMM -> Norm])
+    double cold_to_warm_ratio = 0.0;
+    double graph_saved_us     = 0.0;
+    size_t l2_flush_bytes     = 0;
+    bool   graph_captured     = false;
 };
 
 class L2Flusher {
@@ -193,15 +207,16 @@ private:
     size_t flush_bytes_ = 0;
 };
 
-template <typename LaunchFn>
-inline BenchResult run_cold_kernel(
-    const char * name,
+namespace detail {
+
+template <typename BodyFn>
+inline BenchResult measure_loop(
+    const L2Flusher & flusher,
     size_t bytes_moved,
-    LaunchFn && launch_fn,
-    const BenchConfig & cfg = BenchConfig(),
-    cudaStream_t stream = 0
+    BodyFn && body_fn,
+    const BenchConfig & cfg,
+    cudaStream_t stream
 ) {
-    L2Flusher flusher;
     cudaEvent_t ev_start = nullptr;
     cudaEvent_t ev_stop = nullptr;
     cudaEventCreate(&ev_start);
@@ -211,7 +226,7 @@ inline BenchResult run_cold_kernel(
         if (cfg.flush_l2) {
             flusher.flush(stream);
         }
-        launch_fn(stream);
+        body_fn(stream);
     }
     cudaStreamSynchronize(stream);
 
@@ -224,7 +239,7 @@ inline BenchResult run_cold_kernel(
             flusher.flush(stream);
         }
         cudaEventRecord(ev_start, stream);
-        launch_fn(stream);
+        body_fn(stream);
         cudaEventRecord(ev_stop, stream);
         cudaEventSynchronize(ev_stop);
 
@@ -268,6 +283,119 @@ inline BenchResult run_cold_kernel(
         res.eff_bw_gbs = (static_cast<double>(bytes_moved) / (res.median_us * 1e-6)) / 1e9;
         res.bus_util_pct = cfg.peak_bw_gbs > 0.0 ? (100.0 * res.eff_bw_gbs / cfg.peak_bw_gbs) : 0.0;
     }
+    return res;
+}
+
+} // namespace detail
+
+#ifdef __CUDACC__
+namespace builtin_probes {
+
+// Lightweight F32 -> Q8_1 producer probe that warms y_q8_1 (3..11 KiB) inside device L2.
+__global__ inline void quant_f32_to_q8_1_probe(
+    const float * __restrict__ x,
+    int8_t * __restrict__ q,
+    float * __restrict__ d_scales,
+    int K,
+    int B
+) {
+    const int qblock = static_cast<int>(blockIdx.x);
+    const int row = static_cast<int>(blockIdx.y);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int col = qblock * 32 + tid;
+    if (row >= B || col >= K) {
+        return;
+    }
+    const float v = x[row * K + col];
+    float amax = fabsf(v);
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, offset));
+    }
+    const float d = amax / 127.0f;
+    const float inv_d = d > 0.0f ? (127.0f / amax) : 0.0f;
+    q[row * K + col] = static_cast<int8_t>(__float2int_rn(v * inv_d));
+    if (tid == 0) {
+        d_scales[row * (K / 32) + qblock] = d;
+    }
+}
+
+// Lightweight RMS_NORM consumer probe that drains GEMM output from L2.
+__global__ inline void rms_norm_f32_probe(
+    const float * __restrict__ y,
+    const float * __restrict__ w,
+    float * __restrict__ out,
+    int M,
+    int B,
+    float eps
+) {
+    const int row = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    if (row >= B) {
+        return;
+    }
+    __shared__ float s_sum[128];
+    const float * yr = y + row * M;
+    float * orow = out + row * M;
+    float partial = 0.0f;
+    for (int i = tid; i < M; i += static_cast<int>(blockDim.x)) {
+        const float v = yr[i];
+        partial += v * v;
+    }
+    s_sum[tid] = partial;
+    __syncthreads();
+    for (int stride = static_cast<int>(blockDim.x) >> 1; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            s_sum[tid] += s_sum[tid + stride];
+        }
+        __syncthreads();
+    }
+    const float inv_rms = rsqrtf(s_sum[0] / static_cast<float>(M) + eps);
+    for (int i = tid; i < M; i += static_cast<int>(blockDim.x)) {
+        orow[i] = yr[i] * inv_rms * w[i];
+    }
+}
+
+inline void launch_quant_probe(
+    const float * x,
+    int8_t * q,
+    float * d_scales,
+    int K,
+    int B,
+    cudaStream_t stream = 0
+) {
+    const dim3 grid(static_cast<unsigned int>((K + 31) / 32), static_cast<unsigned int>(B));
+    const dim3 block(32u);
+    quant_f32_to_q8_1_probe<<<grid, block, 0, stream>>>(x, q, d_scales, K, B);
+}
+
+inline void launch_rms_norm_probe(
+    const float * y,
+    const float * w,
+    float * out,
+    int M,
+    int B,
+    float eps = 1e-5f,
+    cudaStream_t stream = 0
+) {
+    const dim3 grid(static_cast<unsigned int>(B));
+    const dim3 block(128u);
+    rms_norm_f32_probe<<<grid, block, 0, stream>>>(y, w, out, M, B, eps);
+}
+
+} // namespace builtin_probes
+#endif // __CUDACC__
+
+template <typename LaunchFn>
+inline BenchResult run_cold_kernel(
+    const char * name,
+    size_t bytes_moved,
+    LaunchFn && launch_fn,
+    const BenchConfig & cfg = BenchConfig(),
+    cudaStream_t stream = 0
+) {
+    L2Flusher flusher;
+    BenchResult res = detail::measure_loop(flusher, bytes_moved, launch_fn, cfg, stream);
 
     std::printf(
         "{\"kernel\": \"%s\", \"samples\": %d, \"mean_us\": %.3f, \"median_us\": %.3f, "
@@ -280,8 +408,229 @@ inline BenchResult run_cold_kernel(
     return res;
 }
 
+template <typename QuantFn, typename GemmFn, typename NormFn>
+inline ChainBenchResult run_quant_gemm_norm_chain(
+    const char * name,
+    size_t bytes_gemm,
+    size_t bytes_chain,
+    QuantFn && quant_fn,
+    GemmFn && gemm_fn,
+    NormFn && norm_fn,
+    const BenchConfig & cfg = BenchConfig(),
+    cudaStream_t stream = 0
+) {
+    L2Flusher flusher;
+    ChainBenchResult out;
+    out.l2_flush_bytes = cfg.flush_l2 ? flusher.bytes() : static_cast<size_t>(0);
+
+    // Phase 1: Legacy isolated Cold-L2 GEMM (weights + activations flushed cold)
+    out.cold_l2_gemm = detail::measure_loop(flusher, bytes_gemm, gemm_fn, cfg, stream);
+
+    // Phase 2: Stream Warm-L2 chain (L2 flush -> Quant -> GEMM -> Norm: weights cold, act warm)
+    auto chain_body = [&](cudaStream_t st) {
+        quant_fn(st);
+        gemm_fn(st);
+        norm_fn(st);
+    };
+    out.warm_l2_chain_str = detail::measure_loop(flusher, bytes_chain, chain_body, cfg, stream);
+
+    // Phase 3: CUDA Graph Warm-L2 chain (L2 flush outside graph -> cudaGraphLaunch([Quant->GEMM->Norm]))
+    cudaStream_t cap_stream = stream;
+    bool owns_cap_stream = false;
+    if (cap_stream == nullptr) {
+        if (cudaStreamCreateWithFlags(&cap_stream, cudaStreamNonBlocking) == cudaSuccess) {
+            owns_cap_stream = true;
+        }
+    }
+
+    if (cap_stream != nullptr) {
+        chain_body(cap_stream);
+        cudaStreamSynchronize(cap_stream);
+
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t graph_exec = nullptr;
+        cudaError_t cap_err = cudaStreamBeginCapture(cap_stream, cudaStreamCaptureModeGlobal);
+        if (cap_err == cudaSuccess) {
+            chain_body(cap_stream);
+            cap_err = cudaStreamEndCapture(cap_stream, &graph);
+        }
+        cudaError_t inst_err = cudaErrorUnknown;
+        if (cap_err == cudaSuccess && graph != nullptr) {
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12000
+            inst_err = cudaGraphInstantiate(&graph_exec, graph, 0);
+#else
+            inst_err = cudaGraphInstantiate(&graph_exec, graph, nullptr, nullptr, 0);
+#endif
+        }
+        if (inst_err == cudaSuccess && graph_exec != nullptr) {
+            out.graph_captured = true;
+            auto graph_body = [&](cudaStream_t st) {
+                cudaGraphLaunch(graph_exec, st);
+            };
+            out.warm_l2_chain_grp = detail::measure_loop(flusher, bytes_chain, graph_body, cfg, cap_stream);
+        } else {
+            out.graph_captured = false;
+            out.warm_l2_chain_grp = out.warm_l2_chain_str;
+        }
+        if (graph_exec != nullptr) {
+            cudaGraphExecDestroy(graph_exec);
+        }
+        if (graph != nullptr) {
+            cudaGraphDestroy(graph);
+        }
+        if (owns_cap_stream) {
+            cudaStreamDestroy(cap_stream);
+        }
+    } else {
+        out.graph_captured = false;
+        out.warm_l2_chain_grp = out.warm_l2_chain_str;
+    }
+
+    out.graph_saved_us = out.warm_l2_chain_str.median_us - out.warm_l2_chain_grp.median_us;
+    out.cold_to_warm_ratio = out.warm_l2_chain_grp.median_us > 0.0
+        ? (out.cold_l2_gemm.median_us / out.warm_l2_chain_grp.median_us)
+        : 0.0;
+
+    std::printf(
+        "{\"mode\": \"quant_gemm_norm_chain\", \"kernel\": \"%s\", "
+        "\"cold_gemm_median_us\": %.3f, \"cold_gemm_bw_gbs\": %.2f, "
+        "\"warm_chain_stream_us\": %.3f, \"warm_chain_graph_us\": %.3f, "
+        "\"warm_chain_graph_bw_gbs\": %.2f, \"warm_chain_graph_bus_util_pct\": %.1f, "
+        "\"graph_saved_us\": %.3f, \"cold_to_warm_ratio\": %.3f, \"graph_captured\": %s, "
+        "\"samples_cold\": %d, \"samples_stream\": %d, \"samples_graph\": %d, "
+        "\"l2_flush_bytes\": %zu}\n",
+        name,
+        out.cold_l2_gemm.median_us,
+        out.cold_l2_gemm.eff_bw_gbs,
+        out.warm_l2_chain_str.median_us,
+        out.warm_l2_chain_grp.median_us,
+        out.warm_l2_chain_grp.eff_bw_gbs,
+        out.warm_l2_chain_grp.bus_util_pct,
+        out.graph_saved_us,
+        out.cold_to_warm_ratio,
+        out.graph_captured ? "true" : "false",
+        out.cold_l2_gemm.samples,
+        out.warm_l2_chain_str.samples,
+        out.warm_l2_chain_grp.samples,
+        out.l2_flush_bytes
+    );
+    return out;
+}
+
 } // namespace orion_bench
 '''
+
+
+def parse_chain_bench_json(stdout_text: str) -> list[dict[str, Any]]:
+    """Parse Quant->GEMM->Norm Graph-Chain JSON lines emitted by orion_nvbench_lite.cuh."""
+    records: list[dict[str, Any]] = []
+    required = ("cold_gemm_median_us", "warm_chain_stream_us", "warm_chain_graph_us")
+    for line in stdout_text.splitlines():
+        s = line.strip()
+        if not s or not s.startswith("{"):
+            continue
+        try:
+            obj = json.loads(s)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(obj, dict) or obj.get("mode") != "quant_gemm_norm_chain":
+            continue
+        if not all(
+            k in obj and isinstance(obj[k], (int, float)) and math.isfinite(float(obj[k]))
+            for k in required
+        ):
+            continue
+        records.append(obj)
+    return records
+
+
+def _require_pos_latency(rec: dict[str, Any], key: str, label: str) -> float:
+    val = rec.get(key)
+    if not isinstance(val, (int, float)):
+        raise ValueError(f"{label} missing numeric field '{key}'")
+    f = float(val)
+    if not math.isfinite(f) or f <= 0.0:
+        raise ValueError(f"{label} field '{key}' must be finite and > 0 (got {val!r})")
+    return f
+
+
+def evaluate_chain_ab(
+    baseline: dict[str, Any],
+    candidate: dict[str, Any],
+    *,
+    min_graph_gain_pct: float = 3.0,
+    inversion_cold_threshold_pct: float = 2.0,
+    require_graph_captured: bool = True,
+) -> dict[str, Any]:
+    """Gate a CUDA GEMM candidate on Warm-L2 Quant->GEMM->Norm CUDA Graph replay.
+
+    Explicitly flags cold-vs-warm microbench inversions (e.g. Wave-4 W4-1 mmvq.cu,
+    which won isolated Cold-L2 by +11..+74% yet regressed live full-graph replay).
+    """
+    b_cold = _require_pos_latency(baseline, "cold_gemm_median_us", "baseline")
+    c_cold = _require_pos_latency(candidate, "cold_gemm_median_us", "candidate")
+    b_str = _require_pos_latency(baseline, "warm_chain_stream_us", "baseline")
+    c_str = _require_pos_latency(candidate, "warm_chain_stream_us", "candidate")
+    b_grp = _require_pos_latency(baseline, "warm_chain_graph_us", "baseline")
+    c_grp = _require_pos_latency(candidate, "warm_chain_graph_us", "candidate")
+
+    cold_gain_pct = round(100.0 * (b_cold - c_cold) / b_cold, 3)
+    warm_stream_gain_pct = round(100.0 * (b_str - c_str) / b_str, 3)
+    warm_graph_gain_pct = round(100.0 * (b_grp - c_grp) / b_grp, 3)
+
+    cold_speedup_x = round(b_cold / c_cold, 4)
+    warm_stream_speedup_x = round(b_str / c_str, 4)
+    warm_graph_speedup_x = round(b_grp / c_grp, 4)
+
+    cold_vs_graph_inversion = (cold_gain_pct >= inversion_cold_threshold_pct) and (warm_graph_gain_pct < 0.0)
+    stream_vs_graph_inversion = (warm_stream_gain_pct >= inversion_cold_threshold_pct) and (warm_graph_gain_pct < 0.0)
+    inversion_detected = cold_vs_graph_inversion or stream_vs_graph_inversion
+    graph_captured = bool(candidate.get("graph_captured", True))
+    graph_capture_failed = require_graph_captured and not graph_captured
+
+    if graph_capture_failed:
+        verdict = "REJECT_GRAPH_CAPTURE_FAILED"
+        reason = "Candidate failed CUDA Graph capture (graph_captured=False)."
+    elif inversion_detected:
+        verdict = "REJECT_INVERSION"
+        reason = (
+            f"Microbench inversion detected: cold_l2={cold_gain_pct:+.2f}%, "
+            f"warm_stream={warm_stream_gain_pct:+.2f}%, but warm_graph={warm_graph_gain_pct:+.2f}%."
+        )
+    elif warm_graph_gain_pct < 0.0:
+        verdict = "REJECT_REGRESSION"
+        reason = f"Warm-L2 CUDA Graph chain regressed ({warm_graph_gain_pct:+.2f}%)."
+    elif warm_graph_gain_pct >= min_graph_gain_pct:
+        verdict = "PASS_CHAIN_GATE"
+        reason = (
+            f"Warm-L2 CUDA Graph chain improved by {warm_graph_gain_pct:+.2f}% "
+            f"(>= {min_graph_gain_pct:.2f}% gate, cold_l2={cold_gain_pct:+.2f}%)."
+        )
+    else:
+        verdict = "REJECT_BELOW_THRESHOLD"
+        reason = (
+            f"Warm-L2 CUDA Graph gain {warm_graph_gain_pct:+.2f}% "
+            f"below {min_graph_gain_pct:.2f}% promotion gate."
+        )
+
+    return {
+        "baseline_kernel": str(baseline.get("kernel", "baseline")),
+        "candidate_kernel": str(candidate.get("kernel", "candidate")),
+        "cold_gain_pct": cold_gain_pct,
+        "cold_speedup_x": cold_speedup_x,
+        "warm_stream_gain_pct": warm_stream_gain_pct,
+        "warm_stream_speedup_x": warm_stream_speedup_x,
+        "warm_graph_gain_pct": warm_graph_gain_pct,
+        "warm_graph_speedup_x": warm_graph_speedup_x,
+        "inversion_detected": inversion_detected,
+        "cold_vs_graph_inversion": cold_vs_graph_inversion,
+        "stream_vs_graph_inversion": stream_vs_graph_inversion,
+        "graph_captured": graph_captured,
+        "min_graph_gain_pct": round(float(min_graph_gain_pct), 3),
+        "verdict": verdict,
+        "passed": verdict == "PASS_CHAIN_GATE",
+        "reason": reason,
+    }
 
 
 def export_nvbench_lite_header(dst: str | Path) -> Path:
