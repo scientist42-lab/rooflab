@@ -746,7 +746,10 @@ class TestDiagnoseEngine(unittest.TestCase):
         # Verify evaluate_l0_health consumes the live snapshot cleanly
         sil = _make_p52_silicon()
         l0 = evaluate_l0_health(sil, snap, 10.0)
-        self.assertIn(l0["health_status"], ("HEALTHY", "WARN", "CRITICAL"))
+        self.assertIn(l0["health_status"], ("PASS", "WARN", "FAIL"))
+        # Also verify clean synthetic snapshot deterministically yields PASS on all hosts
+        l0_clean = evaluate_l0_health(sil, {"vm_swap_kb": 0, "steal_pct": 0.0}, 10.0)
+        self.assertEqual(l0_clean["health_status"], "PASS")
 
         # 3) Mocked NvmlSidecar verifying exact hw_probe_v2.sample() key extraction
         from unittest import mock
