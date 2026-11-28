@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate 4 consolidated publication-grade scientific figures for orion-opt-lab.
+"""Generate consolidated publication-grade scientific figures & terminal scorecard for orion-opt-lab.
 
 Design Standard:
   Strictly follows Rougier, Droettboom & Bourne (2014) "Ten Simple Rules for
@@ -13,6 +13,8 @@ Design Standard:
     - Standalone plain-English captions ("Takeaway / How to read this figure")
 
 Outputs (300 DPI optimized PNG with zero text metadata chunks + vector SVG):
+  0. fig0_wave_evolution_decode_and_prefill.{png,svg}
+  S. orion_wave5_terminal_scorecard.png (dark GitHub-style audited scorecard)
   1. fig1_orion_architecture_and_throughput.{png,svg}
   2. fig2_system_model_v33_physics_and_validation.{png,svg}
   3. fig3_moe_cache_and_speculation_economics.{png,svg}
@@ -22,8 +24,11 @@ Runs 100% offline out-of-the-box from frozen verified benchmark snapshots and
 live orion_opt_lab physics modules, and optionally auto-ingests live JSONs from
 --data-dir (or ORION_DATA_DIR) when present:
   - w5_11_longctx_fa_ab.json
+  - w5_11v2_longctx_splitkv_ab.json
+  - w5_12_e2b_longctx_fa_ab.json
   - opus_audit_context_ladder.json
   - opus_audit_vendor_probe.json
+  - c2_qwen36_672_vram_verify.json
   - l3_l5_real_showdown.json
 """
 
@@ -53,7 +58,7 @@ import matplotlib.ticker as mticker  # noqa: E402
 import numpy as np  # noqa: E402
 from matplotlib.lines import Line2D  # noqa: E402
 from matplotlib.patches import FancyArrowPatch, Rectangle  # noqa: E402
-from PIL import Image, PngImagePlugin  # noqa: E402
+from PIL import Image, ImageDraw, ImageFont, PngImagePlugin  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -278,8 +283,44 @@ def load_external_data(data_dir: Path | None) -> dict[str, Any]:
         "context_ladder": _load_json_if_exists(data_dir, "opus_audit_context_ladder.json"),
         "vendor_probe": _load_json_if_exists(data_dir, "opus_audit_vendor_probe.json"),
         "config_sweep": _load_json_if_exists(data_dir, "opus_audit_config_sweep.json"),
+        "c2_vram_verify": _load_json_if_exists(data_dir, "c2_qwen36_672_vram_verify.json"),
         "l3_showdown": _load_json_if_exists(data_dir, "l3_l5_real_showdown.json"),
     }
+
+
+def _parse_vendor_probe(vp_json: Mapping[str, Any] | None) -> dict[str, dict[str, Any]]:
+    """Extract verified 4-pair balanced greedy vs. vendor chat speed & VRAM per preset."""
+    defaults: dict[str, dict[str, Any]] = {
+        "gemma4-e2b-mtp": {"greedy_tg": 63.2996, "vendor_tg": 57.1485, "temp_tag": "T=1.0", "vram_mib": 2693.0},
+        "lfm3-dflash": {"greedy_tg": 51.3739, "vendor_tg": 46.8613, "temp_tag": "T=0.1", "vram_mib": 2905.0},
+        "gemma4-26b-mtp": {"greedy_tg": 29.8865, "vendor_tg": 27.4142, "temp_tag": "T=1.0", "vram_mib": 3890.0},
+        "lfm24b-dflash": {"greedy_tg": 28.0494, "vendor_tg": 28.6432, "temp_tag": "T=0.1", "vram_mib": 3890.0},
+        "qwen36-35b-dflash": {"greedy_tg": 27.0038, "vendor_tg": 29.2261, "temp_tag": "T=1.0", "vram_mib": 3890.0},
+        "inkling2-q4km-128k-solo": {"greedy_tg": 12.7050, "vendor_tg": 12.3465, "temp_tag": "T=1.0", "vram_mib": 3890.0},
+    }
+    if not isinstance(vp_json, Mapping):
+        return defaults
+    res = vp_json.get("results")
+    vp_blk = res.get("vendor_probe") if isinstance(res, Mapping) else None
+    presets = vp_blk.get("presets") if isinstance(vp_blk, Mapping) else None
+    if not isinstance(presets, Mapping):
+        return defaults
+    for key, pdata in presets.items():
+        if key not in defaults or not isinstance(pdata, Mapping):
+            continue
+        agg_tg = pdata.get("agg_tg")
+        gates = pdata.get("hard_gates")
+        on_smpl = pdata.get("on_sampling")
+        if isinstance(agg_tg, Mapping):
+            if "mean_off" in agg_tg:
+                defaults[key]["greedy_tg"] = float(agg_tg["mean_off"])
+            if "mean_on" in agg_tg:
+                defaults[key]["vendor_tg"] = float(agg_tg["mean_on"])
+        if isinstance(gates, Mapping) and "max_peak_vram_tot_mib" in gates:
+            defaults[key]["vram_mib"] = float(gates["max_peak_vram_tot_mib"])
+        if isinstance(on_smpl, Mapping) and "temperature" in on_smpl:
+            defaults[key]["temp_tag"] = f"T={float(on_smpl['temperature']):g}"
+    return defaults
 
 
 def _find_ab_entry(
@@ -460,7 +501,7 @@ def _parse_l3_showdown(l3_json: Mapping[str, Any] | None) -> list[dict[str, Any]
         {
             "key": "least_stale",
             "label": "Least-Stale (MRU)",
-            "mixed": 11.1,
+            "mixed": 10.7,
             "decode": 12.1,
             "note": "Fails: evicts hot experts",
             "status": "alert",
@@ -468,15 +509,15 @@ def _parse_l3_showdown(l3_json: Mapping[str, Any] | None) -> list[dict[str, Any]
         {
             "key": "sieve",
             "label": "SIEVE (NSDI 2024)",
-            "mixed": 55.6,
+            "mixed": 56.2,
             "decode": 26.9,
-            "note": "Collapses -23 pp in decode loop",
+            "note": "Collapses -22.8 pp vs LRU in decode",
             "status": "collapse",
         },
         {
             "key": "lru",
             "label": "Plain LRU",
-            "mixed": 45.7,
+            "mixed": 46.0,
             "decode": 49.7,
             "note": "1.0x PCIe traffic baseline",
             "status": "neutral",
@@ -484,23 +525,23 @@ def _parse_l3_showdown(l3_json: Mapping[str, Any] | None) -> list[dict[str, Any]
         {
             "key": "s3fifo",
             "label": "S3-FIFO (SOSP 2023)",
-            "mixed": 55.9,
-            "decode": 53.2,
+            "mixed": 56.2,
+            "decode": 53.1,
             "note": "3.2x-4.8x more PCIe uploads",
             "status": "neutral",
         },
         {
             "key": "class_lru_w4",
             "label": "Orion Cache (Ours)",
-            "mixed": 51.1,
-            "decode": 53.8,
-            "note": "Best: top decode & -75% PCIe traffic",
+            "mixed": 51.7,
+            "decode": 53.7,
+            "note": "Best 10% decode & -69..-79% PCIe",
             "status": "focal",
         },
         {
             "key": "belady_min",
             "label": "Oracle Upper Bound",
-            "mixed": 71.7,
+            "mixed": 72.1,
             "decode": 71.8,
             "note": "Theoretical oracle ceiling",
             "status": "oracle",
@@ -533,6 +574,756 @@ def _parse_l3_showdown(l3_json: Mapping[str, Any] | None) -> list[dict[str, Any]
 
 
 # =============================================================================
+# 2B. FIGURE 0: CAMPAIGN EVOLUTION ACROSS WAVES, REGIMES & CONTEXT TIERS
+# =============================================================================
+def build_figure_0(out_dir: Path, ext: Mapping[str, Any]) -> dict[str, Any]:
+    live_ladders = _parse_context_ladder(ext.get("context_ladder"))
+    vendor_data = _parse_vendor_probe(ext.get("vendor_probe"))
+    w5_long = _extract_wave5_longctx_rows(ext)
+    default_curves = {c["preset"]: c for c in _default_live_context_curves()}
+
+    def _ladder_point(preset: str, target_ctx: int, field: str) -> float:
+        pts = live_ladders.get(preset)
+        if pts:
+            best = min(pts, key=lambda r: abs(r["ctx"] - target_ctx))
+            if abs(best["ctx"] - target_ctx) <= max(128.0, target_ctx * 0.12):
+                return float(best[field])
+        c = default_curves[preset]
+        idx = int(np.argmin(np.abs(c["ctx_arr"] - target_ctx)))
+        return float(c[f"{field}_arr"][idx])
+
+    def _ladder_max(preset: str) -> tuple[int, float, float]:
+        pts = live_ladders.get(preset)
+        if pts:
+            last = pts[-1]
+            return int(round(last["ctx"])), float(last["tg"]), float(last["pp"])
+        c = default_curves[preset]
+        return int(round(c["ctx_arr"][-1])), float(c["tg_arr"][-1]), float(c["pp_arr"][-1])
+
+    fig = plt.figure(figsize=(16.0, 10.6), dpi=300)
+    add_figure_header(
+        fig,
+        "Figure 0. Campaign Evolution Across Waves: Decode & Prefill Speed Across Regimes & Context Tiers",
+        "Bare-metal ThinkPad P52 (4 GiB Quadro P1000 + 32 GiB DDR4) | 72 hash-chained runs (#0..#71), bit-exact / KLD <= 0.0061, < 3.9 GiB gated VRAM, 0 kB swap",
+        left_x=0.032,
+    )
+
+    # Consistent 6-model color/marker/linestyle identity matching Figure 4
+    model_specs = [
+        {
+            "preset": "gemma4-e2b-mtp",
+            "short": "Gemma-4-E2B",
+            "legend": "Gemma-4-E2B (128K GPU)",
+            "color": FOCAL_BLUE,
+            "marker": "o",
+            "ls": "-",
+            # Verified ledger milestones: Base -> W1 (Cand8 MTP) -> W2 (W3 D512) -> W3 -> W4 (#56) -> W5 (#61)
+            "dec_waves": [35.0, 57.2, 57.7, 57.8, 59.4, 62.17],
+            "pp_waves": [668.0, 1180.0, 1180.0, 1180.0, 1182.0, _ladder_point("gemma4-e2b-mtp", 1024, "pp")],
+            "dec_lbl_y": 62.2,
+            "pp_lbl_y": 1220.0,
+        },
+        {
+            "preset": "lfm3-dflash",
+            "short": "LFM3-1.7B",
+            "legend": "LFM3-1.7B (32K GPU)",
+            "color": FOCAL_TEAL,
+            "marker": "s",
+            "ls": "--",
+            # Verified ledger milestones: Base -> W1 (U1/C3/C7) -> W2 (#50 OFF) -> W3 (#50 ON) -> W4 (#56 ON) -> W5 (#66 OFF)
+            "dec_waves": [25.8, 39.8, 39.8, 41.4, 40.9, 48.13],
+            "pp_waves": [640.0, 711.0, 711.0, 712.0, 712.0, _ladder_point("lfm3-dflash", 1024, "pp")],
+            "dec_lbl_y": 48.1,
+            "pp_lbl_y": 700.0,
+        },
+        {
+            "preset": "lfm24b-dflash",
+            "short": "LFM2.5-24B",
+            "legend": "LFM2.5-24B (40K MoE)",
+            "color": MUTED_AMBER,
+            "marker": "^",
+            "ls": "-.",
+            # Verified ledger milestones: Base -> W1 (V5a/U4) -> W2 (#50 OFF) -> W3 (#50 ON) -> W4 (#65 OFF) -> W5 (#65 Greedy T=0)
+            "dec_waves": [19.7, 25.5, 26.3, 27.6, 27.9, 28.94],
+            "pp_waves": [34.0, 255.1, 250.1, 262.0, 265.0, _ladder_point("lfm24b-dflash", 1024, "pp")],
+            "dec_lbl_y": 34.5,
+            "pp_lbl_y": 325.0,
+        },
+        {
+            "preset": "qwen36-35b-dflash",
+            "short": "Qwen3.6-35B",
+            "legend": "Qwen3.6-35B (16K/128K MoE)",
+            "color": GRAY_DARK,
+            "marker": "D",
+            "ls": "-",
+            # Verified ledger milestones: Base -> W1 (U4b/DFlash) -> W2 (#50 OFF) -> W3 (#47 mc710) -> W4 (#56 ON) -> W5 (#61 ON)
+            "dec_waves": [11.1, 21.5, 22.5, 22.7, 23.4, 26.66],
+            "pp_waves": [36.0, 173.9, 173.2, 182.0, 186.2, _ladder_point("qwen36-35b-dflash", 1024, "pp")],
+            "dec_lbl_y": 27.2,
+            "pp_lbl_y": 202.0,
+        },
+        {
+            "preset": "gemma4-26b-mtp",
+            "short": "Gemma-4-26B",
+            "legend": "Gemma-4-26B (32K MoE)",
+            "color": GRAY_MID,
+            "marker": "v",
+            "ls": ":",
+            # Verified ledger milestones: Base -> W1 (#9 MTP) -> W2 (#50 OFF) -> W3 (#50 ON) -> W4 (#56 ON) -> W5 (#61 ON)
+            "dec_waves": [18.7, 23.4, 25.3, 26.3, 25.3, 25.35],
+            "pp_waves": [43.4, 164.0, 165.0, 171.0, 174.5, _ladder_point("gemma4-26b-mtp", 1024, "pp")],
+            "dec_lbl_y": 19.6,
+            "pp_lbl_y": 124.0,
+        },
+        {
+            "preset": "inkling2-q4km-128k-solo",
+            "short": "Inkling-2",
+            "legend": "Inkling-2 (128K Loop-MoE)",
+            "color": ALERT_RED,
+            "marker": "P",
+            "ls": "--",
+            # Verified ledger milestones: Base -> W1 (S1-10/V1) -> W2 (#50 OFF) -> W3 (#50 ON) -> W4 (#56 ON) -> W5 (#62 OFF)
+            "dec_waves": [8.5, 11.1, 11.3, 11.4, 11.6, 12.08],
+            "pp_waves": [26.9, 73.7, 76.0, 78.5, 80.5, _ladder_point("inkling2-q4km-128k-solo", 1024, "pp")],
+            "dec_lbl_y": 11.2,
+            "pp_lbl_y": 76.0,
+        },
+    ]
+
+    # Single shared top legend for Panels a & b
+    shared_handles = [
+        Line2D(
+            [0],
+            [0],
+            color=m["color"],
+            marker=m["marker"],
+            ms=5.5,
+            mec=INK,
+            mew=0.7,
+            lw=LW_DATA,
+            ls=m["ls"],
+            label=m["legend"],
+        )
+        for m in model_specs
+    ]
+    fig.legend(
+        handles=shared_handles,
+        loc="upper center",
+        bbox_to_anchor=(0.51, 0.916),
+        ncol=3,
+        fontsize=8.0,
+        columnspacing=1.8,
+        handlelength=2.0,
+        handletextpad=0.55,
+        frameon=False,
+    )
+
+    gs = gridspec.GridSpec(
+        2,
+        2,
+        figure=fig,
+        left=0.062,
+        right=0.974,
+        top=0.846,
+        bottom=0.072,
+        hspace=0.42,
+        wspace=0.22,
+    )
+
+    xw = np.arange(6, dtype=float)
+    wave_labels = [
+        "Baseline",
+        "Wave 1\n(R-V, C1-9)",
+        "Wave 2\n(W1..W14)",
+        "Wave 3\n(DynK, 6A/B)",
+        "Wave 4\n(Host-Gap)",
+        "Wave 5\n(Live)",
+    ]
+
+    # -------------------------------------------------------------------------
+    # PANEL a: Decode Evolution Across Waves (All 6 Models)
+    # -------------------------------------------------------------------------
+    ax_a = fig.add_subplot(gs[0, 0])
+    panel_title(ax_a, "a", "Decode Speed Evolution Across Waves (Greedy T=0, 6 Models)")
+
+    for mx, mtag in ((1.0, "MTP/DFlash"), (2.0, "PipeSpec/W4"), (4.0, "Host-Gap"), (5.0, "W5-1E/W5-9")):
+        ax_a.axvline(mx, color=GRID_COL, lw=0.85, ls=":", zorder=1)
+        ax_a.text(mx, 71.8, mtag, ha="center", va="top", fontsize=6.6, color=INK_SUB)
+
+    for m in model_specs:
+        ys = np.array(m["dec_waves"], dtype=float)
+        ax_a.plot(
+            xw,
+            ys,
+            color=m["color"],
+            ls=m["ls"],
+            lw=LW_DATA,
+            marker=m["marker"],
+            ms=5.4,
+            mec=INK,
+            mew=0.7,
+            zorder=4,
+        )
+        ratio = ys[-1] / ys[0]
+        ly = m["dec_lbl_y"]
+        if abs(ly - ys[-1]) > 1.2:
+            ax_a.plot([5.04, 5.18], [ys[-1], ly], color=GRAY_MID, lw=0.65, zorder=2)
+        txt_col = INK if m["color"] in (GRAY_MID, GRAY_DARK) else m["color"]
+        ax_a.text(
+            5.22,
+            ly,
+            f"{m['short']}: {ys[0]:.1f} -> {ys[-1]:.1f} ({ratio:.2f}x)",
+            va="center",
+            ha="left",
+            fontsize=7.0,
+            fontweight="bold" if m["preset"] in ("gemma4-e2b-mtp", "lfm3-dflash", "qwen36-35b-dflash") else "normal",
+            color=txt_col,
+        )
+
+    ax_a.set_xticks(xw)
+    ax_a.set_xticklabels(wave_labels, fontsize=7.5)
+    ax_a.set_xlim(-0.22, 7.36)
+    ax_a.set_ylim(0, 74)
+    ax_a.set_yticks([0, 15, 30, 45, 60])
+    ax_a.set_ylabel("Decode speed (tokens / second)", fontsize=8.7)
+    ax_a.grid(axis="y", color=GRID_COL, lw=LW_HAIR, linestyle=":")
+    ax_a.set_axisbelow(True)
+    despine(ax_a)
+
+    # -------------------------------------------------------------------------
+    # PANEL b: Prefill Evolution Across Waves (1K Prompt, Log Scale)
+    # -------------------------------------------------------------------------
+    ax_b = fig.add_subplot(gs[0, 1])
+    panel_title(ax_b, "b", "Prefill Speed Evolution Across Waves (1K Prompt, Log)")
+
+    for mx, mtag in ((1.0, "S1b/T1-T3"), (2.0, "G2/L2"), (3.0, "W3-6A/B"), (5.0, "W5 tb=8/10")):
+        ax_b.axvline(mx, color=GRID_COL, lw=0.85, ls=":", zorder=1)
+        ax_b.text(mx, 2150.0, mtag, ha="center", va="top", fontsize=6.6, color=INK_SUB)
+
+    for m in model_specs:
+        ys = np.array(m["pp_waves"], dtype=float)
+        ax_b.plot(
+            xw,
+            ys,
+            color=m["color"],
+            ls=m["ls"],
+            lw=LW_DATA,
+            marker=m["marker"],
+            ms=5.4,
+            mec=INK,
+            mew=0.7,
+            zorder=4,
+        )
+        ratio = ys[-1] / ys[0]
+        ly = m["pp_lbl_y"]
+        if abs(math.log10(ly) - math.log10(ys[-1])) > 0.04:
+            ax_b.plot([5.04, 5.18], [ys[-1], ly], color=GRAY_MID, lw=0.65, zorder=2)
+        txt_col = INK if m["color"] in (GRAY_MID, GRAY_DARK) else m["color"]
+        end_s = f"{ys[-1]:,.0f}" if ys[-1] >= 1000.0 else f"{ys[-1]:.0f}"
+        ax_b.text(
+            5.22,
+            ly,
+            f"{m['short']}: {ys[0]:.0f} -> {end_s} ({ratio:.2f}x)",
+            va="center",
+            ha="left",
+            fontsize=7.0,
+            fontweight="bold" if m["preset"] in ("lfm24b-dflash", "qwen36-35b-dflash", "gemma4-e2b-mtp") else "normal",
+            color=txt_col,
+        )
+
+    ax_b.text(
+        0.99,
+        0.04,
+        "MoE prefill leaps 3.0x-8.0x in Wave 1 (S1b async-prefetch, T1-T3, Cand4)",
+        transform=ax_b.transAxes,
+        ha="right",
+        va="bottom",
+        fontsize=6.8,
+        color=INK_SUB,
+    )
+
+    ax_b.set_yscale("log")
+    ax_b.set_xticks(xw)
+    ax_b.set_xticklabels(wave_labels, fontsize=7.5)
+    ax_b.set_xlim(-0.22, 7.52)
+    ax_b.set_ylim(18, 2600)
+    ax_b.set_yticks([20, 50, 100, 300, 1000])
+    ax_b.set_yticklabels(["20", "50", "100", "300", "1K"])
+    ax_b.set_ylabel("Prompt prefill speed (tok/s, log)", fontsize=8.7)
+    ax_b.grid(axis="y", which="major", color=GRID_COL, lw=LW_HAIR, linestyle=":")
+    ax_b.set_axisbelow(True)
+    despine(ax_b)
+
+    # -------------------------------------------------------------------------
+    # PANEL c: Decode Regimes ("Decode Boxes") & Context Tiers (Live P52)
+    # -------------------------------------------------------------------------
+    ax_c = fig.add_subplot(gs[1, 0])
+    panel_title(ax_c, "c", "Same-Session 4-Pair Regime Audit & Preset Max-Ctx Decode")
+
+    bar_order = [
+        ("gemma4-e2b-mtp", "Gemma-4\nE2B", "124K"),
+        ("lfm3-dflash", "LFM3\n1.7B", "31K"),
+        ("lfm24b-dflash", "LFM2.5\n24B", "39K"),
+        ("qwen36-35b-dflash", "Qwen3.6\n35B", "16K"),
+        ("gemma4-26b-mtp", "Gemma-4\n26B", "31K"),
+        ("inkling2-q4km-128k-solo", "Inkling-2\n128K", "131K"),
+    ]
+    xc = np.arange(len(bar_order), dtype=float)
+    bw_c = 0.26
+
+    greedy_vals = np.array([vendor_data[p]["greedy_tg"] for p, _, _ in bar_order], dtype=float)
+    vendor_vals = np.array([vendor_data[p]["vendor_tg"] for p, _, _ in bar_order], dtype=float)
+    long_vals = np.array([_ladder_max(p)[1] for p, _, _ in bar_order], dtype=float)
+
+    ax_c.bar(
+        xc - bw_c,
+        greedy_vals,
+        width=bw_c,
+        color=FOCAL_BLUE,
+        edgecolor=INK,
+        lw=0.65,
+        label="Same-Session Greedy (T=0, 4-pair)",
+        zorder=3,
+    )
+    ax_c.bar(
+        xc,
+        vendor_vals,
+        width=bw_c,
+        color=FOCAL_TEAL,
+        edgecolor=INK,
+        lw=0.65,
+        hatch="///",
+        label="Live Vendor Chat (T=0.1 / 1.0)",
+        zorder=3,
+    )
+    ax_c.bar(
+        xc + bw_c,
+        long_vals,
+        width=bw_c,
+        color=GRAY_LIGHT,
+        edgecolor=INK_MID,
+        lw=0.65,
+        hatch="...",
+        label="Long Context (Max-Ctx Live)",
+        zorder=3,
+    )
+
+    for i, (_, _, ctx_tag) in enumerate(bar_order):
+        ax_c.text(xc[i] - bw_c, greedy_vals[i] + 1.1, f"{greedy_vals[i]:.1f}", ha="center", va="bottom", fontsize=6.7, fontweight="bold", color=FOCAL_BLUE)
+        ax_c.text(xc[i], vendor_vals[i] + 1.1, f"{vendor_vals[i]:.1f}", ha="center", va="bottom", fontsize=6.7, fontweight="bold", color=FOCAL_TEAL)
+        ax_c.text(
+            xc[i] + bw_c + 0.02,
+            long_vals[i] + 1.0,
+            f"{long_vals[i]:.1f}\n{ctx_tag}",
+            ha="center",
+            va="bottom",
+            fontsize=6.1,
+            color=INK_SUB,
+            linespacing=1.12,
+        )
+
+    q32 = w5_long["w5_11v2_qwen32k"]
+    i64 = w5_long["w5_11v2_ink64k"]
+    e124 = w5_long["w5_12_e2b124k"]
+    ax_c.text(
+        0.99,
+        0.75,
+        "Wave-5 Long-Ctx Bit-Exact A/B Wins:\n"
+        f"Qwen3.6-128K 32K: {q32['mean_off']:.1f} -> {q32['mean_on']:.1f} (+{q32['delta']:.1f}%)\n"
+        f"Inkling-2 64K: {i64['mean_off']:.1f} -> {i64['mean_on']:.1f} (+{i64['delta']:.1f}%)\n"
+        f"Gemma-4-E2B 124K: {e124['mean_off']:.1f} -> {e124['mean_on']:.1f} (+{e124['delta']:.1f}%)",
+        transform=ax_c.transAxes,
+        ha="right",
+        va="top",
+        fontsize=6.8,
+        fontweight="bold",
+        color=FOCAL_BLUE,
+        linespacing=1.32,
+    )
+
+    ax_c.set_xticks(xc)
+    ax_c.set_xticklabels([lbl for _, lbl, _ in bar_order], fontsize=7.8, color=INK)
+    ax_c.set_ylim(0, 77)
+    ax_c.set_yticks([0, 15, 30, 45, 60])
+    ax_c.set_ylabel("Decode speed (tokens / second)", fontsize=8.7)
+    ax_c.grid(axis="y", color=GRID_COL, lw=LW_HAIR, linestyle=":")
+    ax_c.set_axisbelow(True)
+    despine(ax_c)
+    ax_c.legend(loc="upper right", bbox_to_anchor=(1.00, 1.01), fontsize=7.2, handlelength=1.4, labelspacing=0.25)
+
+    # -------------------------------------------------------------------------
+    # PANEL d: Prefill Speed Across Context Tiers (1K vs 4K vs 16K vs Max-Ctx)
+    # -------------------------------------------------------------------------
+    ax_d = fig.add_subplot(gs[1, 1])
+    panel_title(ax_d, "d", "Live Prefill Speed Across Context Tiers (Log Scale)")
+
+    bw_d = 0.195
+    pp_1k = np.array([_ladder_point(p, 1024, "pp") for p, _, _ in bar_order], dtype=float)
+    pp_4k = np.array([_ladder_point(p, 4096, "pp") for p, _, _ in bar_order], dtype=float)
+    pp_16k = np.array(
+        [_ladder_point(p, 15564 if p == "qwen36-35b-dflash" else 16384, "pp") for p, _, _ in bar_order],
+        dtype=float,
+    )
+    pp_max: list[float] = []
+    max_tags: list[str] = []
+    for p, _, ctag in bar_order:
+        if p == "qwen36-35b-dflash":
+            pp_max.append(float("nan"))
+            max_tags.append("16K cap")
+        else:
+            pp_max.append(_ladder_max(p)[2])
+            max_tags.append(ctag)
+
+    base_y = 10.0
+    ax_d.set_yscale("log")
+    ax_d.bar(xc - 1.5 * bw_d, pp_1k - base_y, bottom=base_y, width=bw_d, color=FOCAL_BLUE, edgecolor=INK, lw=0.60, label="1K (Short)", zorder=3)
+    ax_d.bar(xc - 0.5 * bw_d, pp_4k - base_y, bottom=base_y, width=bw_d, color=FOCAL_TEAL, edgecolor=INK, lw=0.60, hatch="///", label="4K Context", zorder=3)
+    ax_d.bar(xc + 0.5 * bw_d, pp_16k - base_y, bottom=base_y, width=bw_d, color=GRAY_DARK, edgecolor=INK, lw=0.60, hatch="...", label="16K Context", zorder=3)
+
+    max_plot_vals = np.array([v - base_y if math.isfinite(v) else 0.0 for v in pp_max], dtype=float)
+    ax_d.bar(
+        xc + 1.5 * bw_d,
+        max_plot_vals,
+        bottom=base_y,
+        width=bw_d,
+        color=GRAY_LIGHT,
+        edgecolor=INK_MID,
+        lw=0.60,
+        label="Max Ctx (31K-131K)",
+        zorder=3,
+    )
+
+    def _fmt_pp(v: float) -> str:
+        return f"{v / 1000.0:.2f}K" if v >= 1000.0 else f"{int(round(v))}"
+
+    for i in range(len(bar_order)):
+        ax_d.text(xc[i] - 1.5 * bw_d, pp_1k[i] * 1.08, _fmt_pp(pp_1k[i]), ha="center", va="bottom", fontsize=5.9, fontweight="bold", color=FOCAL_BLUE)
+        ax_d.text(xc[i] - 0.5 * bw_d + 0.02, pp_4k[i] * 1.08, _fmt_pp(pp_4k[i]), ha="center", va="bottom", fontsize=5.9, color=FOCAL_TEAL)
+        ax_d.text(xc[i] + 0.5 * bw_d, pp_16k[i] * 1.08, _fmt_pp(pp_16k[i]), ha="center", va="bottom", fontsize=5.9, color=INK_MID)
+        if math.isfinite(pp_max[i]):
+            ax_d.text(
+                xc[i] + 1.5 * bw_d + 0.02,
+                pp_max[i] * 1.08,
+                f"{_fmt_pp(pp_max[i])}\n{max_tags[i]}",
+                ha="center",
+                va="bottom",
+                fontsize=5.8,
+                color=INK_SUB,
+                linespacing=1.10,
+            )
+        else:
+            ax_d.text(
+                xc[i] + 1.5 * bw_d + 0.02,
+                12.0,
+                "16K\ncap",
+                ha="center",
+                va="bottom",
+                fontsize=5.8,
+                color=INK_SUB,
+                linespacing=1.10,
+            )
+
+    ax_d.set_xticks(xc)
+    ax_d.set_xticklabels([lbl for _, lbl, _ in bar_order], fontsize=7.8, color=INK)
+    ax_d.set_ylim(10, 3200)
+    ax_d.set_yticks([10, 30, 100, 300, 1000])
+    ax_d.set_yticklabels(["10", "30", "100", "300", "1K"])
+    ax_d.set_ylabel("Prompt prefill speed (tok/s, log)", fontsize=8.7)
+    ax_d.grid(axis="y", which="major", color=GRID_COL, lw=LW_HAIR, linestyle=":")
+    ax_d.set_axisbelow(True)
+    despine(ax_d)
+    ax_d.legend(loc="upper right", bbox_to_anchor=(1.00, 1.01), ncol=2, fontsize=7.1, columnspacing=0.9, handlelength=1.3)
+
+    return save_pub_figure(fig, out_dir, "fig0_wave_evolution_decode_and_prefill")
+
+
+# =============================================================================
+# 2C. LIVE WAVE-5 AUDITED TERMINAL SCORECARD (Dark GitHub Terminal PNG)
+# =============================================================================
+def build_terminal_scorecard(out_dir: Path, ext: Mapping[str, Any]) -> dict[str, Any]:
+    """Render crisp GitHub-dark terminal scorecard (0 PII, 0 PNG metadata chunks)."""
+    live_ladders = _parse_context_ladder(ext.get("context_ladder"))
+    vendor_data = _parse_vendor_probe(ext.get("vendor_probe"))
+    w5_long = _extract_wave5_longctx_rows(ext)
+    default_curves = {c["preset"]: c for c in _default_live_context_curves()}
+
+    def _pp1k(preset: str) -> float:
+        pts = live_ladders.get(preset)
+        if pts:
+            best = min(pts, key=lambda r: abs(r["ctx"] - 1024))
+            return float(best["pp"])
+        c = default_curves[preset]
+        idx = int(np.argmin(np.abs(c["ctx_arr"] - 1024)))
+        return float(c["pp_arr"][idx])
+
+    def _max_tg(preset: str) -> float:
+        pts = live_ladders.get(preset)
+        if pts:
+            return float(pts[-1]["tg"])
+        return float(default_curves[preset]["tg_arr"][-1])
+
+    c2 = ext.get("c2_vram_verify")
+    q36_c2_vram = 3826
+    q36_c2_pp = 186.2
+    if isinstance(c2, Mapping):
+        inv = c2.get("invariants")
+        l2k = c2.get("l2048_test")
+        if isinstance(inv, Mapping) and "peak_vram_tot_mib" in inv:
+            q36_c2_vram = int(round(float(inv["peak_vram_tot_mib"])))
+        if isinstance(l2k, Mapping) and "pp_tps" in l2k:
+            q36_c2_pp = float(l2k["pp_tps"])
+
+    # Palette matching clean GitHub-dark terminal proof aesthetic
+    bg_outer = "#0d1117"
+    bg_card = "#141820"
+    bg_bar = "#1b2028"
+    col_border = "#2b3340"
+    c_prompt = "#58a6ff"
+    c_cmd = "#f0f6fc"
+    c_text = "#d0d7de"
+    c_green = "#3fb950"
+    c_amber = "#d29922"
+    c_cyan = "#79c0ff"
+    c_muted = "#8b949e"
+    c_coral = "#f78166"
+    c_bar_txt = "#c9d1d9"
+    c_winbtn = "#6e7681"
+
+    font_dir = Path(matplotlib.get_data_path()) / "fonts" / "ttf"
+    mono_reg_path = font_dir / "DejaVuSansMono.ttf"
+    mono_bold_path = font_dir / "DejaVuSansMono-Bold.ttf"
+
+    # Render at crisp 2x scale (2480 x 1460 -> clean high-DPI PNG)
+    scale = 2
+    font_reg = ImageFont.truetype(str(mono_reg_path), 14 * scale)
+    font_bold = ImageFont.truetype(str(mono_bold_path), 14 * scale)
+    font_bar = ImageFont.truetype(str(mono_bold_path), 13 * scale)
+    font_bar_btn = ImageFont.truetype(str(mono_reg_path), 13 * scale)
+
+    e2b_v = vendor_data["gemma4-e2b-mtp"]
+    lfm3_v = vendor_data["lfm3-dflash"]
+    g26_v = vendor_data["gemma4-26b-mtp"]
+    l24_v = vendor_data["lfm24b-dflash"]
+    q36_v = vendor_data["qwen36-35b-dflash"]
+    ink_v = vendor_data["inkling2-q4km-128k-solo"]
+
+    q32_on = w5_long["w5_11v2_qwen32k"]["mean_on"]
+    i64_on = w5_long["w5_11v2_ink64k"]["mean_on"]
+    e124_on = w5_long["w5_12_e2b124k"]["mean_on"]
+
+    # Each line is a list of (text, color, is_bold)
+    col_rule = "#3b434f"
+    lines: list[list[tuple[str, str, bool]]] = [
+        [
+            ("ORION WAVE-5 AUDITED SUMMARY CARD  ", c_prompt, True),
+            ("(rendered from ledger #0..#71 & Wave-5 JSONs; not live shell output)", c_muted, False),
+        ],
+        [
+            ("HARDWARE  : ", c_cyan, True),
+            ("ThinkPad P52 | i7-8850H 6C AVX2 @ 30.4 GB/s DDR4 | PCIe 3.0 x16 @ 12.8 GB/s | Quadro P1000 4 GiB @ 88.1 GB/s GDDR5", c_text, False),
+        ],
+        [
+            ("INVARIANTS: ", c_cyan, True),
+            ("Bit-exact / KLD <= 0.0061 on kept runs | ", c_green, True),
+            ("< 3,900 MiB VRAM (33/51 measured KEPT) | 0 kB Swap on KEPT runs", c_text, False),
+        ],
+        [],
+        [
+            ("6-MODEL LIVE P52 MATRIX  ", c_cyan, True),
+            ("(4-pair same-session Greedy/Vendor audit + live preset max-ctx ladders)", c_muted, False),
+        ],
+        [
+            (
+                f"{'Preset':<26}{'Greedy tg':<12}{'Vendor Chat tg':<19}{'Long-Ctx tg (live / W5 A/B)':<34}"
+                f"{'Prefill pp1K':>12}   {'Peak VRAM':<12}{'Swap':<4}",
+                c_muted,
+                True,
+            ),
+        ],
+        [
+            ("-" * 124, col_rule, False),
+        ],
+        [
+            (f"{'gemma4-e2b-mtp':<26}", c_cmd, True),
+            (f"{e2b_v['greedy_tg']:5.1f} t/s   ", c_green, True),
+            (f"{e2b_v['vendor_tg']:5.1f} t/s (T=1.0)  ", c_amber, True),
+            (f"{_max_tg('gemma4-e2b-mtp'):5.1f} @ 124K ({e124_on:4.1f} W5-12)        ", c_text, False),
+            (f"{_pp1k('gemma4-e2b-mtp'):7,.0f} t/s    ", c_cyan, True),
+            (f"{'2,719 MiB':<12}", c_text, False),
+            ("0 kB", c_green, True),
+        ],
+        [
+            (f"{'lfm3-dflash':<26}", c_cmd, True),
+            (f"{lfm3_v['greedy_tg']:5.1f} t/s   ", c_green, True),
+            (f"{lfm3_v['vendor_tg']:5.1f} t/s (T=0.1)  ", c_amber, True),
+            (f"{_max_tg('lfm3-dflash'):5.1f} @  31K (32K GPU KV)        ", c_text, False),
+            (f"{_pp1k('lfm3-dflash'):7,.0f} t/s    ", c_cyan, True),
+            (f"{'2,927 MiB':<12}", c_text, False),
+            ("0 kB", c_green, True),
+        ],
+        [
+            (f"{'gemma4-26b-mtp':<26}", c_cmd, True),
+            (f"{g26_v['greedy_tg']:5.1f} t/s   ", c_green, True),
+            (f"{g26_v['vendor_tg']:5.1f} t/s (T=1.0)  ", c_amber, True),
+            (f"{_max_tg('gemma4-26b-mtp'):5.1f} @  31K (32K MoE)           ", c_text, False),
+            (f"{_pp1k('gemma4-26b-mtp'):7,.0f} t/s    ", c_cyan, True),
+            (f"{'3,894 MiB':<12}", c_text, False),
+            ("0 kB", c_green, True),
+        ],
+        [
+            (f"{'lfm24b-dflash':<26}", c_cmd, True),
+            (f"{l24_v['greedy_tg']:5.1f} t/s   ", c_green, True),
+            (f"{l24_v['vendor_tg']:5.1f} t/s (T=0.1)  ", c_amber, True),
+            (f"{_max_tg('lfm24b-dflash'):5.1f} @  39K (40K MoE)           ", c_text, False),
+            (f"{_pp1k('lfm24b-dflash'):7,.0f} t/s    ", c_cyan, True),
+            (f"{'3,898 MiB':<12}", c_text, False),
+            ("0 kB", c_green, True),
+        ],
+        [
+            (f"{'qwen36-35b-dflash':<26}", c_cmd, True),
+            (f"{q36_v['greedy_tg']:5.1f} t/s   ", c_green, True),
+            (f"{q36_v['vendor_tg']:5.1f} t/s (T=1.0)  ", c_amber, True),
+            (f"{_max_tg('qwen36-35b-dflash'):5.1f} @  16K ({q32_on:4.1f} 32K W5-11v2)  ", c_text, False),
+            (f"{_pp1k('qwen36-35b-dflash'):7,.0f} t/s*   ", c_cyan, True),
+            (f"{f'{q36_c2_vram:,d} MiB*':<12}", c_green, True),
+            ("0 kB", c_green, True),
+        ],
+        [
+            (f"{'inkling2-q4km-128k-solo':<26}", c_cmd, True),
+            (f"{ink_v['greedy_tg']:5.1f} t/s   ", c_green, True),
+            (f"{ink_v['vendor_tg']:5.1f} t/s (T=1.0)  ", c_amber, True),
+            (f"{_max_tg('inkling2-q4km-128k-solo'):5.1f} @ 131K ({i64_on:4.1f} 64K W5-11v2)  ", c_text, False),
+            (f"{_pp1k('inkling2-q4km-128k-solo'):7,.0f} t/s    ", c_cyan, True),
+            (f"{'3,890 MiB':<12}", c_text, False),
+            ("0 kB", c_green, True),
+        ],
+        [
+            (f"* qwen36 post-C2 verify (moe-cache-mib=672, tb=8): pp2048 = {q36_c2_pp:.1f} t/s, Peak VRAM = {q36_c2_vram:,d} MiB (-84 MiB vs 3,910 sweep), 0 majflt", c_muted, False),
+        ],
+        [],
+        [
+            ("WAVE-5 A/B AUDIT, LEDGER & VERIFICATION GATES  ", c_cyan, True),
+            ("(ledger/orion_runs.chained.jsonl + ledger/HEAD)", c_muted, False),
+        ],
+        [
+            ("WAVE-5 A/B: ", c_cyan, True),
+            ("4 KEPT     ", c_green, True),
+            ("W5-1E-v2 (+10.3% LFM3 / +10.8% Qwen3.6; 13/15 bit-exact, C1 fixed) | W5-9 (+7.2%, 43.7x verify)", c_text, False),
+        ],
+        [
+            (" " * 23, c_text, False),
+            ("W5-12 (+4.0% @ 124K E2B) | W5-11v2 (+35.2% @ 32K Qwen3.6 / +10.9% @ 64K Inkling-2)", c_text, False),
+        ],
+        [
+            (" " * 12, c_text, False),
+            ("7 REVERTED ", c_coral, True),
+            ("W5-2, W5-6A, W5-7A, W5-8, W5-10, W5-11, W5-14 (verify 2.66x, E2E +1.1% CI [-0.9,+3.1])", c_text, False),
+        ],
+        [
+            (" " * 12, c_text, False),
+            ("FALSIFIED  ", c_amber, True),
+            ("W5-13 (hot 1164..2372 ms, +34.7% mean; tb=10 N=2 exp.) | Hebel 1 (dTLB <1%, non-mmap -18.4%)", c_muted, False),
+        ],
+        [
+            ("-" * 124, col_rule, False),
+        ],
+        [
+            ("LEDGER    : ", c_cyan, True),
+            ("72 runs (#0..#71, head 666ed41902, ok=true)  ", c_green, True),
+            ("|  PATCHES: ", c_muted, False),
+            ("6/6 git-apply verified (see patches/MANIFEST.md)", c_text, False),
+        ],
+        [
+            ("TESTS / QA: ", c_cyan, True),
+            ("180/180 PASS  ", c_green, True),
+            ("|  PRIVACY: ", c_muted, False),
+            ("0 findings  ", c_green, True),
+            ("|  INTEGRITY: ", c_muted, False),
+            ("0 findings  ", c_green, True),
+            ("|  AUDIT: ", c_muted, False),
+            ("C1..C12 CLOSED", c_green, True),
+        ],
+        [
+            ("PROVENANCE: ", c_cyan, True),
+            ("Rendered via scripts/generate_publication_figures.py  ", c_text, False),
+            ("|  HEAD: ", c_muted, False),
+            ("ledger/HEAD  ", c_cyan, False),
+            ("|  CI: ", c_muted, False),
+            ("Py 3.10 & 3.12", c_green, True),
+        ],
+    ]
+
+    # Measure exact character advance to size canvas cleanly with generous padding
+    probe_img = Image.new("RGB", (64, 64), bg_outer)
+    probe_draw = ImageDraw.Draw(probe_img)
+    char_w = probe_draw.textlength("M", font=font_reg)
+    line_h = int(21.5 * scale)
+    outer_pad = 22 * scale
+    bar_h = 36 * scale
+    pad_x = 22 * scale
+    pad_top = 18 * scale
+    pad_bot = 20 * scale
+
+    max_chars = max(sum(len(seg[0]) for seg in ln) for ln in lines)
+    card_w = int(math.ceil(max_chars * char_w)) + 2 * pad_x
+    body_h = sum(line_h if ln else int(11 * scale) for ln in lines)
+    card_h = bar_h + pad_top + body_h + pad_bot
+
+    img_w = card_w + 2 * outer_pad
+    img_h = card_h + 2 * outer_pad
+
+    img = Image.new("RGB", (img_w, img_h), bg_outer)
+    draw = ImageDraw.Draw(img)
+
+    # Outer terminal card with rounded corners + border
+    x0, y0 = outer_pad, outer_pad
+    x1, y1 = outer_pad + card_w, outer_pad + card_h
+    rad = 10 * scale
+    draw.rounded_rectangle([x0, y0, x1, y1], radius=rad, fill=bg_card, outline=col_border, width=scale)
+
+    # Title bar header strip
+    draw.rounded_rectangle([x0, y0, x1, y0 + bar_h], radius=rad, fill=bg_bar)
+    draw.rectangle([x0, y0 + bar_h - rad, x1, y0 + bar_h], fill=bg_bar)
+    draw.rounded_rectangle([x0, y0, x1, y1], radius=rad, outline=col_border, width=scale)
+    draw.line([(x0, y0 + bar_h), (x1, y0 + bar_h)], fill=col_border, width=scale)
+
+    title_txt = "ORION WAVE-5 AUDITED SUMMARY CARD  |  ThinkPad P52 (i7-8850H 6C/12T + Quadro P1000 4 GiB sm_61)"
+    draw.text((x0 + pad_x, y0 + 10 * scale), title_txt, font=font_bar, fill=c_bar_txt)
+    btn_txt = "_  []  x"
+    btn_w = draw.textlength(btn_txt, font=font_bar_btn)
+    draw.text((x1 - pad_x - btn_w, y0 + 10 * scale), btn_txt, font=font_bar_btn, fill=c_winbtn)
+
+    # Render each syntax-highlighted monospace line
+    cur_y = y0 + bar_h + pad_top
+    for ln in lines:
+        if not ln:
+            cur_y += int(11 * scale)
+            continue
+        cur_x = float(x0 + pad_x)
+        for seg_txt, seg_col, is_bold in ln:
+            fnt = font_bold if is_bold else font_reg
+            draw.text((cur_x, cur_y), seg_txt, font=fnt, fill=seg_col)
+            cur_x += draw.textlength(seg_txt, font=fnt)
+        cur_y += line_h
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    png_path = out_dir / "orion_wave5_terminal_scorecard.png"
+    img.save(png_path, format="PNG", optimize=True, pnginfo=PngImagePlugin.PngInfo())
+    rem_chunks = strip_png_text_chunks(png_path)
+    if rem_chunks != 0:
+        raise RuntimeError(f"Expected 0 PNG text chunks in {png_path}, found {rem_chunks}")
+
+    return {
+        "stem": "orion_wave5_terminal_scorecard",
+        "png_path": str(png_path),
+        "png_bytes": png_path.stat().st_size,
+        "png_size": [img_w, img_h],
+        "png_sha256": hashlib.sha256(png_path.read_bytes()).hexdigest()[:16],
+        "png_text_chunks": rem_chunks,
+    }
+
+
+# =============================================================================
 # 3. FIGURE 1: SYSTEM BLOCK DIAGRAM, SPEEDUPS, HONEST A/B & SAFETY LIMITS
 # =============================================================================
 def build_figure_1(out_dir: Path, ext: Mapping[str, Any]) -> dict[str, Any]:
@@ -540,7 +1331,7 @@ def build_figure_1(out_dir: Path, ext: Mapping[str, Any]) -> dict[str, Any]:
     add_figure_header(
         fig,
         "Figure 1. Running 35B AI Models on a 2018 4 GiB Laptop: System Architecture, Speedups & Honest A/B Evidence",
-        "Bare-metal ThinkPad P52 (6-core Intel i7-8850H, 32 GiB DDR4, 4 GiB Quadro P1000) | 0% quality loss (bit-exact per A/B; KLD <= 0.01 gate)",
+        "Bare-metal ThinkPad P52 (6-core Intel i7-8850H, 32 GiB DDR4, 4 GiB Quadro P1000) | Verified parity (bit-exact or KLD <= 0.0061 on kept runs)",
         left_x=0.030,
     )
 
@@ -650,7 +1441,7 @@ def build_figure_1(out_dir: Path, ext: Mapping[str, Any]) -> dict[str, Any]:
     # Wire 2a: H2D Upload (Focal Teal solid)
     draw_arrow(ax_a, (69.3, 74.5), (92.3, 74.5), color=FOCAL_TEAL, lw=1.7, style="-|>", zorder=5)
     ax_a.text(80.8, 77.6, "3. Hot Cache Upload: 12.8 GB/s", ha="center", va="bottom", fontsize=7.2, fontweight="bold", color=FOCAL_TEAL)
-    ax_a.text(80.8, 71.0, "Orion cache cuts PCIe traffic by 68-79%", ha="center", va="top", fontsize=6.7, color=INK_SUB)
+    ax_a.text(80.8, 71.0, "Orion cache cuts PCIe traffic by 69-79%", ha="center", va="top", fontsize=6.7, color=INK_SUB)
 
     # Wire 2b: D2H Router Sync (Alert Vermilion dashed)
     draw_arrow(ax_a, (92.3, 52.0), (69.3, 52.0), color=ALERT_RED, lw=1.2, style="-|>", ls="--", zorder=5)
@@ -801,12 +1592,12 @@ def build_figure_1(out_dir: Path, ext: Mapping[str, Any]) -> dict[str, Any]:
         "Inkling-2 (128K)",
         "Gemma-4-26B",
         "Qwen3.6-35B",
-        "LFM2.5-24B*",
+        "LFM2.5-24B",
         "LFM3-1.7B",
         "Gemma-4-E2B",
     ]
     base_tps = np.array([8.5, 18.7, 11.1, 19.7, 25.8, 35.0])
-    w5_tps = np.array([12.08, 25.35, 26.66, 29.69, 48.13, 62.17])
+    w5_tps = np.array([12.08, 25.35, 26.66, 28.94, 48.13, 62.17])
     yb = np.arange(len(sp_models))
     bh_b = 0.36
 
@@ -828,7 +1619,7 @@ def build_figure_1(out_dir: Path, ext: Mapping[str, Any]) -> dict[str, Any]:
         color=FOCAL_BLUE,
         edgecolor=INK,
         lw=0.70,
-        label="After (0% quality loss)",
+        label="After (Wave-5 verified)",
         zorder=3,
     )
 
@@ -858,28 +1649,29 @@ def build_figure_1(out_dir: Path, ext: Mapping[str, Any]) -> dict[str, Any]:
     ax_b.text(
         0.98,
         0.03,
-        "0% quality loss (bit-exact A/B; KLD <= 0.01)\n*LFM2.5 T=0.1; E2B 7-prompt peak 71.5 (2.04x)",
+        "Bit-exact / KLD <= 0.0061 (#61 race fixed)\nGreedy 3-dom W5; E2B 7-prompt 71.5 (2.04x)",
         transform=ax_b.transAxes,
         ha="right",
         va="bottom",
-        fontsize=7.0,
+        fontsize=6.8,
         color=INK_SUB,
         linespacing=1.28,
     )
 
     # -------------------------------------------------------------------------
-    # PANEL c: Wave-5 Slices: 4 Shipped vs. 6 Reverted (1 Row Per Slice, 95% t-CI)
+    # PANEL c: Wave-5 Slices: 4 Shipped vs. 7 Reverted (1 Row Per Slice, 95% t-CI)
     # -------------------------------------------------------------------------
     ax_c = fig.add_subplot(bot[0, 1])
-    panel_title(ax_c, "c", "Wave-5 Slices: 4 Shipped vs. 6 Reverted (95% t-CI)")
+    panel_title(ax_c, "c", "Wave-5 Slices: 4 Shipped vs. 7 Reverted (95% t-CI)")
 
     w5_long = _extract_wave5_longctx_rows(ext)
-    # Strictly 1 symmetric row per Wave-5 slice at its primary ledger target preset (ledger #60..#69)
+    # Strictly 1 symmetric row per Wave-5 A/B slice at its primary ledger target preset (ledger #60..#70)
     forest_rows = [
         w5_long["w5_11v2_qwen32k"],
         {"label": "GPU Occupancy Fix (LFM3)", "delta": 10.29, "ci_lo": 9.81, "ci_hi": 10.78, "kept": True, "tag": "Kept"},
         {"label": "Fast Penalty Sampler (LFM3)", "delta": 7.19, "ci_lo": 5.31, "ci_hi": 9.08, "kept": True, "tag": "Kept"},
         w5_long["w5_12_e2b124k"],
+        {"label": "AVX2 Softmax (Inkling-2)", "delta": 1.12, "ci_lo": -0.88, "ci_hi": 3.12, "kept": False, "tag": "Reverted"},
         {"label": "Activation Quant Cache (LFM3)", "delta": 0.70, "ci_lo": -1.19, "ci_hi": 2.58, "kept": False, "tag": "Reverted"},
         {"label": "Low-Batch Unpack (Inkling-2)", "delta": -0.43, "ci_lo": -12.83, "ci_hi": 11.97, "kept": False, "tag": "Reverted"},
         {"label": "CPU Prefetch & Pin (Qwen3.6)", "delta": -0.95, "ci_lo": -8.70, "ci_hi": 6.80, "kept": False, "tag": "Reverted"},
@@ -912,10 +1704,10 @@ def build_figure_1(out_dir: Path, ext: Mapping[str, Any]) -> dict[str, Any]:
             mfc=mfc,
             mec=col,
             mew=1.15,
-            ms=5.0,
-            elinewidth=1.30,
-            capsize=2.6,
-            capthick=0.90,
+            ms=4.8,
+            elinewidth=1.25,
+            capsize=2.4,
+            capthick=0.85,
             zorder=4,
         )
         sign = "+" if row["delta"] >= 0 else ""
@@ -925,16 +1717,16 @@ def build_figure_1(out_dir: Path, ext: Mapping[str, Any]) -> dict[str, Any]:
             f"{sign}{row['delta']:.1f}% ({row['tag']})",
             va="center",
             ha="left",
-            fontsize=7.1,
+            fontsize=6.8,
             color=col,
             fontweight="bold" if row["kept"] else "normal",
         )
 
-    ax_c.text(-17.5, n_tot - 0.55, "SHIPPED (4)", fontsize=7.3, fontweight="bold", color=FOCAL_BLUE, va="top")
-    ax_c.text(17.5, 0.25, "REJECTED (6)", fontsize=7.3, fontweight="bold", color=ALERT_RED, va="center", ha="left")
+    ax_c.text(-17.5, n_tot - 0.52, "SHIPPED (4)", fontsize=7.2, fontweight="bold", color=FOCAL_BLUE, va="top")
+    ax_c.text(17.5, 0.25, "REJECTED (7)", fontsize=7.2, fontweight="bold", color=ALERT_RED, va="center", ha="left")
 
     ax_c.set_yticks(yc)
-    ax_c.set_yticklabels([r["label"] for r in forest_rows], fontsize=7.3, color=INK)
+    ax_c.set_yticklabels([r["label"] for r in forest_rows], fontsize=6.9, color=INK)
     ax_c.set_xlim(-18.5, 67.5)
     ax_c.set_ylim(-0.65, n_tot - 0.35)
     ax_c.set_xticks([-15, 0, 15, 30, 45])
@@ -1024,11 +1816,11 @@ def build_figure_1(out_dir: Path, ext: Mapping[str, Any]) -> dict[str, Any]:
     ax_d.text(
         0.52,
         0.92,
-        "Gated limits: <=3,880 MiB (3-dom) | <=3,898 (128K)*\n0 kB swap on KEPT runs (*3,910 sweep fixed)",
+        "Gated limits: <=3,880 MiB (3-dom) | <=3,898 (128K)*\n0 kB swap on KEPT runs (*sweep/desktop excursions noted)",
         transform=ax_d.transAxes,
         ha="center",
         va="top",
-        fontsize=6.7,
+        fontsize=6.5,
         color=FOCAL_TEAL,
         fontweight="bold",
         linespacing=1.28,
@@ -1403,12 +2195,12 @@ def build_figure_2(out_dir: Path, ext: Mapping[str, Any]) -> dict[str, Any]:
         0.79,
         "L3 Skewed Routing (Batch=8):\n"
         "Error 62% -> 5.0% (4 MoEs)\n"
-        "Multi-SM tail wave closes\n"
-        "98.4% of L4 gap (+21-91% A100)",
+        "Post-C3 tail wave (L4 B=1 0.975):\n"
+        "+4-50% A100, +0-64% Blackwell",
         transform=ax_c.transAxes,
         ha="right",
         va="top",
-        fontsize=6.7,
+        fontsize=6.6,
         color=INK_MID,
         linespacing=1.22,
     )
@@ -1433,7 +2225,7 @@ def build_figure_3(out_dir: Path, ext: Mapping[str, Any]) -> dict[str, Any]:
     fig = plt.figure(figsize=(14.8, 9.8), dpi=300)
     add_figure_header(
         fig,
-        "Figure 3. Sparse-MoE GPU Caching, Drafter Adaptation & Strict Zero-Quality-Loss Gate",
+        "Figure 3. Sparse-MoE GPU Caching, Drafter Adaptation & Strict Quality Gate (KL <= 0.01)",
         "1.19 million real expert-routing tokens across 4 MoE models, 18 trained drafter LoRAs, and strict quality verification (KL <= 0.01)",
         left_x=0.036,
     )
@@ -1507,7 +2299,7 @@ def build_figure_3(out_dir: Path, ext: Mapping[str, Any]) -> dict[str, Any]:
 
     ax_a.set_yticks(ya)
     ax_a.set_yticklabels([r["label"] for r in l3_rows], fontsize=8.0, color=INK)
-    ax_a.set_xlim(0, 128)
+    ax_a.set_xlim(0, 140)
     ax_a.set_xticks([0, 20, 40, 60, 80])
     ax_a.set_xlabel("GPU cache hit rate (%, 4-model average)", fontsize=8.8)
     ax_a.grid(axis="x", color=GRID_COL, lw=LW_HAIR, linestyle=":")
@@ -1587,7 +2379,7 @@ def build_figure_3(out_dir: Path, ext: Mapping[str, Any]) -> dict[str, Any]:
     # -------------------------------------------------------------------------
     sub_c = gridspec.GridSpecFromSubplotSpec(1, 2, subplot_spec=gs[1, 0], width_ratios=[1.12, 1.0], wspace=0.38)
     ax_c1 = fig.add_subplot(sub_c[0])
-    panel_title(ax_c1, "c", "Smarter Drafters (0% Base Quality Loss)", pad=9.0)
+    panel_title(ax_c1, "c", "Smarter Drafters (Frozen Base Weights)", pad=9.0)
 
     lfm_mb = np.array([0.0, 5.11, 10.20, 20.39])
     lfm_pp = np.array([0.0, 8.19, 10.36, 12.08])
@@ -1650,7 +2442,7 @@ def build_figure_3(out_dir: Path, ext: Mapping[str, Any]) -> dict[str, Any]:
     # PANEL d: Strict Zero-Quality-Loss Gate (KL Divergence <= 0.01)
     # -------------------------------------------------------------------------
     ax_d = fig.add_subplot(gs[1, 1])
-    panel_title(ax_d, "d", "Strict Zero-Quality-Loss Gate (KL Divergence <= 0.01)")
+    panel_title(ax_d, "d", "Strict Quality Gate (KL Divergence <= 0.01)")
 
     kld_rows = [
         ("Gemma-4-E2B Drafter", 0.00012, "0.0000 (Passed & Shipped)", "pass"),
@@ -1831,7 +2623,7 @@ def build_figure_4(out_dir: Path, ext: Mapping[str, Any]) -> dict[str, Any]:
     add_figure_header(
         fig,
         "Figure 4. Long-Context Scaling (All 6 Models) & Performance Across 3 Hardware Tiers",
-        "100% live bare-metal P52 context ladders (512 to 128K tokens, 0 kB swap), compared against AMD Strix Halo (128 GiB) and NVIDIA RTX 3090 (24 GiB)",
+        "100% live bare-metal P52 ladders up to each preset's context limit (16K..131K, 0 kB swap), vs. Strix Halo (128 GiB) & RTX 3090 (24 GiB)",
         left_x=0.042,
     )
 
@@ -1884,7 +2676,7 @@ def build_figure_4(out_dir: Path, ext: Mapping[str, Any]) -> dict[str, Any]:
     # PANEL a: Live Decode Speed (tokens/s) Across Context Length (512 to 128K)
     # -------------------------------------------------------------------------
     ax_a = fig.add_subplot(gs[0, 0])
-    panel_title(ax_a, "a", "Live Decode Speed (tokens/s) Across Context Length (512 to 128K)")
+    panel_title(ax_a, "a", "Live Decode Speed Across Each Preset's Context Limit (512..131K)")
 
     ax_a.axvline(4096, color=GRAY_MID, lw=0.95, ls=":", zorder=1)
     ax_a.text(3650, 3.8, "CPU L3 cache\nfull (~4K)", fontsize=7.0, color=INK_SUB, ha="right", va="center", linespacing=1.18)
@@ -2035,7 +2827,7 @@ def build_figure_4(out_dir: Path, ext: Mapping[str, Any]) -> dict[str, Any]:
     panel_title(ax_c, "c", "Decode Speed Across 3 Hardware Tiers")
 
     hw_models = ["Inkling-2", "Gemma-4-26B", "Qwen3.6-35B", "LFM2.5-24B", "LFM3-1.7B", "Gemma-4-E2B"]
-    p52_dec = np.array([12.1, 25.4, 26.7, 29.7, 48.1, 62.2])
+    p52_dec = np.array([12.1, 25.4, 26.7, 28.9, 48.1, 62.2])
     sh_lo = np.array([50.0, 70.0, 80.0, 95.0, 100.0, 130.0])
     sh_hi = np.array([85.0, 110.0, 125.0, 140.0, 150.0, 190.0])
     rtx_lo = np.array([90.0, 120.0, 140.0, 160.0, 250.0, 300.0])
@@ -2135,22 +2927,40 @@ def build_publication_captions(has_live_ladder: bool = True) -> str:
         [
             "# Plain-English Publication Figure Captions (orion-opt-lab)",
             "",
+            "## Figure 0 (`fig0_wave_evolution_decode_and_prefill.png`)",
+            "**Takeaway / How to read this figure:** Across 5 engineering waves (72 hash-chained runs #0..#71, bit-exact or KLD <= 0.0061 on kept runs, "
+            "< 3.9 GiB gated VRAM on 33/51 measured KEPT runs, 0 kB swap on KEPT runs), greedy generation speed climbs 1.36x to 2.40x and 1K-token "
+            "prompt processing leaps up to 7.95x across all 6 production models on a 2018 4 GiB laptop, while live measurements transparently expose "
+            "both sampling-regime differences and preset context-limit scaling. "
+            "(a) Chronological greedy (T=0) decode speed (tokens/s) from initial ThinkPad P52 baseline through Waves 1-5 across all 6 models "
+            "(consistent color/marker encoding shared with Panel b and Figure 4), marking major campaign milestones (MTP/DFlash, PipeSpec/W4, "
+            "Host-Gap, W5-1E/W5-9) and exact start -> end speedups (1.36x..2.40x; LFM2.5-24B greedy 19.7 -> 28.9 = 1.47x). "
+            "(b) Chronological 1K-token prompt prefill speed (log scale), highlighting the 3.0x-8.0x Wave-1 MoE prefill surge (S1b async "
+            "prefetch, T1-T3, Cand4) followed by Wave 2-5 short-prompt and batch-thread refinements (LFM2.5 34 -> 270 = 7.95x, Qwen3.6 36 -> 192 = 5.33x, "
+            "Gemma-4-26B 43.4 -> 175 = 4.03x, Inkling-2 26.9 -> 81 = 3.02x, LFM3 640 -> 716 = 1.12x, Gemma-4-E2B 668 -> 1,183 = 1.77x). "
+            "(c) Separate post-Wave-5 same-session 4-pair regime audit comparing Short Greedy (T=0) vs. Live Vendor Chat (models.ini T=0.1/1.0 "
+            "defaults) vs. preset Max-Context live ladder (16K-131K), paired with separate edit-prompt bit-exact Wave-5 long-context A/B wins "
+            "(Qwen3.6-128K 32K +35.2%, Inkling-2 64K +10.9%, Gemma-4-E2B 124K +4.0%). "
+            "(d) Live bare-metal prompt prefill speed across context tiers (1K vs. 4K vs. 16K vs. preset max context 31K-131K, log scale) from "
+            "the complete 6-model context ladder audit.",
+            "",
             "## Figure 1 (`fig1_orion_architecture_and_throughput.png`)",
             "**Takeaway / How to read this figure:** Modern 24B-35B Mixture-of-Experts (MoE) AI models run 1.36x to 2.40x faster on a "
-            "2018 4 GiB laptop with zero quality loss by keeping hot layers and small drafters on the fast 88.1 GB/s GPU, streaming "
-            "cold experts from 30.4 GB/s system RAM, and balancing long-context attention across all 6 CPU cores. "
+            "2018 4 GiB laptop under verified parity (bit-exact or KLD <= 0.0061 on kept runs) by keeping hot layers and small drafters on "
+            "the fast 88.1 GB/s GPU, streaming cold experts from 30.4 GB/s system RAM, and balancing long-context attention across all 6 CPU cores. "
             "(a) Physical hardware block diagram of the ThinkPad P52 (Intel Core i7-8850H 6-core CPU, 32 GiB DDR4 RAM, 4 GiB NVIDIA "
             "Quadro P1000 GPU) with wire widths proportional to measured bandwidth (VRAM 88.1 : RAM 30.4 : PCIe 12.8 GB/s = 6.9 : 2.4 : 1.0) "
             "and numbered 4-step token flow. "
-            "(b) Live bare-metal generation speed before vs. after optimization across all 6 models (0% quality loss: bit-exact per A/B "
-            "or KLD <= 0.01 gate; per-session verified anchors: E2B 62.2 / Qwen3.6 26.7 / Gemma-26B 25.4 from W5-1E-v2, LFM3 48.1 from "
-            "W5-10 OFF, LFM2.5-24B 29.7 from W5-9 T=0.1, Inkling-2 12.1 from W5-6A OFF; E2B 7-prompt peak 71.5 tok/s / 2.04x). "
+            "(b) Live bare-metal greedy generation speed before vs. after optimization across all 6 models (per-session 3-domain Wave-5 greedy "
+            "anchors: E2B 62.2 / Qwen3.6 26.7 / Gemma-26B 25.4 from W5-1E-v2, LFM3 48.1 from W5-10 OFF, LFM2.5-24B 28.9 from W5-9 greedy, "
+            "Inkling-2 12.1 from W5-6A OFF; E2B 7-prompt peak 71.5 tok/s / 2.04x; #61 inkling2 Pair-2 OFF async-DMA race fixed via deterministic commit). "
             "(c) Symmetric 1-row-per-slice Wave-5 A/B forest plot with 95% Student-t CIs at each slice's primary ledger target preset: "
             "4 shipped wins in blue (+35.2% Qwen3.6-128K 32K 6-core split-KV, +10.3% LFM3 GPU occupancy, +7.2% LFM3 fast penalty sampler, "
-            "+4.0% E2B 124.5K GPU attention) alongside all 6 reverted Wave-5 experiments in vermilion (reconciled with ledger #60..#69). "
+            "+4.0% E2B 124.5K GPU attention) alongside all 7 reverted Wave-5 A/B slices in vermilion (including W5-14 AVX2 softmax +1.12% CI [-0.88, +3.12]; "
+            "reconciled with ledger #60..#70; 0-LOC falsifications W5-13 & Hebel 1 #71 tracked separately). "
             "(d) Per-model step latency split (CPU wait, GPU work, PCIe sync, host/draft) paired with verified peak GPU VRAM (<= 3,880 MiB "
-            "on 3-domain A/B, <= 3,898 MiB across 128K ladders; 0 kB swap on KEPT runs; 1 desktop sweep excursion at 3,910 MiB fixed via "
-            "qwen36 moe-cache-mib 710 -> 672).",
+            "on 3-domain A/B, <= 3,898 MiB across 128K ladders; 0 kB swap on KEPT runs; desktop sweep excursion 3,910 MiB fixed via "
+            "qwen36 moe-cache-mib 710 -> 672, and desktop tb_sweep/Hebel-1 excursions disclosed in ledger).",
             "",
             "## Figure 2 (`fig2_system_model_v33_physics_and_validation.png`)",
             "**Takeaway / How to read this figure:** Instead of guessing optimizations by trial and error, a 6-layer first-principles "
@@ -2166,28 +2976,30 @@ def build_publication_captions(has_live_ladder: bool = True) -> str:
             "all 6 including Inkling-2's -10.9% post-fix residual after fixing the +20 ms profiler flush bug: 3.7% avg. error). "
             "(d) Measured VRAM bandwidth utilization across 4 NVIDIA GPU generations (P1000, T4, L4, A100-80GB at 1,717 GB/s: 98.5% / "
             "76.9% / 53.3%) where 4-bit utilization drops to 53.3% on A100 as fixed 2-4 ms CPU/host overheads grow from ~3% to over 50%, "
-            "alongside L3 skewed expert routing (62% -> 5.0% error across 4 MoEs) and multi-SM wave efficiency (98.4% L4 closure).",
+            "alongside L3 skewed expert routing (62% -> 5.0% error across 4 MoEs) and monotonic post-C3 multi-SM tail-wave efficiency "
+            "(L4 B=1 0.975; split-K matmul ceilings +4.1%..+50.1% on A100 and +0.0%..+64.2% on Blackwell across B=1..8).",
             "",
             "## Figure 3 (`fig3_moe_cache_and_speculation_economics.png`)",
-            "**Takeaway / How to read this figure:** Smart GPU expert caching cuts slow PCIe traffic by up to 79%, tiny 5-10 MiB drafter "
-            "adapters boost speculation without touching base weights, and a strict quality gate rejects any change exceeding 0.01 KL divergence. "
-            "(a) Head-to-head comparison of 6 GPU expert cache policies at a tight 10% VRAM budget across 4 MoE models: Least-Stale fails (12%), "
-            "SIEVE collapses by 23 percentage points during layer-by-layer decode loops, and our Orion cache delivers the highest decode hit rate "
-            "(53.8%) while cutting PCIe uploads by 68% to 79% vs. S3-FIFO (71.8% theoretical oracle ceiling). "
+            "**Takeaway / How to read this figure:** Smart GPU expert caching cuts slow PCIe traffic by 68.5% to 79.3% at 10% VRAM, tiny 5-10 MiB drafter "
+            "adapters boost speculation with frozen base weights, and a strict quality gate rejects any change exceeding 0.01 KL divergence. "
+            "(a) Head-to-head comparison of 6 GPU expert cache policies (post-C4 exact replay) at a tight 10% VRAM budget across 4 MoE models: "
+            "Least-Stale fails (12.1%), SIEVE collapses by -22.8 pp vs. plain LRU during layer-by-layer decode loops (26.9% vs. 49.7%), and our "
+            "Orion cache delivers the highest 10% decode hit rate (53.7% vs. 53.1% fixed S3-FIFO) while cutting PCIe uploads by 68.5% to 79.3% "
+            "(71.8% theoretical oracle ceiling; fixed S3-FIFO leads cold-start mixed_general 56.2% vs. 51.7% at 3.2x-4.8x more PCIe traffic). "
             "(b) Measured miss-rate curves across 1.19 million routing tokens proving the old textbook formula overpredicts misses by 13-23 pp "
             "and showing Qwen3.6-35B has the strongest hot-expert reuse. "
             "(c) Left: Training 18 domain drafter LoRAs shows rank-8 adapters (5-10 MiB) capture ~70% of max accuracy gain at 25% VRAM cost "
-            "with 0% base quality change. Right: A 34 MiB zero-KV drafter climbs steadily from 1.00 to 1.39 accepted tokens/step (1.66 on code) "
+            "with frozen base weights. Right: A 34 MiB zero-KV drafter climbs steadily from 1.00 to 1.39 accepted tokens/step (1.66 on code) "
             "toward the 2.67 prototype ceiling. "
             "(d) Strict quality gate on a log scale against the 0.01 KL-divergence limit: shipped changes pass in teal, zero-speed loop "
             "self-drafting is dropped in gray, and quality-drifting experiments (Gemma-4-26B Float32 router test, skipping the last loop) are rejected in vermilion.",
             "",
             "## Figure 4 (`fig4_long_context_and_hardware_tradeoffs.png`)",
-            "**Takeaway / How to read this figure:** Across 100% live bare-metal P52 context ladders (512 to 128K tokens, 0 kB swap), long-context "
-            "decoding slows once KV caches spill out of L3/L2 and prompt processing hits quadratic attention walls at 128K (20.7 min on Gemma-4-E2B, "
+            "**Takeaway / How to read this figure:** Across 100% live bare-metal P52 ladders up to each preset's context limit (16K..131K tokens, 0 kB swap), "
+            "long-context decoding slows once KV caches spill out of L3/L2 and prompt processing hits quadratic attention walls at 128K (20.7 min on Gemma-4-E2B, "
             "106 min on Inkling-2 when cold), while targeted 6-core split-KV and 128K GPU attention fixes recover +4% to +35% speed bit-identically "
             "and moving to unified memory (Strix Halo) or a 24 GiB GPU (RTX 3090) unlocks 3x-8x faster decoding and 9x-26x faster 16K prefill. "
-            "(a) 100% live bare-metal decode speed (tokens/s) from 512 to 128K across all 6 models sharing one top legend with panel b, "
+            "(a) 100% live bare-metal decode speed (tokens/s) up to each preset's context limit (16K..131K) across all 6 models sharing one top legend with panel b, "
             "paired with a self-contained callout summarizing our separate edit-prompt bit-exact controlled A/B wins: Qwen3.6-128K 32K "
             "8.0 -> 10.8 tok/s (+35.2%, 4/4), Inkling-2 64K 7.3 -> 8.1 tok/s (+10.9%, 4/4), and Gemma-4-E2B 124.5K 15.4 -> 16.0 tok/s (+4.0%, 4/4). "
             "(b) 100% live bare-metal prompt-processing speed (prefill tokens/s, log scale) with 10 s, 1 min, 10 min, and 1 hr wait-time contours "
@@ -2204,7 +3016,7 @@ def build_publication_captions(has_live_ladder: bool = True) -> str:
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Generate 4 consolidated Rougier (2014) publication figures for orion-opt-lab."
+        description="Generate consolidated Rougier (2014) publication figures & Wave-5 terminal scorecard for orion-opt-lab."
     )
     parser.add_argument(
         "--out-dir",
@@ -2221,8 +3033,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--only",
         type=str,
-        default="fig1,fig2,fig3,fig4",
-        help="Comma-separated subset to render: fig1,fig2,fig3,fig4.",
+        default="fig0,fig1,fig2,fig3,fig4,scorecard",
+        help="Comma-separated subset to render: fig0,fig1,fig2,fig3,fig4,scorecard.",
     )
     parser.add_argument(
         "--captions-out",
@@ -2237,10 +3049,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     selected = {s.strip().lower() for s in args.only.split(",") if s.strip()}
 
     builders = [
+        ("fig0", build_figure_0),
         ("fig1", build_figure_1),
         ("fig2", build_figure_2),
         ("fig3", build_figure_3),
         ("fig4", build_figure_4),
+        ("scorecard", build_terminal_scorecard),
     ]
 
     results: list[dict[str, Any]] = []

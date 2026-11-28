@@ -51,26 +51,36 @@ class TestMannWhitneyUTest(unittest.TestCase):
         self.assertAlmostEqual(r5_rev["rank_biserial"], -1.0, places=6)
         self.assertAlmostEqual(r5_rev["cles"], 0.0, places=6)
 
-    def test_ties_asymptotic_and_identical_samples(self) -> None:
-        # Identical constant samples -> zero variance -> p=1.0, z=0.0, strict finite JSON
+    def test_ties_exact_and_asymptotic_and_identical_samples(self) -> None:
+        # Identical constant samples -> exact tied DP gives p=1.0, z=0.0, strict finite JSON
         ident = mann_whitney_u_test([42.0, 42.0, 42.0, 42.0], [42.0, 42.0, 42.0, 42.0])
-        self.assertEqual(ident["method"], "asymptotic")
+        self.assertEqual(ident["method"], "exact_tied")
         self.assertTrue(ident["has_ties"])
         self.assertAlmostEqual(ident["p_value"], 1.0, places=6)
         self.assertAlmostEqual(ident["z_stat"], 0.0, places=6)
         self.assertFalse(ident["significant"])
         json.dumps(ident, allow_nan=False)
 
-        # Heavily tied separated samples switch cleanly to tie-corrected asymptotic normal
+        # Small heavily tied separated samples (comb(12,6)=924 <= 20000) use exact tied permutation DP
         tied = mann_whitney_u_test(
             [10.0, 10.0, 10.0, 11.0, 11.0, 11.0],
             [12.0, 12.0, 12.0, 13.0, 13.0, 13.0],
         )
-        self.assertEqual(tied["method"], "asymptotic")
+        self.assertEqual(tied["method"], "exact_tied")
         self.assertTrue(tied["has_ties"])
-        self.assertLess(tied["p_value"], 0.01)
+        self.assertAlmostEqual(tied["p_value"], 2.0 / 924.0, places=6)
         self.assertGreater(tied["z_stat"], 2.5)
         self.assertTrue(tied["significant"])
+
+        # Large tied samples (comb(24,12) > 20000) switch cleanly to tie-corrected asymptotic normal
+        tied_big = mann_whitney_u_test(
+            [10.0] * 6 + [11.0] * 6,
+            [12.0] * 6 + [13.0] * 6,
+        )
+        self.assertEqual(tied_big["method"], "asymptotic")
+        self.assertTrue(tied_big["has_ties"])
+        self.assertLess(tied_big["p_value"], 0.001)
+        self.assertTrue(tied_big["significant"])
 
     def test_large_sample_asymptotic_and_input_validation(self) -> None:
         rng = np.random.default_rng(77)

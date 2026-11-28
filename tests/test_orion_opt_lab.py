@@ -222,8 +222,11 @@ class TestOrionOptLab(unittest.TestCase):
             self.assertNotIn("\u2013", md)
 
     def test_roofline_profiles_and_prediction(self) -> None:
-        # Lightweight detect-only check (no memory benchmark stress)
-        host = detect_host_hardware(bench_mem=False)
+        from unittest import mock
+
+        # Lightweight detect-only check with mocked GPU subprocess (never touches live GPU under load)
+        with mock.patch("orion_opt_lab.roofline_probe.shutil.which", return_value=None):
+            host = detect_host_hardware(bench_mem=False)
         self.assertGreater(host["logical_cpus"], 0)
         self.assertIsNone(host["host_mem_bench_gbs"])
 
@@ -327,10 +330,25 @@ class TestOrionOptLab(unittest.TestCase):
         self.assertIn("N=7_pairs", cal.mde95_by_pairs)
         self.assertGreater(cal.mde95_by_pairs["N=3_pairs"], cal.mde95_by_pairs["N=7_pairs"])
 
-        # CLI smoke check
+        # CLI smoke check (mock telemetry to keep unit tests 100% isolated from live GPU load)
+        from unittest import mock
+
+        fake_tel = {
+            "cpu_freq_avg_mhz": 3600.0,
+            "cpu_freq_min_mhz": 3500.0,
+            "cpu_freq_max_mhz": 3700.0,
+            "cpu_temp_c": 58.0,
+            "rapl_energy_uj": None,
+            "gpu_clock_sm_mhz": 1518.0,
+            "gpu_clock_mem_mhz": 3004.0,
+            "gpu_temp_c": 52.0,
+            "gpu_power_w": 18.0,
+            "gpu_vram_used_mib": 1200.0,
+        }
         self.assertEqual(cli_main(["stats", "ab", "--off", "10.8,10.9,10.8", "--on", "12.4,12.5,12.4", "--md"]), 0)
         self.assertEqual(cli_main(["stats", "aa", "--values", "24.1,24.0,24.2,24.1,24.15,24.05"]), 0)
-        self.assertEqual(cli_main(["stats", "telemetry"]), 0)
+        with mock.patch("orion_opt_lab.cli.sample_telemetry", return_value=fake_tel):
+            self.assertEqual(cli_main(["stats", "telemetry"]), 0)
         self.assertEqual(cli_main(["stats", "adapt", "--off", "10.8,10.9,10.8", "--on", "12.4,12.5,12.4"]), 0)
 
         # 6. Clock normalization suppresses PL1/boost clock variance
@@ -349,8 +367,9 @@ class TestOrionOptLab(unittest.TestCase):
         d_drift = adaptive_stop_decision([25.0, 24.3, 23.6, 22.9], [25.1, 24.35, 23.62, 22.95])
         self.assertEqual(d_drift["action"], "STOP_DRIFT_REWARM")
 
-        # 8. Live zero-load telemetry snapshot + deterministic cooldown & binary hash
-        snap = sample_telemetry()
+        # 8. Deterministic telemetry snapshot (mocked nvidia-smi) + cooldown & binary hash
+        with mock.patch("orion_opt_lab.stats_gate.shutil.which", return_value=None):
+            snap = sample_telemetry()
         self.assertIn("cpu_freq_avg_mhz", snap)
 
         temps = iter([
@@ -398,8 +417,12 @@ class TestOrionOptLab(unittest.TestCase):
         self.assertIn("HIGH_BRANCH_MISS", joined)
         self.assertIn("PL1_CPU_THERMAL_THROTTLING", joined)
 
-        # Tiny live command (~20ms) verifying unprivileged fallback works cleanly
-        rep = run_perf_gate([sys.executable, "-c", "sum(range(50000))"], prefer_perf=False, sample_interval_s=0.1)
+        # Tiny live command (~20ms) verifying unprivileged fallback works cleanly (mocked telemetry)
+        from unittest import mock
+
+        fake_tel = {"gpu_vram_used_mib": 1200.0, "cpu_freq_avg_mhz": 3600.0, "cpu_temp_c": 58.0}
+        with mock.patch("orion_opt_lab.perf_gate.sample_telemetry", return_value=fake_tel):
+            rep = run_perf_gate([sys.executable, "-c", "sum(range(50000))"], prefer_perf=False, sample_interval_s=0.1)
         self.assertEqual(rep.returncode, 0)
         self.assertEqual(rep.backend, "rusage_fallback")
         self.assertGreater(rep.wall_time_s, 0.0)
@@ -520,7 +543,9 @@ class TestOrionOptLab(unittest.TestCase):
             self.assertEqual(rep_gpu.workers, 1)
             self.assertEqual(rep_gpu.mode, "native")
 
-            # 3) One-shot gate: alternating kill-switch + parity + Student-t 95 pct CI
+            # 3) One-shot gate: alternating kill-switch + parity + Student-t 95 pct CI (mocked telemetry)
+            from unittest import mock
+
             bench_py = Path(td) / "mock_bench.py"
             bench_py.write_text(
                 "import os\n"
@@ -530,18 +555,20 @@ class TestOrionOptLab(unittest.TestCase):
                 "print(f'eval time = 100.0 ms ( {val:.2f} tokens per second)')\n",
                 encoding="utf-8",
             )
-            g_ok = run_oneshot_gate(
-                label="MockSlice",
-                cmd_off=[sys.executable, str(bench_py)],
-                cmd_on=[sys.executable, str(bench_py)],
-                kill_switch="ORION_DISABLE_TEST",
-                binary_path=mock_bin,
-                pairs=3,
-                check_parity=True,
-                parity_regex=r"OUTPUT: ([^\n]+)",
-                vram_cap_mib=99999.0,
-                cooldown=False,
-            )
+            fake_tel = {"gpu_vram_used_mib": 1200.0, "cpu_freq_avg_mhz": 3600.0, "cpu_temp_c": 58.0}
+            with mock.patch("orion_opt_lab.test_runner.sample_telemetry", return_value=fake_tel):
+                g_ok = run_oneshot_gate(
+                    label="MockSlice",
+                    cmd_off=[sys.executable, str(bench_py)],
+                    cmd_on=[sys.executable, str(bench_py)],
+                    kill_switch="ORION_DISABLE_TEST",
+                    binary_path=mock_bin,
+                    pairs=3,
+                    check_parity=True,
+                    parity_regex=r"OUTPUT: ([^\n]+)",
+                    vram_cap_mib=99999.0,
+                    cooldown=False,
+                )
             self.assertTrue(g_ok["gate_passed"])
             self.assertTrue(g_ok["parity_exact"])
             self.assertEqual(g_ok["pair_order"], ["OFF/ON", "ON/OFF", "OFF/ON"])
@@ -558,17 +585,18 @@ class TestOrionOptLab(unittest.TestCase):
                 "print('25.00 tok/s' if not off else '20.00 tok/s')\n",
                 encoding="utf-8",
             )
-            g_bad = run_oneshot_gate(
-                label="BadParity",
-                cmd_off=[sys.executable, str(bad_py)],
-                cmd_on=[sys.executable, str(bad_py)],
-                kill_switch="ORION_DISABLE_TEST",
-                pairs=3,
-                check_parity=True,
-                parity_regex=r"OUTPUT: ([^\n]+)",
-                vram_cap_mib=99999.0,
-                cooldown=False,
-            )
+            with mock.patch("orion_opt_lab.test_runner.sample_telemetry", return_value=fake_tel):
+                g_bad = run_oneshot_gate(
+                    label="BadParity",
+                    cmd_off=[sys.executable, str(bad_py)],
+                    cmd_on=[sys.executable, str(bad_py)],
+                    kill_switch="ORION_DISABLE_TEST",
+                    pairs=3,
+                    check_parity=True,
+                    parity_regex=r"OUTPUT: ([^\n]+)",
+                    vram_cap_mib=99999.0,
+                    cooldown=False,
+                )
             self.assertFalse(g_bad["gate_passed"])
             self.assertIn("PARITY_MISMATCH", g_bad["failure_reasons"])
 

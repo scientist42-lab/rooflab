@@ -4964,7 +4964,7 @@
     }
   },
   "build": {
-    "binary": "/root/.cache/orion-opt-lab/hw_probe/orion_hw_probe_cuda_sm_89_a340cf1ad0bdef62",
+    "binary": "<cache>/orion-opt-lab/hw_probe/orion_hw_probe_cuda_sm_89_a340cf1ad0bdef62",
     "mode": "cuda",
     "arch": "sm_89",
     "compiler": "/usr/local/cuda/bin/nvcc",

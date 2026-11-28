@@ -6,27 +6,41 @@ import argparse
 import os
 import re
 import struct
-import sys
+import zlib
 from pathlib import Path
 
-TEXT_EXTS = {".py", ".md", ".json", ".jsonl", ".toml", ".txt", ".sh", ".yaml", ".yml", ".svg", ".cu", ".cuh", ".h", ".c", ".cpp", ".hpp", ".template", ".patch"}
+TEXT_EXTS = {
+    ".py", ".md", ".json", ".jsonl", ".toml", ".txt", ".sh", ".yaml", ".yml",
+    ".svg", ".cu", ".cuh", ".h", ".c", ".cpp", ".hpp", ".template", ".patch",
+    ".ini", ".html", ".cfg", ".conf", ".xml", ".csv",
+}
 SKIP_DIRS = {".git", "__pycache__", ".venv", ".pytest_cache"}
 
 CHECKS: list[tuple[str, re.Pattern[str]]] = [
     ("HOME_UNIX_PATH", re.compile(r"/home/[A-Za-z0-9._-]+")),
     ("HOME_MAC_PATH", re.compile(r"/Users/[A-Za-z0-9._-]+")),
+    ("ROOT_UNIX_PATH", re.compile(r"/root/[A-Za-z0-9._/-]*")),
+    ("WINDOWS_USER_PATH", re.compile(r"[A-Za-z]:\\Users\\[A-Za-z0-9._-]+")),
     ("RUN_USER_UID", re.compile(r"/run/user/[0-9]+")),
     ("INTERNAL_BRAIN_PATH", re.compile(r"\.gemini/antigravity-cli/brain")),
     ("INTERNAL_BRIDGE", re.compile(r"agy-bridge")),
     ("EMAIL_ADDRESS", re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")),
     ("PRIVATE_LAN_IP", re.compile(r"\b(?:192\.168|10\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01]))\.\d{1,3}\.\d{1,3}\b")),
     ("TAILSCALE_IP", re.compile(r"\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b")),
-    ("API_KEY_PATTERN", re.compile(r"\b(?:sk-[A-Za-z0-9]{16,}|ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|hf_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{20,})\b")),
+    (
+        "API_KEY_PATTERN",
+        re.compile(
+            r"\b(?:sk-proj-[A-Za-z0-9_-]{16,}|sk-ant-[A-Za-z0-9_-]{16,}|sk-[A-Za-z0-9]{16,}"
+            r"|ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|hf_[A-Za-z0-9]{20,}"
+            r"|AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16})\b"
+        ),
+    ),
+    ("PRIVATE_KEY_HEADER", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
     ("SESSION_UUID", re.compile(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b")),
     ("FORBIDDEN_DASH", re.compile(r"[\u2014\u2013]")),
 ]
 
-ALLOWLIST_FILES = {"privacy_audit.py"}
+ALLOWLIST_REL_PATHS = {"scripts/privacy_audit.py"}
 
 
 def _scan_png_chunks(path: Path, rel: Path, checks: list[tuple[str, re.Pattern[str]]]) -> list[str]:
@@ -35,20 +49,53 @@ def _scan_png_chunks(path: Path, rel: Path, checks: list[tuple[str, re.Pattern[s
     if not data.startswith(b"\x89PNG\r\n\x1a\n"):
         return findings
     pos = 8
+    saw_iend = False
     while pos + 8 <= len(data):
         length, ctype = struct.unpack(">I4s", data[pos : pos + 8])
+        end_pos = pos + 12 + length
+        if end_pos > len(data):
+            findings.append(f"{rel}:PNG: [MALFORMED_PNG] truncated chunk at byte {pos}")
+            break
         chunk = data[pos + 8 : pos + 8 + length]
         ctype_s = ctype.decode("ascii", errors="replace")
-        if ctype_s in ("tEXt", "iTXt"):
+        text: str | None = None
+        if ctype_s in ("tEXt", "iTXt", "eXIf"):
             text = chunk.decode("utf-8", errors="replace")
+        elif ctype_s == "zTXt":
+            nul = chunk.find(b"\x00")
+            if nul != -1 and nul + 2 <= len(chunk):
+                kw = chunk[:nul].decode("latin1", errors="replace")
+                comp_data = chunk[nul + 2 :]
+                try:
+                    body = zlib.decompress(comp_data).decode("utf-8", errors="replace")
+                except zlib.error as exc:
+                    findings.append(f"{rel}:PNG[zTXt]: [MALFORMED_ZTXT] {exc}")
+                    body = ""
+                text = f"{kw}\x00{body}"
+            else:
+                text = chunk.decode("utf-8", errors="replace")
+        if text is not None:
             for label, pat in checks:
                 for m in pat.finditer(text):
                     findings.append(f"{rel}:PNG[{ctype_s}]: [{label}] {m.group(0)!r}")
-        pos += 12 + length
+        pos = end_pos
+        if ctype_s == "IEND":
+            saw_iend = True
+            break
+    if saw_iend and pos < len(data):
+        tail = data[pos:]
+        findings.append(f"{rel}:PNG: [PNG_TRAILING_DATA] {len(tail)} trailing bytes after IEND")
+        tail_txt = tail.decode("utf-8", errors="replace")
+        for label, pat in checks:
+            for m in pat.finditer(tail_txt):
+                findings.append(f"{rel}:PNG[TRAILING]: [{label}] {m.group(0)!r}")
     return findings
 
 
 def scan_repo(root: Path, deny_terms: list[str] | None = None) -> list[str]:
+    if not root.is_dir():
+        return [f"[INVALID_ROOT] {root}: path does not exist or is not a directory"]
+
     checks = list(CHECKS)
     for term in deny_terms or []:
         t = term.strip()
@@ -56,15 +103,17 @@ def scan_repo(root: Path, deny_terms: list[str] | None = None) -> list[str]:
             checks.append((f"DENY_TERM({t})", re.compile(r"\b" + re.escape(t) + r"\b", re.IGNORECASE)))
 
     findings: list[str] = []
+    scanned = 0
     for p in sorted(root.rglob("*")):
-        if any(part in SKIP_DIRS for part in p.parts):
-            continue
         if not p.is_file():
             continue
-        if p.name in ALLOWLIST_FILES:
-            continue
         rel = p.relative_to(root)
+        if any(part in SKIP_DIRS for part in rel.parts):
+            continue
+        if rel.as_posix() in ALLOWLIST_REL_PATHS:
+            continue
         if p.suffix.lower() == ".png":
+            scanned += 1
             findings.extend(_scan_png_chunks(p, rel, checks))
             continue
         if p.suffix.lower() not in TEXT_EXTS and p.name not in ("LICENSE", ".gitignore"):
@@ -73,6 +122,7 @@ def scan_repo(root: Path, deny_terms: list[str] | None = None) -> list[str]:
             text = p.read_text(encoding="utf-8")
         except UnicodeDecodeError:
             continue
+        scanned += 1
         is_patch = p.suffix.lower() == ".patch"
         for line_no, line in enumerate(text.splitlines(), 1):
             for label, pat in checks:
@@ -86,6 +136,8 @@ def scan_repo(root: Path, deny_terms: list[str] | None = None) -> list[str]:
                     if label == "EMAIL_ADDRESS" and val.endswith("@users.noreply.github.com"):
                         continue
                     findings.append(f"{rel}:{line_no}: [{label}] {val!r}")
+    if scanned == 0:
+        findings.append(f"[NO_FILES_SCANNED] {root}: 0 auditable files found")
     return findings
 
 

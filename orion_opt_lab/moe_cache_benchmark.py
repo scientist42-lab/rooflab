@@ -268,8 +268,7 @@ def simulate_s3_fifo(
 
     small_q: deque[int] = deque()
     main_q: deque[int] = deque()
-    ghost_q: deque[int] = deque()
-    ghost_set: set[int] = set()
+    ghost: OrderedDict[int, None] = OrderedDict()
     freq: dict[int, int] = {}
 
     hits = 0
@@ -277,7 +276,7 @@ def simulate_s3_fifo(
 
     def _evict_main() -> None:
         nonlocal evictions
-        while len(main_q) >= c_main:
+        while main_q:
             x = main_q.popleft()
             fx = freq[x]
             if fx >= 1:
@@ -288,27 +287,26 @@ def simulate_s3_fifo(
                 evictions += 1
                 return
 
-    def _evict_small() -> None:
+    def _evict_small() -> bool:
         nonlocal evictions
-        while len(small_q) >= c_small:
+        while small_q and len(small_q) >= c_small:
             x = small_q.popleft()
             fx = freq[x]
             if fx >= 1:
                 # Promote hot object from Small to Main with reset frequency
-                if len(main_q) >= c_main:
-                    _evict_main()
                 freq[x] = 0
                 main_q.append(x)
             else:
                 del freq[x]
                 evictions += 1
-                if x not in ghost_set:
-                    if len(ghost_q) >= c_ghost:
-                        old_g = ghost_q.popleft()
-                        ghost_set.discard(old_g)
-                    ghost_q.append(x)
-                    ghost_set.add(x)
-                return
+                if x in ghost:
+                    ghost.move_to_end(x)
+                else:
+                    if len(ghost) >= c_ghost:
+                        ghost.popitem(last=False)
+                    ghost[x] = None
+                return True
+        return False
 
     for key in stream:
         if key in freq:
@@ -318,23 +316,22 @@ def simulate_s3_fifo(
                 freq[key] = f_cur + 1
             continue
 
-        if key in ghost_set:
-            ghost_set.remove(key)
-            # Lazy ghost removal from deque on future pops; keep cap bounded cleanly
-            if len(main_q) >= c_main:
+        in_ghost = key in ghost
+        if in_ghost:
+            del ghost[key]
+
+        while len(small_q) + len(main_q) >= cap:
+            if c_small > 0 and len(small_q) >= c_small:
+                if not _evict_small():
+                    _evict_main()
+            else:
                 _evict_main()
-            freq[key] = 0
+
+        freq[key] = 0
+        if in_ghost or c_small == 0:
             main_q.append(key)
-        elif c_small > 0:
-            if len(small_q) >= c_small:
-                _evict_small()
-            freq[key] = 0
-            small_q.append(key)
         else:
-            if len(main_q) >= c_main:
-                _evict_main()
-            freq[key] = 0
-            main_q.append(key)
+            small_q.append(key)
 
     return _format_sim_result("s3_fifo", cap, len(stream), hits, evictions)
 

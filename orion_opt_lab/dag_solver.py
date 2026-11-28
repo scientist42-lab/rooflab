@@ -254,7 +254,12 @@ def solve_dag_cpm(nodes: Sequence[DagNode]) -> dict[str, Any]:
     }
 
 
-def _find_negative_cycle(verts: list[str], we: list[tuple[str, str, float, int]]) -> list[int] | None:
+def _find_negative_cycle(
+    verts: list[str],
+    we: list[tuple[str, str, float, int]],
+    *,
+    tol: float = 1e-12,
+) -> list[int] | None:
     dist = {v: 0.0 for v in verts}
     p_edge: dict[str, int] = {}
     p_node: dict[str, str] = {}
@@ -262,7 +267,7 @@ def _find_negative_cycle(verts: list[str], we: list[tuple[str, str, float, int]]
     for _ in range(len(verts)):
         last = None
         for idx, (u, v, cost, _) in enumerate(we):
-            if dist[u] + cost < dist[v] - 1e-12:
+            if dist[u] + cost < dist[v] - tol:
                 dist[v], p_node[v], p_edge[v], last = dist[u] + cost, u, idx, v
         if last is None:
             return None
@@ -288,15 +293,26 @@ def karp_max_cycle_mean(edges: Sequence[CycleEdge]) -> dict[str, Any]:
     for e in edges:
         if e.delay_h < 0:
             raise ValueError(f"Negative delay_h={e.delay_h} on {e.src}->{e.dst}")
+    max_abs_w = max(abs(e.weight_us) for e in edges)
+    max_h = max(e.delay_h for e in edges)
     zero_h = [(e.src, e.dst, -e.weight_us, i) for i, e in enumerate(edges) if e.delay_h == 0]
-    if zero_h and _find_negative_cycle(verts, zero_h) is not None:
+    zero_tol = max(1e-12, 1e-11 * max(1.0, max_abs_w))
+    if zero_h and _find_negative_cycle(verts, zero_h, tol=zero_tol) is not None:
         raise ValueError("Periodic graph contains a positive-weight zero-delay (h=0) cycle")
 
-    lam, best_idx, iters = -1e18, [], 0
+    min_w = min(e.weight_us for e in edges)
+    lam: float | None = None
+    best_idx: list[int] = []
+    iters = 0
     for _ in range(max(8, len(edges) * 4)):
         iters += 1
-        cur_lam = 0.0 if lam < -1e17 else lam
-        cyc = _find_negative_cycle(verts, [(e.src, e.dst, cur_lam * e.delay_h - e.weight_us, i) for i, e in enumerate(edges)])
+        cur_lam = min(0.0, min_w * len(verts) - 1.0) if lam is None else lam
+        tol = max(1e-12, 1e-11 * max(1.0, max_abs_w, abs(cur_lam) * max(1, max_h)))
+        cyc = _find_negative_cycle(
+            verts,
+            [(e.src, e.dst, cur_lam * e.delay_h - e.weight_us, i) for i, e in enumerate(edges)],
+            tol=tol,
+        )
         if cyc is None:
             break
         sum_w = sum(edges[i].weight_us for i in cyc)
@@ -304,11 +320,11 @@ def karp_max_cycle_mean(edges: Sequence[CycleEdge]) -> dict[str, Any]:
         if sum_h <= 0:
             raise ValueError("Zero-delay positive cycle detected")
         new_lam = sum_w / float(sum_h)
-        if new_lam <= lam + 1e-12:
+        if lam is not None and new_lam <= lam + tol / max(1.0, float(sum_h)):
             break
         lam, best_idx = new_lam, cyc
     return {
-        "lambda_star_us": round(0.0 if lam < -1e17 else lam, 4),
+        "lambda_star_us": round(0.0 if lam is None else lam, 4),
         "critical_cycle": [{"src": edges[i].src, "dst": edges[i].dst, "weight_us": edges[i].weight_us, "delay_h": edges[i].delay_h} for i in best_idx],
         "iterations": iters,
     }
@@ -597,10 +613,17 @@ def gpu_mem_attainment_details(
                     occ_cap = min(1.0, 16.0 / max(1e-9, ir.w_min_latency_hiding))
                     if occ_cap < ir.eta_occ:
                         mem_cap = ir.eta_mem_ceiling * (occ_cap / ir.eta_occ)
+                        lsu_term = (
+                            (ir.r_lsu_headroom ** -4.0)
+                            if (ir.r_lsu_headroom > 1e-9 and ir.r_lsu_headroom < 1e9)
+                            else 0.0
+                        )
                         eta_ir = min(
+                            ir.eta_pred,
                             mem_cap,
                             ir.r_inst_headroom,
-                            (mem_cap ** -4.0 + ir.r_inst_headroom ** -4.0) ** -0.25,
+                            ir.r_lsu_headroom,
+                            (mem_cap ** -4.0 + ir.r_inst_headroom ** -4.0 + lsu_term) ** -0.25,
                         )
                 eta = max(0.52, eta_ir) if b_int > 8 else eta_ir
             else:
@@ -837,7 +860,8 @@ def predict_hybrid_step(
     kv_scan: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Predict coupled hybrid CPU+GPU step time using System Model v3.1/v3.2/v3.3 Layer-0/1 physics."""
-    bw_gpu, bw_cpu = model.bw_gpu_gbps, model.bw_cpu_gbps
+    bw_gpu_solo, bw_cpu_solo = model.bw_gpu_gbps, model.bw_cpu_gbps
+    bw_gpu, bw_cpu = bw_gpu_solo, bw_cpu_solo
     if overlap_gpu_cpu and gpu_bytes > 0.0 and cpu_bytes > 0.0:
         if model.is_uma:
             if model.k_gpu_cpu < 0.99 or model.k_cpu_gpu < 0.99:
@@ -849,6 +873,7 @@ def predict_hybrid_step(
         elif model.e_mem_cpu_gpu < 0.99 and (model.k_cpu_gpu < 0.99 or model.k_gpu_cpu < 0.99):
             bw_gpu = max(0.1, bw_gpu * model.k_gpu_cpu)
             bw_cpu = max(0.1, bw_cpu * model.k_cpu_gpu)
+    cpu_bw_scale = bw_cpu / max(1e-6, bw_cpu_solo)
 
     b_int = max(1, int(batch_size))
     b_eff = float(b_eff_compute) if b_eff_compute is not None else float(b_int)
@@ -864,6 +889,7 @@ def predict_hybrid_step(
     )
     eta_mem = float(eta_det["eta"])
     t_gpu_mem = (max(0.0, gpu_bytes) / 1e9) / max(0.1, bw_gpu * eta_mem) * 1e6
+    t_gpu_mem_solo = (max(0.0, gpu_bytes) / 1e9) / max(0.1, bw_gpu_solo * eta_mem) * 1e6
     t_gpu_comp = 0.0
     t_gpu_small = 0.0
     if n_gpu_launches > 8 and model.gpu_cc_major > 0:
@@ -884,31 +910,37 @@ def predict_hybrid_step(
     t_kv_gpu = max(0.0, float(kv_scan.get("t_gpu_kv_us", 0.0))) if kv_scan else 0.0
     t_kv_cpu = max(0.0, float(kv_scan.get("t_cpu_kv_us", 0.0))) if kv_scan else 0.0
     t_gpu = max(t_gpu_mem, t_gpu_comp) + t_gpu_small + t_kv_gpu
+    t_gpu_uncontended = max(t_gpu_mem_solo, t_gpu_comp) + t_gpu_small + t_kv_gpu
 
     # 2. CPU-MoE B_k20 loaded-latency knee + split barrier + AVX2 prefill compute roofline
     if n_cpu_splits >= 2 and cpu_bytes > 0.0:
-        bw_cpu_eff = (
+        bw_cpu_eff_solo = (
             model.bw_cpu_knee_gbps
             if (model.bw_cpu_knee_gbps is not None and model.bw_cpu_knee_gbps > 0.1)
-            else 0.72 * bw_cpu
+            else 0.72 * bw_cpu_solo
         )
+        bw_cpu_eff = max(0.1, bw_cpu_eff_solo * cpu_bw_scale)
         t_cpu_mem = (max(0.0, cpu_bytes) / 1e9) / max(0.1, bw_cpu_eff) * 1e6
+        t_cpu_mem_solo = (max(0.0, cpu_bytes) / 1e9) / max(0.1, bw_cpu_eff_solo) * 1e6
         t_cpu_comp = 0.0
         if b_int > 8 and cpu_compute_bytes > 0.0:
             phys_c = model.cpu_phys_cores if model.cpu_phys_cores > 0 else 6
             cpu_flops = 2.0 * (cpu_compute_bytes / max(0.25, float(bytes_per_weight)))
             cpu_tops_eff = max(0.05, float(phys_c) * 0.042)
             t_cpu_comp = (cpu_flops / 1e12) / cpu_tops_eff * 1e6
-        t_cpu_solo = float(n_cpu_splits) * max(0.0, float(cpu_split_barrier_us)) + max(t_cpu_mem, t_cpu_comp) + t_kv_cpu
+        t_cpu_ovl_base = float(n_cpu_splits) * max(0.0, float(cpu_split_barrier_us)) + max(t_cpu_mem, t_cpu_comp) + t_kv_cpu
+        t_cpu_solo = float(n_cpu_splits) * max(0.0, float(cpu_split_barrier_us)) + max(t_cpu_mem_solo, t_cpu_comp) + t_kv_cpu
     else:
-        t_cpu_solo = (max(0.0, cpu_bytes) / 1e9) / max(0.1, bw_cpu) * 1e6 + t_kv_cpu
+        t_cpu_ovl_base = (max(0.0, cpu_bytes) / 1e9) / max(0.1, bw_cpu) * 1e6 + t_kv_cpu
+        t_cpu_solo = (max(0.0, cpu_bytes) / 1e9) / max(0.1, bw_cpu_solo) * 1e6 + t_kv_cpu
 
     # 3. DMA + IMC contention + S1b copy_wgt staging + opt-in v3.3 MoE router sync
     dma_ovl = (dma_upload_bytes > 0.0) and (not defer_dma_after_cpu) and (cpu_bytes > 0.0)
+    t_dma_serial = pcie_transfer_us(dma_upload_bytes, model, direction="h2d", cpu_concurrent=False, n_transfers=n_dma_uploads)
     t_dma = pcie_transfer_us(dma_upload_bytes, model, direction="h2d", cpu_concurrent=dma_ovl, n_transfers=n_dma_uploads)
     k_cd = max(0.1, min(1.0, model.k_cpu_dma))
-    imc_pen = min(t_dma * (1.0 - k_cd), t_cpu_solo * ((1.0 / k_cd) - 1.0)) if dma_ovl else 0.0
-    t_cpu_eff = t_cpu_solo + imc_pen
+    imc_pen = min(t_dma * (1.0 - k_cd), t_cpu_ovl_base * ((1.0 / k_cd) - 1.0)) if dma_ovl else 0.0
+    t_cpu_eff = t_cpu_ovl_base + imc_pen
     exposed_dma = max(0.0, t_dma - t_cpu_eff) if dma_ovl else (t_dma if dma_upload_bytes > 0.0 else 0.0)
 
     t_copy_wgt = stage_wgt_transfer_us(
@@ -945,7 +977,7 @@ def predict_hybrid_step(
     else:
         t_tdp = 0.0
 
-    serial = t_gpu + t_cpu_solo + t_pcie_tot + t_dma + t_copy_wgt + t_ctrl
+    serial = t_gpu_uncontended + t_cpu_solo + t_pcie_tot + t_dma_serial + t_copy_wgt + t_ctrl
     overlapped = (
         t_gpu_serial + max(t_gpu_shadow, t_cpu_eff) + t_pcie_tot + exposed_dma + t_copy_wgt + t_ctrl + t_tdp
     ) if overlap_gpu_cpu else serial

@@ -20,6 +20,8 @@ import statistics
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Sequence
 
+from .stats_gate import _chi2_sf
+
 
 @dataclass(frozen=True)
 class HoldoutRecord:
@@ -71,10 +73,21 @@ def _physical_signature(r: HoldoutRecord) -> tuple[str, str, str, int, float]:
     return (r.hardware, r.model, r.quant, int(r.batch_size), round(r.observed_ms, 6))
 
 
+def _check_unique_ids(recs: Sequence[HoldoutRecord], context: str) -> None:
+    seen: set[str] = set()
+    dups: list[str] = []
+    for r in recs:
+        if r.record_id in seen:
+            dups.append(r.record_id)
+        seen.add(r.record_id)
+    if dups:
+        raise ValueError(f"Duplicate record_id(s) in {context}: {sorted(set(dups))}")
+
+
 def compute_split_digest(
     records: Sequence[HoldoutRecord | Mapping[str, Any]],
     *,
-    split_name: str | None = None,
+    split_name: str | None = "holdout",
 ) -> str:
     """Compute a deterministic, order-invariant SHA-256 fingerprint of frozen ground-truth records.
 
@@ -84,6 +97,7 @@ def compute_split_digest(
     norm = sorted((_normalize_record(r) for r in records), key=_canonical_key)
     if not norm:
         raise ValueError("Cannot compute split digest on empty record sequence")
+    _check_unique_ids(norm, "compute_split_digest")
     rows = []
     for r in norm:
         if split_name is not None and r.split != split_name:
@@ -106,6 +120,7 @@ def compute_prediction_digest(records: Sequence[HoldoutRecord | Mapping[str, Any
     norm = sorted((_normalize_record(r) for r in records), key=_canonical_key)
     if not norm:
         raise ValueError("Cannot compute prediction digest on empty record sequence")
+    _check_unique_ids(norm, "compute_prediction_digest")
     rows = [
         {
             "record_id": r.record_id,
@@ -122,7 +137,7 @@ def verify_frozen_lock(
     records: Sequence[HoldoutRecord | Mapping[str, Any]],
     expected_digest: str,
     *,
-    split_name: str = "holdout",
+    split_name: str | None = "holdout",
     strict: bool = True,
 ) -> dict[str, Any]:
     """Verify records match a previously frozen SHA-256 split digest."""
@@ -147,6 +162,8 @@ def assert_disjoint_splits(
     """Enforce zero record_id, physical-sample, or split-label leakage between calibration and hold-out."""
     cal = [_normalize_record(r) for r in calibration_records]
     hold = [_normalize_record(r) for r in holdout_records]
+    _check_unique_ids(cal, "calibration_records")
+    _check_unique_ids(hold, "holdout_records")
 
     cal_ids = {r.record_id for r in cal}
     hold_ids = {r.record_id for r in hold}
@@ -160,9 +177,12 @@ def assert_disjoint_splits(
     if sig_overlap:
         raise ValueError(f"HOLDOUT_CONTAMINATION: overlapping physical samples={sig_overlap[:5]}")
 
-    bad_labels = [r.record_id for r in hold if r.split == "calibration"]
-    if bad_labels:
-        raise ValueError(f"HOLDOUT_CONTAMINATION: calibration-labeled rows inside holdout={bad_labels}")
+    bad_hold_labels = [r.record_id for r in hold if r.split in ("calibration", "train")]
+    if bad_hold_labels:
+        raise ValueError(f"HOLDOUT_CONTAMINATION: calibration/train-labeled rows inside holdout={bad_hold_labels}")
+    bad_cal_labels = [r.record_id for r in cal if r.split == "holdout"]
+    if bad_cal_labels:
+        raise ValueError(f"HOLDOUT_CONTAMINATION: holdout-labeled rows inside calibration={bad_cal_labels}")
 
     return {
         "disjoint": True,
@@ -225,10 +245,9 @@ def _summarize_slice(
 
     scale = naive_scale_ms
     if scale is None and n >= 2:
-        obs_sorted = sorted(obs)
-        diffs = [abs(obs_sorted[i] - obs_sorted[i - 1]) for i in range(1, n)]
-        mean_diff = sum(diffs) / len(diffs)
-        scale = mean_diff if mean_diff > 0.0 else None
+        med = float(statistics.median(obs))
+        mad = sum(abs(x - med) for x in obs) / float(n)
+        scale = mad if mad > 0.0 else None
     mase = round(mae_ms / scale, 4) if (scale is not None and scale > 0.0) else None
 
     nis_terms: list[float] = []
@@ -242,6 +261,8 @@ def _summarize_slice(
         nis_terms.append(((r.predicted_ms - r.observed_ms) / sig) ** 2)
     nis = sum(nis_terms)
     z_wh = _wilson_hilferty_z(nis, n)
+    p_nis_upper = _chi2_sf(nis, n)
+    nis_95_pass = bool(0.025 <= p_nis_upper <= 0.975)
 
     return {
         "n_records": n,
@@ -263,7 +284,8 @@ def _summarize_slice(
         "nis_df": n,
         "mean_nis": round(nis / n, 4),
         "z_wh": round(z_wh, 4),
-        "nis_95_pass": bool(abs(z_wh) <= 1.959964),
+        "nis_p_upper": round(p_nis_upper, 6),
+        "nis_95_pass": nis_95_pass,
         "sigma_source": "default_rel_sigma" if used_default_sigma else "per_record",
     }
 

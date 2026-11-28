@@ -15,10 +15,18 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
+import os
+import re
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows fallback
+    fcntl = None  # type: ignore[assignment]
 
 GENESIS_HASH = "GENESIS"
 BAD_DASHES = ("\u2014", "\u2013")
@@ -50,53 +58,125 @@ class LedgerEntry:
     entry_hash: str = ""
 
 
+def _safe_int(val: Any) -> int | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, int):
+        return val
+    if isinstance(val, float):
+        return int(val) if math.isfinite(val) and val.is_integer() else None
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return None
+        try:
+            return int(s)
+        except ValueError:
+            return None
+    return None
+
+
+def _safe_finite_float(val: Any) -> float | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
 def _canonical_payload(record: dict[str, Any]) -> bytes:
     cleaned = {k: v for k, v in record.items() if k != "entry_hash"}
-    return json.dumps(cleaned, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return json.dumps(
+        cleaned, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+    ).encode("utf-8")
 
 
 def compute_entry_hash(record: dict[str, Any]) -> str:
     return hashlib.sha256(_canonical_payload(record)).hexdigest()
 
 
-def check_invariants(record: dict[str, Any]) -> list[str]:
+def check_invariants(record: dict[str, Any], *, require_exempt_reason: bool = False) -> list[str]:
     """Validate Orion / multi-hardware hard invariants on a single ledger record."""
+    if not isinstance(record, dict):
+        return [f"Ledger entry must be a JSON object (got {type(record).__name__})"]
+
     errors: list[str] = []
-    serialized = json.dumps(record, ensure_ascii=False)
+    slice_id = record.get("slice_id")
+    try:
+        serialized = json.dumps(record, ensure_ascii=False, allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        errors.append(f"Non-finite float or unserializable value in entry {slice_id}: {exc}")
+        serialized = str(record)
+
     for bad in BAD_DASHES:
         if bad in serialized:
-            errors.append(f"Forbidden dash character U+{ord(bad):04X} found in entry {record.get('slice_id')}")
+            errors.append(f"Forbidden dash character U+{ord(bad):04X} found in entry {slice_id}")
 
     verdict = str(record.get("verdict", ""))
     if verdict not in ("KEPT", "REVERTED", "DISPROVEN", "IN_REVIEW"):
         errors.append(f"Invalid verdict: {verdict!r}")
 
+    raw_meta = record.get("metadata")
+    if raw_meta is None:
+        meta: dict[str, Any] = {}
+    elif isinstance(raw_meta, dict):
+        meta = raw_meta
+    else:
+        errors.append(f"Entry {slice_id}: metadata must be an object (got {type(raw_meta).__name__})")
+        meta = {}
+
+    won = _safe_int(record.get("ab_pairs_won"))
+    tot = _safe_int(record.get("ab_pairs_total"))
+    if won is None or tot is None or won < 0 or tot < 0 or won > tot:
+        errors.append(
+            f"Entry {slice_id}: invalid A/B pair counts won={record.get('ab_pairs_won')!r}, "
+            f"total={record.get('ab_pairs_total')!r} (require 0 <= won <= total)"
+        )
+
     if verdict == "KEPT":
-        if int(record.get("vm_swap_kb", -1)) != 0:
-            errors.append(f"KEPT entry {record.get('slice_id')} violated vm_swap_kb == 0 ({record.get('vm_swap_kb')})")
-        peak = int(record.get("peak_vram_mib", 0))
-        cap = int(record.get("vram_cap_mib", 3900))
-        if peak > cap:
-            errors.append(f"KEPT entry {record.get('slice_id')} exceeded VRAM cap ({peak} > {cap} MiB)")
+        swap_kb = _safe_int(record.get("vm_swap_kb"))
+        if swap_kb is None or swap_kb != 0:
+            errors.append(f"KEPT entry {slice_id} violated vm_swap_kb == 0 ({record.get('vm_swap_kb')!r})")
+        peak = _safe_int(record.get("peak_vram_mib"))
+        cap = _safe_int(record.get("vram_cap_mib"))
+        if peak is None or cap is None or peak < 0 or cap <= 0 or peak > cap:
+            errors.append(
+                f"KEPT entry {slice_id} exceeded or corrupted VRAM cap ({record.get('peak_vram_mib')!r} > {record.get('vram_cap_mib')!r} MiB)"
+            )
         parity = str(record.get("parity_status", ""))
         if parity not in ("BIT_EXACT", "KLD_PASS", "BIT_EXACT_4OF5"):
-            errors.append(f"KEPT entry {record.get('slice_id')} lacks valid parity ({parity!r})")
+            errors.append(f"KEPT entry {slice_id} lacks valid parity ({parity!r})")
         if parity == "KLD_PASS":
-            kld = record.get("kld_delta")
-            if kld is None or float(kld) > 0.01:
-                errors.append(f"KEPT entry {record.get('slice_id')} KLD delta > 0.01 ({kld!r})")
+            kld = _safe_finite_float(record.get("kld_delta"))
+            if kld is None or kld < 0.0 or kld > 0.01:
+                errors.append(
+                    f"KEPT entry {slice_id} KLD delta must be finite in [0.0, 0.01] (got {record.get('kld_delta')!r})"
+                )
         if parity == "BIT_EXACT_4OF5":
-            exc_note = str((record.get("metadata") or {}).get("parity_exception_note", "")).strip()
+            exc_note = str(meta.get("parity_exception_note", "") or "").strip()
             if not exc_note:
                 errors.append(
-                    f"KEPT entry {record.get('slice_id')} uses BIT_EXACT_4OF5 without metadata.parity_exception_note"
+                    f"KEPT entry {slice_id} uses BIT_EXACT_4OF5 without metadata.parity_exception_note"
                 )
-        exempt = bool(record.get("metadata", {}).get("exempt_ab_pairs", False))
-        if not exempt:
-            won = int(record.get("ab_pairs_won", 0))
-            tot = int(record.get("ab_pairs_total", 0))
-            if tot < 3 or won < 3:
-                errors.append(f"KEPT entry {record.get('slice_id')} requires >=3/3 A/B wins (got {won}/{tot})")
+        exempt = bool(meta.get("exempt_ab_pairs", False))
+        if exempt:
+            exempt_reason = str(meta.get("exempt_reason", "") or "").strip()
+            if require_exempt_reason:
+                if not exempt_reason:
+                    errors.append(
+                        f"KEPT entry {slice_id} sets metadata.exempt_ab_pairs=True without metadata.exempt_reason"
+                    )
+            else:
+                legacy_just = str(meta.get("imported_from", "") or "").strip() or str(record.get("notes", "") or "").strip()
+                if not exempt_reason and not legacy_just:
+                    errors.append(
+                        f"KEPT entry {slice_id} sets metadata.exempt_ab_pairs=True without metadata.exempt_reason"
+                    )
+        else:
+            if won is None or tot is None or tot < 3 or won < 3:
+                errors.append(f"KEPT entry {slice_id} requires >=3/3 A/B wins (got {won}/{tot})")
 
     return errors
 
@@ -114,49 +194,138 @@ def load_ledger(path: str | Path) -> list[dict[str, Any]]:
 
 
 def append_entry(path: str | Path, entry: LedgerEntry, enforce_invariants: bool = True) -> dict[str, Any]:
-    """Append a hash-chained entry to the JSONL ledger."""
+    """Append a hash-chained entry to the JSONL ledger under an exclusive file lock."""
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
-    existing = load_ledger(p)
+    existed = p.exists()
 
-    rec = asdict(entry)
-    rec["seq"] = len(existing)
-    if not rec.get("timestamp_utc"):
-        rec["timestamp_utc"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    rec["prev_hash"] = existing[-1]["entry_hash"] if existing else GENESIS_HASH
-    rec["entry_hash"] = compute_entry_hash(rec)
+    try:
+        with p.open("a+", encoding="utf-8") as f:
+            if fcntl is not None:
+                fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+            try:
+                f.seek(0)
+                existing: list[dict[str, Any]] = []
+                for line in f.read().splitlines():
+                    line = line.strip()
+                    if line:
+                        existing.append(json.loads(line))
 
-    if enforce_invariants:
-        errs = check_invariants(rec)
-        if errs:
-            raise ValueError("Invariant check failed: " + "; ".join(errs))
+                rec = asdict(entry)
+                if rec.get("metadata") is None:
+                    rec["metadata"] = {}
+                else:
+                    rec["metadata"] = dict(rec["metadata"])
 
-    with p.open("a", encoding="utf-8") as f:
-        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-    return rec
+                rec["seq"] = len(existing)
+                if not rec.get("timestamp_utc"):
+                    rec["timestamp_utc"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                rec["prev_hash"] = existing[-1]["entry_hash"] if existing else GENESIS_HASH
+                if not enforce_invariants:
+                    rec["metadata"]["enforcement_bypassed"] = True
+
+                if enforce_invariants:
+                    errs = check_invariants(rec, require_exempt_reason=True)
+                    if errs:
+                        raise ValueError("Invariant check failed: " + "; ".join(errs))
+
+                rec["entry_hash"] = compute_entry_hash(rec)
+                payload = json.dumps(rec, ensure_ascii=False, allow_nan=False) + "\n"
+                f.seek(0, os.SEEK_END)
+                f.write(payload)
+                f.flush()
+                os.fsync(f.fileno())
+                return rec
+            finally:
+                if fcntl is not None:
+                    fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+    except Exception:
+        if not existed and p.exists():
+            try:
+                if p.stat().st_size == 0:
+                    p.unlink()
+            except OSError:
+                pass
+        raise
 
 
-def verify_ledger(path: str | Path) -> dict[str, Any]:
-    """Verify hash-chain continuity and hard invariants across all entries."""
-    entries = load_ledger(path)
+def verify_ledger(
+    path: str | Path,
+    *,
+    must_exist: bool = True,
+    min_entries: int = 1,
+    expect_head: str | None = None,
+) -> dict[str, Any]:
+    """Verify existence, entry count, head anchor, hash-chain continuity, and invariants."""
+    p = Path(path)
     issues: list[str] = []
-    expected_prev = GENESIS_HASH
+    if not p.exists():
+        if must_exist or int(min_entries) > 0 or expect_head is not None:
+            issues.append(f"Ledger file not found: {p}")
+        return {
+            "ok": len(issues) == 0,
+            "entry_count": 0,
+            "head_hash": GENESIS_HASH,
+            "issues": issues,
+        }
 
+    try:
+        raw_lines = p.read_text(encoding="utf-8").splitlines()
+    except OSError as exc:
+        return {
+            "ok": False,
+            "entry_count": 0,
+            "head_hash": GENESIS_HASH,
+            "issues": [f"Failed to read ledger {p}: {exc}"],
+        }
+
+    entries: list[dict[str, Any]] = []
+    for lineno, raw_line in enumerate(raw_lines, start=1):
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError as exc:
+            issues.append(f"Line {lineno}: malformed JSON ({exc})")
+            continue
+        if not isinstance(obj, dict):
+            issues.append(f"Line {lineno}: expected JSON object (got {type(obj).__name__})")
+            continue
+        entries.append(obj)
+
+    expected_prev = GENESIS_HASH
     for idx, rec in enumerate(entries):
         if rec.get("seq") != idx:
-            issues.append(f"Entry {idx}: seq mismatch (got {rec.get('seq')})")
+            issues.append(f"Entry {idx}: seq mismatch (got {rec.get('seq')!r})")
         if rec.get("prev_hash") != expected_prev:
             issues.append(f"Entry {idx}: prev_hash mismatch (broken chain)")
-        recomputed = compute_entry_hash(rec)
-        if rec.get("entry_hash") != recomputed:
-            issues.append(f"Entry {idx}: entry_hash tampered (expected {recomputed[:12]}, got {str(rec.get('entry_hash'))[:12]})")
+        try:
+            recomputed = compute_entry_hash(rec)
+        except (TypeError, ValueError) as exc:
+            issues.append(f"Entry {idx}: canonical hash failed ({exc})")
+            recomputed = ""
+        if recomputed and rec.get("entry_hash") != recomputed:
+            issues.append(
+                f"Entry {idx}: entry_hash tampered (expected {recomputed[:12]}, got {str(rec.get('entry_hash'))[:12]})"
+            )
         issues.extend(check_invariants(rec))
         expected_prev = str(rec.get("entry_hash", ""))
+
+    if len(entries) < int(min_entries):
+        issues.append(f"Ledger has {len(entries)} entries, fewer than required min_entries={int(min_entries)}")
+
+    head_hash = expected_prev if entries else GENESIS_HASH
+    if expect_head is not None:
+        exp = str(expect_head).strip().lower()
+        got = head_hash.lower()
+        if not exp or (got != exp and not (len(exp) >= 10 and got.startswith(exp))):
+            issues.append(f"Head hash mismatch: expected {expect_head!r}, got {head_hash!r}")
 
     return {
         "ok": len(issues) == 0,
         "entry_count": len(entries),
-        "head_hash": expected_prev if entries else GENESIS_HASH,
+        "head_hash": head_hash,
         "issues": issues,
     }
 
@@ -165,11 +334,18 @@ def sanitize_dashes(text: str) -> str:
     return text.replace("\u2014", " - ").replace("\u2013", "-")
 
 
-def import_legacy_runs_jsonl(legacy_path: str | Path, dest_path: str | Path) -> int:
+def import_legacy_runs_jsonl(
+    legacy_path: str | Path,
+    dest_path: str | Path,
+    *,
+    force: bool = False,
+) -> int:
     """Import legacy orion_cuda_lab runs.jsonl read-only into a fresh hash-chained ledger."""
     src = Path(legacy_path)
     dst = Path(dest_path)
     if dst.exists():
+        if not force:
+            raise FileExistsError(f"Destination ledger already exists (pass force=True to overwrite): {dst}")
         dst.unlink()
     count = 0
     for line in src.read_text(encoding="utf-8").splitlines():
@@ -178,7 +354,11 @@ def import_legacy_runs_jsonl(legacy_path: str | Path, dest_path: str | Path) -> 
             continue
         raw = json.loads(line)
         verdict_raw = str(raw.get("verdict", raw.get("status", "REVERTED"))).upper()
-        if "KEEP" in verdict_raw or "KEPT" in verdict_raw or "PASS" in verdict_raw:
+        is_negated = any(
+            tok in verdict_raw
+            for tok in ("FAIL", "REVERT", "REJECT", "NOT_PASS", "UNPASS", "NO_KEEP", "NOT_KEPT")
+        )
+        if not is_negated and re.search(r"\b(?:KEEP|KEPT|PASS|PASSED)\b", verdict_raw):
             verdict = "KEPT"
         elif "DISPROV" in verdict_raw:
             verdict = "DISPROVEN"
@@ -192,6 +372,8 @@ def import_legacy_runs_jsonl(legacy_path: str | Path, dest_path: str | Path) -> 
             p_a, p_b = wins_str.split("/", 1)
             if p_a.strip().isdigit() and p_b.strip().isdigit():
                 ab_won, ab_tot = int(p_a.strip()), int(p_b.strip())
+                if ab_won > ab_tot:
+                    ab_tot = ab_won
 
         tg_delta = raw.get("tg_delta_pct")
         pp_delta = raw.get("pp_delta_pct")
@@ -228,7 +410,11 @@ def import_legacy_runs_jsonl(legacy_path: str | Path, dest_path: str | Path) -> 
             vm_swap_kb=int(raw.get("vm_swap_kb", 0)),
             unit_tests_passed=sanitize_dashes(str(raw.get("unit_tests", "legacy"))),
             notes=sanitize_dashes(str(raw.get("notes", ""))),
-            metadata={"imported_from": str(src), "exempt_ab_pairs": True},
+            metadata={
+                "imported_from": str(src),
+                "exempt_ab_pairs": True,
+                "exempt_reason": "legacy_import",
+            },
         )
         append_entry(dst, entry, enforce_invariants=True)
         count += 1
@@ -246,9 +432,11 @@ def export_ledger_markdown(path: str | Path) -> str:
     for e in entries:
         pp = f"{e['pp_delta_pct']:+.2f}%" if e.get("pp_delta_pct") is not None else "n/a"
         tg = f"{e['tg_delta_pct']:+.2f}%" if e.get("tg_delta_pct") is not None else "n/a"
+        vram_raw = e.get("peak_vram_mib")
+        vram_s = f"{vram_raw} MiB" if (isinstance(vram_raw, (int, float)) and vram_raw > 0) else "n/a"
         lines.append(
             f"| {e['seq']} | `{e['slice_id']}` | `{e['hardware_profile']}` | `{e['target_model']}` | "
             f"**{e['verdict']}** | {e['ab_pairs_won']}/{e['ab_pairs_total']} | {pp} | {tg} | "
-            f"`{e['parity_status']}` | {e['peak_vram_mib']} MiB | {e['vm_swap_kb']} kB | `{e['entry_hash'][:10]}` |"
+            f"`{e['parity_status']}` | {vram_s} | {e['vm_swap_kb']} kB | `{e['entry_hash'][:10]}` |"
         )
     return "\n".join(lines) + "\n"

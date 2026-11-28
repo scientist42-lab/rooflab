@@ -78,15 +78,35 @@ def t_critical_95(df: int) -> float:
     return z + (z ** 3 + z) / (4.0 * df) + (5.0 * z ** 5 + 16.0 * z ** 3 + 3.0 * z) / (96.0 * df * df)
 
 
-def required_pairs_for_mde(sigma_pct: float, target_mde_pct: float, max_n: int = 200) -> int:
-    """Compute minimum number of AB/BA pairs N so half-width t_{0.975, N-1} * sigma / sqrt(N) <= target."""
-    if sigma_pct <= 1e-9 or target_mde_pct <= 1e-9:
+def required_pairs_for_mde(
+    sigma_pct: float,
+    target_mde_pct: float,
+    max_n: int = 200,
+    *,
+    power: float = 0.80,
+) -> int | None:
+    """Compute minimum number of AB/BA pairs N so 95% CI MDE at given power <= target.
+
+    With power > 0.5 (default 0.80), requires (t_{0.975, N-1} + z_power) * sigma / sqrt(N) <= target.
+    Pass power=0.5 for the half-width-only bound t_{0.975, N-1} * sigma / sqrt(N) <= target.
+    Returns None if target_mde_pct is not reachable within max_n pairs.
+    """
+    if not math.isfinite(sigma_pct) or sigma_pct < 0.0:
+        raise ValueError("sigma_pct must be finite and non-negative")
+    if not math.isfinite(target_mde_pct) or target_mde_pct <= 0.0:
+        raise ValueError("target_mde_pct must be finite and strictly positive")
+    if not math.isfinite(power) or not (0.0 < power < 1.0):
+        raise ValueError("power must lie strictly in (0, 1)")
+    if max_n < 3:
+        raise ValueError("max_n must be >= 3")
+    if sigma_pct <= 1e-9:
         return 3
+    z_beta = _norm_ppf(power) if power > 0.5 else 0.0
     for n in range(3, max_n + 1):
-        hw = t_critical_95(n - 1) * sigma_pct / math.sqrt(n)
-        if hw <= target_mde_pct:
+        mde = (t_critical_95(n - 1) + z_beta) * sigma_pct / math.sqrt(n)
+        if mde <= target_mde_pct:
             return n
-    return max_n
+    return None
 
 
 def _exact_or_mc_signflip_p(deltas: np.ndarray, seed: int = 42, mc_iters: int = 20000) -> float:
@@ -155,13 +175,13 @@ class PairedABStats:
     calibrated_noise_floor_pct: float | None
     thermal_drift_off_pct_per_pair: float
     drift_warning: bool
-    required_pairs_for_0p5_pct: int
-    required_pairs_for_1p0_pct: int
-    required_pairs_for_observed_effect: int
+    required_pairs_for_0p5_pct: int | None
+    required_pairs_for_1p0_pct: int | None
+    required_pairs_for_observed_effect: int | None
     stat_verdict: str  # STAT_WIN, STAT_REGRESSION, NEUTRAL_OR_UNDERPOWERED, DRIFT_CONTAMINATED
     summary_line: str
     pair_orders: list[str] = field(default_factory=list)
-    first_arm_balanced: bool = True
+    first_arm_balanced: bool | None = None
     first_arm_imbalance_warning: bool = False
     position_bias: dict[str, Any] = field(default_factory=dict)
 
@@ -198,8 +218,10 @@ def analyze_paired_ab(
 
     off = np.asarray(off_values, dtype=np.float64)
     on = np.asarray(on_values, dtype=np.float64)
-    if np.any(off <= 0.0):
-        raise ValueError("All baseline off_values must be strictly positive")
+    if not (bool(np.all(np.isfinite(off))) and bool(np.all(np.isfinite(on)))):
+        raise ValueError("off_values and on_values must contain only finite numbers")
+    if np.any(off <= 0.0) or np.any(on <= 0.0):
+        raise ValueError("All off_values and on_values must be strictly positive")
 
     n = int(off.size)
     if pair_orders is None:
@@ -269,8 +291,17 @@ def analyze_paired_ab(
         bias_warn_threshold_pct=position_bias_warn_pct,
     )
     pos_bias["orders_inferred"] = orders_inferred
-    first_arm_balanced = bool(pos_bias["first_arm_balanced"])
-    first_arm_imbalance_warning = not first_arm_balanced
+    if orders_inferred:
+        pos_bias["first_arm_balanced"] = None
+        pos_bias["note"] = (
+            "Pair orders were inferred from the default schedule (not recorded); "
+            "pass explicit pair_orders to certify first-arm balance."
+        )
+        first_arm_balanced: bool | None = None
+        first_arm_imbalance_warning = False
+    else:
+        first_arm_balanced = bool(pos_bias["first_arm_balanced"])
+        first_arm_imbalance_warning = not first_arm_balanced
 
     summary = (
         f"{mean_d:+.2f}% +/- {half_width:.2f}% (95% t-CI [{t_lo:+.2f}%, {t_hi:+.2f}%], "
@@ -314,11 +345,22 @@ def analyze_paired_ab(
     )
 
 
+def _cochran_c4_df(df: int) -> float:
+    """Exact unbiasing factor E[sqrt(chi2(df)/df)] for Gaussian RMS / std estimation."""
+    if df <= 0:
+        return 1.0
+    return math.sqrt(2.0 / float(df)) * math.exp(
+        math.lgamma(0.5 * float(df + 1)) - math.lgamma(0.5 * float(df))
+    )
+
+
 def analyze_aa_null(values: list[float]) -> AANullCalibration:
     """Calibrate true hardware noise floor from >=4 consecutive identical (A/A) runs."""
     if len(values) < 4:
         raise ValueError("A/A null calibration requires at least 4 consecutive identical runs")
     arr = np.asarray(values, dtype=np.float64)
+    if not bool(np.all(np.isfinite(arr))):
+        raise ValueError("All measured values must be finite numbers")
     if np.any(arr <= 0.0):
         raise ValueError("All measured values must be strictly positive")
 
@@ -339,7 +381,9 @@ def analyze_aa_null(values: list[float]) -> AANullCalibration:
         else:
             pair_diffs.append(((a - b) / b) * 100.0)
     pd = np.asarray(pair_diffs, dtype=np.float64)
-    paired_std = float(np.std(pd, ddof=1)) if n_pairs >= 2 else abs(float(pd[0]))
+    # Zero-mean null RMS with Cochran c4(df=n_pairs) unbiasing (uses all n_pairs df cleanly)
+    rms_pd = math.sqrt(float(np.mean(pd * pd)))
+    paired_std = rms_pd / _cochran_c4_df(n_pairs)
     p95_abs = float(np.percentile(np.abs(pd), 95.0))
 
     drift = _linear_drift_pct_per_step(arr)
@@ -375,6 +419,8 @@ def aa_calibration_to_dict(cal: AANullCalibration) -> dict[str, Any]:
 
 def ab_stats_to_markdown(st: PairedABStats, label: str = "A/B Gate") -> str:
     sched_str = "/".join(st.pair_orders) if st.pair_orders else "n/a"
+    req_1p0_s = str(st.required_pairs_for_1p0_pct) if st.required_pairs_for_1p0_pct is not None else ">200"
+    req_0p5_s = str(st.required_pairs_for_0p5_pct) if st.required_pairs_for_0p5_pct is not None else ">200"
     lines = [
         f"## Uncertainty Report: {label}",
         "",
@@ -387,7 +433,7 @@ def ab_stats_to_markdown(st: PairedABStats, label: str = "A/B Gate") -> str:
         f"- **Bootstrap 95% CI:** `[{st.boot_ci95_low_pct:+.2f}%, {st.boot_ci95_high_pct:+.2f}%]`",
         f"- **Exact Sign-Flip p-value:** `{st.perm_p_two_sided:.4f}`",
         f"- **Thermal Drift (OFF):** `{st.thermal_drift_off_pct_per_pair:+.3f}% / pair` (`drift_warning={st.drift_warning}`)",
-        f"- **Power / Sample Size Guide:** MDE95 = `{st.observed_mde95_pct:.2f}%`; need `N={st.required_pairs_for_1p0_pct}` pairs to resolve `1.0%`, `N={st.required_pairs_for_0p5_pct}` pairs to resolve `0.5%`.",
+        f"- **Power / Sample Size Guide:** MDE95 = `{st.observed_mde95_pct:.2f}%`; need `N={req_1p0_s}` pairs to resolve `1.0%`, `N={req_0p5_s}` pairs to resolve `0.5%`.",
     ]
     pb = st.position_bias
     if pb:
@@ -504,6 +550,8 @@ def clock_normalize(
         raise ValueError("values and clocks_mhz must have equal length >= 2")
     v = np.asarray(values, dtype=np.float64)
     c = np.asarray(clocks_mhz, dtype=np.float64)
+    if not (bool(np.all(np.isfinite(v))) and bool(np.all(np.isfinite(c)))):
+        raise ValueError("All values and clocks_mhz must be finite numbers")
     if np.any(v <= 0.0) or np.any(c <= 0.0):
         raise ValueError("All values and clocks_mhz must be strictly positive")
 
@@ -566,13 +614,27 @@ def adaptive_stop_decision(
         action = "STOP_REGRESSION"
         reason = f"Statistically resolved regression ({st.t_ci95_low_pct:+.2f}%..{st.t_ci95_high_pct:+.2f}%)."
     elif n >= max_pairs:
-        action = "STOP_NEUTRAL_MAX_PAIRS"
-        reason = f"Reached max_pairs={max_pairs} with CI still straddling 0 ({st.t_ci95_low_pct:+.2f}%..{st.t_ci95_high_pct:+.2f}%)."
+        if st.stat_verdict == "STAT_WIN":
+            action = "STOP_WIN"
+            reason = (
+                f"Reached max_pairs={max_pairs} with statistically resolved win "
+                f"({st.t_ci95_low_pct:+.2f}%..{st.t_ci95_high_pct:+.2f}%)."
+            )
+        elif st.stat_verdict == "STAT_REGRESSION":
+            action = "STOP_REGRESSION"
+            reason = (
+                f"Reached max_pairs={max_pairs} with statistically resolved regression "
+                f"({st.t_ci95_low_pct:+.2f}%..{st.t_ci95_high_pct:+.2f}%)."
+            )
+        else:
+            action = "STOP_NEUTRAL_MAX_PAIRS"
+            reason = f"Reached max_pairs={max_pairs} with CI still straddling 0 ({st.t_ci95_low_pct:+.2f}%..{st.t_ci95_high_pct:+.2f}%)."
     elif stdrel_sem <= target_stdrel_pct and abs(st.mean_delta_pct) <= max(0.3, float(noise_floor_pct or 0.0)):
         action = "STOP_NEUTRAL_CONVERGED"
         reason = f"SEM ({stdrel_sem:.2f}%) <= target ({target_stdrel_pct:.2f}%) and effect is within noise."
     else:
-        est_total = min(max_pairs, max(n + 1, st.required_pairs_for_observed_effect))
+        req_obs = st.required_pairs_for_observed_effect
+        est_total = max_pairs if req_obs is None else min(max_pairs, max(n + 1, req_obs))
         action = "CONTINUE_NEXT_PAIR"
         reason = (
             f"Underpowered at N={n} (SEM={stdrel_sem:.2f}%, 95% CI [{st.t_ci95_low_pct:+.2f}%, "
@@ -1108,6 +1170,29 @@ def _mw_exact_counts(n1: int, n2: int) -> list[int]:
     return dp
 
 
+def _mw_exact_tied_p(doubled_ranks: list[int], n1: int, r1_doubled_obs: int) -> float:
+    """Exact two-sided permutation p-value for Mann-Whitney U with arbitrary ties."""
+    n_tot = len(doubled_ranks)
+    total_ways = math.comb(n_tot, n1)
+    layers: list[dict[int, int]] = [{} for _ in range(n1 + 1)]
+    layers[0][0] = 1
+    for idx, dr in enumerate(doubled_ranks):
+        k_hi = min(n1, idx + 1)
+        k_lo = max(1, n1 - (n_tot - 1 - idx))
+        for k in range(k_hi, k_lo - 1, -1):
+            prev = layers[k - 1]
+            cur = layers[k]
+            for s, cnt in prev.items():
+                ns = s + dr
+                cur[ns] = cur.get(ns, 0) + cnt
+    mean_doubled = n1 * (n_tot + 1)
+    obs_dev = abs(r1_doubled_obs - mean_doubled)
+    extreme_ways = sum(
+        cnt for s, cnt in layers[n1].items() if abs(s - mean_doubled) >= obs_dev
+    )
+    return min(1.0, float(extreme_ways) / float(total_ways))
+
+
 def mann_whitney_u_test(
     sample_a: Sequence[float],
     sample_b: Sequence[float],
@@ -1116,7 +1201,7 @@ def mann_whitney_u_test(
     exact_max_n: int = 20,
     continuity_correction: bool = True,
 ) -> dict[str, Any]:
-    """Two-sided Mann-Whitney U test (exact DP for small untied samples, tie-corrected normal otherwise).
+    """Two-sided Mann-Whitney U test (exact DP for small untied or tied samples, tie-corrected normal otherwise).
 
     Direction convention: sample_a = baseline (OFF), sample_b = candidate (ON).
     rank_biserial > 0 and cles > 0.5 indicate sample_b tends to be larger than sample_a.
@@ -1140,6 +1225,8 @@ def mann_whitney_u_test(
 
     r1 = 0.0
     r2 = 0.0
+    doubled_ranks: list[int] = []
+    r1_doubled_obs = 0
     tie_sum = 0.0
     has_ties = False
     i = 0
@@ -1152,10 +1239,13 @@ def mann_whitney_u_test(
             has_ties = True
             tie_sum += float(t_k * t_k * t_k - t_k)
         # 1-based positions [i+1 .. j] -> midrank = (i + 1 + j) / 2.0
-        midrank = 0.5 * float(i + 1 + j)
+        doubled_midrank = i + 1 + j
+        midrank = 0.5 * float(doubled_midrank)
         for k in range(i, j):
+            doubled_ranks.append(doubled_midrank)
             if pooled[k][1] == 0:
                 r1 += midrank
+                r1_doubled_obs += doubled_midrank
             else:
                 r2 += midrank
         i = j
@@ -1181,14 +1271,23 @@ def mann_whitney_u_test(
         z_stat = math.copysign(z_abs, diff) if z_abs > 0.0 else 0.0
         p_asym = float(math.erfc(z_abs / math.sqrt(2.0)))
 
-    use_exact = (not has_ties) and (n1 <= exact_max_n) and (n2 <= exact_max_n) and (n1 * n2 <= 400)
-    if use_exact:
+    use_exact_untied = (not has_ties) and (n1 <= exact_max_n) and (n2 <= exact_max_n) and (n1 * n2 <= 400)
+    use_exact_tied = (
+        has_ties
+        and (n1 <= exact_max_n)
+        and (n2 <= exact_max_n)
+        and (math.comb(n_tot, n1) <= 20000)
+    )
+    if use_exact_untied:
         counts = _mw_exact_counts(n1, n2)
         total_ways = sum(counts)
         u_int = int(round(u_stat))
         tail_ways = sum(counts[: u_int + 1])
         p_val = min(1.0, 2.0 * (float(tail_ways) / float(total_ways)))
         method = "exact"
+    elif use_exact_tied:
+        p_val = _mw_exact_tied_p(doubled_ranks, n1, r1_doubled_obs)
+        method = "exact_tied"
     else:
         p_val = p_asym
         method = "asymptotic"

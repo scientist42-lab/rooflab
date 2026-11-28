@@ -257,13 +257,17 @@ class TestPerfGateV2(unittest.TestCase):
             (fake_rapl / "max_energy_range_uj").write_text("1000000000\n", encoding="utf-8")
             (fake_rapl / "energy_uj").write_text("1000000\n", encoding="utf-8")
 
-            rep = run_perf_gate(
-                [sys.executable, "-c", "sum(range(50000))"],
-                prefer_perf=False,
-                sample_interval_s=0.05,
-                vmstat_path=fake_vmstat,
-                rapl_dir=fake_rapl,
-            )
+            from unittest import mock
+
+            fake_tel = {"gpu_vram_used_mib": 1200.0, "cpu_freq_avg_mhz": 3600.0, "cpu_temp_c": 58.0}
+            with mock.patch("orion_opt_lab.perf_gate.sample_telemetry", return_value=fake_tel):
+                rep = run_perf_gate(
+                    [sys.executable, "-c", "sum(range(50000))"],
+                    prefer_perf=False,
+                    sample_interval_s=0.05,
+                    vmstat_path=fake_vmstat,
+                    rapl_dir=fake_rapl,
+                )
             self.assertEqual(rep.returncode, 0)
             self.assertEqual(rep.rapl_status, "ok")
             self.assertEqual(rep.rapl_pl1_limit_w, 45.0)

@@ -352,14 +352,24 @@ class TestV33MeasurementFunnel(unittest.TestCase):
         )
 
     def test_analyze_paired_ab_auto_position_bias_and_markdown_wiring(self) -> None:
-        # 4-pair symmetric default schedule inferred as AB/BA/BA/AB -> balanced, zero schedule contamination
+        # 4-pair inferred schedule does NOT falsely certify first_arm_balanced=True
         st4 = analyze_paired_ab([20.0, 20.1, 20.0, 20.1], [23.0, 23.1, 23.0, 23.1])
         self.assertEqual(st4.pair_orders, ["AB", "BA", "BA", "AB"])
-        self.assertTrue(st4.first_arm_balanced)
+        self.assertIsNone(st4.first_arm_balanced)
+        self.assertIsNone(st4.position_bias["first_arm_balanced"])
         self.assertFalse(st4.first_arm_imbalance_warning)
         self.assertTrue(st4.position_bias["orders_inferred"])
         self.assertFalse(st4.position_bias["schedule_imbalance_contaminated"])
-        md4 = ab_stats_to_markdown(st4, label="Wired4Pair")
+
+        # Explicit 4-pair symmetric schedule certifies first_arm_balanced=True
+        st4_exp = analyze_paired_ab(
+            [20.0, 20.1, 20.0, 20.1],
+            [23.0, 23.1, 23.0, 23.1],
+            pair_orders=["AB", "BA", "BA", "AB"],
+        )
+        self.assertTrue(st4_exp.first_arm_balanced)
+        self.assertFalse(st4_exp.position_bias["orders_inferred"])
+        md4 = ab_stats_to_markdown(st4_exp, label="Wired4Pair")
         self.assertIn("AB/BA/BA/AB", md4)
         self.assertIn("First-Arm Position Bias", md4)
         self.assertNotIn("\u2014", md4)
@@ -379,14 +389,18 @@ class TestV33MeasurementFunnel(unittest.TestCase):
         self.assertAlmostEqual(st3.position_bias["debiased_mean_delta_pct"], 0.0, places=3)
 
     def test_perf_gate_v33_observer_safe_defaults_majflt_page_cache_and_full_ladder(self) -> None:
-        # Default 500 ms observer-safe polling + majflt + page-cache headroom preflight
-        rep = run_perf_gate(
-            [sys.executable, "-c", "sum(range(20000))"],
-            prefer_perf=False,
-            model_gib=19.5,
-            cache_ram_gib=4.0,
-            avail_ram_gib=20.5,
-        )
+        from unittest import mock
+
+        # Default 500 ms observer-safe polling + majflt + page-cache headroom preflight (mocked telemetry)
+        fake_tel = {"gpu_vram_used_mib": 1200.0, "cpu_freq_avg_mhz": 3600.0, "cpu_temp_c": 58.0}
+        with mock.patch("orion_opt_lab.perf_gate.sample_telemetry", return_value=fake_tel):
+            rep = run_perf_gate(
+                [sys.executable, "-c", "sum(range(20000))"],
+                prefer_perf=False,
+                model_gib=19.5,
+                cache_ram_gib=4.0,
+                avail_ram_gib=20.5,
+            )
         self.assertEqual(rep.returncode, 0)
         self.assertEqual(rep.vram_poll_interval_ms, DEFAULT_VRAM_POLL_INTERVAL_MS)
         self.assertTrue(rep.observer_safe_polling)
@@ -396,11 +410,12 @@ class TestV33MeasurementFunnel(unittest.TestCase):
         self.assertTrue(any("PAGE_CACHE_THRASH_RISK" in d for d in rep.diagnostics))
 
         # Fast 100 ms poll is flagged by OBSERVER_POLL_TOO_FAST
-        rep_fast = run_perf_gate(
-            [sys.executable, "-c", "sum(range(10000))"],
-            prefer_perf=False,
-            sample_interval_s=0.1,
-        )
+        with mock.patch("orion_opt_lab.perf_gate.sample_telemetry", return_value=fake_tel):
+            rep_fast = run_perf_gate(
+                [sys.executable, "-c", "sum(range(10000))"],
+                prefer_perf=False,
+                sample_interval_s=0.1,
+            )
         self.assertFalse(rep_fast.observer_safe_polling)
         self.assertTrue(any("OBSERVER_POLL_TOO_FAST" in d for d in rep_fast.diagnostics))
 
@@ -432,7 +447,12 @@ class TestV33MeasurementFunnel(unittest.TestCase):
         self.assertIn("PARITY_MISMATCH", lad_rep.points[-1].violations)
 
     def test_oneshot_gate_v33_4pair_palindrome_majflt_page_cache_and_adaptive_fix(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
+        from unittest import mock
+
+        fake_tel = {"gpu_vram_used_mib": 1200.0, "cpu_freq_avg_mhz": 3600.0, "cpu_temp_c": 58.0}
+        with tempfile.TemporaryDirectory() as td, mock.patch(
+            "orion_opt_lab.test_runner.sample_telemetry", return_value=fake_tel
+        ):
             bench_py = Path(td) / "mock_gate_bench.py"
             bench_py.write_text(
                 "import os\n"

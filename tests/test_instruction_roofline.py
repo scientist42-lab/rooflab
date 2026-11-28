@@ -160,29 +160,29 @@ class TestInstructionRoofline(unittest.TestCase):
         self.assertGreater(p52_b1["wave_eff_lt"], 0.995)
         self.assertEqual(p52_b1["split_k_gain_pct"], 0.0)
 
-        # 3. 58-SM NVIDIA L4 (sm_89) B=1: closes -6.72% residual with zero curve fitting
-        #    Naive wave_eff_SM (~0.992) misses the effect; wave_eff_LT (~0.916) maps eta 0.864 -> 0.791!
+        # 3. 58-SM NVIDIA L4 (sm_89) B=1: monotonic straggler-tail efficiency (post-C3 fix)
+        #    No double-billing of rem = 144 blocks: wave_eff_LT (~0.975) maps eta 0.864 -> 0.842
         l4_b1 = compute_model_tail_wave_summary("sm_89", mats, batch_size=1)
         self.assertGreater(l4_b1["wave_eff_sm"], 0.990)
-        self.assertAlmostEqual(l4_b1["wave_eff_lt"], 0.916, delta=0.006)
+        self.assertAlmostEqual(l4_b1["wave_eff_lt"], 0.975, delta=0.006)
         l4_ir_q40 = predict_instruction_roofline("sm_89", "Q4_0", batch_size=1)
         eta_eff_l4 = l4_ir_q40.eta_pred * l4_b1["wave_eff_lt"]
-        self.assertAlmostEqual(eta_eff_l4, 0.791, delta=0.012)
-        self.assertGreater(l4_b1["split_k_gain_pct"], 4.0)
+        self.assertAlmostEqual(eta_eff_l4, 0.842, delta=0.010)
+        self.assertGreaterEqual(l4_b1["split_k_gain_pct"], 0.0)
 
         # 4. L4 B=4 & A100/Blackwell B=1..8: severe tail-wave starvation & strong split-K headroom
         l4_b4 = compute_model_tail_wave_summary("sm_89", mats, batch_size=4)
-        self.assertLess(l4_b4["wave_eff_lt"], 0.84)
-        self.assertGreater(l4_b4["split_k_gain_pct"], 9.0)
+        self.assertLess(l4_b4["wave_eff_lt"], 0.93)
+        self.assertGreater(l4_b4["split_k_gain_pct"], 5.0)
 
         a100_b1 = compute_model_tail_wave_summary("sm_80", mats, batch_size=1)
         a100_b8 = compute_model_tail_wave_summary("sm_80", mats, batch_size=8)
         bw_b4 = compute_model_tail_wave_summary("sm_120", mats, batch_size=4)
-        self.assertLess(a100_b1["wave_eff_lt"], 0.65)
-        self.assertGreater(a100_b1["split_k_gain_pct"], 20.0)
-        self.assertGreater(a100_b8["split_k_gain_pct"], 50.0)
-        self.assertLess(bw_b4["wave_eff_lt"], 0.46)
-        self.assertGreater(bw_b4["split_k_gain_pct"], 45.0)
+        self.assertLess(a100_b1["wave_eff_lt"], 0.80)
+        self.assertGreater(a100_b1["split_k_gain_pct"], 14.0)
+        self.assertGreater(a100_b8["split_k_gain_pct"], 38.0)
+        self.assertLess(bw_b4["wave_eff_lt"], 0.68)
+        self.assertGreater(bw_b4["split_k_gain_pct"], 25.0)
 
         # 5. Optional single-matrix wave scaling wired cleanly into predict_instruction_roofline
         single = predict_instruction_roofline("sm_89", "Q4_0", batch_size=1, matrix_rows=1536, matrix_cols=12288)

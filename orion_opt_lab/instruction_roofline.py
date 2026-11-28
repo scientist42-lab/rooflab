@@ -532,12 +532,9 @@ def _wave_eff_lt_for_blocks(
     if rem == 0:
         t_tail = 0.0
     else:
-        q_t, r_t = divmod(rem, s_sm)
-        rate_a = min(1.0, ((float(rem) / float(s_sm)) * float(nwarps)) / max(1e-9, w_min_sm))
-        t_a = (float(q_t * s_sm) / max(1e-9, rate_a)) if q_t > 0 else 0.0
-        rate_b = (float(r_t) / float(s_sm)) * min(1.0, float(nwarps) / max(1e-9, w_min_sm))
-        t_b = (float(r_t) / max(1e-9, rate_b)) if r_t > 0 else 0.0
-        t_tail = t_a + t_b
+        m_max = math.ceil(rem / s_sm)
+        rate_heavy = min(1.0, float(m_max * nwarps) / max(1e-9, w_min_sm))
+        t_tail = float(m_max * s_sm) / max(1e-9, rate_heavy)
     eff_lt = t_ideal / max(1e-9, t_full + t_tail)
     return rate_full, eff_sm, eff_full, min(1.0, max(0.0, eff_lt))
 

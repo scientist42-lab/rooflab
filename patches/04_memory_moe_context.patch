@@ -55,6 +55,23 @@ index 7122143..2b8f127 100644
      //
      // backend sampling API [EXPERIMENTAL]
      // note: use only if the llama_context was created with at least one llama_sampler_seq_config
+diff --git a/src/llama-adapter.cpp b/src/llama-adapter.cpp
+index 824601e..4764619 100644
+--- a/src/llama-adapter.cpp
++++ b/src/llama-adapter.cpp
+@@ -149,6 +149,12 @@ llama_adapter_lora_weight * llama_adapter_lora::get_weight(ggml_tensor * w) {
+ }
+ 
+ static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama_adapter_lora & adapter) {
++    if (model.has_fused_lora_incompatible_tensors()) {
++        throw std::runtime_error(
++            "LoRA adapters are not supported while Inkling-2 fused/re-quantized tensors are active; "
++            "set ORION_DISABLE_QGR_FUSE=1 ORION_DISABLE_LOOP_CTRL_Q8=1 before loading the model");
++    }
++
+     ggml_context * ctx_init;
+     gguf_init_params meta_gguf_params = {
+         /* .no_alloc = */ true,
 diff --git a/src/llama-arch.cpp b/src/llama-arch.cpp
 index cdb1f37..7acbb48 100644
 --- a/src/llama-arch.cpp
@@ -4010,7 +4027,7 @@ index 06eb7c9..06b985d 100644
  
      return LLAMA_DFLASH_VARIANT_NONE;
 diff --git a/src/llama-model.h b/src/llama-model.h
-index eae5c68..ebc034f 100644
+index eae5c68..1e4a445 100644
 --- a/src/llama-model.h
 +++ b/src/llama-model.h
 @@ -424,6 +424,13 @@ struct llama_layer {
@@ -4056,7 +4073,17 @@ index eae5c68..ebc034f 100644
  
      // zaya1
      struct ggml_tensor * res_scale_in   = nullptr;
-@@ -1082,8 +1104,11 @@ struct llama_model {
+@@ -1068,6 +1090,9 @@ struct llama_model {
+     // apply Hadamard transform to the lightning indexer keys
+     virtual bool lid_k_hdmd() const { return false; }
+ 
++    // true when load-time fused/re-quantized tensors replace base tensor names (incompatible with name-keyed LoRAs)
++    virtual bool has_fused_lora_incompatible_tensors() const { return false; }
++
+     ggml_cgraph * build_graph(const llm_graph_params & params) const;
+ 
+     virtual void load_stats  (llama_model_loader & ml) = 0;
+@@ -1082,8 +1107,11 @@ struct llama_model {
  
      // optional, runs after the scale pass
      virtual void post_arch_tensors(llama_model_loader &) {}
@@ -4069,7 +4096,7 @@ index eae5c68..ebc034f 100644
  
      struct impl;
 diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
-index ba35af0..832c2dd 100644
+index ba35af0..568c7a2 100644
 --- a/src/llama-moe-cache.cpp
 +++ b/src/llama-moe-cache.cpp
 @@ -1,4 +1,5 @@
@@ -4397,18 +4424,22 @@ index ba35af0..832c2dd 100644
          int32_t n_slots = 0;
          moe_cache_lru lru;
      };
-@@ -350,7 +101,10 @@ struct llama_moe_cache::impl {
+@@ -350,7 +101,14 @@ struct llama_moe_cache::impl {
          ggml_tensor * cpu_map  = nullptr;   // I32 [1, n_expert] in host memory, if cpu_share > 0
          std::vector<int32_t> cpu_experts;   // experts set in cpu_map
          uint32_t cpu_acc = 0;               // fraction of a miss carried over to the next plan, in 1/65536
 +        bool can_neg_skip = false;          // true if backend MMVQ skips negative slot IDs without reading zero slots
          std::vector<ggml_tensor *> experts; // host expert tensors, in the order of the banks
-+        ggml_tensor * cur_weights = nullptr; // latest router weights tensor for Slice O1 dynamic top-p pruning
 +        std::vector<std::pair<int32_t, int32_t>> masked_slots; // (expert, saved_slot) temporarily masked to -1
++    };
++
++    struct lookup_weights_entry {
++        ggml_tensor       * weights = nullptr;
++        const ggml_tensor * sel     = nullptr;
      };
  
      struct binding {
-@@ -360,10 +114,11 @@ struct llama_moe_cache::impl {
+@@ -360,10 +118,11 @@ struct llama_moe_cache::impl {
      };
  
      struct stats {
@@ -4424,16 +4455,17 @@ index ba35af0..832c2dd 100644
      };
  
      static constexpr int64_t max_batch = 32;
-@@ -378,6 +133,8 @@ struct llama_moe_cache::impl {
+@@ -378,6 +137,9 @@ struct llama_moe_cache::impl {
      std::vector<group> groups;
      std::vector<layer> layers;
      std::unordered_map<const ggml_tensor *, binding> bindings; // host experts -> cached experts
++    std::unordered_map<const ggml_tensor *, lookup_weights_entry> weights_of_lookup; // per-graph lookup tensor -> router weights
 +    std::unordered_map<const ggml_tensor *, ggml_tensor *> scale_bindings; // host expert scale -> static device copy
 +    std::vector<std::pair<const ggml_tensor *, ggml_tensor *>> scale_copies;
      std::unordered_map<const ggml_tensor *, std::pair<int32_t, bool>> layer_of; // slot map -> layer, and if the graph that looks it up has a CPU part
  
      std::vector<int32_t> ids;
-@@ -391,22 +148,247 @@ struct llama_moe_cache::impl {
+@@ -391,22 +153,247 @@ struct llama_moe_cache::impl {
      // LLAMA_MOE_CACHE_TRACE: the selected experts of each slot lookup, for a simulator of the cache
      FILE * trace = nullptr;
  
@@ -4683,7 +4715,7 @@ index ba35af0..832c2dd 100644
              }
          }
          if (devices.empty()) {
-@@ -420,11 +402,20 @@ struct llama_moe_cache::impl {
+@@ -420,11 +407,20 @@ struct llama_moe_cache::impl {
          }
  
          // only cache layers that keep all of their experts in host memory, on the device the layer is assigned to
@@ -4704,7 +4736,7 @@ index ba35af0..832c2dd 100644
              const auto it_dev = std::find_if(devices.begin(), devices.end(), [&](const device & d) { return ggml_backend_get_device(d.backend) == model.dev_layer(il); });
              if (it_dev == devices.end()) {
                  continue;
-@@ -443,6 +434,58 @@ struct llama_moe_cache::impl {
+@@ -443,6 +439,58 @@ struct llama_moe_cache::impl {
                  devices[id].host_bytes += ggml_nbytes(t);
              }
          }
@@ -4763,7 +4795,7 @@ index ba35af0..832c2dd 100644
          if (groups.empty()) {
              LLAMA_LOG_WARN("%s: no layer has all of its experts in host memory, MoE cache is disabled\n", __func__);
              return;
-@@ -450,12 +493,35 @@ struct llama_moe_cache::impl {
+@@ -450,12 +498,35 @@ struct llama_moe_cache::impl {
  
          // with misses on the CPU, the n_zero slots after the cached ones stay zero: the device computes these misses as zero
          // one extra slot at the end, CUDA MMQ can read past the last expert
@@ -4801,7 +4833,7 @@ index ba35af0..832c2dd 100644
              }
              return res;
          };
-@@ -501,26 +567,59 @@ struct llama_moe_cache::impl {
+@@ -501,26 +572,59 @@ struct llama_moe_cache::impl {
          }
          std::vector<size_t> n_tensors(devices.size(), 0);
          size_t n_tensors_host = 0;
@@ -4872,7 +4904,7 @@ index ba35af0..832c2dd 100644
  
          auto init_ctx = [](size_t n_tensors) {
              ggml_init_params params = {
-@@ -542,7 +641,10 @@ struct llama_moe_cache::impl {
+@@ -542,7 +646,10 @@ struct llama_moe_cache::impl {
          ctx_host  = init_ctx(n_tensors_host);
          ctx_views = init_ctx(2);
  
@@ -4884,7 +4916,7 @@ index ba35af0..832c2dd 100644
          const size_t alignment_host = ggml_backend_buft_get_alignment(buft_host);
  
          for (size_t ig = 0; ig < groups.size(); ++ig) {
-@@ -550,9 +652,10 @@ struct llama_moe_cache::impl {
+@@ -550,9 +657,10 @@ struct llama_moe_cache::impl {
              if (g.n_slots == 0) {
                  continue;
              }
@@ -4896,7 +4928,7 @@ index ba35af0..832c2dd 100644
                  GGML_ASSERT(bank->nb[2] == t->nb[2]);
                  ggml_format_name(bank, "moe_cache.%zu.%s", ig, t->name);
                  g.banks.push_back(bank);
-@@ -561,11 +664,23 @@ struct llama_moe_cache::impl {
+@@ -561,11 +669,23 @@ struct llama_moe_cache::impl {
                  layer & l = layers[il];
                  l.ig      = (int32_t) ig;
                  l.experts = llama_moe_cache_layer_experts(model.layers[il]);
@@ -4921,7 +4953,7 @@ index ba35af0..832c2dd 100644
                  }
                  l.slot_map = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
                  ggml_format_name(l.slot_map, "moe_cache.slot_map-%d", il);
-@@ -584,6 +699,46 @@ struct llama_moe_cache::impl {
+@@ -584,6 +704,46 @@ struct llama_moe_cache::impl {
              devices[g.id].buf_size += alloc_size(g, g.n_slots);
          }
  
@@ -4968,7 +5000,7 @@ index ba35af0..832c2dd 100644
          // with no_alloc, dummy buffers are attached so the memory use can still be measured, see llama_context::memory_breakdown
          for (device & d : devices) {
              if (!d.ctx) {
-@@ -595,6 +750,119 @@ struct llama_moe_cache::impl {
+@@ -595,6 +755,119 @@ struct llama_moe_cache::impl {
                  d.buf_size = ggml_backend_buffer_get_size(d.buf.get());
              }
          }
@@ -5088,7 +5120,7 @@ index ba35af0..832c2dd 100644
          buf_host = llama_memory_bufs::alloc_buf(ctx_host.get(), buft_host, no_alloc, "MoE cache slot maps");
          if (!no_alloc) {
              ggml_backend_buffer_clear(buf_host.get(), 0xff); // the CPU maps are -1
-@@ -609,6 +877,41 @@ struct llama_moe_cache::impl {
+@@ -609,6 +882,41 @@ struct llama_moe_cache::impl {
                      }
                  }
              }
@@ -5130,7 +5162,7 @@ index ba35af0..832c2dd 100644
          }
  
          // as weights, the ops that read the banks run on the device and the slot maps are copied with the copy callback
-@@ -619,6 +922,11 @@ struct llama_moe_cache::impl {
+@@ -619,6 +927,11 @@ struct llama_moe_cache::impl {
          }
          ggml_backend_buffer_set_usage(buf_host.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
  
@@ -5142,7 +5174,7 @@ index ba35af0..832c2dd 100644
          for (size_t id = 0; id < devices.size(); ++id) {
              const device & d = devices[id];
              if (d.host_bytes == 0) {
-@@ -633,11 +941,281 @@ struct llama_moe_cache::impl {
+@@ -633,11 +946,281 @@ struct llama_moe_cache::impl {
                          (double) g.n_slots/(g.layers.size()*n_expert_used));
                  }
              }
@@ -5424,7 +5456,7 @@ index ba35af0..832c2dd 100644
          return devices[groups[layers[il].ig].id].backend;
      }
  
-@@ -679,7 +1257,153 @@ struct llama_moe_cache::impl {
+@@ -679,7 +1262,153 @@ struct llama_moe_cache::impl {
          fwrite(ids.data(), sizeof(int32_t), ids.size(), trace);
      }
  
@@ -5578,7 +5610,7 @@ index ba35af0..832c2dd 100644
          log_stats();
          if (trace != nullptr) {
              fclose(trace);
-@@ -695,7 +1419,12 @@ struct llama_moe_cache::impl {
+@@ -695,7 +1424,12 @@ struct llama_moe_cache::impl {
          const layer & l = layers[il];
  
          // large batches use most experts of a layer, so they gain little from the cache and would evict the experts used in generation
@@ -5592,7 +5624,7 @@ index ba35af0..832c2dd 100644
              return nullptr;
          }
          GGML_ASSERT(!cpu_part || l.slot_map_cpu != nullptr);
-@@ -709,13 +1438,15 @@ struct llama_moe_cache::impl {
+@@ -709,13 +1443,15 @@ struct llama_moe_cache::impl {
              return nullptr;
          }
          // the scheduler would run the CPU part on a device that offloads such batches from host weights
@@ -5614,7 +5646,7 @@ index ba35af0..832c2dd 100644
          for (const device & d : devices) {
              if (ggml_backend_offload_op(d.backend, &probe)) {
                  return nullptr;
-@@ -729,24 +1460,33 @@ struct llama_moe_cache::impl {
+@@ -729,24 +1465,33 @@ struct llama_moe_cache::impl {
          return it != bindings.end() ? it->second.cached : nullptr;
      }
  
@@ -5651,7 +5683,7 @@ index ba35af0..832c2dd 100644
              n++;
          }
  
-@@ -771,8 +1511,10 @@ struct llama_moe_cache::impl {
+@@ -771,8 +1516,10 @@ struct llama_moe_cache::impl {
          }
          const int32_t il      = it->second.first;
          const bool    has_cpu = it->second.second;
@@ -5664,7 +5696,7 @@ index ba35af0..832c2dd 100644
  
          GGML_ASSERT(backend == devices[g.id].backend);
  
-@@ -800,26 +1542,240 @@ struct llama_moe_cache::impl {
+@@ -800,26 +1547,247 @@ struct llama_moe_cache::impl {
          GGML_ASSERT(sel->op == GGML_OP_RESHAPE); // of the [n_expert_used, n_tokens] ids, see build_lookup
  
          const int32_t n_used = (int32_t) sel->src[0]->ne[0];
@@ -5678,11 +5710,18 @@ index ba35af0..832c2dd 100644
 +            ids.resize(n_sel);
 +            ids_ptr = ids.data();
 +        }
++        ggml_tensor * cur_weights = nullptr;
++        if (top_p_enabled) {
++            const auto it_w = weights_of_lookup.find(lookup);
++            if (it_w != weights_of_lookup.end() && it_w->second.sel == sel) {
++                cur_weights = it_w->second.weights;
++            }
++        }
 +        const bool use_top_p = top_p_enabled && n_tok <= 8 &&
-+                               l.cur_weights != nullptr && l.cur_weights->data != nullptr &&
-+                               l.cur_weights->type == GGML_TYPE_F32 &&
-+                               ggml_is_contiguous(l.cur_weights) &&
-+                               (size_t) ggml_nelements(l.cur_weights) == n_sel;
++                               cur_weights != nullptr && cur_weights->data != nullptr &&
++                               cur_weights->type == GGML_TYPE_F32 &&
++                               ggml_is_contiguous(cur_weights) &&
++                               (size_t) ggml_nelements(cur_weights) == n_sel;
 +        float * wts_ptr = nullptr;
 +        if (use_top_p) {
 +            if (sel_wts_pinned != nullptr && n_sel <= (size_t) ggml_nelements(sel_wts_pinned)) {
@@ -5733,7 +5772,7 @@ index ba35af0..832c2dd 100644
 +        // Queue D2H read of router ids (and weights when top-p pruning is active) first so GPU starts transferring immediately
 +        ggml_backend_tensor_get_async(backend, sel, ids_ptr, 0, ggml_nbytes(sel));
 +        if (use_top_p) {
-+            ggml_backend_tensor_get_async(backend, l.cur_weights, wts_ptr, 0, ggml_nbytes(l.cur_weights));
++            ggml_backend_tensor_get_async(backend, cur_weights, wts_ptr, 0, ggml_nbytes(cur_weights));
 +        }
 +
 +        // Entry safety drain: if a previous layer armed DMA with no intervening CPU split, launch it now
@@ -5911,7 +5950,7 @@ index ba35af0..832c2dd 100644
          if (has_cpu) {
              int32_t * cpu_map = (int32_t *) l.cpu_map->data;
              for (int32_t e : l.cpu_experts) {
-@@ -830,12 +1786,19 @@ struct llama_moe_cache::impl {
+@@ -830,12 +1798,19 @@ struct llama_moe_cache::impl {
                  cpu_map[f.expert] = f.expert;
                  l.cpu_experts.push_back(f.expert);
              }
@@ -5934,7 +5973,7 @@ index ba35af0..832c2dd 100644
              ggml_tensor       * bank = g.banks[ip];
              const size_t expert_size = w->nb[2];
              for (size_t i = 0; i < fills.size();) {
-@@ -849,37 +1812,105 @@ struct llama_moe_cache::impl {
+@@ -849,37 +1824,105 @@ struct llama_moe_cache::impl {
              }
          }
  
@@ -6055,7 +6094,7 @@ index ba35af0..832c2dd 100644
  }
  
  llama_moe_cache::~llama_moe_cache() = default;
-@@ -888,8 +1919,15 @@ ggml_tensor * llama_moe_cache::get_experts(const ggml_tensor * w) const {
+@@ -888,6 +1931,10 @@ ggml_tensor * llama_moe_cache::get_experts(const ggml_tensor * w) const {
      return pimpl->get_experts(w);
  }
  
@@ -6065,13 +6104,21 @@ index ba35af0..832c2dd 100644
 +
  llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * selected_experts) const {
      const int32_t il = layer.il;
-+    if (il >= 0 && il < (int32_t) pimpl->layers.size()) {
-+        pimpl->layers[il].cur_weights = layer.weights;
-+    }
      ggml_context * ctx0 = g.ctx0;
+@@ -930,6 +1977,12 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
+     if (!ggml_backend_supports_op(pimpl->backend(il), slots)) {
+         return {};
+     }
++    if (pimpl->top_p_enabled && layer.weights != nullptr) {
++        if (pimpl->weights_of_lookup.size() > 4096) {
++            pimpl->weights_of_lookup.clear();
++        }
++        pimpl->weights_of_lookup[slots] = { layer.weights, ids };
++    }
+     ggml_backend_sched_set_tensor_backend(g.sched, slots, pimpl->backend(il));
+     g.cb(slots, "ffn_moe_slots", il);
  
-     // part of the misses may be computed from the host experts, but not with weights before the FFN, LoRAs or rotated experts
-@@ -970,6 +2008,22 @@ int64_t llama_moe_cache::copy_experts(ggml_backend_t backend, const ggml_tensor
+@@ -970,6 +2023,22 @@ int64_t llama_moe_cache::copy_experts(ggml_backend_t backend, const ggml_tensor
      return pimpl->copy_experts(backend, w, dst, e, last);
  }
  
@@ -6160,10 +6207,22 @@ index 833eac3..a61e1a7 100644
  
  private:
 diff --git a/src/llama-sampler.cpp b/src/llama-sampler.cpp
-index d8cd441..e1186b5 100644
+index d8cd441..97da55c 100644
 --- a/src/llama-sampler.cpp
 +++ b/src/llama-sampler.cpp
-@@ -2920,6 +2920,14 @@ static void llama_sampler_penalties_accept(struct llama_sampler * smpl, llama_to
+@@ -1194,10 +1194,8 @@ static void llama_sampler_dist_apply(struct llama_sampler * smpl, llama_token_da
+     // sample from the obtained probabilities and normalize the probs in a single pass
+     // this is ~3x faster on Mac with full gpt-oss vocab than the version below
+     //
+-    const double rnd = dist(ctx->rng);
+-
+           double sum_run = 0.0f;
+-    const double sum_tgt = sum_cum*rnd;
++    const double sum_tgt = sum_cum*dist(ctx->rng);
+ 
+     bool found = false;
+     for (size_t i = 0; i < cur_p->size; ++i) {
+@@ -2920,6 +2918,14 @@ static void llama_sampler_penalties_accept(struct llama_sampler * smpl, llama_to
  #endif
  }
  
@@ -6178,7 +6237,7 @@ index d8cd441..e1186b5 100644
  static void llama_sampler_penalties_apply(struct llama_sampler * smpl, llama_token_data_array * cur_p) {
      auto * ctx = (llama_sampler_penalties *) smpl->ctx;
  
-@@ -2927,6 +2935,38 @@ static void llama_sampler_penalties_apply(struct llama_sampler * smpl, llama_tok
+@@ -2927,6 +2933,38 @@ static void llama_sampler_penalties_apply(struct llama_sampler * smpl, llama_tok
          return;
      }
  
@@ -6242,7 +6301,7 @@ index f3e1d01..2cbba9f 100644
  
          ml.get_key(LLM_KV_TOKENIZER_TOKEN_TYPE_COUNT, n_token_types, false);
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index b458a17..af617ac 100644
+index b458a17..e85fb91 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -25,6 +25,7 @@
@@ -6253,7 +6312,22 @@ index b458a17..af617ac 100644
  #include <cstddef>
  #include <cinttypes>
  #include <deque>
-@@ -399,6 +400,7 @@ struct server_slot {
+@@ -307,6 +308,14 @@ struct server_slot {
+     llama_tokens spec_prompt;
+     std::vector<int32_t> spec_i_batch;
+     common_prompt_checkpoint spec_ckpt;
++    struct spec_rollback_plan {
++        bool use_ckpt_tgt       = false;
++        bool use_ckpt_dft       = false;
++        bool can_reval_dft_only = false;
++        bool use_ckpt_replay    = false;
++        bool valid              = false;
++    };
++    spec_rollback_plan spec_rb_plan;
+     bool spec_is_replay = false;
+     std::mt19937 spec_synth_rng;
+ 
+@@ -399,6 +408,7 @@ struct server_slot {
      }
  
      std::vector<common_adapter_lora_info> lora;
@@ -6261,7 +6335,15 @@ index b458a17..af617ac 100644
      int32_t alora_invocation_start = -1;
  
      // sampling
-@@ -557,7 +559,8 @@ struct server_slot {
+@@ -451,6 +461,7 @@ struct server_slot {
+             spec_draft.clear();
+             spec_i_batch.clear();
+             spec_ckpt.clear();
++            spec_rb_plan = {};
+         }
+         generated_tokens.clear();
+         generated_token_probs.clear();
+@@ -557,7 +568,8 @@ struct server_slot {
  
          return task->type == other_slot.task->type
              && inp_embd.size() == other_slot.inp_embd.size()
@@ -6271,7 +6353,7 @@ index b458a17..af617ac 100644
      }
  
      // returns -1 if the generation is limitless
-@@ -1358,6 +1361,10 @@ private:
+@@ -1358,6 +1370,10 @@ private:
  
              {
                  common_params params_dft = common_base_params_to_speculative(params_base);
@@ -6282,7 +6364,7 @@ index b458a17..af617ac 100644
  
                  // progress callback
                  params_dft.load_progress_callback           = load_progress_callback;
-@@ -1379,9 +1386,14 @@ private:
+@@ -1379,9 +1395,14 @@ private:
  
                  params_base.speculative.draft.ctx_tgt = ctx_tgt;
                  params_base.speculative.draft.ctx_dft = ctx_dft;
@@ -6297,7 +6379,7 @@ index b458a17..af617ac 100644
          }
  
          if (has_mmproj) {
-@@ -1527,6 +1539,11 @@ private:
+@@ -1527,6 +1548,11 @@ private:
  
          if (ctx_dft) {
              ctx_dft_seq_rm_type = common_context_can_seq_rm(ctx_dft);
@@ -6309,7 +6391,7 @@ index b458a17..af617ac 100644
          }
  
          if (spec) {
-@@ -1535,6 +1552,8 @@ private:
+@@ -1535,6 +1561,8 @@ private:
              spec_init.reset();
              ctx_dft   = nullptr;
              model_dft = nullptr;
@@ -6318,7 +6400,7 @@ index b458a17..af617ac 100644
          }
  
          if (!spec && params_base.speculative.has_synth()) {
-@@ -1900,6 +1919,21 @@ private:
+@@ -1900,6 +1928,21 @@ private:
          return task.params.lora.empty() ? params_base.lora_adapters : construct_lora_list(task.params.lora);
      }
  
@@ -6340,7 +6422,7 @@ index b458a17..af617ac 100644
      bool launch_slot_with_task(server_slot & slot, server_task && task) {
          auto task_loras = get_task_lora(task);
  
-@@ -1914,6 +1948,13 @@ private:
+@@ -1914,6 +1957,13 @@ private:
              }
          }
          slot.lora = task_loras;
@@ -6354,7 +6436,7 @@ index b458a17..af617ac 100644
  
          // if using alora, make sure it's only a single one requested and active
          size_t alora_invocation_start = task.tokens.size();
-@@ -3370,6 +3411,62 @@ private:
+@@ -3370,6 +3420,62 @@ private:
                      res->id = task.id;
                      queue_results.send(std::move(res));
                  } break;
@@ -6417,7 +6499,7 @@ index b458a17..af617ac 100644
          }
  
          return true;
-@@ -3585,6 +3682,9 @@ private:
+@@ -3585,6 +3691,9 @@ private:
              // TODO @ngxson : alora handling is too messy, need to refactor it to be more clear and maintainable
              // apply lora, only need to do it once per batch
              common_set_adapter_lora(ctx_tgt, slot_batched->lora);
@@ -6427,7 +6509,7 @@ index b458a17..af617ac 100644
  
              // if the lora is temporarily disabled for an alora, re-enable it
              // for next time
-@@ -3727,6 +3827,114 @@ private:
+@@ -3727,6 +3836,136 @@ private:
          });
      }
  
@@ -6495,11 +6577,33 @@ index b458a17..af617ac 100644
 +        float pr = 1.0f;
 +        float pf = 0.0f;
 +        float pp = 0.0f;
-+        if (common_sampler_get_penalty_counts(gsmpl, pen_counts, pr, pf, pp)) {
++        const enum common_sampler_penalty_status st =
++            common_sampler_get_penalty_counts(gsmpl, pen_counts, pr, pf, pp);
++        GGML_ASSERT(st != COMMON_SAMPLER_PENALTY_UNSUPPORTED);
++        if (st == COMMON_SAMPLER_PENALTY_OK) {
 +            return orion_spec_greedy_argmax_penalized(
 +                    logits, n_vocab, pen_counts.data(), pen_counts.size(), pr, pf, pp);
 +        }
 +        return orion_spec_greedy_argmax(logits, n_vocab);
++    }
++
++    server_slot::spec_rollback_plan compute_spec_rollback_plan(const server_slot & slot, size_t n_draft) const {
++        server_slot::spec_rollback_plan plan;
++        plan.use_ckpt_tgt =
++            ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
++           (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
++        llama_context * dft_ctx = slot.ctx_dft != nullptr ? slot.ctx_dft : ctx_dft;
++        plan.use_ckpt_dft =
++            dft_ctx != nullptr &&
++           (ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
++           (ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(dft_ctx)));
++        plan.can_reval_dft_only =
++            dft_ctx != nullptr &&
++            !params_base.speculative.has_neural_drafter() &&
++            !slot.audio_stream;
++        plan.use_ckpt_replay = plan.use_ckpt_tgt || (plan.use_ckpt_dft && !plan.can_reval_dft_only);
++        plan.valid = true;
++        return plan;
 +    }
 +
 +    static std::vector<llama_token> orion_w4_greedy_sample_and_accept_n(
@@ -6542,7 +6646,7 @@ index b458a17..af617ac 100644
      void pre_decode() {
          // apply context-shift if needed
          // TODO: simplify and improve
-@@ -3828,7 +4036,10 @@ private:
+@@ -3828,7 +4067,10 @@ private:
                  common_speculative_get_draft_params(spec.get(), slot.id).drafting = false;
  
                  const bool use_ckpt_tgt = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
@@ -6554,7 +6658,7 @@ index b458a17..af617ac 100644
  
                  const int n_draft_max = slot.get_n_draft_max();
  
-@@ -3853,9 +4064,23 @@ private:
+@@ -3853,9 +4095,23 @@ private:
  
                          if (use_ckpt_dft) {
                              slot.spec_ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
@@ -6579,7 +6683,7 @@ index b458a17..af617ac 100644
  
                          const bool spec_reject = slot.use_spec_rejection();
  
-@@ -3864,7 +4089,7 @@ private:
+@@ -3864,7 +4120,7 @@ private:
                              /* .n_max    = */ n_draft_max,
                              /* .pos0     = */ slot.prompt.tokens.pos_next(),
                              /* .id_last  = */ slot.sampled,
@@ -6588,7 +6692,7 @@ index b458a17..af617ac 100644
                              /* .result   = */ &slot.spec_draft,
                              /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
                              /* .temp     = */ slot.task->params.sampling.temp,
-@@ -3879,9 +4104,18 @@ private:
+@@ -3879,9 +4135,18 @@ private:
  
          // generate the actual drafts (if any)
          if (!drafting.empty()) {
@@ -6607,7 +6711,7 @@ index b458a17..af617ac 100644
          }
  
          // make checkpoints if needed
-@@ -3892,10 +4126,15 @@ private:
+@@ -3892,11 +4157,17 @@ private:
              slot.stats.n_draft_tokens += draft.size();
  
              // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
@@ -6621,37 +6725,33 @@ index b458a17..af617ac 100644
  
              if (ctx_dft) {
 -                if (use_ckpt_dft) {
+-                    GGML_ASSERT(ckpt.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
 +                if (use_ckpt_dft_draft) {
-                     GGML_ASSERT(ckpt.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
++                    const bool ok_load_dft = ckpt.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
++                    GGML_ASSERT(ok_load_dft);
                  }
  
-@@ -3910,9 +4149,22 @@ private:
-                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && draft.size() > llama_n_rs_seq(ctx_tgt));
+                 if (!llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, ckpt.pos_max + 1, -1)) {
+@@ -3905,14 +4176,11 @@ private:
+             }
  
-                 const bool use_ckpt_dft =
--                   (ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && draft.size() > llama_n_rs_seq(ctx_dft));
+             if (!draft.empty()) {
+-                const bool use_ckpt_tgt =
+-                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+-                   (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && draft.size() > llama_n_rs_seq(ctx_tgt));
 -
+-                const bool use_ckpt_dft =
+-                   (ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && draft.size() > llama_n_rs_seq(ctx_dft));
++                slot.spec_rb_plan = compute_spec_rollback_plan(slot, draft.size());
+ 
 -                if (use_ckpt_tgt) {
-+                    ctx_dft != nullptr &&
-+                   (ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
-+                   (ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && draft.size() > llama_n_rs_seq(ctx_dft)));
-+
-+                // External token-only drafters (draft-simple) can re-sync ctx_dft alone after rollback
-+                // without replaying ctx_tgt; target-coupled neural drafters require full target+draft replay.
-+                const bool can_reval_dft_only =
-+                    ctx_dft != nullptr &&
-+                    !params_base.speculative.has_neural_drafter() &&
-+                    !slot.audio_stream;
-+
-+                const bool use_ckpt_replay = use_ckpt_tgt || (use_ckpt_dft && !can_reval_dft_only);
-+
-+                if (use_ckpt_replay &&
++                if (slot.spec_rb_plan.use_ckpt_replay &&
 +                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
 +                     ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS)) {
                      //const int64_t t_start = ggml_time_us();
  
                      ckpt.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
-@@ -3924,11 +4176,10 @@ private:
+@@ -3924,11 +4192,12 @@ private:
                              ckpt.pos_min, ckpt.pos_max, slot.prompt.n_tokens(),
                              (float) ckpt.size() / 1024 / 1024,
                              (float) ckpt.data_dft.size() / 1024 / 1024);
@@ -6663,10 +6763,12 @@ index b458a17..af617ac 100644
 -                    ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
 -                }
 +                // Note: ckpt.data_dft is already populated at ckpt.pos_max whenever use_ckpt_dft_draft is true.
++            } else {
++                slot.spec_rb_plan = {};
              }
          });
  
-@@ -4163,11 +4414,19 @@ private:
+@@ -4163,11 +4432,19 @@ private:
                              const bool has_new_tokens = (n_past < slot.task->n_tokens());
  
                              if (n_past > 0 && n_past <= slot.prompt.n_tokens()) {
@@ -6687,7 +6789,7 @@ index b458a17..af617ac 100644
  
                                  // when the prompt prefix does not match, print the tokens around the mismatch
                                  // this is useful for debugging prompt caching
-@@ -4348,6 +4607,8 @@ private:
+@@ -4348,6 +4625,8 @@ private:
                      do_checkpoint = do_checkpoint && (
                              ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
                              ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS ||
@@ -6696,7 +6798,7 @@ index b458a17..af617ac 100644
                              n_swa > 0);
  
                      // TODO: do the same for all models, then remove process_mtmd_chunk()
-@@ -4644,6 +4905,21 @@ private:
+@@ -4644,6 +4923,21 @@ private:
              has_output |= batch.tokens[i].output;
          }
  
@@ -6718,7 +6820,7 @@ index b458a17..af617ac 100644
          // yield to the queue, so we can still handle metrics tasks while decoding
          // note: the sync is done here too, so that the wait is also covered by the yield
          int ret = 0;
-@@ -4655,6 +4931,10 @@ private:
+@@ -4655,6 +4949,10 @@ private:
          });
  
          if (ret != 0) {
@@ -6729,7 +6831,7 @@ index b458a17..af617ac 100644
              {
                  std::string err;
  
-@@ -4715,6 +4995,7 @@ private:
+@@ -4715,6 +5013,7 @@ private:
              queue_tasks.yield_to_queue([&]() {
                  ok = common_speculative_process(spec.get(), batch.view);
              });
@@ -6737,7 +6839,7 @@ index b458a17..af617ac 100644
  
              if (!ok) {
                  SRV_ERR("%s", "failed to process speculative batch\n");
-@@ -4831,7 +5112,17 @@ private:
+@@ -4831,7 +5130,17 @@ private:
              llama_token id;
              {
                  scoped_timer timer(t_sampl, n_sampl);
@@ -6756,7 +6858,7 @@ index b458a17..af617ac 100644
              }
  
              slot.i_batch = -1;
-@@ -4873,6 +5164,16 @@ private:
+@@ -4873,6 +5182,17 @@ private:
          });
  
          // speculative decoding - main model sample and accept
@@ -6767,18 +6869,24 @@ index b458a17..af617ac 100644
 +            size_t n_draft = 0;
 +            size_t n_accepted = 0;
 +            bool need_dft_reval = false;
++            bool dft_reval_failed = false;
 +        };
 +        std::vector<spec_accepted_slot> spec_accepted;
 +
          iterate(slots, [&](server_slot & slot) {
              if (slot.state != SLOT_STATE_GENERATING || !slot.can_speculate() ||
                      slot.spec_draft.empty() || slot.spec_i_batch.empty()) {
-@@ -4887,9 +5188,42 @@ private:
+@@ -4887,9 +5207,30 @@ private:
              // batch indices of the draft tokens, used to get the token probabilities below
              auto spec_i_batch = std::move(slot.spec_i_batch);
  
 +            uint32_t n_rollback = 0;
-+            bool use_ckpt_dft = false;
++            const auto rb_plan = slot.spec_rb_plan.valid
++                ? slot.spec_rb_plan
++                : compute_spec_rollback_plan(slot, n_draft);
++            slot.spec_rb_plan = {};
++            const bool use_ckpt_dft    = rb_plan.use_ckpt_dft;
++            const bool use_ckpt_replay = rb_plan.use_ckpt_replay;
 +
              // verify and try to accept the draft
              {
@@ -6788,23 +6896,6 @@ index b458a17..af617ac 100644
 +                if (hg.enabled) {
 +                    hg.n_evals++;
 +                }
-+
-+                // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
-+                const bool use_ckpt_tgt =
-+                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
-+                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
-+
-+                use_ckpt_dft =
-+                    slot.ctx_dft != nullptr &&
-+                    (ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
-+                     (ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(slot.ctx_dft)));
-+
-+                const bool can_reval_dft_only =
-+                    slot.ctx_dft != nullptr &&
-+                    !params_base.speculative.has_neural_drafter() &&
-+                    !slot.audio_stream;
-+
-+                const bool use_ckpt_replay = use_ckpt_tgt || (use_ckpt_dft && !can_reval_dft_only);
 +
 +                const int64_t t_cl0 = hg.enabled ? ggml_time_us() : 0;
 +                common_sampler_ptr smpl_save(
@@ -6817,7 +6908,7 @@ index b458a17..af617ac 100644
  
                  GGML_ASSERT(spec_i_batch.size() == n_draft + 1);
                  GGML_ASSERT(slot.spec_draft_q.empty() || (slot.spec_draft_q.size() == slot.spec_draft.size()));
-@@ -4898,6 +5232,7 @@ private:
+@@ -4898,6 +5239,7 @@ private:
                  // drafters that fill no distribution fall back here
                  const bool use_rejection = slot.use_spec_rejection() && !slot.spec_draft_q.empty();
  
@@ -6825,7 +6916,7 @@ index b458a17..af617ac 100644
                  std::vector<llama_token> accepted;
                  if (!synth_probs.empty()) {
                      // synthetic acceptance replaces verification entirely, so it comes first
-@@ -4908,22 +5243,22 @@ private:
+@@ -4908,22 +5250,22 @@ private:
                      accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
                  } else if (use_rejection) {
                      accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_draft_q);
@@ -6855,7 +6946,20 @@ index b458a17..af617ac 100644
                          if (trace > 0) {
                              SLT_INF(slot, "accepted %2zu/%2zu draft tokens (restore checkpoint)\n", accepted.size() - 1, slot.spec_draft.size());
                          }
-@@ -4945,6 +5280,7 @@ private:
+@@ -4936,15 +5278,18 @@ private:
+ 
+                         SLT_DBG(slot, "restoring speculative checkpoint (pos_min = %d, pos_max = %d, size = %zu)\n", ckpt.pos_min, ckpt.pos_max, ckpt.size());
+ 
+-                        GGML_ASSERT(ckpt.load_tgt(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
++                        const bool ok_load_tgt = ckpt.load_tgt(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
++                        GGML_ASSERT(ok_load_tgt);
+ 
+                         if (slot.ctx_dft) {
+-                            GGML_ASSERT(ckpt.load_dft(slot.ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
++                            const bool ok_load_dft = ckpt.load_dft(slot.ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
++                            GGML_ASSERT(ok_load_dft);
+                         }
+ 
                          slot.mem.seq_rm(slot.id, ckpt.pos_max + 1, -1);
  
                          slot.prompt.tokens.keep_first(ckpt.n_tokens);
@@ -6863,7 +6967,7 @@ index b458a17..af617ac 100644
                          common_sampler_copy(smpl_save.get(), slot.smpl.get());
  
                          return;
-@@ -4955,12 +5291,16 @@ private:
+@@ -4955,12 +5300,16 @@ private:
                      SLT_INF(slot, "accepted %2zu/%2zu draft tokens\n", accepted.size() - 1, n_draft);
                  }
  
@@ -6881,7 +6985,7 @@ index b458a17..af617ac 100644
  
              size_t n_accepted = ids.size() - 1;
              if (slot.spec_is_replay && n_accepted > 0) {
-@@ -4989,8 +5329,105 @@ private:
+@@ -4989,8 +5338,135 @@ private:
              slot.sampled = ids.back(); // last accepted token
              SLT_DBG(slot, "add accepted tokens: sampled=%d, ids.size=%zu, n_draft=%zu\n", slot.sampled, ids.size(), n_draft);
  
@@ -6911,7 +7015,7 @@ index b458a17..af617ac 100644
 +                /* .need_dft_reval = */ need_dft_reval,
 +            });
 +        });
-+
+ 
 +        // Pass 2: if any slot rolled back a recurrent/hybrid draft context without target replay,
 +        // restore its pre-verify draft checkpoint and re-evaluate only the committed accepted tokens on ctx_dft.
 +        if (ctx_dft != nullptr &&
@@ -6919,17 +7023,31 @@ index b458a17..af617ac 100644
 +            const int32_t n_batch_dft = std::max<int32_t>(1, llama_n_batch(ctx_dft));
 +            common_batch dft_batch(ctx_dft);
 +
-+            auto flush_dft_batch = [&]() {
++            auto fail_dft_reval_slots = [&](int ret_dft) {
++                SRV_ERR("failed to re-evaluate draft context after speculative rollback, ret = %d\n", ret_dft);
++                for (auto & entry : spec_accepted) {
++                    if (!entry.need_dft_reval) {
++                        continue;
++                    }
++                    entry.dft_reval_failed = true;
++                    server_slot & slot = *entry.slot;
++                    send_error(slot, "failed to re-evaluate draft context after speculative rollback", ERROR_TYPE_SERVER);
++                    slot.release();
++                }
++            };
++
++            auto flush_dft_batch = [&]() -> bool {
 +                if (dft_batch.size() == 0) {
-+                    return;
++                    return true;
 +                }
 +                dft_batch.tokens.back().output = true;
 +                const int ret_dft = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, dft_batch.get());
-+                if (ret_dft != 0) {
-+                    SRV_ERR("failed to re-evaluate draft context after speculative rollback, ret = %d\n", ret_dft);
-+                    throw std::runtime_error("failed to re-evaluate draft context after speculative rollback");
-+                }
 +                dft_batch.clear();
++                if (ret_dft != 0) {
++                    fail_dft_reval_slots(ret_dft);
++                    return false;
++                }
++                return true;
 +            };
 +
 +            for (const auto & entry : spec_accepted) {
@@ -6940,13 +7058,18 @@ index b458a17..af617ac 100644
 +                const auto & ckpt = slot.spec_ckpt;
 +
 +                GGML_ASSERT(!ckpt.data_dft.empty());
-+                GGML_ASSERT(ckpt.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
++                const bool ok_load_dft = ckpt.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
++                GGML_ASSERT(ok_load_dft);
 +                if (!llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, ckpt.pos_max + 1, -1)) {
 +                    GGML_ABORT("failed to remove draft sequence %d with p0=%d, p1=-1\n", slot.id, ckpt.pos_max + 1);
 +                }
 +            }
 +
++            bool dft_reval_ok = true;
 +            for (const auto & entry : spec_accepted) {
++                if (!dft_reval_ok) {
++                    break;
++                }
 +                if (!entry.need_dft_reval) {
 +                    continue;
 +                }
@@ -6960,7 +7083,10 @@ index b458a17..af617ac 100644
 +
 +                // Keep each slot's re-eval tokens contiguous; flush before exceeding n_batch_dft
 +                if (dft_batch.size() > 0 && dft_batch.size() + n_reval > n_batch_dft) {
-+                    flush_dft_batch();
++                    if (!flush_dft_batch()) {
++                        dft_reval_ok = false;
++                        break;
++                    }
 +                }
 +
 +                for (int64_t k = 0; k < n_reval; ++k) {
@@ -6968,27 +7094,35 @@ index b458a17..af617ac 100644
 +                    GGML_ASSERT(tok != LLAMA_TOKEN_NULL);
 +                    dft_batch.add(tok, pos++, slot.id, false);
 +                    if (dft_batch.size() >= n_batch_dft) {
-+                        flush_dft_batch();
++                        if (!flush_dft_batch()) {
++                            dft_reval_ok = false;
++                            break;
++                        }
 +                    }
 +                }
 +            }
 +
-+            flush_dft_batch();
++            if (dft_reval_ok) {
++                (void) flush_dft_batch();
++            }
 +        }
 +
 +        // Pass 3: emit accepted tokens and handle stop conditions / slot release
 +        for (const auto & entry : spec_accepted) {
++            if (entry.dft_reval_failed) {
++                continue;
++            }
 +            server_slot & slot = *entry.slot;
 +            const auto & ids = entry.ids;
 +            const auto & spec_i_batch = entry.spec_i_batch;
 +            const size_t n_draft = entry.n_draft;
 +            const size_t n_accepted = entry.n_accepted;
- 
++
 +            bool released = false;
              for (size_t i = 0; i < ids.size(); ++i) {
                  completion_token_output result;
  
-@@ -5010,14 +5447,19 @@ private:
+@@ -5010,14 +5486,19 @@ private:
                      send_final_response(slot);
                      slot.release();
  
@@ -7010,7 +7144,7 @@ index b458a17..af617ac 100644
      }
  
      // context size of a single slot, capped by --kv-unified-per-slot and by the training context of the model
-@@ -6643,6 +7085,69 @@ void server_routes::init_routes() {
+@@ -6643,6 +7124,69 @@ void server_routes::init_routes() {
          res->ok(result->to_json());
          return res;
      };

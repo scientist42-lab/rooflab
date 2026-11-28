@@ -148,15 +148,15 @@ index 419a0eb..d2697f4 100644
      return ngram_cache;
  }
 diff --git a/common/sampling.cpp b/common/sampling.cpp
-index 078bfd9..16fc0cb 100644
+index 078bfd9..37ee7aa 100644
 --- a/common/sampling.cpp
 +++ b/common/sampling.cpp
-@@ -1097,3 +1097,56 @@ void common_sampling_add_grammar_triggers(common_params_sampling & sampling, con
+@@ -1097,3 +1097,107 @@ void common_sampling_add_grammar_triggers(common_params_sampling & sampling, con
          throw std::runtime_error("Error: no triggers set for lazy grammar!");
      }
  }
 +
-+bool common_sampler_get_penalty_counts(
++enum common_sampler_penalty_status common_sampler_get_penalty_counts(
 +        const struct common_sampler * gsmpl,
 +        std::vector<std::pair<llama_token, int32_t>> & out,
 +        float & penalty_repeat,
@@ -164,17 +164,16 @@ index 078bfd9..16fc0cb 100644
 +        float & penalty_present) {
 +    out.clear();
 +    if (gsmpl == nullptr) {
-+        return false;
++        return COMMON_SAMPLER_PENALTY_UNSUPPORTED;
 +    }
 +    const auto & p = gsmpl->params;
-+    const bool active =
-+        p.penalty_last_n > 0 &&
++    const bool active_weights =
 +        (p.penalty_repeat != 1.0f || p.penalty_freq != 0.0f || p.penalty_present != 0.0f);
-+    if (!active) {
-+        return false;
++    if (p.penalty_last_n == 0 || !active_weights) {
++        return COMMON_SAMPLER_PENALTY_NONE;
 +    }
-+    if ((size_t) p.penalty_last_n > gsmpl->prev.capacity) {
-+        return false;
++    if (p.penalty_last_n < 0 || (size_t) p.penalty_last_n > gsmpl->prev.capacity) {
++        return COMMON_SAMPLER_PENALTY_UNSUPPORTED;
 +    }
 +    bool has_penalties = false;
 +    for (const auto s : p.samplers) {
@@ -184,7 +183,7 @@ index 078bfd9..16fc0cb 100644
 +        }
 +    }
 +    if (!has_penalties) {
-+        return false;
++        return COMMON_SAMPLER_PENALTY_UNSUPPORTED;
 +    }
 +
 +    penalty_repeat  = p.penalty_repeat;
@@ -206,23 +205,85 @@ index 078bfd9..16fc0cb 100644
 +            out.emplace_back(tok, 1);
 +        }
 +    }
-+    return true;
++    return COMMON_SAMPLER_PENALTY_OK;
++}
++
++struct common_sampler * common_sampler_init_for_test(int32_t n_vocab, const struct common_params_sampling & params) {
++    llama_sampler_chain_params lparams = llama_sampler_chain_default_params();
++    lparams.no_perf = true;
++    llama_sampler * chain = llama_sampler_chain_init(lparams);
++
++    for (const auto cnstr : params.samplers) {
++        switch (cnstr) {
++            case COMMON_SAMPLER_TYPE_PENALTIES:
++                llama_sampler_chain_add(chain, llama_sampler_init_penalties(n_vocab, params.penalty_last_n, params.penalty_repeat, params.penalty_freq, params.penalty_present));
++                break;
++            case COMMON_SAMPLER_TYPE_TOP_K:
++                llama_sampler_chain_add(chain, llama_sampler_init_top_k(params.top_k));
++                break;
++            case COMMON_SAMPLER_TYPE_TOP_P:
++                llama_sampler_chain_add(chain, llama_sampler_init_top_p(params.top_p, params.min_keep));
++                break;
++            case COMMON_SAMPLER_TYPE_MIN_P:
++                llama_sampler_chain_add(chain, llama_sampler_init_min_p(params.min_p, params.min_keep));
++                break;
++            case COMMON_SAMPLER_TYPE_TEMPERATURE:
++                llama_sampler_chain_add(chain, llama_sampler_init_temp_ext(params.temp, params.dynatemp_range, params.dynatemp_exponent));
++                break;
++            default:
++                break;
++        }
++    }
++    llama_sampler_chain_add(chain, llama_sampler_init_greedy());
++
++    return new common_sampler {
++        /* .params  = */ params,
++        /* .grmr    = */ nullptr,
++        /* .rbudget = */ nullptr,
++        /* .chain   = */ chain,
++        /* .prev    = */ ring_buffer<llama_token>(std::max(32, params.n_prev)),
++        /* .cur     = */ {},
++        /* .cur_p   = */ {},
++        /* .rng     = */ std::mt19937(params.seed ^ 0x9e3779b9u),
++    };
++}
++
++llama_token common_sampler_sample_logits_for_test(struct common_sampler * gsmpl, const float * logits, int32_t n_vocab) {
++    GGML_ASSERT(gsmpl != nullptr && logits != nullptr && n_vocab > 0);
++    gsmpl->cur.resize((size_t) n_vocab);
++    for (int32_t i = 0; i < n_vocab; ++i) {
++        gsmpl->cur[i] = { i, logits[i], 0.0f };
++    }
++    gsmpl->cur_p = { gsmpl->cur.data(), gsmpl->cur.size(), -1, false };
++    llama_sampler_apply(gsmpl->chain, &gsmpl->cur_p);
++    GGML_ASSERT(gsmpl->cur_p.selected >= 0 && (size_t) gsmpl->cur_p.selected < gsmpl->cur_p.size);
++    return gsmpl->cur_p.data[gsmpl->cur_p.selected].id;
 +}
 diff --git a/common/sampling.h b/common/sampling.h
-index f19bd27..1ae1ee4 100644
+index f19bd27..0ee6348 100644
 --- a/common/sampling.h
 +++ b/common/sampling.h
-@@ -106,6 +106,14 @@ llama_token_data_array * common_sampler_get_candidates(struct common_sampler * g
+@@ -106,6 +106,24 @@ llama_token_data_array * common_sampler_get_candidates(struct common_sampler * g
  // get the last accepted token
  llama_token common_sampler_last(const struct common_sampler * gsmpl);
  
-+// Orion Wave-5 Slice W5-9B: extract active penalty counts from gsmpl->prev (returns false if inactive or out of window)
-+bool common_sampler_get_penalty_counts(
++enum common_sampler_penalty_status {
++    COMMON_SAMPLER_PENALTY_NONE = 0,
++    COMMON_SAMPLER_PENALTY_OK = 1,
++    COMMON_SAMPLER_PENALTY_UNSUPPORTED = 2,
++};
++
++// Orion Wave-5 Slice W5-9B: extract active penalty counts from gsmpl->prev (tri-state: NONE / OK / UNSUPPORTED)
++enum common_sampler_penalty_status common_sampler_get_penalty_counts(
 +        const struct common_sampler * gsmpl,
 +        std::vector<std::pair<llama_token, int32_t>> & out,
 +        float & penalty_repeat,
 +        float & penalty_freq,
 +        float & penalty_present);
++
++// Model-free test helpers for unit-testing common_sampler_get_penalty_counts against the real sampler chain
++struct common_sampler * common_sampler_init_for_test(int32_t n_vocab, const struct common_params_sampling & params);
++llama_token             common_sampler_sample_logits_for_test(struct common_sampler * gsmpl, const float * logits, int32_t n_vocab);
 +
  // print the sampler chain into a string
  std::string common_sampler_print(const struct common_sampler * gsmpl);
@@ -2203,7 +2264,7 @@ index efb6447..5fb889b 100644
                  if (S_v != 16 && S_v != 32 && S_v != 64 && S_v != 128) {
                      return false;
 diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
-index b47c5ad..ccb6002 100644
+index b47c5ad..45a9cce 100644
 --- a/ggml/src/ggml.c
 +++ b/ggml/src/ggml.c
 @@ -36,6 +36,7 @@
@@ -2266,7 +2327,7 @@ index b47c5ad..ccb6002 100644
  // ggml_norm
  
  static struct ggml_tensor * ggml_norm_impl(
-@@ -5526,6 +5552,26 @@ void ggml_flash_attn_ext_add_sinks(
+@@ -5526,6 +5552,31 @@ void ggml_flash_attn_ext_add_sinks(
      a->src[4] = sinks;
  }
  
@@ -2279,6 +2340,11 @@ index b47c5ad..ccb6002 100644
 +    }
 +
 +    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
++    float max_bias = 0.0f;
++    float logit_softcap = 0.0f;
++    memcpy(&max_bias,      (const float *) a->op_params + 1, sizeof(float));
++    memcpy(&logit_softcap, (const float *) a->op_params + 2, sizeof(float));
++    GGML_ASSERT(max_bias == 0.0f && logit_softcap == 0.0f);
 +    GGML_ASSERT(rel_table->type == GGML_TYPE_F32 && ggml_is_contiguous(rel_table));
 +    GGML_ASSERT(rel_pos->type == GGML_TYPE_I32 && ggml_is_contiguous(rel_pos));
 +    GGML_ASSERT(rel_table->ne[1] == a->src[0]->ne[2]);
@@ -2293,7 +2359,7 @@ index b47c5ad..ccb6002 100644
  // ggml_flash_attn_back
  
  struct ggml_tensor * ggml_flash_attn_back(
-@@ -6382,6 +6428,43 @@ struct ggml_tensor * ggml_gated_delta_net(
+@@ -6382,6 +6433,43 @@ struct ggml_tensor * ggml_gated_delta_net(
      return result;
  }
  

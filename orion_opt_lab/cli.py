@@ -46,33 +46,24 @@ from .diagnose import (
     diagnose_report_to_ascii,
     diagnose_session,
 )
-try:
-    from .doe_tuner import (
-        PRESET_FACTOR_SPACES,
-        generate_morris_design,
-        generate_taguchi_design,
-    )
-    _HAS_DOE = True
-except ImportError:
-    PRESET_FACTOR_SPACES = {}
-    _HAS_DOE = False
+from .doe_tuner import (
+    PRESET_FACTOR_SPACES,
+    generate_morris_design,
+    generate_taguchi_design,
+)
 from .domain_bench import (
     classify_prompt_domain,
     collect_self_distillation_dataset,
     export_prompts_jsonl,
     list_domains,
 )
-try:
-    from .evolve import (
-        EvolutionCandidate,
-        archive_summary,
-        init_archive,
-        record_candidate,
-        select_diverse_parents,
-    )
-    _HAS_EVOLVE = True
-except ImportError:
-    _HAS_EVOLVE = False
+from .evolve import (
+    EvolutionCandidate,
+    archive_summary,
+    init_archive,
+    record_candidate,
+    select_diverse_parents,
+)
 from .hw_probe import (
     compile_hw_probe,
     fit_silicon_parameters,
@@ -242,8 +233,12 @@ def cmd_auto_plan(args: argparse.Namespace) -> int:
 
 def cmd_ledger(args: argparse.Namespace) -> int:
     if args.ledger_cmd == "verify":
-        res = verify_ledger(args.path)
-        print(json.dumps(res, indent=2))
+        res = verify_ledger(
+            args.path,
+            min_entries=args.min_entries,
+            expect_head=args.expect_head,
+        )
+        print(json.dumps(res, indent=2, allow_nan=False))
         return 0 if res["ok"] else 1
     if args.ledger_cmd == "export-md":
         md = export_ledger_markdown(args.path)
@@ -253,11 +248,17 @@ def cmd_ledger(args: argparse.Namespace) -> int:
             print(md)
         return 0
     if args.ledger_cmd == "import-legacy":
-        n = import_legacy_runs_jsonl(args.src, args.dst)
-        res = verify_ledger(args.dst)
-        print(json.dumps({"imported": n, "verify": res}, indent=2))
+        n = import_legacy_runs_jsonl(args.src, args.dst, force=args.force)
+        res = verify_ledger(args.dst, min_entries=max(1, n))
+        print(json.dumps({"imported": n, "verify": res}, indent=2, allow_nan=False))
         return 0 if res["ok"] else 1
     if args.ledger_cmd == "append":
+        meta: dict[str, Any] = {}
+        if getattr(args, "exempt_reason", None):
+            meta["exempt_ab_pairs"] = True
+            meta["exempt_reason"] = args.exempt_reason
+        if getattr(args, "parity_exception_note", None):
+            meta["parity_exception_note"] = args.parity_exception_note
         entry = LedgerEntry(
             seq=0,
             timestamp_utc="",
@@ -278,9 +279,10 @@ def cmd_ledger(args: argparse.Namespace) -> int:
             vm_swap_kb=args.vm_swap,
             unit_tests_passed=args.unit_tests,
             notes=args.notes,
+            metadata=meta,
         )
         rec = append_entry(args.path, entry, enforce_invariants=not args.no_enforce)
-        print(json.dumps(rec, indent=2, ensure_ascii=False))
+        print(json.dumps(rec, indent=2, ensure_ascii=False, allow_nan=False))
         return 0
     return 2
 
@@ -457,9 +459,6 @@ def cmd_perf(args: argparse.Namespace) -> int:
 
 
 def cmd_doe(args: argparse.Namespace) -> int:
-    if not _HAS_DOE:
-        print("ERROR: doe_tuner module is not installed in this distribution.", file=sys.stderr)
-        return 2
     if args.doe_cmd == "presets":
         print(json.dumps({k: [{"name": f.name, "levels": f.levels} for f in v] for k, v in PRESET_FACTOR_SPACES.items()}, indent=2))
         return 0
@@ -557,6 +556,9 @@ def cmd_gate(args: argparse.Namespace) -> int:
         model_gib=args.model_gib,
         cache_ram_gib=args.cache_ram_gib,
         avail_ram_gib=args.avail_ram_gib,
+        allow_no_vram=args.allow_no_vram,
+        max_majflt_delta=args.max_majflt,
+        deterministic_moe_commit=not args.no_deterministic_moe_commit,
     )
     if args.json:
         Path(args.json).write_text(json.dumps(rep, indent=2, allow_nan=False), encoding="utf-8")
@@ -585,9 +587,6 @@ def cmd_cuda_bench(args: argparse.Namespace) -> int:
 
 
 def cmd_evolve(args: argparse.Namespace) -> int:
-    if not _HAS_EVOLVE:
-        print("ERROR: evolve module is not installed in this distribution.", file=sys.stderr)
-        return 2
     if args.ev_cmd == "init":
         res = init_archive(args.archive, slice_id=args.slice_id, arch=args.arch, baseline_bw_gbs=args.baseline_bw)
         print(json.dumps(res, indent=2))
@@ -1018,12 +1017,15 @@ def build_parser() -> argparse.ArgumentParser:
     lsub = pl.add_subparsers(dest="ledger_cmd", required=True)
     lv = lsub.add_parser("verify")
     lv.add_argument("path")
+    lv.add_argument("--min-entries", type=int, default=1, help="Minimum required ledger entries (default: 1)")
+    lv.add_argument("--expect-head", help="Optional expected head entry_hash (full or >=10-char prefix)")
     le = lsub.add_parser("export-md")
     le.add_argument("path")
     le.add_argument("--out")
     li = lsub.add_parser("import-legacy")
     li.add_argument("src")
     li.add_argument("dst")
+    li.add_argument("--force", action="store_true", help="Overwrite destination ledger if it already exists")
     la = lsub.add_parser("append")
     la.add_argument("path")
     la.add_argument("--slice-id", required=True)
@@ -1033,16 +1035,18 @@ def build_parser() -> argparse.ArgumentParser:
     la.add_argument("--kill-switch", required=True)
     la.add_argument("--verdict", required=True, choices=["KEPT", "REVERTED", "DISPROVEN", "IN_REVIEW"])
     la.add_argument("--ab-won", type=int, default=0)
-    la.add_argument("--ab-total", type=int, default=4)
+    la.add_argument("--ab-total", type=int, default=0)
     la.add_argument("--pp-delta", type=float)
     la.add_argument("--tg-delta", type=float)
-    la.add_argument("--parity", default="BIT_EXACT", choices=["BIT_EXACT", "KLD_PASS", "FAIL", "NOT_RUN"])
+    la.add_argument("--parity", default="NOT_RUN", choices=["BIT_EXACT", "KLD_PASS", "BIT_EXACT_4OF5", "FAIL", "NOT_RUN"])
     la.add_argument("--kld-delta", type=float)
     la.add_argument("--peak-vram", type=int, default=0)
     la.add_argument("--vram-cap", type=int, default=3900)
     la.add_argument("--vm-swap", type=int, default=0)
-    la.add_argument("--unit-tests", default="PASS")
+    la.add_argument("--unit-tests", default="UNKNOWN")
     la.add_argument("--notes", default="")
+    la.add_argument("--exempt-reason", help="Explicit justification when exempting a KEPT entry from >=3/3 A/B wins")
+    la.add_argument("--parity-exception-note", help="Explicit note required when --parity BIT_EXACT_4OF5")
     la.add_argument("--no-enforce", action="store_true")
     pl.set_defaults(func=cmd_ledger)
 
@@ -1133,17 +1137,16 @@ def build_parser() -> argparse.ArgumentParser:
     pfmf.add_argument("--stat-path", help="Optional override path to /proc/<pid>/stat file")
     ppf.set_defaults(func=cmd_perf)
 
-    if _HAS_DOE:
-        pdoe = sub.add_parser("doe", help="Morris screening and Taguchi orthogonal array DoE planner")
-        dsub = pdoe.add_subparsers(dest="doe_cmd", required=True)
-        dsub.add_parser("presets", help="List built-in Orion, RTX 3090, and Strix Halo factor spaces")
-        dm = dsub.add_parser("morris", help="Generate Morris OAT screening plan")
-        dm.add_argument("--preset", required=True, choices=sorted(PRESET_FACTOR_SPACES.keys()))
-        dm.add_argument("--trajectories", type=int, default=4)
-        dm.add_argument("--seed", type=int, default=42)
-        dt = dsub.add_parser("taguchi", help="Generate Taguchi orthogonal array plan (L4/L8/L9/L16)")
-        dt.add_argument("--preset", required=True, choices=sorted(PRESET_FACTOR_SPACES.keys()))
-        pdoe.set_defaults(func=cmd_doe)
+    pdoe = sub.add_parser("doe", help="Morris screening and Taguchi orthogonal array DoE planner")
+    dsub = pdoe.add_subparsers(dest="doe_cmd", required=True)
+    dsub.add_parser("presets", help="List built-in Orion, RTX 3090, and Strix Halo factor spaces")
+    dm = dsub.add_parser("morris", help="Generate Morris OAT screening plan")
+    dm.add_argument("--preset", required=True, choices=sorted(PRESET_FACTOR_SPACES.keys()))
+    dm.add_argument("--trajectories", type=int, default=4)
+    dm.add_argument("--seed", type=int, default=42)
+    dt = dsub.add_parser("taguchi", help="Generate Taguchi orthogonal array plan (L4/L8/L9/L16)")
+    dt.add_argument("--preset", required=True, choices=sorted(PRESET_FACTOR_SPACES.keys()))
+    pdoe.set_defaults(func=cmd_doe)
 
     pdom = sub.add_parser("domain", help="Application-adaptive prompt suites and on-policy self-distillation")
     domsub = pdom.add_subparsers(dest="domain_cmd", required=True)
@@ -1190,6 +1193,13 @@ def build_parser() -> argparse.ArgumentParser:
     pg.add_argument("--check-parity", action="store_true", help="Enforce 100 pct bit-exact stdout parity")
     pg.add_argument("--parity-regex", help="Optional regex extracting token output region for parity hash")
     pg.add_argument("--vram-cap", type=float, default=3900.0)
+    pg.add_argument("--allow-no-vram", action="store_true", help="Allow CPU-only runs without GPU VRAM telemetry")
+    pg.add_argument("--max-majflt", type=int, help="Optional hard cap on per-run major page fault delta")
+    pg.add_argument(
+        "--no-deterministic-moe-commit",
+        action="store_true",
+        help="Do not auto-inject ORION_MOE_DETERMINISTIC_COMMIT=1 during parity checks",
+    )
     pg.add_argument(
         "--vram-poll-ms",
         type=int,
@@ -1228,35 +1238,34 @@ def build_parser() -> argparse.ArgumentParser:
     cbp.add_argument("--arch", default="sm_61", choices=["sm_61", "sm_86"])
     pcb.set_defaults(func=cmd_cuda_bench)
 
-    if _HAS_EVOLVE:
-        pev = sub.add_parser("evolve", help="OpenEvolve/AutoKernel MAP-Elites archive & 5-stage anti-cheat gate")
-        evsub = pev.add_subparsers(dest="ev_cmd", required=True)
-        evi = evsub.add_parser("init")
-        evi.add_argument("archive")
-        evi.add_argument("--slice-id", required=True)
-        evi.add_argument("--arch", default="sm_61")
-        evi.add_argument("--baseline-bw", type=float, default=0.0)
-        evr = evsub.add_parser("record")
-        evr.add_argument("archive")
-        evr.add_argument("--cand-id", required=True)
-        evr.add_argument("--slice-id", required=True)
-        evr.add_argument("--parent-id", default="root")
-        evr.add_argument("--arch", default="sm_61")
-        evr.add_argument("--shape", default="default")
-        evr.add_argument("--mutation", required=True)
-        evr.add_argument("--regs", type=int, required=True)
-        evr.add_argument("--spill", type=int, default=0)
-        evr.add_argument("--occ", type=float, required=True)
-        evr.add_argument("--bw", type=float, required=True)
-        evr.add_argument("--speedup", type=float, required=True)
-        evr.add_argument("--stages-passed", default="ptx_gate,smoke,edge_sweep,parity_kld,l2_cold_bench")
-        evr.add_argument("--notes", default="")
-        evs = evsub.add_parser("select")
-        evs.add_argument("archive")
-        evs.add_argument("-k", type=int, default=3)
-        evst = evsub.add_parser("status")
-        evst.add_argument("archive")
-        pev.set_defaults(func=cmd_evolve)
+    pev = sub.add_parser("evolve", help="OpenEvolve/AutoKernel MAP-Elites archive & 5-stage anti-cheat gate")
+    evsub = pev.add_subparsers(dest="ev_cmd", required=True)
+    evi = evsub.add_parser("init")
+    evi.add_argument("archive")
+    evi.add_argument("--slice-id", required=True)
+    evi.add_argument("--arch", default="sm_61")
+    evi.add_argument("--baseline-bw", type=float, default=0.0)
+    evr = evsub.add_parser("record")
+    evr.add_argument("archive")
+    evr.add_argument("--cand-id", required=True)
+    evr.add_argument("--slice-id", required=True)
+    evr.add_argument("--parent-id", default="root")
+    evr.add_argument("--arch", default="sm_61")
+    evr.add_argument("--shape", default="default")
+    evr.add_argument("--mutation", required=True)
+    evr.add_argument("--regs", type=int, required=True)
+    evr.add_argument("--spill", type=int, default=0)
+    evr.add_argument("--occ", type=float, required=True)
+    evr.add_argument("--bw", type=float, required=True)
+    evr.add_argument("--speedup", type=float, required=True)
+    evr.add_argument("--stages-passed", default="ptx_gate,smoke,edge_sweep,parity_kld,l2_cold_bench")
+    evr.add_argument("--notes", default="")
+    evs = evsub.add_parser("select")
+    evs.add_argument("archive")
+    evs.add_argument("-k", type=int, default=3)
+    evst = evsub.add_parser("status")
+    evst.add_argument("archive")
+    pev.set_defaults(func=cmd_evolve)
 
     pep = sub.add_parser("export-patches", help="Export PII-free grouped llama.cpp patches + kill-switch manifest")
     pep.add_argument("--repo", required=True)

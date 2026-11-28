@@ -12017,7 +12017,7 @@ index c9bcbc2..1554438 100644
          return false;
      }
 diff --git a/ggml/src/ggml-cuda/mmq.cuh b/ggml/src/ggml-cuda/mmq.cuh
-index be2f114..5267506 100644
+index be2f114..abc8763 100644
 --- a/ggml/src/ggml-cuda/mmq.cuh
 +++ b/ggml/src/ggml-cuda/mmq.cuh
 @@ -230,7 +230,54 @@ struct ggml_cuda_mmq_config {
@@ -12343,7 +12343,7 @@ index be2f114..5267506 100644
  
  #ifdef TURING_MMA_AVAILABLE
      constexpr bool fusion_available = true;
-@@ -1043,16 +1111,16 @@ static __global__ void mul_mat_q(
+@@ -1043,16 +1111,29 @@ static __global__ void mul_mat_q(
  #endif // BLACKWELL_MMA_AVAILABLE
  
      // Skip unused template specializations for faster compilation (the host only uses 4-bit src1 with native FP4):
@@ -12354,6 +12354,19 @@ index be2f114..5267506 100644
          return;
      }
  
++    if constexpr (v7_opt) {
++        constexpr ggml_cuda_mmq_config cfg_opt = ggml_cuda_mmq_get_config(type, J, fallback, prec_src1, true);
++        constexpr ggml_cuda_mmq_config cfg_def = ggml_cuda_mmq_get_config(type, J, fallback, prec_src1, false);
++        static_assert(
++            cfg_opt.type == GGML_TYPE_COUNT ||
++            (cfg_opt.nthreads    == cfg_def.nthreads &&
++             cfg_opt.I           == cfg_def.I &&
++             cfg_opt.K_vram      == cfg_def.K_vram &&
++             cfg_opt.sram_layout == cfg_def.sram_layout &&
++             !cfg_opt.stream_k),
++            "v7_opt config variant may only alter occupancy/unroll and must not enable stream_k");
++    }
++
      constexpr int warp_size = ggml_cuda_get_physical_warp_size();
 -    constexpr int nwarps    = ggml_cuda_mmq_get_nthreads(type, J, fallback, prec_src1) / warp_size;
 +    constexpr int nwarps    = ggml_cuda_mmq_get_nthreads(type, J, fallback, prec_src1, v7_opt) / warp_size;
@@ -12363,7 +12376,7 @@ index be2f114..5267506 100644
  
      const uint32_t nti = (nrows_x + I - 1) / I; // Number of tiles in I direction
  
-@@ -1073,7 +1141,7 @@ static __global__ void mul_mat_q(
+@@ -1073,7 +1154,7 @@ static __global__ void mul_mat_q(
      __syncthreads();
  
      // The fused kernel needs the whole K range of a tile in one block, so it always uses tiling.
@@ -12372,7 +12385,7 @@ index be2f114..5267506 100644
          // The fused kernel writes the GLU of I/2 up rows and I/2 gate rows per tile.
          constexpr int I_dst = has_fusion ? I/2 : I;
  
-@@ -1139,14 +1207,14 @@ static __global__ void mul_mat_q(
+@@ -1139,14 +1220,14 @@ static __global__ void mul_mat_q(
          const float * gate_scale_tile = gate_scale && ids_dst ? gate_scale + zt : gate_scale;
  
          constexpr bool fixup = false;
@@ -12390,7 +12403,7 @@ index be2f114..5267506 100644
      constexpr int blocks_per_iter = ITER_K / qk;
  
      // kbc == k block continuous, current index in continuous ijk space.
-@@ -1479,21 +1547,21 @@ static size_t mmq_get_nbytes_shared(const ggml_cuda_mmq_config & config, const i
+@@ -1479,21 +1560,21 @@ static size_t mmq_get_nbytes_shared(const ggml_cuda_mmq_config & config, const i
      return nbs_ids + nbs_x + GGML_PAD(nbs_y, config.nthreads*sizeof(int));
  }
  
@@ -12415,7 +12428,7 @@ index be2f114..5267506 100644
  
      const int I_dst = has_fusion ? config.I/2 : config.I; // Rows of dst per tile, see mul_mat_q.
      const int nti   = (args.nrows_x + I_dst - 1) / I_dst;
-@@ -1520,15 +1588,21 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
+@@ -1520,18 +1601,26 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
      const uint3 channel_ratio_fd   = init_fastdiv_values(channel_ratio);
      const uint3 sample_ratio_fd    = init_fastdiv_values(sample_ratio);
  
@@ -12439,7 +12452,12 @@ index be2f114..5267506 100644
          return;
      }
  
-@@ -1602,83 +1676,76 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
++    GGML_ASSERT(!v7_opt || !config.stream_k);
++
+     // Stream-K adds scheduling and fixup overhead when regular tiling already provides enough parallel work.
+     const int ntiles_dst = args.ntj * nti * ntzw;
+     const int tiles_nwaves = (ntiles_dst + nsm - 1) / nsm;
+@@ -1602,83 +1691,76 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
           ntj_fd);
  }
  

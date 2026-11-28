@@ -739,15 +739,28 @@ class TestDiagnoseEngine(unittest.TestCase):
             self.assertLess(ed["workload_counters"]["cpu_bytes"], 1_000_000.0)
             self.assertLess(ed["workload_counters"]["gpu_bytes"], 165_000_000.0)
 
-        # 2) Direct call to sample_live_host_health() must never raise TypeError on real /proc/stat
-        snap = sample_live_host_health()
+        # 2) Sample host health with mocked NVML sidecar (avoids live GPU contention under load)
+        from unittest import mock
+
+        class _FakeNvmlIdle:
+            def __init__(self, _idx: int = 0) -> None:
+                self.closed = False
+
+            def open(self) -> bool:
+                return False
+
+            def close(self) -> None:
+                self.closed = True
+
+        with mock.patch("orion_opt_lab.diagnose.NvmlSidecar", _FakeNvmlIdle):
+            snap = sample_live_host_health()
         self.assertIsInstance(snap, dict)
         if "steal_pct" in snap:
             self.assertGreaterEqual(snap["steal_pct"], 0.0)
             self.assertLessEqual(snap["steal_pct"], 100.0)
         if "vm_swap_kb" in snap:
             self.assertGreaterEqual(snap["vm_swap_kb"], 0)
-        # Verify evaluate_l0_health consumes the live snapshot cleanly
+        # Verify evaluate_l0_health consumes the snapshot cleanly
         sil = _make_p52_silicon()
         l0 = evaluate_l0_health(sil, snap, 10.0)
         self.assertIn(l0["health_status"], ("PASS", "WARN", "FAIL"))
@@ -756,7 +769,6 @@ class TestDiagnoseEngine(unittest.TestCase):
         self.assertEqual(l0_clean["health_status"], "PASS")
 
         # 3) Mocked NvmlSidecar verifying exact hw_probe_v2.sample() key extraction
-        from unittest import mock
 
         class _FakeNvml:
             def __init__(self, _idx: int = 0) -> None:

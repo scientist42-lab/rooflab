@@ -31,22 +31,33 @@ def _has_nonfinite(obj: object) -> bool:
 
 
 def audit_repo(root: pathlib.Path) -> list[str]:
+    root_res = root.resolve()
+    if not root_res.is_dir():
+        return [f"[INVALID_ROOT] {root}: does not exist or is not a directory"]
+
     errors: list[str] = []
+    scanned = 0
 
     # 1. Python AST check across entire repository
-    py_files = sorted(p for p in root.rglob("*.py") if ".git" not in p.parts)
+    py_files = sorted(
+        p for p in root_res.rglob("*.py") if ".git" not in p.relative_to(root_res).parts
+    )
     for pf in py_files:
+        scanned += 1
         try:
             src = pf.read_text(encoding="utf-8")
             ast.parse(src, filename=str(pf))
         except Exception as exc:
-            errors.append(f"[PY_AST] {pf.relative_to(root)}: {exc}")
+            errors.append(f"[PY_AST] {pf.relative_to(root_res)}: {exc}")
 
     # 2. Markdown relative link, image asset, and dash checks
-    md_files = sorted(p for p in root.rglob("*.md") if ".git" not in p.parts)
+    md_files = sorted(
+        p for p in root_res.rglob("*.md") if ".git" not in p.relative_to(root_res).parts
+    )
     link_re = re.compile(r"!\[[^\]]*\]\(([^)]+)\)|\[[^\]]+\]\(([^)]+)\)")
     for md in md_files:
-        rel_md = md.relative_to(root)
+        scanned += 1
+        rel_md = md.relative_to(root_res)
         txt = md.read_text(encoding="utf-8", errors="replace")
         if "\u2014" in txt or "\u2013" in txt:
             errors.append(f"[DASH] {rel_md}: contains em-dash or en-dash")
@@ -58,12 +69,18 @@ def audit_repo(root: pathlib.Path) -> list[str]:
             if not target:
                 continue
             resolved = (md.parent / target).resolve()
+            if not resolved.is_relative_to(root_res):
+                errors.append(f"[LINK_ESCAPE] {rel_md} -> {href} resolves outside repo root")
+                continue
             if not resolved.exists():
                 errors.append(f"[BROKEN_LINK] {rel_md} -> {href}")
 
     # 3. Strict JSON & JSONL parsing (no NaN/Infinity)
-    for jf in sorted(p for p in root.rglob("*.json") if ".git" not in p.parts):
-        rel_j = jf.relative_to(root)
+    for jf in sorted(
+        p for p in root_res.rglob("*.json") if ".git" not in p.relative_to(root_res).parts
+    ):
+        scanned += 1
+        rel_j = jf.relative_to(root_res)
         try:
             data = json.loads(jf.read_text(encoding="utf-8"))
             if _has_nonfinite(data):
@@ -71,8 +88,11 @@ def audit_repo(root: pathlib.Path) -> list[str]:
         except Exception as exc:
             errors.append(f"[BAD_JSON] {rel_j}: {exc}")
 
-    for jlf in sorted(p for p in root.rglob("*.jsonl") if ".git" not in p.parts):
-        rel_jl = jlf.relative_to(root)
+    for jlf in sorted(
+        p for p in root_res.rglob("*.jsonl") if ".git" not in p.relative_to(root_res).parts
+    ):
+        scanned += 1
+        rel_jl = jlf.relative_to(root_res)
         for lineno, line in enumerate(jlf.read_text(encoding="utf-8").splitlines(), start=1):
             if not line.strip():
                 continue
@@ -83,23 +103,41 @@ def audit_repo(root: pathlib.Path) -> list[str]:
             except Exception as exc:
                 errors.append(f"[BAD_JSONL] {rel_jl}:{lineno}: {exc}")
 
-    # 4. Patch manifest vs actual patch files check
-    manifest = root / "patches" / "MANIFEST.md"
+    # 4. Patch manifest vs actual patch files check (bidirectional)
+    patches_dir = root_res / "patches"
+    manifest = patches_dir / "MANIFEST.md"
     if manifest.exists():
         mtxt = manifest.read_text(encoding="utf-8")
+        referenced_patches: set[pathlib.Path] = set()
         for m in re.finditer(r"`([A-Za-z0-9_./-]+\.patch)`", mtxt):
             patch_rel = m.group(1)
-            candidate = root / "patches" / patch_rel
+            candidate = (patches_dir / patch_rel).resolve()
+            if not candidate.is_relative_to(root_res):
+                errors.append(f"[LINK_ESCAPE] patches/MANIFEST.md -> {patch_rel}")
+                continue
+            referenced_patches.add(candidate)
             if not candidate.exists():
                 errors.append(f"[MISSING_PATCH] patches/MANIFEST.md -> {patch_rel}")
+        for on_disk in sorted(patches_dir.rglob("*.patch")):
+            if on_disk.resolve() not in referenced_patches:
+                errors.append(
+                    f"[ORPHAN_PATCH] {on_disk.relative_to(root_res)} is not listed in patches/MANIFEST.md"
+                )
 
     # 5. Layer-0 silicon profile schema sanity
-    profiles_dir = root / "profiles"
+    profiles_dir = root_res / "profiles"
     if profiles_dir.exists():
         for prof in sorted(profiles_dir.glob("*.json")):
-            data = json.loads(prof.read_text(encoding="utf-8"))
-            if "gpu_device" not in data and "gpu" not in data:
-                errors.append(f"[BAD_PROFILE] {prof.relative_to(root)}: missing gpu/gpu_device key")
+            try:
+                data = json.loads(prof.read_text(encoding="utf-8"))
+            except Exception as exc:
+                errors.append(f"[BAD_PROFILE] {prof.relative_to(root_res)}: {exc}")
+                continue
+            if not isinstance(data, dict) or ("gpu_device" not in data and "gpu" not in data):
+                errors.append(f"[BAD_PROFILE] {prof.relative_to(root_res)}: missing gpu/gpu_device key")
+
+    if scanned == 0:
+        errors.append(f"[NO_FILES_SCANNED] {root_res}: 0 repository files scanned")
 
     return errors
 

@@ -2,7 +2,7 @@
 
 - **Status:** Drafts prepared for maintainer/author review only (zero `gh pr create` calls; zero `ORION_DISABLE_*` fork flags in upstream diffs).
 - **Target Base:** `ggml-org/llama.cpp` `master` (`b12631`, commit `e300919`, verified clean-room against upstream symbols and file locations).
-- **Engineering Invariants:** Zero quality loss (`100% BIT_EXACT` greedy parity on verified PR #1/#2/#5/#6 A/B gates; `4/5` presets `BIT_EXACT` + `3,896/3,896` CUDA ops PASS on PR #3), `+0 MiB` runtime VRAM overhead (or `<= 44 KiB` pre-allocated deterministic scratch in RFC #4), zero external dependencies, minimal localized diffs following `ggerganov` / `slaren` / `JohannesGaessler` upstream style.
+- **Engineering Invariants:** Strict parity & quality gates (`100% BIT_EXACT` greedy parity on verified PR #1/#2/#5/#6 A/B gates; `4/5` presets / `13/15` pair-domains `BIT_EXACT` + `3,896/3,896` CUDA ops PASS on PR #3, with the 2 Pair-2 OFF `Inkling-2` diffs traced to `ORION_MOE_DETERMINISTIC_COMMIT=0` async DMA timing), `+0 MiB` runtime VRAM overhead (or `<= 44 KiB` pre-allocated deterministic scratch in RFC #4), zero external dependencies, minimal localized diffs following `ggerganov` / `slaren` / `JohannesGaessler` upstream style.
 - **Submission Order:** Strictly ranked by community breadth, diff minimality, and zero-risk maintainability:
   1. **PR #1 (Priority 1 - Ready + Patch Exported - All Hardware / All Temperatures):** `perf(sampling): O(penalty_last_n) direct-indexed llama_sampler_penalties_apply()` (`33 LOC` core + `108 LOC` unit tests in `patches/upstream_pr1_penalty_opt.patch`)
   2. **PR #2 (Priority 2 - Ready - All Hardware / Speculative Server):** `perf(speculative): skip unused sampler clone and add greedy verify fast path` (`~90 LOC`)
@@ -19,8 +19,8 @@
 |---|---|---|---:|---|---|---|
 | **1** | **PR (Ready, Patch Exported)** | `src/llama-sampler.cpp`, `tests/test-sampling.cpp` (`patches/upstream_pr1_penalty_opt.patch`) | `33` (+`108` test) | **All CPUs/GPUs** (x86, ARM, Apple Silicon, CUDA, Vulkan, Metal), **all `temp >= 0`** | **Live P52 (`16/16 BIT_EXACT`):** micro-bench **`4,852x`** (`1,455.6 -> 0.30 us/tok`); primary `KEEP` gate `LFM3` `temp=0` **`+7.19%`** (`4/4 STAT_WIN`, `95% CI [+5.31%, +9.08%]`, `verify_us 43.7x`); `LFM2.5-24B` `temp=0` `+3.84%` (med `+5.88%`, `42.8x` verify); indicative 2-pair `temp=0.1` (`N=2` underpowered): `LFM3` `+6.43%` (`6.8x` verify), `LFM2.5-24B` `+7.60%` (`6.9x` verify). Fast GPUs (`RTX 3090/4090`, `H100`, `M-series`): **`+15%..+100%`** | `100% BIT_EXACT` (`16/16` pairs); `git apply --check` clean on `e300919` |
 | **2** | **PR (Ready)** | `tools/server/server-context.cpp`, `common/speculative.{h,cpp}`, `tests/test-sampling.cpp` | `~90` | **All CPUs/GPUs** running speculative decoding in `llama-server` | **Live P52:** `smpl_clone 381 -> 0.2 us`, `verify 1,578 -> 171 us` (`+3.15%..+5.05%` P52; **`+15%..+35%`** on `3-6 ms/step` GPUs) | `100% BIT_EXACT`; clean 2-commit split |
-| **3** | **PR (Ready, Part A Only)** | `ggml/src/ggml-cuda/mmq-config-pascal-dp4a.cuh`, `mmq-vec-dot.cuh`, `mmq.cuh`, `mmq.cu` | `~140` (`W5` slice) | **Pascal `sm_61`** (`GTX 1060-1080 Ti`, `Titan Xp`, `Quadro P1000-P6000`); `0` impact on `sm_75+` | **Live P52 (`W5-1E-v2`):** **`LFM3 +10.29%`** (`3/3 STAT_WIN`, `pp +3.15%`, `code +15.34%`, `json +18.39%`), **`Qwen3.6 +10.83%`** (`3/3 STAT_WIN`), **`gemma-4-E2B +2.32%`** (`3/3 STAT_WIN`), `0 B` spill, `3,896/3,896` ops PASS *(Part B `Q8_0` `LDS.128` falsified at `-4.09%` E2E / `-6.38%` `pp8` and excluded)* | `4/5` presets `100% BIT_EXACT` (`1` late char-480 stochastic tie on `Inkling-2`); `0 B` spill verified via `ptxas -v` |
-| **4** | **RFC -> PR** | `ggml/src/ggml-cuda/mmvq.cu` | `~140` | **High-SM CUDA (`N_SM >= 32`: `T4`/`L4`/`A100`/`H100`/`Blackwell`)**; disabled on low-SM GPUs | Matmul ceiling: **`+4.8%..+11.2%`** (`L4`), **`+3.4%..+22.4%`** (`T4`), **`+15.8%..+84.5%`** (`A100`), **`+18.1%..+90.8%`** (`Blackwell`) on `B=1..8` | Deterministic L2 scratch reduction (no `atomicAdd`); CUDA Graph safe |
+| **3** | **PR (Ready, Part A Only)** | `ggml/src/ggml-cuda/mmq-config-pascal-dp4a.cuh`, `mmq-vec-dot.cuh`, `mmq.cuh`, `mmq.cu` | `~140` (`W5` slice) | **Pascal `sm_61`** (`GTX 1060-1080 Ti`, `Titan Xp`, `Quadro P1000-P6000`); `0` impact on `sm_75+` | **Live P52 (`W5-1E-v2`):** **`LFM3 +10.29%`** (`3/3 STAT_WIN`, `pp +3.15%`, `code +15.34%`, `json +18.39%`), **`Qwen3.6 +10.83%`** (`3/3 STAT_WIN`; server `pp -8.42%` noisy), **`gemma-4-E2B +2.32%`** (`3/3 STAT_WIN`), `0 B` spill, `3,896/3,896` ops PASS *(Part B `Q8_0` `LDS.128` falsified at `-4.09%` E2E / `-6.38%` `pp8` and excluded)* | `4/5` presets (`13/15` pair-domains) `BIT_EXACT`; `2` Pair-2 OFF `Inkling-2` diffs traced to `ORION_MOE_DETERMINISTIC_COMMIT=0` async DMA race; `0 B` spill verified via `ptxas -v` |
+| **4** | **RFC -> PR** | `ggml/src/ggml-cuda/mmvq.cu` | `~140` | **High-SM CUDA (`N_SM >= 32`: `T4`/`L4`/`A100`/`H100`/`Blackwell`)**; disabled on low-SM GPUs | Matmul ceiling (5 models x `B=1..8`, monotonic post-C3 `wave_eff_LT`): **`+0.0%..+6.8%`** (`L4`), **`+0.0%..+12.4%`** (`T4`), **`+4.1%..+50.1%`** (`A100`), **`+0.0%..+64.2%`** (`Blackwell`); `+0.0%` (`P1000`) | Deterministic L2 scratch reduction (no `atomicAdd`); CUDA Graph safe |
 | **5** | **PR (Ready, Verified Live)** | `ggml/src/ggml-cpu/ggml-cpu.c`, `ggml/src/ggml-cpu/ops.cpp` | `+4` net (`~18` logic) | **AVX2/FMA CPUs** running long-context (`>= 4K` active span) DDR4-offloaded `Q8_0` KV with speculative / multi-slot batches (`B=2..8`) | **Live P52 (`12/12 STAT_WIN`, `14/14 BIT_EXACT`):** **`Qwen3.6-35B-128K` `32K` `8.02 -> 10.84 t/s` (`+35.23%`, `-179.4 ms/verify`)**; **`Inkling-2-128K-solo` `64K` `7.26 -> 8.05 t/s` (`+10.90%`, `-71.4 ms/verify`)**, `32K` **`+6.01%`**, `2K` `+0.18%` neutral; CPU micro-bench `-22.7%..-39.0%` *(replaces falsified `W5-11` `BT`-only `0/3`)* | `100% BIT_EXACT` (`14/14` pairs); `5,861/5,861` CPU ops PASS (`max_abs <= 4.73e-8`); `0 B` VRAM, `0.37..1.55 MiB` host `wdata` |
 | **6** | **PR (Ready, Verified Live)** | `ggml/src/ggml-cuda/fattn.cu` | `+7` net | **Pascal `sm_61`** (`!fast_fp16_available`) running long-context (`L >= 16K`) `DKQ=512 F16/F16` KV with verify/multi-token batches (`B >= 2`) | **Live P52 (`16/16 STAT_WIN`, `18/18 BIT_EXACT`):** `gemma-4-E2B` MTP **`16K +2.22%`**, **`32K +2.59%`**, **`64K +3.27%`**, **`124.5K +4.02%`** (`15.39 -> 16.01 t/s`, `-9.1 ms/verify`); `4K` `-0.02%` neutral | `100% BIT_EXACT` (`18/18` pairs); `4,456/4,456` CUDA0 ops PASS; `0 B` VRAM, `0 B` spill (`42.25 KiB <= 48 KiB` SMEM) |
 
@@ -286,16 +286,16 @@ All configurations verified with `nvcc 12.8 -O3 -arch=sm_61 -cubin -Xptxas=-v` (
 
 ### Live Bare-Metal Verification (`W5-1E-v2` Confirm, Quadro P1000 `sm_61`, `88.09 GB/s` GDDR5)
 
-- **Correctness:** `test-backend-ops` **`3,896 / 3,896` PASS** (`MUL_MAT`, `MUL_MAT_ID`, all quants & batch sizes); **`4/5` presets (`14/15` pair-domains) `100% BIT_EXACT`** greedy SHA-256 token-stream parity (`1` late char-480 stochastic tie on `Inkling-2` pair 2 `code_refactor`, no KLD run); `+0 MiB` peak VRAM delta (`<= 3,873 MiB`), `0 kB` swap.
+- **Correctness:** `test-backend-ops` **`3,896 / 3,896` PASS** (`MUL_MAT`, `MUL_MAT_ID`, all quants & batch sizes); **`4/5` presets (`13/15` pair-domains) `100% BIT_EXACT`** greedy SHA-256 token-stream parity (`2` Pair-2 OFF baseline prompts on `Inkling-2`, `code_refactor` char 480 and `json_agent` char 150, were traced to an async DMA commit timing race under `ORION_MOE_DETERMINISTIC_COMMIT=0` where `p2_off hits=86749` vs `86620` across all 5 other runs `p1_off==p3_off==p1_on==p2_on==p3_on`; deterministic commit is now enforced in `test_runner.py` & `llama.cpp`; no KLD run); `+0 MiB` peak VRAM delta (`<= 3,873 MiB`), `0 kB` swap.
 - **Live Alternating 3-Pair A/B (`W5-1E-v2`, 3 domains: German prose, code refactor, JSON agent; `llama-bench` `pp512`/`tg64` neutral on both `gemma-4-E2B` `-0.25%`/`+0.00%` and `LFM3` `-0.68%`/`-0.64%`):**
 
 | Model (Quant / Speculative Batch) | Baseline `tok/s` | Proposed `tok/s` | Mean Delta (95% t-CI) | Domain / Parity Notes | Verdict |
 |---|---:|---:|---|---|---|
 | **`LFM3-1.7B`** (`Q8_0`, DFlash `B=6`) | `40.80` | **`45.00`** | **`+10.29%`** (`[+9.81%, +10.78%]`) | `pp +3.15%`, `code +15.34%`, `json +18.39%`; `BIT_EXACT` | **`3/3 STAT_WIN`** |
-| **`Qwen3.6-35B-A3B`** (`Q4_K`/`Q6_K`, DFlash `B=4`) | `24.06` | **`26.66`** | **`+10.83%`** (`[+4.92%, +16.74%]`) | `code +13.40%`, `3/3` wins; `BIT_EXACT` | **`3/3 STAT_WIN`** |
+| **`Qwen3.6-35B-A3B`** (`Q4_K`/`Q6_K`, DFlash `B=4`) | `24.06` | **`26.66`** | **`+10.83%`** (`[+4.92%, +16.74%]`) | `code +13.40%`, server `pp -8.42%` (noisy), `3/3` wins; `BIT_EXACT` | **`3/3 STAT_WIN`** |
 | **`gemma-4-E2B-it`** (`UD-Q4_K_XL`, MTP `B=4`) | `60.76` | **`62.17`** | **`+2.32%`** (`[+0.86%, +3.78%]`) | `code +2.46%`, `de +2.19%`; `BIT_EXACT` | **`3/3 STAT_WIN`** |
 | `gemma-4-26B-A4B` (`UD-Q4_K_XL`, MTP `B=3`) | `26.09` | `25.35` | `-2.68%` (`[-19.00%, +13.65%]`) | `BIT_EXACT` (CPU-MoE-bound) | `NEUTRAL` |
-| `Inkling-2-128K-solo` (`UD-Q4_K_M`, ngram `B=5`) | `12.03` | `11.74` | `-2.37%` (`[-12.86%, +8.12%]`) | `1` late char-480 stochastic tie on pair 2 `code_refactor` | `NEUTRAL` |
+| `Inkling-2-128K-solo` (`UD-Q4_K_M`, ngram `B=5`) | `12.03` | `11.74` | `-2.37%` (`[-12.86%, +8.12%]`) | `2` Pair-2 OFF diffs (`code_refactor` char 480, `json_agent` char 150) from `ORION_MOE_DETERMINISTIC_COMMIT=0` race (`hits=86749` vs `86620`); all 3 ON runs identical | `NEUTRAL` |
 
 ### Verification Commands
 ```bash
@@ -320,8 +320,8 @@ RFC / cuda : wave-aware deterministic split-K in mmvq.cu for small-M projections
 ### Plain-English Summary
 
 - **What is broken:** During single-token and small-batch decoding (`B = 1..8`), `mmvq.cu` divides work strictly by output rows (`M`) and never splits the inner dot-product dimension (`K`) across GPU cores, like asking 108 factory workers to wait around because a heavy order was packed into only 768 boxes instead of splitting the heaviest boxes across everyone. Worse, at speculative verification batches `B = 5..8`, `mmvq.cu` halves both block count and warps per block (`4x` fewer active warps).
-- **Why it matters:** On high-SM GPUs (`T4` 40 SMs, `L4` 58 SMs, `A100` 108 SMs, `Blackwell` 188 SMs), `22% - 32%` of decode weights sit in short-and-wide matrices (`M <= 2816`, `K >= 4096` such as `ffn_down`, `attn_o`, `ssm_out`, and shared MoE experts), leaving large parts of the GPU idle in partial "tail waves" (limiting live `A100` `Q4_0` bandwidth to `53.5%` and explaining `98.4%` of the measured `-6.72%` gap on `L4`).
-- **How we fix it:** Whenever a projection has too few row blocks to saturate a high-SM GPU (`N_SM >= 32`, wave efficiency `< 0.88`) and a long inner dimension (`K >= 2048`), we split the `K` loop into `2..8` parallel chunks across idle SMs and sum the tiny `<= 44 KiB` partial results deterministically in L2 cache (no non-deterministic `atomicAdd`, 100% CUDA Graph safe), unlocking `+15%..+90%` matmul headroom on `A100`/`Blackwell` while staying completely off on small GPUs.
+- **Why it matters:** On high-SM GPUs (`T4` 40 SMs, `L4` 58 SMs, `A100` 108 SMs, `Blackwell` 188 SMs), `22% - 32%` of decode weights sit in short-and-wide matrices (`M <= 2816`, `K >= 4096` such as `ffn_down`, `attn_o`, `ssm_out`, and shared MoE experts), leaving large parts of the GPU idle in partial "tail waves" (limiting live `A100` `Q4_0` bandwidth to `53.3%` and accounting for `~2.5 pp` of the measured `-6.72%` gap on `L4` at `B=1`, growing sharply at `B=4..8`).
+- **How we fix it:** Whenever a projection has too few row blocks to saturate a high-SM GPU (`N_SM >= 32`, wave efficiency `< 0.88`) and a long inner dimension (`K >= 2048`), we split the `K` loop into `2..8` parallel chunks across idle SMs and sum the tiny `<= 44 KiB` partial results deterministically in L2 cache (no non-deterministic `atomicAdd`, 100% CUDA Graph safe), unlocking `+4.1%..+50.1%` (`A100`) and `+0.0%..+64.2%` (`Blackwell`) matmul headroom across `B=1..8` while staying completely off on small GPUs.
 
 ### Motivation & Problem Statement
 
@@ -331,50 +331,53 @@ On modern high-SM GPUs (`T4` 40 SMs, `L4` 58 SMs, `A100` 108 SMs, `H100` 132 SMs
 
 1. **4x Active-Warp Collapse at `B = 5..8` (`mmvq.cu:563-567, 680-684`):**
    - `MMVQ_PARAMETERS_GENERIC` / `TURING` uses `nwarps = 4, rpb = 1` at `B = 1`, drops to `rpb = 2` at `B = 2..4` (halving `nblocks`), and drops to **`nwarps = 2, rpb = 2` at `B = 5..8`** (halving *both* `nblocks` and warps/block).
-   - For `ffn_down` (`M = 1536, K = 12288`), `B = 8` launches only `768` blocks x `2` warps = `1,536` total warps across an A100's `108` SMs (`14.2` warps/SM vs `67.0` warps/SM required by Little's Law to saturate `1,702 GB/s` HBM2e!).
+   - For `ffn_down` (`M = 1536, K = 12288`), `B = 8` launches only `768` blocks x `2` warps = `1,536` total warps across an A100's `108` SMs (`14.2` warps/SM vs `67.6` warps/SM required by Little's Law to saturate `1,717 GB/s` HBM2e!).
 2. **Full-Occupancy Wave Quantization (`C_wave = S * B_sm`), Not Just `1-block/SM`:**
-   - Even when `nblocks > S`, a partial final occupancy wave of `rem = nblocks % C_wave` blocks leaves SMs executing `1..2` blocks/SM instead of `B_sat = w_min / nwarps`, starving DRAM latency hiding.
-   - Example on NVIDIA L4 (`58` SMs, `B_sm = 12`, `C_wave = 696`, `w_min = 18.43` warps/SM): `gemma-4-E2B` `B = 1` `ffn_down` (`M = 1536`) has `nblocks = 1,536 = 2 * 696 + 144`. Naive `1-block/SM` efficiency predicts `0.981` (`-1.9%`), whereas Little's Law straggler-tail analysis (`wave_eff_LT`) predicts **`0.820` (`-18.0%`)** on `ffn_down` and `0.9161` byte-weighted across the full model.
+   - Even when `nblocks > S`, a partial final occupancy wave of `rem = nblocks % C_wave` blocks leaves the busiest SMs executing `m_max = ceil(rem / S)` blocks/SM instead of `B_sat = w_min / nwarps`, starving DRAM latency hiding across the tail wave.
+   - Example on NVIDIA L4 (`58` SMs, `B_sm = 12`, `C_wave = 696`, `w_min = 18.43` warps/SM): `gemma-4-E2B` `B = 1` `ffn_down` (`M = 1536`) has `nblocks = 1,536 = 2 * 696 + 144`. Naive `1-block/SM` efficiency predicts `0.981` (`-1.9%`), whereas monotonic Little's Law worst-SM tail-wave analysis (`wave_eff_LT`, post-C3) predicts **`0.9257` (`-7.4%`)** on `ffn_down` (`m_max = 3` blocks/SM on 28 busiest SMs) and **`0.9750` (`-2.5%`)** byte-weighted across the full model.
 
 ### Analytical & Live Hardware Evidence (Zero Fitted Parameters)
 
-Using Little's Law `w_min = (BW_peak * L_vram / S) / (sector_bytes * eff_ilp)` and decomposing `N = n_full * C_wave + rem` into full waves (`n_full * C_wave`), tail full-SM layers (`q_t = floor(rem / S)`), and straggler SMs (`r_t = rem % S`):
+Using Little's Law `w_min = (BW_peak * L_vram / S) / (sector_bytes * eff_ilp)` and decomposing `N = n_full * C_wave + rem` into full occupancy waves (`n_full * C_wave`) plus the tail wave whose completion time is governed monotonically by the busiest SM (`m_max = ceil(rem / S)` co-resident blocks):
 
 ```text
-rate_full = min(1.0, (B_sm * nwarps) / w_min)
-rate_a    = min(1.0, ((rem / S) * nwarps) / w_min)
-rate_b    = (r_t / S) * min(1.0, nwarps / w_min)
-wave_eff_LT(N) = (N / rate_full) / (n_full * C_wave / rate_full + q_t * S / rate_a + (S / min(1.0, nwarps / w_min) if r_t > 0 else 0))
+rate_full  = min(1.0, (B_sm * nwarps) / w_min)
+m_max      = ceil(rem / S)                               (if rem > 0 else 0)
+rate_heavy = min(1.0, (m_max * nwarps) / w_min)          (if rem > 0 else 1.0)
+t_tail     = (m_max * S) / rate_heavy                    (if rem > 0 else 0.0)
+wave_eff_LT(N) = (N / rate_full) / (n_full * C_wave / rate_full + t_tail)
 ```
 
-**Live Silicon Validation:**
-- **NVIDIA L4 (`sm_89`, `58` SMs, `gemma-4-E2B` `Q4_0`, `B=1`, `Graphs=1`):** `wave_eff_LT = 0.9161` reduces single-kernel `eta_ir` (`0.864 -> 0.791`, `Q4_K 0.845 -> 0.774` vs `0.780` empirical) and predicts `-6.83%` E2E vs **`-6.72%` observed** (closing **98.4%** of the multi-SM L4 gap with zero fitted constants!).
-- **NVIDIA A100-SXM4-80GB (`sm_80`, `108` SMs, live Layer-0 silicon probe):** Measured HBM2e Read **`1,702.23 GB/s`**, Copy **`1,638.40 GB/s`**, Cold-L2 GEMV attainment **`eta_q(FP32 / Q8_0 / Q4_0) = 0.9935 / 0.7718 / 0.5347`** (`Q4_0 = 53.5%` BW attainment; `C_wave = 1,296`, `w_min = 66.99` warps/SM).
-- **NVIDIA Quadro P1000 (`sm_61`, `4` SMs):** `wave_eff_LT = 0.9984` (`-0.16%`, strictly neutral) -> confirms `split-K` must NOT fire on low-SM GPUs (`N_SM < 32`).
+*(Monotonicity invariant: `t_tot(N)` is provably non-decreasing in `N` across every wave boundary, verified across `1,750` `(N, N+1)` pairs in `test_batch2_math_and_gates.py`.)*
 
-### Projected Matmul Speedup Ceiling Across 5 Real GGUF Models x 5 GPUs
+**Live Silicon Validation:**
+- **NVIDIA L4 (`sm_89`, `58` SMs, `gemma-4-E2B` `Q4_0`, `B=1`, `Graphs=1`):** Monotonic `wave_eff_LT = 0.9750` scales single-kernel `eta_ir` (`Q4_0 0.864 -> 0.8424`, `Q4_K 0.845 -> 0.8239`), accounting for **`~2.5 pp`** of the measured `-6.72%` L4 gap (with the remainder driven by non-matmul small-op launch floors and host-side dispatch overhead, and tail-wave penalty rising sharply at `B=4..8`).
+- **NVIDIA A100-SXM4-80GB (`sm_80`, `108` SMs, live Layer-0 silicon probe `profiles/colab_a100_sm80.json`):** Measured HBM2e Read **`1,717.10 GB/s`**, Copy **`1,655.65 GB/s`** (theoretical `2,039.04 GB/s`), Cold-L2 GEMV attainment **`eta_q(FP32 / Q8_0 / Q4_0) = 0.9849 / 0.7688 / 0.5334`** (`1,691.25 / 1,320.04 / 915.88 GB/s`; `Q4_0 = 53.3%` BW attainment; `C_wave = 1,296`, `w_min = 67.57` warps/SM).
+- **NVIDIA Quadro P1000 (`sm_61`, `4` SMs):** `wave_eff_LT = 0.9993` (`-0.07%`, strictly neutral) -> confirms `split-K` must NOT fire on low-SM GPUs (`N_SM < 32`).
+
+### Projected Matmul Speedup Ceiling Across 5 Real GGUF Models x 5 GPUs (Post-C3 Monotonic `wave_eff_LT`)
 
 Evaluating a wave-aware trigger (`wave_eff_LT(nblocks) < 0.88 && K >= 2048`, choosing `split_k in {2, 3, 4, 6, 8}` with `K / split_k >= 1024`, deducting `4 * M * B * (split_k + 1)` reduction traffic + `1%` fixup overhead):
 
 | Model (`Active Decode Weights`) | Batch `B` | `P1000 (4 SM)` | `T4 (40 SM)` | `L4 (58 SM)` | `A100 (108 SM)` | `Blackwell (188 SM)` |
 |---|---:|---:|---:|---:|---:|---:|
-| **`gemma-4-E2B`** (`1,278 MB`, `30% M<=1536`) | `B=1` | `+0.0%` | `+3.4%` | **`+4.8%`** | **`+26.1%`** | **`+18.1%`** |
-| | `B=4` | *(MMQ)* | **`+10.4%`** | **`+11.2%`** | **`+33.7%`** | **`+52.4%`** |
-| | `B=8` | *(MMQ)* | **`+22.4%`** | **`+10.4%`** | **`+60.1%`** | **`+80.4%`** |
-| **`LFM3-1.7B`** (`1,592 MB`, `32% M<=2048`) | `B=1` | `+0.2%` | **`+4.7%`** | `+0.3%` | **`+21.4%`** | **`+23.2%`** |
-| | `B=4` | *(MMQ)* | **`+8.5%`** | **`+5.0%`** | **`+34.9%`** | **`+50.0%`** |
-| | `B=8` | *(MMQ)* | **`+15.0%`** | **`+10.9%`** | **`+84.5%`** | **`+90.8%`** |
-| **`Qwen3.8-4B`** (`2,402 MB`, `32% M<=2560`) | `B=1` | `+0.0%` | `+0.7%` | `+0.0%` | **`+15.8%`** | **`+28.9%`** |
-| | `B=4` | *(MMQ)* | `+0.6%` | **`+4.0%`** | **`+24.7%`** | **`+31.0%`** |
-| | `B=8` | *(MMQ)* | `+2.4%` | **`+8.2%`** | **`+64.3%`** | **`+72.1%`** |
-| **`gemma-4-26B`** (`2,106 MB`, `29%` dense `M<=2816`) | `B=1` | `+0.0%` | `+0.8%` | `+0.0%` | **`+9.5%`** | **`+10.9%`** |
-| | `B=4` | *(MMQ)* | **`+5.1%`** | `+2.0%` | **`+16.9%`** | **`+20.1%`** |
-| | `B=8` | *(MMQ)* | **`+8.4%`** | **`+4.3%`** | **`+31.7%`** | **`+47.6%`** |
-| **`Qwen3.6-35B`** (`2,021 MB`, `17.6% ssm_out` + `5.0% shexp`) | `B=1` | `+0.6%` | `+3.2%` | `+0.8%` | **`+14.0%`** | **`+12.7%`** |
-| | `B=4` | *(MMQ)* | **`+7.2%`** | **`+4.3%`** | **`+23.9%`** | **`+31.0%`** |
-| | `B=8` | *(MMQ)* | **`+17.2%`** | **`+13.3%`** | **`+48.7%`** | **`+60.7%`** |
+| **`gemma-4-E2B`** (`1,278.2 MB`, `30% M<=1536`) | `B=1` | `+0.0%` | `+0.0%` | `+0.0%` | **`+15.1%`** | `+0.0%` |
+| | `B=4` | *(MMQ)* | **`+4.3%`** | **`+5.9%`** | **`+11.8%`** | **`+26.4%`** |
+| | `B=8` | *(MMQ)* | **`+12.4%`** | `+0.0%` | **`+40.8%`** | **`+57.1%`** |
+| **`LFM3-1.7B`** (`1,592.4 MB`, `32% M<=2048`) | `B=1` | `+0.0%` | `+0.2%` | `+0.2%` | **`+6.6%`** | `+2.3%` |
+| | `B=4` | *(MMQ)* | **`+5.6%`** | `+0.4%` | **`+7.8%`** | **`+22.4%`** |
+| | `B=8` | *(MMQ)* | **`+4.7%`** | `+1.5%` | **`+50.1%`** | **`+64.2%`** |
+| **`Qwen3.8-4B`** (`2,404.9 MB`, `32% M<=2560`) | `B=1` | `+0.0%` | `+0.0%` | `+0.0%` | **`+5.2%`** | **`+9.7%`** |
+| | `B=4` | *(MMQ)* | `+0.0%` | `+0.0%` | **`+18.9%`** | **`+12.8%`** |
+| | `B=8` | *(MMQ)* | `+0.3%` | **`+6.8%`** | **`+19.2%`** | **`+45.6%`** |
+| **`gemma-4-26B`** (`2,105.8 MB`, `29%` dense `M<=2816`) | `B=1` | `+0.0%` | `+0.0%` | `+0.0%` | **`+4.1%`** | **`+4.4%`** |
+| | `B=4` | *(MMQ)* | `+1.1%` | `+1.1%` | **`+7.1%`** | **`+6.8%`** |
+| | `B=8` | *(MMQ)* | `+3.1%` | `+2.5%` | **`+16.1%`** | **`+32.1%`** |
+| **`Qwen3.6-35B`** (`2,024.7 MB`, `17.6% ssm_out` + `5.0% shexp`) | `B=1` | `+0.0%` | `+0.0%` | `+0.0%` | **`+8.6%`** | **`+5.7%`** |
+| | `B=4` | *(MMQ)* | `+3.0%` | `+0.0%` | **`+9.2%`** | **`+17.4%`** |
+| | `B=8` | *(MMQ)* | **`+7.7%`** | **`+4.8%`** | **`+28.6%`** | **`+46.7%`** |
 
-*(Multiply matmul ceilings by `~0.70 - 0.80` for conservative E2E decode step speedups under CUDA Graphs: `+3.5%..+9%` on T4/L4 and `+11%..+40%` on A100/Blackwell, especially at speculative verify `B = 4..8`.)*
+*(Full `[min..max]` ranges across all 5 models x `B=1..8`: `P1000 +0.0%`, `T4 +0.0%..+12.4%`, `L4 +0.0%..+6.8%`, `A100 +4.1%..+50.1%`, `Blackwell +0.0%..+64.2%`. Multiply matmul ceilings by `~0.70 - 0.80` for conservative E2E decode step speedups under CUDA Graphs: `+0%..+9%` on T4/L4 and `+3%..+45%` on A100/Blackwell, especially at speculative verify `B = 4..8`.)*
 
 ### Proposed Upstream Architecture (`ggml/src/ggml-cuda/mmvq.cu`)
 

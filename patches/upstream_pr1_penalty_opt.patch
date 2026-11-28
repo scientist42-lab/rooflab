@@ -1,3 +1,45 @@
+From 7daddc5742028a810ebd0249fa5d2fe024de79ca Mon Sep 17 00:00:00 2001
+From: Orion Contributor <orion-contributor@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 13:23:11 +0100
+Subject: [PATCH] sampling : direct-indexed penalties for unsorted identity
+ candidates
+
+When llama_sampler_penalties_apply() runs first in the sampler chain
+(the default order), cur_p is unsorted in identity order
+(cur_p->data[tok].id == tok). Previously it scanned all cur_p->size
+candidates and probed ctx->token_count for every token ID (O(V)),
+adding multi-millisecond host sampling overhead on every speculative
+verify step on large-vocab models.
+
+Pre-verify in O(penalty_last_n) that every recent token in
+ctx->token_count maps directly to cur_p->data[tok].id == tok; if so,
+apply penalties directly in O(penalty_last_n) with 0 ULP difference
+(identical arithmetic and cur_p->sorted = false). Any sorted,
+truncated, permuted, or out-of-range array falls back cleanly to the
+existing O(cur_p->size) loop before any mutation occurs.
+
+Measured on Intel Core i7-8850H (LFM3-1.7B + DFlash greedy, 4-pair
+alternating AB/BA/BA/AB): speculative verify step sampling latency
+4.57 ms -> 0.10 ms (43.7x faster); end-to-end decode throughput
+44.32 -> 47.51 tok/s (+7.19%, 95% CI [+5.31%, +9.08%], 4/4 wins,
+100% bit-exact).
+
+Tests:
+- Added test_penalties_direct_index() in tests/test-sampling.cpp
+  covering empty history, ring eviction, positive/zero/negative
+  logits, sorted top-k fallback, single-swap partial-mutation guard
+  (std::swap(perm_buf[0], perm_buf[42])), and reversed out-of-range
+  fallback with bit-exact memcmp verification.
+
+AI-assisted: Drafted and verified with LLM coding-agent assistance;
+all code, edge cases, and test assertions reviewed and tested locally.
+
+Signed-off-by: Orion Contributor <orion-contributor@users.noreply.github.com>
+---
+ src/llama-sampler.cpp   |  33 ++++++++++++
+ tests/test-sampling.cpp | 108 ++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 141 insertions(+)
+
 diff --git a/src/llama-sampler.cpp b/src/llama-sampler.cpp
 index d8cd441..48a7e38 100644
 --- a/src/llama-sampler.cpp
@@ -176,3 +218,6 @@ index 353a5a1..21a32fc 100644
  
      test_dry({0.25f, 0.25f, 0.25f, 0.25f}, {0, 1}, {0.25f, 0.25f, 0.25f, 0.25f}, 1.0f, 1.1f, 2, 4, {});
      test_dry({0.25f, 0.25f, 0.25f, 0.25f}, {0, 1, 2, 0, 1}, {0.296923f, 0.296923f, 0.109232f, 0.296923f}, 1.0f, 1.1f, 2, 5, {});
+-- 
+2.56.0
+
