@@ -1,0 +1,11 @@
+{
+  "files": {
+    "MODEL_CARD.md": "412b7b100eaea1ee91c5465a2f689d1ef147c0aad56c6b2d4025a309c6b1f128",
+    "chandra2_mmflash_dpace_report.md": "7d35a3d226f5db5eb8026374374cbb8a2f3f6a5396b21f51f1a127bc2ab2803e",
+    "chandra2_mmflash_dpace_summary.json": "a9b5826e4becaf50864225ccf7a687a5c39a140729cda19a761c8f857f9797a0",
+    "config.json": "a9d1520d95732cbb80c3839c006e7cc91aaaa329ca4e1a9c956bc59444f765fe",
+    "model.safetensors": "7397f7f8f497912e9ea8aaefbd99958097e853ad51c1c72f49aeb9a079440953",
+    "sglang_launch_rtx3090.sh": "b835b0d1e3953b811c1d6c4e5d39ecabccb7302fd838bfd3265a1ba211b2901b",
+    "vllm_launch_rtx3090.sh": "e7269f86d2ebbdbd50bd8b60196851a25c55790dc5ce9811a4c9c11f8ae05f72"
+  }
+}

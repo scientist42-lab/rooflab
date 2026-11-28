@@ -1,0 +1,148 @@
+{
+  "created_utc": "2026-11-28T21:13:08Z",
+  "export": {
+    "exported": false,
+    "reason": "Mean OOD E[tau] gain +0.0000 < +0.0150"
+  },
+  "hardware": {
+    "elapsed_min": 6.36,
+    "est_cu": 0.53,
+    "tier": "l4_24gb",
+    "vram_mib": 22563
+  },
+  "horizon_k": 5,
+  "job": "w5_session_e2_chandra2_mtp_dpace",
+  "mtp_init_source": "datalab-to/chandra-ocr-2",
+  "ood_domain_gate": {
+    "allow_export": false,
+    "mean_base_e_tau": 3.0883,
+    "mean_cand_e_tau": 3.0883,
+    "mean_delta_e_tau": 0.0,
+    "per_domain": {
+      "de_docs": {
+        "base_e_tau": 2.5863,
+        "cand_e_tau": 2.5863,
+        "delta_e_tau": 0.0,
+        "pass": true
+      },
+      "en_papers": {
+        "base_e_tau": 3.0137,
+        "cand_e_tau": 3.0137,
+        "delta_e_tau": 0.0,
+        "pass": true
+      },
+      "handwriting_forms": {
+        "base_e_tau": 2.5277,
+        "cand_e_tau": 2.5277,
+        "delta_e_tau": 0.0,
+        "pass": true
+      },
+      "math_latex": {
+        "base_e_tau": 3.4969,
+        "cand_e_tau": 3.4969,
+        "delta_e_tau": 0.0,
+        "pass": true
+      },
+      "tables_html": {
+        "base_e_tau": 3.8168,
+        "cand_e_tau": 3.8168,
+        "delta_e_tau": 0.0,
+        "pass": true
+      }
+    },
+    "primary_k": 4,
+    "reason": "Mean OOD E[tau] gain +0.0000 < +0.0150",
+    "verdict": "ABORTED_INSUFFICIENT_GAIN"
+  },
+  "overall_pass": false,
+  "teacher_repo": "datalab-to/chandra-ocr-2",
+  "training": {
+    "base_ood": {
+      "de_docs": {
+        "e_tau_k1": 1.8384,
+        "e_tau_k2": 2.3167,
+        "e_tau_k3": 2.518,
+        "e_tau_k4": 2.5863,
+        "e_tau_k5": 2.5983,
+        "n_eval": 10
+      },
+      "en_papers": {
+        "e_tau_k1": 1.92,
+        "e_tau_k2": 2.56,
+        "e_tau_k3": 2.8975,
+        "e_tau_k4": 3.0137,
+        "e_tau_k5": 3.0312,
+        "n_eval": 10
+      },
+      "handwriting_forms": {
+        "e_tau_k1": 1.8146,
+        "e_tau_k2": 2.2373,
+        "e_tau_k3": 2.4392,
+        "e_tau_k4": 2.5277,
+        "e_tau_k5": 2.562,
+        "n_eval": 10
+      },
+      "math_latex": {
+        "e_tau_k1": 1.9346,
+        "e_tau_k2": 2.7152,
+        "e_tau_k3": 3.2059,
+        "e_tau_k4": 3.4969,
+        "e_tau_k5": 3.6412,
+        "n_eval": 16
+      },
+      "tables_html": {
+        "e_tau_k1": 1.9796,
+        "e_tau_k2": 2.87,
+        "e_tau_k3": 3.4984,
+        "e_tau_k4": 3.8168,
+        "e_tau_k5": 3.934,
+        "n_eval": 20
+      }
+    },
+    "best_ood": {
+      "de_docs": {
+        "e_tau_k1": 1.8384,
+        "e_tau_k2": 2.3167,
+        "e_tau_k3": 2.518,
+        "e_tau_k4": 2.5863,
+        "e_tau_k5": 2.5983,
+        "n_eval": 10
+      },
+      "en_papers": {
+        "e_tau_k1": 1.92,
+        "e_tau_k2": 2.56,
+        "e_tau_k3": 2.8975,
+        "e_tau_k4": 3.0137,
+        "e_tau_k5": 3.0312,
+        "n_eval": 10
+      },
+      "handwriting_forms": {
+        "e_tau_k1": 1.8146,
+        "e_tau_k2": 2.2373,
+        "e_tau_k3": 2.4392,
+        "e_tau_k4": 2.5277,
+        "e_tau_k5": 2.562,
+        "n_eval": 10
+      },
+      "math_latex": {
+        "e_tau_k1": 1.9346,
+        "e_tau_k2": 2.7152,
+        "e_tau_k3": 3.2059,
+        "e_tau_k4": 3.4969,
+        "e_tau_k5": 3.6412,
+        "n_eval": 16
+      },
+      "tables_html": {
+        "e_tau_k1": 1.9796,
+        "e_tau_k2": 2.87,
+        "e_tau_k3": 3.4984,
+        "e_tau_k4": 3.8168,
+        "e_tau_k5": 3.934,
+        "n_eval": 20
+      }
+    },
+    "epochs": 3,
+    "n_train_shards": 182,
+    "opt_steps": 69
+  }
+}

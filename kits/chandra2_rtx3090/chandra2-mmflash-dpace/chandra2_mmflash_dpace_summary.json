@@ -1,0 +1,127 @@
+{
+  "block_size": 16,
+  "created_utc": "2026-11-28T20:50:46Z",
+  "export": {
+    "export_dir": "/content/out_chandra2_mmflash/chandra2-mmflash-dpace",
+    "exported": true,
+    "safetensors_bytes": 1074860616,
+    "safetensors_sha256": "7397f7f8f497912e9ea8aaefbd99958097e853ad51c1c72f49aeb9a079440953"
+  },
+  "hardware": {
+    "elapsed_min": 13.33,
+    "est_cu": 1.111,
+    "tier": "l4_24gb",
+    "vram_mib": 22563
+  },
+  "job": "w5_session_e1_chandra2_mmflash_dpace",
+  "mmflash_repo": "FSCCS/Qwen3.5-4B-MMFlash",
+  "ood_domain_gate": {
+    "allow_export": true,
+    "mean_base_e_tau": 1.609,
+    "mean_cand_e_tau": 5.0041,
+    "mean_delta_e_tau": 3.3952,
+    "per_domain": {
+      "de_docs": {
+        "base_e_tau": 1.4727,
+        "cand_e_tau": 3.5727,
+        "delta_e_tau": 2.1,
+        "pass": true
+      },
+      "en_papers": {
+        "base_e_tau": 1.5,
+        "cand_e_tau": 5.1778,
+        "delta_e_tau": 3.6778,
+        "pass": true
+      },
+      "handwriting_forms": {
+        "base_e_tau": 1.92,
+        "cand_e_tau": 5.92,
+        "delta_e_tau": 4.0,
+        "pass": true
+      },
+      "math_latex": {
+        "base_e_tau": 1.0182,
+        "cand_e_tau": 2.3091,
+        "delta_e_tau": 1.2909,
+        "pass": true
+      },
+      "tables_html": {
+        "base_e_tau": 2.1339,
+        "cand_e_tau": 8.041,
+        "delta_e_tau": 5.9071,
+        "pass": true
+      }
+    },
+    "primary_block_size": 16,
+    "reason": "All 5 unseen OCR domains non-regressing at B=16; mean OOD E[tau] 1.6090 -> 5.0041 (+3.3952)",
+    "verdict": "PASS_EXPORT_APPROVED"
+  },
+  "overall_pass": true,
+  "target_layer_ids": [
+    1,
+    8,
+    15,
+    22,
+    29
+  ],
+  "teacher_repo": "datalab-to/chandra-ocr-2",
+  "training": {
+    "base_ood": {
+      "de_docs": {
+        "e_tau_b16": 1.4727,
+        "e_tau_b8": 2.1911,
+        "n_eval": 10
+      },
+      "en_papers": {
+        "e_tau_b16": 1.5,
+        "e_tau_b8": 2.7667,
+        "n_eval": 10
+      },
+      "handwriting_forms": {
+        "e_tau_b16": 1.92,
+        "e_tau_b8": 2.0273,
+        "n_eval": 10
+      },
+      "math_latex": {
+        "e_tau_b16": 1.0182,
+        "e_tau_b8": 1.5528,
+        "n_eval": 16
+      },
+      "tables_html": {
+        "e_tau_b16": 2.1339,
+        "e_tau_b8": 2.3338,
+        "n_eval": 20
+      }
+    },
+    "best_ood": {
+      "de_docs": {
+        "e_tau_b16": 3.5727,
+        "e_tau_b8": 3.1156,
+        "n_eval": 10
+      },
+      "en_papers": {
+        "e_tau_b16": 5.1778,
+        "e_tau_b8": 4.3667,
+        "n_eval": 10
+      },
+      "handwriting_forms": {
+        "e_tau_b16": 5.92,
+        "e_tau_b8": 4.1455,
+        "n_eval": 10
+      },
+      "math_latex": {
+        "e_tau_b16": 2.3091,
+        "e_tau_b8": 3.0081,
+        "n_eval": 16
+      },
+      "tables_html": {
+        "e_tau_b16": 8.041,
+        "e_tau_b8": 4.0854,
+        "n_eval": 20
+      }
+    },
+    "epochs": 3,
+    "n_train_shards": 180,
+    "opt_steps": 36
+  }
+}
