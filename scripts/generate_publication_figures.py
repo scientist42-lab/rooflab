@@ -1324,6 +1324,299 @@ def build_terminal_scorecard(out_dir: Path, ext: Mapping[str, Any]) -> dict[str,
 
 
 # =============================================================================
+# 2D. WAVE 0 -> WAVE 5 EVOLUTION TERMINAL CARD (Decode + Prefill Progression)
+# =============================================================================
+def build_evolution_terminal_card(out_dir: Path, ext: Mapping[str, Any]) -> dict[str, Any]:
+    """Render GitHub-dark monospace evolution card across Wave 0..5 for Decode & Prefill."""
+    live_ladders = _parse_context_ladder(ext.get("context_ladder"))
+    default_curves = {c["preset"]: c for c in _default_live_context_curves()}
+
+    def _pp1k(preset: str) -> float:
+        pts = live_ladders.get(preset)
+        if pts:
+            best = min(pts, key=lambda r: abs(r["ctx"] - 1024))
+            return float(best["pp"])
+        c = default_curves[preset]
+        idx = int(np.argmin(np.abs(c["ctx_arr"] - 1024)))
+        return float(c["pp_arr"][idx])
+
+    models = [
+        {
+            "label": "gemma4-e2b (128K GPU)",
+            "dec": [35.0, 57.2, 57.7, 57.8, 59.4, 62.17],
+            "pp": [668.0, 1180.0, 1180.0, 1180.0, 1182.0, _pp1k("gemma4-e2b-mtp")],
+        },
+        {
+            "label": "lfm3-1.7b  (32K GPU)",
+            "dec": [25.8, 39.8, 39.8, 41.4, 40.9, 48.13],
+            "pp": [640.0, 711.0, 711.0, 712.0, 712.0, _pp1k("lfm3-dflash")],
+        },
+        {
+            "label": "lfm2.5-24b (40K MoE)",
+            "dec": [19.7, 25.5, 26.3, 27.6, 27.9, 28.94],
+            "pp": [34.0, 255.1, 250.1, 262.0, 265.0, _pp1k("lfm24b-dflash")],
+        },
+        {
+            "label": "qwen3.6-35b (16K MoE)",
+            "dec": [11.1, 21.5, 22.5, 22.7, 23.4, 26.66],
+            "pp": [36.0, 173.9, 173.2, 182.0, 186.2, _pp1k("qwen36-35b-dflash")],
+        },
+        {
+            "label": "gemma4-26b (32K MoE)",
+            "dec": [18.7, 23.4, 25.3, 26.3, 25.3, 25.35],
+            "pp": [43.4, 164.0, 165.0, 171.0, 174.5, _pp1k("gemma4-26b-mtp")],
+        },
+        {
+            "label": "inkling2   (128K MoE)",
+            "dec": [8.5, 11.1, 11.3, 11.4, 11.6, 12.08],
+            "pp": [26.9, 73.7, 76.0, 78.5, 80.5, _pp1k("inkling2-q4km-128k-solo")],
+        },
+    ]
+
+    bg_outer = "#0d1117"
+    bg_card = "#141820"
+    bg_bar = "#1b2028"
+    col_border = "#2b3340"
+    col_rule = "#3b434f"
+    c_prompt = "#58a6ff"
+    c_cmd = "#f0f6fc"
+    c_text = "#d0d7de"
+    c_green = "#3fb950"
+    c_amber = "#d29922"
+    c_cyan = "#79c0ff"
+    c_muted = "#8b949e"
+    c_base_bar = "#484f58"
+    c_coral = "#f78166"
+    c_bar_txt = "#c9d1d9"
+    c_winbtn = "#6e7681"
+
+    font_dir = Path(matplotlib.get_data_path()) / "fonts" / "ttf"
+    mono_reg_path = font_dir / "DejaVuSansMono.ttf"
+    mono_bold_path = font_dir / "DejaVuSansMono-Bold.ttf"
+
+    scale = 2
+    font_reg = ImageFont.truetype(str(mono_reg_path), 14 * scale)
+    font_bold = ImageFont.truetype(str(mono_bold_path), 14 * scale)
+    font_bar = ImageFont.truetype(str(mono_bold_path), 13 * scale)
+    font_bar_btn = ImageFont.truetype(str(mono_reg_path), 13 * scale)
+
+    bar_cells = 22
+
+    def _split_bar(base_val: float, final_val: float) -> tuple[str, str]:
+        frac_base = max(0.05, min(1.0, base_val / max(final_val, 1e-9)))
+        n_base = max(1, min(bar_cells - 1, int(round(frac_base * bar_cells))))
+        n_gain = max(0, bar_cells - n_base)
+        return ("\u2588" * n_base, "\u2588" * n_gain)
+
+    lines: list[list[tuple[str, str, bool]]] = [
+        [
+            ("ORION WAVE 0 -> WAVE 5 EVOLUTION CARD  ", c_prompt, True),
+            ("(complete Decode + Prefill progression; ledger #0..#71, not live shell)", c_muted, False),
+        ],
+        [
+            ("PLATFORM : ", c_cyan, True),
+            ("ThinkPad P52 | i7-8850H 6C AVX2 (30.4 GB/s DDR4) + Quadro P1000 4 GiB (88.1 GB/s GDDR5) + PCIe 3.0 (12.8 GB/s)", c_text, False),
+        ],
+        [],
+        [
+            ("1. DECODE EVOLUTION (Greedy T=0, tok/s)  ", c_green, True),
+            ("Share bar = [Baseline gray | Orion speedup green] of final Wave-5 speed", c_muted, False),
+        ],
+        [
+            (
+                f"{'Model (Context/Arch)':<24}{'Base':>7}{'W1':>7}{'W2':>7}{'W3':>7}{'W4':>7}{'W5':>7}"
+                f"   {'Gain':>6}   {'Delta':>7}   {'Speed Composition (Base -> W5)':<24}",
+                c_muted,
+                True,
+            ),
+        ],
+        [("-" * 124, col_rule, False)],
+    ]
+
+    for m in models:
+        d = m["dec"]
+        ratio = d[-1] / d[0]
+        dpct = (ratio - 1.0) * 100.0
+        b_base, b_gain = _split_bar(d[0], d[-1])
+        lines.append(
+            [
+                (f"{m['label']:<24}", c_cmd, True),
+                (f"{d[0]:7.1f}", c_muted, False),
+                (f"{d[1]:7.1f}", c_text, False),
+                (f"{d[2]:7.1f}", c_text, False),
+                (f"{d[3]:7.1f}", c_text, False),
+                (f"{d[4]:7.1f}", c_text, False),
+                (f"{d[5]:7.1f}", c_green, True),
+                (f"   {ratio:5.2f}x", c_green, True),
+                (f"  {f'+{dpct:.1f}%':>7}", c_amber, True),
+                ("   [", c_muted, False),
+                (b_base, c_base_bar, False),
+                (b_gain, c_green, False),
+                ("]", c_muted, False),
+            ]
+        )
+
+    lines.extend(
+        [
+            [],
+            [
+                ("2. PREFILL EVOLUTION (1K Prompt pp1K, tok/s)  ", c_cyan, True),
+                ("MoE prefill leaps 3.0x-8.0x in Wave 1, refined through Wave 5", c_muted, False),
+            ],
+            [
+                (
+                    f"{'Model (Context/Arch)':<24}{'Base':>7}{'W1':>7}{'W2':>7}{'W3':>7}{'W4':>7}{'W5':>7}"
+                    f"   {'Gain':>6}   {'Delta':>7}   {'Speed Composition (Base -> W5)':<24}",
+                    c_muted,
+                    True,
+                ),
+            ],
+            [("-" * 124, col_rule, False)],
+        ]
+    )
+
+    for m in models:
+        p = m["pp"]
+        ratio = p[-1] / p[0]
+        dpct = (ratio - 1.0) * 100.0
+        b_base, b_gain = _split_bar(p[0], p[-1])
+        lines.append(
+            [
+                (f"{m['label']:<24}", c_cmd, True),
+                (f"{p[0]:7.0f}", c_muted, False),
+                (f"{p[1]:7.0f}", c_text, False),
+                (f"{p[2]:7.0f}", c_text, False),
+                (f"{p[3]:7.0f}", c_text, False),
+                (f"{p[4]:7.0f}", c_text, False),
+                (f"{p[5]:7.0f}", c_cyan, True),
+                (f"   {ratio:5.2f}x", c_cyan, True),
+                (f"  {f'+{dpct:.1f}%':>7}", c_amber, True),
+                ("   [", c_muted, False),
+                (b_base, c_base_bar, False),
+                (b_gain, c_cyan, False),
+                ("]", c_muted, False),
+            ]
+        )
+
+    lines.extend(
+        [
+            [
+                ("* Short-prompt Wave-5 tb 12->10 sweep also boosted Inkling-2 L=64/128 prefill +19.6%/+18.0% (eliminating SMT straggler)", c_muted, False),
+            ],
+            [],
+            [
+                ("3. WAVE-BY-WAVE ENGINEERING MILESTONES  ", c_prompt, True),
+                ("(Bit-exact / KLD <= 0.0061 on kept runs | < 3.9 GiB VRAM | 0 kB Swap)", c_muted, False),
+            ],
+            [("-" * 124, col_rule, False)],
+            [
+                ("W0 BASE ", c_muted, True),
+                ("| Stock llama.cpp @ e300919 on ThinkPad P52: uncached DDR4 MoE streaming (27-43 t/s pp1K, 8.5-35.0 t/s decode)", c_text, False),
+            ],
+            [
+                ("W1 KERN ", c_cyan, True),
+                ("| S1b async-prefetch + T1-T3/Cand4 (MoE pp1K 3.0x-8.0x) + MTP/DFlash + sm_61 kernels (+30%..+94% decode)", c_text, False),
+            ],
+            [
+                ("W2 MEM  ", c_cyan, True),
+                ("| W1 N-Gram rollback + W3 D512 FA + W4 MoE Cache (-69..-79% PCIe) + W8 Async PipeSpec + W14 Drafter LoRA", c_text, False),
+            ],
+            [
+                ("W3 CTRL ", c_cyan, True),
+                ("| W3-1 CUDA Graphs (8/4) + W3-2 dyn_k + W3-6A/B prefill + L0-L5 physics model (2.27% error across 5 models)", c_text, False),
+            ],
+            [
+                ("W4 GAP  ", c_cyan, True),
+                ("| Host-Gap elimination (-50% sync tax) + W4-2A speculative control + calibrated 4-GPU scaling (P1000..A100)", c_text, False),
+            ],
+            [
+                ("W5 LIVE ", c_green, True),
+                ("| KEPT: W5-1E-v2 (+10.8% Q36 / +10.3% LFM3), W5-9 (43.7x verify, +7.2%), W5-11v2 (+35.2% 32K), W5-12 (+4.0% 124K)", c_text, False),
+            ],
+            [
+                ("        ", c_text, False),
+                ("| HONEST REJECTIONS: ", c_coral, True),
+                ("7 Reverted (W5-2, 6A, 7A, 8, 10, 11, 14) + 2 Falsified (W5-13 hot-T2, Hebel 1 hugepages <1% dTLB)", c_muted, False),
+            ],
+            [("-" * 124, col_rule, False)],
+            [
+                ("LEDGER  : ", c_cyan, True),
+                ("72 runs (#0..#71, head 666ed41902, ok=true)  ", c_green, True),
+                ("|  TESTS: ", c_muted, False),
+                ("180/180 PASS  ", c_green, True),
+                ("|  PATCHES: ", c_muted, False),
+                ("6/6 git-apply clean (0 PII)", c_text, False),
+            ],
+        ]
+    )
+
+    probe_img = Image.new("RGB", (64, 64), bg_outer)
+    probe_draw = ImageDraw.Draw(probe_img)
+    char_w = probe_draw.textlength("M", font=font_reg)
+    line_h = int(21.5 * scale)
+    outer_pad = 22 * scale
+    bar_h = 36 * scale
+    pad_x = 22 * scale
+    pad_top = 18 * scale
+    pad_bot = 20 * scale
+
+    max_chars = max(sum(len(seg[0]) for seg in ln) for ln in lines)
+    card_w = int(math.ceil(max_chars * char_w)) + 2 * pad_x
+    body_h = sum(line_h if ln else int(11 * scale) for ln in lines)
+    card_h = bar_h + pad_top + body_h + pad_bot
+
+    img_w = card_w + 2 * outer_pad
+    img_h = card_h + 2 * outer_pad
+
+    img = Image.new("RGB", (img_w, img_h), bg_outer)
+    draw = ImageDraw.Draw(img)
+
+    x0, y0 = outer_pad, outer_pad
+    x1, y1 = outer_pad + card_w, outer_pad + card_h
+    rad = 10 * scale
+    draw.rounded_rectangle([x0, y0, x1, y1], radius=rad, fill=bg_card, outline=col_border, width=scale)
+
+    draw.rounded_rectangle([x0, y0, x1, y0 + bar_h], radius=rad, fill=bg_bar)
+    draw.rectangle([x0, y0 + bar_h - rad, x1, y0 + bar_h], fill=bg_bar)
+    draw.rounded_rectangle([x0, y0, x1, y1], radius=rad, outline=col_border, width=scale)
+    draw.line([(x0, y0 + bar_h), (x1, y0 + bar_h)], fill=col_border, width=scale)
+
+    title_txt = "ORION CAMPAIGN EVOLUTION (WAVE 0 -> WAVE 5)  |  Decode & Prefill Progression (ThinkPad P52)"
+    draw.text((x0 + pad_x, y0 + 10 * scale), title_txt, font=font_bar, fill=c_bar_txt)
+    btn_txt = "_  []  x"
+    btn_w = draw.textlength(btn_txt, font=font_bar_btn)
+    draw.text((x1 - pad_x - btn_w, y0 + 10 * scale), btn_txt, font=font_bar_btn, fill=c_winbtn)
+
+    cur_y = y0 + bar_h + pad_top
+    for ln in lines:
+        if not ln:
+            cur_y += int(11 * scale)
+            continue
+        cur_x = float(x0 + pad_x)
+        for seg_txt, seg_col, is_bold in ln:
+            fnt = font_bold if is_bold else font_reg
+            draw.text((cur_x, cur_y), seg_txt, font=fnt, fill=seg_col)
+            cur_x += draw.textlength(seg_txt, font=fnt)
+        cur_y += line_h
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    png_path = out_dir / "orion_wave_evolution_terminal.png"
+    img.save(png_path, format="PNG", optimize=True, pnginfo=PngImagePlugin.PngInfo())
+    rem_chunks = strip_png_text_chunks(png_path)
+    if rem_chunks != 0:
+        raise RuntimeError(f"Expected 0 PNG text chunks in {png_path}, found {rem_chunks}")
+
+    return {
+        "stem": "orion_wave_evolution_terminal",
+        "png_path": str(png_path),
+        "png_bytes": png_path.stat().st_size,
+        "png_size": [img_w, img_h],
+        "png_sha256": hashlib.sha256(png_path.read_bytes()).hexdigest()[:16],
+        "png_text_chunks": rem_chunks,
+    }
+
+
+# =============================================================================
 # 3. FIGURE 1: SYSTEM BLOCK DIAGRAM, SPEEDUPS, HONEST A/B & SAFETY LIMITS
 # =============================================================================
 def build_figure_1(out_dir: Path, ext: Mapping[str, Any]) -> dict[str, Any]:
@@ -3033,8 +3326,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--only",
         type=str,
-        default="fig0,fig1,fig2,fig3,fig4,scorecard",
-        help="Comma-separated subset to render: fig0,fig1,fig2,fig3,fig4,scorecard.",
+        default="fig0,fig1,fig2,fig3,fig4,scorecard,evolution",
+        help="Comma-separated subset to render: fig0,fig1,fig2,fig3,fig4,scorecard,evolution.",
     )
     parser.add_argument(
         "--captions-out",
@@ -3055,6 +3348,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         ("fig3", build_figure_3),
         ("fig4", build_figure_4),
         ("scorecard", build_terminal_scorecard),
+        ("evolution", build_evolution_terminal_card),
     ]
 
     results: list[dict[str, Any]] = []
