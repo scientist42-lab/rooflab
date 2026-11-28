@@ -25,14 +25,20 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from .hw_probe_v2 import (
+    OMP_BARRIER_PROBE_CPP,
     NvmlSidecar,
     binomial_median_ci,
     classify_nvml_throttle_window,
     compute_pcie_wire_efficiency,
     evaluate_overlap_tensor,
     fit_cooldown_single_exp,
+    fit_eta_q_anchors,
     fit_loaded_latency_closed_loop,
     fit_loggp_split,
+    fit_omp_barrier_us,
+    fit_small_op_floor_us,
+    measure_cpu_omp_barrier_us,
+    parse_omp_barrier_probe,
     parse_proc_stat_steal_ticks,
     predict_loggp_burst_us,
     read_rapl_constraints,
@@ -55,6 +61,7 @@ CSRC_PATH = Path(__file__).resolve().parent / "csrc" / "orion_hw_probe.cu"
 
 __all__ = [
     "CSRC_PATH",
+    "OMP_BARRIER_PROBE_CPP",
     "SILICON_SCHEMA_VERSION",
     "NvmlSidecar",
     "binomial_median_ci",
@@ -68,11 +75,16 @@ __all__ = [
     "find_cxx",
     "find_nvcc",
     "fit_cooldown_single_exp",
+    "fit_eta_q_anchors",
     "fit_loaded_latency_closed_loop",
     "fit_loggp_split",
+    "fit_omp_barrier_us",
     "fit_pcie_alpha_beta",
     "fit_silicon_parameters",
+    "fit_small_op_floor_us",
+    "measure_cpu_omp_barrier_us",
     "normalize_cuda_arch",
+    "parse_omp_barrier_probe",
     "parse_proc_stat_steal_ticks",
     "predict_loggp_burst_us",
     "profile_from_silicon_json",
@@ -459,6 +471,24 @@ def fit_silicon_parameters(raw: dict[str, Any]) -> dict[str, Any]:
     pmu_core = pmu_raw.get("core_events") or []
     pmu_usable = sum(1 for e in pmu_core if isinstance(e, dict) and e.get("usable"))
 
+    # Optional v3.4 Probe 1b: CPU OpenMP / split barrier latency
+    omp_raw = p1.get("omp_barrier") if isinstance(p1.get("omp_barrier"), dict) else raw.get("probe1b_omp_barrier")
+    omp_fit: dict[str, Any] | None = None
+    omp_barrier_us: float | None = None
+    if isinstance(omp_raw, dict):
+        if isinstance(omp_raw.get("samples_us"), list) and omp_raw["samples_us"]:
+            omp_fit = fit_omp_barrier_us(
+                omp_raw["samples_us"],
+                threads=int(omp_raw.get("threads", 0) or 0),
+                method=str(omp_raw.get("method", "probe1b_omp_barrier")),
+            )
+            omp_barrier_us = omp_fit.get("omp_barrier_us")
+        elif omp_raw.get("omp_barrier_us") is not None:
+            v = float(omp_raw["omp_barrier_us"])
+            if math.isfinite(v) and v >= 0.0:
+                omp_barrier_us = round(v, 4)
+                omp_fit = {"ok": True, "omp_barrier_us": omp_barrier_us, "method": str(omp_raw.get("method", "direct"))}
+
     derived["cpu"] = {
         "logical_cpus": int(p1.get("logical_cpus", os.cpu_count() or 1)),
         "physical_cores": int(p1.get("physical_cores") or (raw.get("env_hygiene") or {}).get("physical_cores") or p1.get("logical_cpus", os.cpu_count() or 1)),
@@ -482,6 +512,8 @@ def fit_silicon_parameters(raw: dict[str, Any]) -> dict[str, Any]:
         "row_miss_ratio": row_miss_ratio,
         "loaded_latency": ll_fit,
         "drama_row_conflict": drama_out,
+        "omp_barrier_us": omp_barrier_us,
+        "omp_barrier": omp_fit,
         "pmu_supported": bool(pmu_raw.get("supported", False)),
         "pmu_cap_user_rdpmc": bool(pmu_raw.get("cap_user_rdpmc", False)),
         "pmu_usable_count": pmu_usable,
@@ -585,6 +617,24 @@ def fit_silicon_parameters(raw: dict[str, Any]) -> dict[str, Any]:
         burst_tot = _stat_median(p4.get("empty_launch_burst100_total_us"))
         loggp = fit_loggp_split(p4, pcie_pinned=pin_fit)
         cal = p4.get("clock_align") if isinstance(p4.get("clock_align"), dict) else {}
+        # Optional v3.4 Probe 4b: Non-GEMM small-op execution floor
+        sof_raw = p4.get("small_op_floor") if isinstance(p4.get("small_op_floor"), dict) else raw.get("probe4b_small_op_floor")
+        sof_fit: dict[str, Any] | None = None
+        small_op_floor_us: float | None = None
+        if isinstance(sof_raw, dict):
+            if isinstance(sof_raw.get("chain_samples_us"), list) and sof_raw["chain_samples_us"]:
+                sof_fit = fit_small_op_floor_us(
+                    sof_raw["chain_samples_us"],
+                    ops_per_chain=int(sof_raw.get("ops_per_chain", 64) or 64),
+                    graph_launch_overhead_us=float(sof_raw.get("graph_launch_overhead_us", 0.0) or 0.0),
+                    op_mix=str(sof_raw.get("op_mix", "rmsnorm_rope_silu")),
+                )
+                small_op_floor_us = sof_fit.get("small_op_floor_us")
+            elif sof_raw.get("small_op_floor_us") is not None or sof_raw.get("per_op_floor_us") is not None:
+                v = float(sof_raw.get("small_op_floor_us", sof_raw.get("per_op_floor_us")))
+                if math.isfinite(v) and v > 0.0:
+                    small_op_floor_us = round(v, 4)
+                    sof_fit = {"ok": True, "small_op_floor_us": small_op_floor_us}
         derived["gpu_control"] = {
             "launch_bubble_us": round(single_us, 3),
             "host_submit_us": round(submit_us, 3),
@@ -601,6 +651,8 @@ def fit_silicon_parameters(raw: dict[str, Any]) -> dict[str, Any]:
             "o_s_graph_us": loggp["o_s_graph_us"],
             "g_graph_us": loggp["g_graph_us"],
             "l_plus_or_us": loggp["l_plus_or_us"],
+            "small_op_floor_us": small_op_floor_us,
+            "small_op_floor": sof_fit,
             "clock_align_ok": bool(cal.get("ok", False)),
             "clock_align_bound_ns": cal.get("clock_align_bound_ns") if cal.get("ok") else None,
             "clock_align_rtt_min_ns": cal.get("rtt_min_ns") if cal.get("ok") else None,
@@ -652,6 +704,22 @@ def fit_silicon_parameters(raw: dict[str, Any]) -> dict[str, Any]:
         g_knees = detect_cache_knees(g_ladder)
         g_vram_cyc = _stat_median(g_ladder[-1].get("cycles_per_access")) if g_ladder else 0.0
         g_vram_cyc_ns = _stat_median(g_ladder[-1].get("cycle_derived_ns"), 0.0) if g_ladder else 0.0
+        # Optional v3.4 Probe 5b: Cold-L2 B={1,4,8} quantized GEMV/MMQ attainment anchors
+        eq_raw = p5.get("eta_q_anchors") if p5.get("eta_q_anchors") is not None else raw.get("probe5b_eta_q_anchors")
+        eta_q_anchors_out: dict[str, Any] | None = None
+        if isinstance(eq_raw, dict):
+            if isinstance(eq_raw.get("records"), list):
+                fit_eq = fit_eta_q_anchors(eq_raw["records"], peak_vram_bw_gbps=peak_r if peak_r > 0.1 else peak_c)
+                if fit_eq.get("ok"):
+                    eta_q_anchors_out = fit_eq["anchors"]
+            elif isinstance(eq_raw.get("anchors"), dict):
+                eta_q_anchors_out = eq_raw["anchors"]
+            else:
+                eta_q_anchors_out = eq_raw
+        elif isinstance(eq_raw, list):
+            fit_eq = fit_eta_q_anchors(eq_raw, peak_vram_bw_gbps=peak_r if peak_r > 0.1 else peak_c)
+            if fit_eq.get("ok"):
+                eta_q_anchors_out = fit_eq["anchors"]
         derived["gpu_mem"] = {
             "peak_read_gbps": round(peak_r, 3),
             "peak_write_gbps": round(peak_w, 3),
@@ -665,6 +733,7 @@ def fit_silicon_parameters(raw: dict[str, Any]) -> dict[str, Any]:
             "vram_cycle_derived_ns": round(g_vram_cyc_ns, 3) if g_vram_cyc_ns > 0.0 else None,
             "vram_cycles": round(g_vram_cyc, 2),
             "cache_knees": g_knees["knees"],
+            "eta_q_anchors": eta_q_anchors_out,
         }
     else:
         derived["gpu_mem"] = None

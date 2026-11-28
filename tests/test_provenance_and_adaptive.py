@@ -328,9 +328,14 @@ class TestAdaptiveABDecision(unittest.TestCase):
         self.assertGreater(win["t_ci95_low_pct"], 0.0)
         self.assertEqual(win["n_pairs"], 3)
 
-        loss = adaptive_ab_decision([-2.8, -3.2, -2.5], max_pairs=7)
+        # Clear regression passing O'Brien-Fleming alpha-spent boundary at N=3/7
+        loss = adaptive_ab_decision([-2.9, -3.1, -2.8], max_pairs=7)
         self.assertEqual(loss["decision"], "STOP_LOSS")
         self.assertLess(loss["t_ci95_high_pct"], 0.0)
+
+        # Moderate N=3 regression below OBF alpha_inc=0.00275 properly extends instead of peeking
+        marginal_loss = adaptive_ab_decision([-2.8, -3.2, -2.5], max_pairs=7)
+        self.assertEqual(marginal_loss["decision"], "EXTEND_TO_5")
 
     def test_extend_to_5_and_extend_to_7_staged_escalation(self) -> None:
         # N=3 ambiguous with meaningful upside -> EXTEND_TO_5

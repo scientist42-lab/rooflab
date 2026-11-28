@@ -176,7 +176,7 @@ class WorkloadSpec:
     ctx_size: int = 32768; eval_ctx_tokens: int = 512; parallel_slots: int = 1
     loop_count: int = 1; looped_layer_fraction: float = 1.0; draft_kind: str = "none"
     draft_weight_mib: float = 0.0; draft_kv_mib: float = 0.0; draft_n_max: int = 3
-    domain: str = "general"; routing_correlation_gamma: float = 0.62
+    domain: str = "general"; routing_correlation_gamma: float = 0.31
 
     def __post_init__(self) -> None:
         if self.byte_entropy_bits is None:

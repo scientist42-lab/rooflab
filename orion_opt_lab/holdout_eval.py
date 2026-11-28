@@ -298,7 +298,7 @@ def evaluate_frozen_holdout(
     calibration_records: Sequence[HoldoutRecord | Mapping[str, Any]] | None = None,
     model_iteration_count: int = 1,
     naive_scale_ms: float | None = None,
-    rel_sigma_default: float = 0.10,
+    rel_sigma_default: float = 0.025,
 ) -> dict[str, Any]:
     """Evaluate predictions on a frozen hold-out split with anti-leakage and consistency gates."""
     if model_iteration_count < 1:

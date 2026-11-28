@@ -7,7 +7,9 @@ import math
 import re
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
+
+from .hw_probe_v2 import fit_eta_q_anchors, fit_small_op_floor_us
 
 
 @dataclass(frozen=True)
@@ -642,3 +644,409 @@ def export_nvbench_lite_header(dst: str | Path) -> Path:
 
 def arch_limits_dict(arch: str = "sm_61") -> dict[str, Any]:
     return asdict(ARCH_LIMITS.get(arch, ARCH_LIMITS["sm_61"]))
+
+
+# ---------------------------------------------------------------------------
+# System Model v3.4 Layer-0 CUDA Micro-Probe Generators & Parsers (Slice M2)
+# ---------------------------------------------------------------------------
+
+
+def generate_small_op_floor_probe_cu(
+    *,
+    ops_per_chain: int = 64,
+    hidden_dim: int = 2048,
+    samples: int = 21,
+    warmup: int = 5,
+) -> str:
+    """Generate a self-contained CUDA C++ micro-probe measuring non-GEMM small_op_floor_us.
+
+    Captures an `ops_per_chain`-node sequence of L2-resident RMSNorm / RoPE / SiLU-mul
+    micro-kernels inside a single CUDA Graph so bytes/BW is negligible and the measured
+    per-node latency directly yields the Layer-0 execution floor `T_nOL` (`small_op_floor_us`).
+    """
+    n_ops = max(8, int(ops_per_chain))
+    h_dim = max(256, int(hidden_dim))
+    n_samp = max(5, int(samples))
+    n_warm = max(1, int(warmup))
+    return f'''// Orion Layer-0 v3.4 Micro-Probe 2: Non-GEMM Small-Op Execution Floor (small_op_floor_us)
+// Build: nvcc -O3 -std=c++17 small_op_floor_probe.cu -o small_op_floor_probe
+#include <cuda_runtime.h>
+#include <cmath>
+#include <cstdio>
+#include <vector>
+
+__global__ void rmsnorm_tiny_kernel(const float* __restrict__ x, float* __restrict__ y, int n) {{
+    __shared__ float s_sum;
+    int tid = threadIdx.x;
+    float acc = 0.0f;
+    for (int i = tid; i < n; i += blockDim.x) {{
+        float v = x[i];
+        acc += v * v;
+    }}
+    if (tid == 0) s_sum = 0.0f;
+    __syncthreads();
+    atomicAdd(&s_sum, acc);
+    __syncthreads();
+    float inv = rsqrtf(s_sum / (float)n + 1e-6f);
+    for (int i = tid; i < n; i += blockDim.x) {{
+        y[i] = x[i] * inv;
+    }}
+}}
+
+__global__ void rope_tiny_kernel(float* __restrict__ y, int n) {{
+    int i = (blockIdx.x * blockDim.x + threadIdx.x) * 2;
+    if (i + 1 < n) {{
+        float a = y[i];
+        float b = y[i + 1];
+        y[i] = a * 0.8660254f - b * 0.5f;
+        y[i + 1] = a * 0.5f + b * 0.8660254f;
+    }}
+}}
+
+__global__ void silu_mul_tiny_kernel(const float* __restrict__ x, float* __restrict__ y, int n) {{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {{
+        float g = y[i];
+        float s = g / (1.0f + expf(-g));
+        y[i] = s * x[i];
+    }}
+}}
+
+__global__ void empty_anchor_kernel() {{}}
+
+int main() {{
+    const int n_ops = {n_ops};
+    const int hidden_dim = {h_dim};
+    const int n_samples = {n_samp};
+    const int n_warmup = {n_warm};
+
+    float* d_x = nullptr;
+    float* d_y = nullptr;
+    cudaMalloc(&d_x, (size_t)hidden_dim * sizeof(float));
+    cudaMalloc(&d_y, (size_t)hidden_dim * sizeof(float));
+    cudaMemset(d_x, 0, (size_t)hidden_dim * sizeof(float));
+    cudaMemset(d_y, 0, (size_t)hidden_dim * sizeof(float));
+
+    cudaStream_t stream = nullptr;
+    cudaStreamCreate(&stream);
+    cudaEvent_t ev_s = nullptr, ev_e = nullptr;
+    cudaEventCreate(&ev_s);
+    cudaEventCreate(&ev_e);
+
+    // 1. Measure single-node CUDA Graph launch overhead baseline
+    cudaGraph_t g_empty = nullptr;
+    cudaGraphExec_t ge_empty = nullptr;
+    cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal);
+    empty_anchor_kernel<<<1, 1, 0, stream>>>();
+    cudaStreamEndCapture(stream, &g_empty);
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12000
+    cudaGraphInstantiate(&ge_empty, g_empty, 0);
+#else
+    cudaGraphInstantiate(&ge_empty, g_empty, nullptr, nullptr, 0);
+#endif
+    for (int w = 0; w < n_warmup; ++w) cudaGraphLaunch(ge_empty, stream);
+    cudaStreamSynchronize(stream);
+    float empty_ms = 0.0f;
+    cudaEventRecord(ev_s, stream);
+    cudaGraphLaunch(ge_empty, stream);
+    cudaEventRecord(ev_e, stream);
+    cudaEventSynchronize(ev_e);
+    cudaEventElapsedTime(&empty_ms, ev_s, ev_e);
+    double graph_ovh_us = (double)empty_ms * 1000.0;
+
+    // 2. Capture ops_per_chain mixed RMSNorm -> RoPE -> SiLU-mul sequence in CUDA Graph
+    cudaGraph_t g_chain = nullptr;
+    cudaGraphExec_t ge_chain = nullptr;
+    int grid_rope = ((hidden_dim / 2) + 255) / 256;
+    int grid_silu = (hidden_dim + 255) / 256;
+    cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal);
+    for (int i = 0; i < n_ops; ++i) {{
+        int m = i % 3;
+        if (m == 0) {{
+            rmsnorm_tiny_kernel<<<1, 256, 0, stream>>>(d_x, d_y, hidden_dim);
+        }} else if (m == 1) {{
+            rope_tiny_kernel<<<grid_rope, 256, 0, stream>>>(d_y, hidden_dim);
+        }} else {{
+            silu_mul_tiny_kernel<<<grid_silu, 256, 0, stream>>>(d_x, d_y, hidden_dim);
+        }}
+    }}
+    cudaStreamEndCapture(stream, &g_chain);
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12000
+    cudaGraphInstantiate(&ge_chain, g_chain, 0);
+#else
+    cudaGraphInstantiate(&ge_chain, g_chain, nullptr, nullptr, 0);
+#endif
+    for (int w = 0; w < n_warmup; ++w) cudaGraphLaunch(ge_chain, stream);
+    cudaStreamSynchronize(stream);
+
+    std::vector<double> samples_us;
+    samples_us.reserve((size_t)n_samples);
+    for (int s = 0; s < n_samples; ++s) {{
+        float ms = 0.0f;
+        cudaEventRecord(ev_s, stream);
+        cudaGraphLaunch(ge_chain, stream);
+        cudaEventRecord(ev_e, stream);
+        cudaEventSynchronize(ev_e);
+        cudaEventElapsedTime(&ms, ev_s, ev_e);
+        samples_us.push_back((double)ms * 1000.0);
+    }}
+
+    std::printf(
+        "{{\\"mode\\": \\"small_op_floor_probe\\", \\"op_mix\\": \\"rmsnorm_rope_silu\\", "
+        "\\"ops_per_chain\\": %d, \\"hidden_dim\\": %d, \\"graph_captured\\": true, "
+        "\\"graph_launch_overhead_us\\": %.4f, \\"chain_samples_us\\": [",
+        n_ops, hidden_dim, graph_ovh_us
+    );
+    for (size_t i = 0; i < samples_us.size(); ++i) {{
+        std::printf("%s%.4f", (i > 0 ? ", " : ""), samples_us[i]);
+    }}
+    std::printf("]}}\\n");
+
+    cudaGraphExecDestroy(ge_chain);
+    cudaGraphDestroy(g_chain);
+    cudaGraphExecDestroy(ge_empty);
+    cudaGraphDestroy(g_empty);
+    cudaEventDestroy(ev_s);
+    cudaEventDestroy(ev_e);
+    cudaStreamDestroy(stream);
+    cudaFree(d_x);
+    cudaFree(d_y);
+    return 0;
+}}
+'''
+
+
+def parse_small_op_floor_probe(stdout_text: str) -> dict[str, Any]:
+    """Parse JSON stdout emitted by generate_small_op_floor_probe_cu()."""
+    for line in stdout_text.splitlines():
+        s = line.strip()
+        if not s or not s.startswith("{"):
+            continue
+        try:
+            obj = json.loads(s)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(obj, dict) or obj.get("mode") != "small_op_floor_probe":
+            continue
+        n_ops = max(1, int(obj.get("ops_per_chain", 64) or 64))
+        ovh = max(0.0, float(obj.get("graph_launch_overhead_us", 0.0) or 0.0))
+        op_mix = str(obj.get("op_mix", "rmsnorm_rope_silu"))
+        samples = obj.get("chain_samples_us")
+        if isinstance(samples, list) and samples:
+            fit = fit_small_op_floor_us(
+                samples,
+                ops_per_chain=n_ops,
+                graph_launch_overhead_us=ovh,
+                op_mix=op_mix,
+            )
+            fit["graph_captured"] = bool(obj.get("graph_captured", True))
+            return fit
+        if obj.get("per_op_floor_us") is not None:
+            v = float(obj["per_op_floor_us"])
+            if math.isfinite(v) and v > 0.0:
+                return {
+                    "ok": True,
+                    "small_op_floor_us": round(v, 4),
+                    "p10_us": round(v, 4),
+                    "iqr_us": 0.0,
+                    "median_ci_lo": round(v, 4),
+                    "median_ci_hi": round(v, 4),
+                    "median_ci_level": 0.0,
+                    "n_samples": 1,
+                    "ops_per_chain": n_ops,
+                    "graph_launch_overhead_us": round(ovh, 4),
+                    "op_mix": op_mix,
+                    "graph_captured": bool(obj.get("graph_captured", True)),
+                }
+    out = fit_small_op_floor_us([], ops_per_chain=64, graph_launch_overhead_us=0.0)
+    out["graph_captured"] = False
+    return out
+
+
+_QUANT_BLOCK_SPEC_CU: dict[str, tuple[int, int]] = {
+    "Q4_K": (256, 144),
+    "Q4_0": (32, 18),
+    "Q6_K": (256, 210),
+    "Q8_0": (32, 34),
+    "FP32": (1, 4),
+}
+
+
+def generate_eta_q_anchor_probe_cu(
+    *,
+    quants: Sequence[str] = ("Q4_K", "Q4_0", "Q6_K", "Q8_0"),
+    batch_sizes: Sequence[int] = (1, 4, 8),
+    rows_m: int = 4096,
+    cols_k: int = 4096,
+    l2_flush_mib: int = 64,
+    samples: int = 15,
+) -> str:
+    """Generate a self-contained CUDA C++ Cold-L2 quantized GEMV/MMQ probe for B={1, 4, 8}."""
+    m_rows = max(256, int(rows_m))
+    k_cols = max(256, int(cols_k))
+    flush_mb = max(8, int(l2_flush_mib))
+    n_samp = max(5, int(samples))
+    clean_quants = [str(q).strip().upper() for q in quants if str(q).strip()]
+    if not clean_quants:
+        clean_quants = ["Q4_K", "Q8_0"]
+    clean_batches = sorted({max(1, int(b)) for b in batch_sizes})
+    if not clean_batches:
+        clean_batches = [1, 4, 8]
+
+    q_entries: list[str] = []
+    for q in clean_quants:
+        bw, bb = _QUANT_BLOCK_SPEC_CU.get(q, (256, 144))
+        q_entries.append(f'    {{"{q}", {bw}, {bb}}}')
+    q_init = ",\n".join(q_entries)
+    b_init = ", ".join(str(b) for b in clean_batches)
+
+    return f'''// Orion Layer-0 v3.4 Micro-Probe 3: Cold-L2 Quantized GEMV/MMQ eta_q(B) Anchors
+// Build: nvcc -O3 -std=c++17 eta_q_anchor_probe.cu -o eta_q_anchor_probe
+#include <cuda_runtime.h>
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <vector>
+
+struct QuantSpec {{
+    const char* name;
+    int block_weights;
+    int block_bytes;
+}};
+
+__global__ void l2_flush_kernel(uint32_t* __restrict__ buf, size_t n, uint32_t seed) {{
+    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    size_t stride = (size_t)gridDim.x * blockDim.x;
+    for (size_t i = idx; i < n; i += stride) {{
+        buf[i] = (uint32_t)(i + seed);
+    }}
+}}
+
+// Cold-L2 quantized block-streaming kernel exercising unpack + B-column FMA accumulation
+__global__ void quant_gemv_anchor_kernel(
+    const uint32_t* __restrict__ w_packed,
+    const float* __restrict__ x_act,
+    float* __restrict__ y_out,
+    int rows_m,
+    int words_per_row,
+    int batch_size
+) {{
+    int row = blockIdx.x * blockDim.y + threadIdx.y;
+    if (row >= rows_m) return;
+    const uint32_t* w_row = w_packed + (size_t)row * (size_t)words_per_row;
+    float acc[8] = {{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}};
+    int b_eff = batch_size < 8 ? batch_size : 8;
+    for (int j = threadIdx.x; j < words_per_row; j += blockDim.x) {{
+        uint32_t packed = w_row[j];
+        float w0 = (float)((packed & 0xFFu) - 128) * 0.015625f;
+        float w1 = (float)(((packed >> 8) & 0xFFu) - 128) * 0.015625f;
+        float w2 = (float)(((packed >> 16) & 0xFFu) - 128) * 0.015625f;
+        float w3 = (float)(((packed >> 24) & 0xFFu) - 128) * 0.015625f;
+        float wsum = w0 + w1 + w2 + w3;
+        #pragma unroll
+        for (int b = 0; b < 8; ++b) {{
+            if (b < b_eff) {{
+                acc[b] = fmaf(wsum, x_act[b * 256 + (j & 255)], acc[b]);
+            }}
+        }}
+    }}
+    for (int b = 0; b < b_eff; ++b) {{
+        float v = acc[b];
+        for (int off = 16; off > 0; off >>= 1) {{
+            v += __shfl_down_sync(0xFFFFFFFFu, v, off);
+        }}
+        if (threadIdx.x == 0) {{
+            y_out[b * rows_m + row] = v;
+        }}
+    }}
+}}
+
+int main() {{
+    const int rows_m = {m_rows};
+    const int cols_k = {k_cols};
+    const int n_samples = {n_samp};
+    const size_t l2_flush_bytes = (size_t){flush_mb} * 1024ULL * 1024ULL;
+    const QuantSpec quants[] = {{
+{q_init}
+    }};
+    const int batches[] = {{ {b_init} }};
+
+    uint32_t* d_flush = nullptr;
+    float* d_x = nullptr;
+    float* d_y = nullptr;
+    cudaMalloc(&d_flush, l2_flush_bytes);
+    cudaMalloc(&d_x, 8 * 256 * sizeof(float));
+    cudaMalloc(&d_y, (size_t)8 * (size_t)rows_m * sizeof(float));
+    cudaMemset(d_x, 0, 8 * 256 * sizeof(float));
+
+    cudaEvent_t ev_s = nullptr, ev_e = nullptr;
+    cudaEventCreate(&ev_s);
+    cudaEventCreate(&ev_e);
+
+    for (const auto& qs : quants) {{
+        int blocks_per_row = (cols_k + qs.block_weights - 1) / qs.block_weights;
+        size_t row_bytes = (size_t)blocks_per_row * (size_t)qs.block_bytes;
+        int words_per_row = (int)((row_bytes + 3ULL) / 4ULL);
+        size_t total_w_bytes = (size_t)rows_m * (size_t)words_per_row * 4ULL;
+        uint32_t* d_w = nullptr;
+        cudaMalloc(&d_w, total_w_bytes);
+        cudaMemset(d_w, 0x55, total_w_bytes);
+
+        dim3 block(32, 4);
+        dim3 grid((rows_m + 3) / 4);
+
+        for (int b : batches) {{
+            std::vector<double> samples_us;
+            samples_us.reserve((size_t)n_samples);
+            for (int s = 0; s < n_samples; ++s) {{
+                l2_flush_kernel<<<256, 256>>>(d_flush, l2_flush_bytes / 4ULL, (uint32_t)(s + b * 17));
+                float ms = 0.0f;
+                cudaEventRecord(ev_s);
+                quant_gemv_anchor_kernel<<<grid, block>>>(d_w, d_x, d_y, rows_m, words_per_row, b);
+                cudaEventRecord(ev_e);
+                cudaEventSynchronize(ev_e);
+                cudaEventElapsedTime(&ms, ev_s, ev_e);
+                samples_us.push_back((double)ms * 1000.0);
+            }}
+            std::vector<double> sorted = samples_us;
+            std::sort(sorted.begin(), sorted.end());
+            double med_us = sorted[sorted.size() / 2];
+            double bw_gbps = (med_us > 1e-6) ? (((double)total_w_bytes / 1e9) / (med_us * 1e-6)) : 0.0;
+            std::printf(
+                "{{\\"mode\\": \\"eta_q_anchor_probe\\", \\"quant\\": \\"%s\\", \\"batch_size\\": %d, "
+                "\\"rows_m\\": %d, \\"cols_k\\": %d, \\"bytes_read\\": %zu, "
+                "\\"median_us\\": %.4f, \\"achieved_bw_gbps\\": %.3f, \\"l2_flush_bytes\\": %zu}}\\n",
+                qs.name, b, rows_m, cols_k, total_w_bytes, med_us, bw_gbps, l2_flush_bytes
+            );
+        }}
+        cudaFree(d_w);
+    }}
+
+    cudaEventDestroy(ev_s);
+    cudaEventDestroy(ev_e);
+    cudaFree(d_flush);
+    cudaFree(d_x);
+    cudaFree(d_y);
+    return 0;
+}}
+'''
+
+
+def parse_eta_q_anchor_probe(
+    stdout_text: str,
+    *,
+    peak_vram_bw_gbps: float,
+) -> dict[str, Any]:
+    """Parse Cold-L2 eta_q_anchor_probe JSON lines and fit B={1, 4, 8} attainment anchors."""
+    records: list[dict[str, Any]] = []
+    for line in stdout_text.splitlines():
+        s = line.strip()
+        if not s or not s.startswith("{"):
+            continue
+        try:
+            obj = json.loads(s)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict) and obj.get("mode") == "eta_q_anchor_probe":
+            records.append(obj)
+    return fit_eta_q_anchors(records, peak_vram_bw_gbps=peak_vram_bw_gbps)

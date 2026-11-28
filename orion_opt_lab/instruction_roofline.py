@@ -233,6 +233,31 @@ GPU_ARCH_SPECS: dict[str, GpuArchSpec] = {
         has_tensor_cores=True,
         lsu_warp_inst_per_cycle_per_sm=1.0,
     ),
+    "sm_86": GpuArchSpec(
+        arch="sm_86",
+        name="NVIDIA GeForce RTX 3090",
+        sm_count=82,
+        clock_ghz=1.700,
+        cuda_cores_per_sm=128,
+        warp_schedulers_per_sm=4,
+        int_warp_inst_per_cycle_per_sm=2.0,
+        fp_warp_inst_per_cycle_per_sm=4.0,
+        issue_efficiency=0.85,
+        bw_peak_gbps=936.000,  # 24 GiB 384-bit GDDR6X datasheet peak
+        dram_controller_eff=0.91,
+        vram_latency_ns=310.000,
+        l2_bytes=6291456,  # 6 MiB L2 (GA102)
+        smem_per_sm_bytes=102400,
+        max_smem_per_block_bytes=101376,
+        smem_alloc_gran=128,
+        regs_per_sm=65536,
+        reg_alloc_gran=256,
+        max_warps_per_sm=48,
+        max_blocks_per_sm=16,
+        coalesce_sector_bytes=32,
+        has_tensor_cores=True,
+        lsu_warp_inst_per_cycle_per_sm=1.0,
+    ),
     "sm_89": GpuArchSpec(
         arch="sm_89",
         name="NVIDIA L4",
@@ -298,7 +323,7 @@ QUANT_KERNEL_SPECS: dict[str, QuantKernelSpec] = {
         mmvq_dp4a_fma_inst=1.5,
         mmvq_regs_per_thread=28,
         mmvq_smem_per_block=256,
-        mmvq_threads_per_block=256,
+        mmvq_threads_per_block=128,  # 4 warps/block in llama.cpp GEMV/MMVQ
         coalesce_eff_128b=1.00,
         coalesce_eff_32b=1.00,
         mmq_stage_inst_per_byte=0.030,
@@ -324,7 +349,7 @@ QUANT_KERNEL_SPECS: dict[str, QuantKernelSpec] = {
         mmvq_dp4a_fma_inst=8.0,
         mmvq_regs_per_thread=36,
         mmvq_smem_per_block=1024,
-        mmvq_threads_per_block=256,
+        mmvq_threads_per_block=128,  # 4 warps/block in mmvq.cu:650-674
         coalesce_eff_128b=0.91,
         coalesce_eff_32b=0.97,
         # Verified sm_61 ELF SASS (mul_mat_q<Q8_0, J=8, fb=0, v7_opt=1>, 2,176 B/warp/ITER_K):
@@ -352,19 +377,19 @@ QUANT_KERNEL_SPECS: dict[str, QuantKernelSpec] = {
         mmvq_dp4a_fma_inst=10.0,
         mmvq_regs_per_thread=40,
         mmvq_smem_per_block=1024,
-        mmvq_threads_per_block=256,
+        mmvq_threads_per_block=128,  # 4 warps/block in mmvq.cu:650-674
         coalesce_eff_128b=0.88,
         coalesce_eff_32b=0.95,
         mmq_stage_inst_per_byte=0.095,
         mmq_dot_inst_per_byte_per_col=0.048,
         mmq_regs_per_thread=52,
         mmq_smem_per_block=20480,
-        mmq_threads_per_block=128,
+        mmq_threads_per_block=256,  # 8 warps/block in mmq-config-pascal-dp4a.cuh:12-17
         mmvq_lsu_inst=8.0,
         mmq_lsu_stage_inst_per_byte=0.030,
         mmq_lsu_dot_inst_per_byte_per_col=0.011,
-        mmq_aligned_loader=True,
-        mmvq_qi=8,
+        mmq_aligned_loader=False,  # 18B block_q4_0 loaded via 16-bit get_int_b2 (mmq-load-tiles.cuh:244)
+        mmvq_qi=4,  # QI4_0 = 4 in ggml-common.h:103-104
         mmvq_vdr=2,
     ),
     "Q4_K": QuantKernelSpec(
@@ -377,14 +402,14 @@ QUANT_KERNEL_SPECS: dict[str, QuantKernelSpec] = {
         mmvq_dp4a_fma_inst=28.0,  # 8 dp4a + 4 IMUL + 4 I2F + 6 FFMA + loop/epilogue
         mmvq_regs_per_thread=48,
         mmvq_smem_per_block=1024,
-        mmvq_threads_per_block=256,
+        mmvq_threads_per_block=128,  # 4 warps/block (64 on sm_75 Turing via mmvq.cu:667)
         coalesce_eff_128b=0.86,
         coalesce_eff_32b=0.93,
         mmq_stage_inst_per_byte=0.150,
         mmq_dot_inst_per_byte_per_col=0.055,
         mmq_regs_per_thread=64,
         mmq_smem_per_block=24576,
-        mmq_threads_per_block=128,
+        mmq_threads_per_block=256,  # 8 warps/block in mmq-config-pascal-dp4a.cuh:4-10
         mmvq_lsu_inst=8.0,
         # Verified sm_61 ELF SASS (mul_mat_q<Q4_K, J=8, fb=0, v7_opt=1>, 1,152 B/warp/ITER_K):
         # 21 LDG + 16 STS = 37 staging LSU, 119 / 8 = 14.875 LDS/trip dot LSU.
@@ -404,18 +429,18 @@ QUANT_KERNEL_SPECS: dict[str, QuantKernelSpec] = {
         mmvq_dp4a_fma_inst=28.0,
         mmvq_regs_per_thread=56,
         mmvq_smem_per_block=1024,
-        mmvq_threads_per_block=256,
+        mmvq_threads_per_block=128,  # 4 warps/block (64 on sm_75 Turing via mmvq.cu:669)
         coalesce_eff_128b=0.81,
         coalesce_eff_32b=0.90,
         mmq_stage_inst_per_byte=0.170,
         mmq_dot_inst_per_byte_per_col=0.062,
         mmq_regs_per_thread=64,
         mmq_smem_per_block=28672,
-        mmq_threads_per_block=128,
+        mmq_threads_per_block=256,  # 8 warps/block in mmq-config-pascal-dp4a.cuh:26-30
         mmvq_lsu_inst=12.0,
         mmq_lsu_stage_inst_per_byte=0.032,
         mmq_lsu_dot_inst_per_byte_per_col=0.011,
-        mmq_aligned_loader=True,
+        mmq_aligned_loader=False,  # 210B block_q6_K loaded via 16-bit get_int_b2 (mmq-load-tiles.cuh:1013-1064)
         mmvq_qi=32,
         mmvq_vdr=2,
     ),
@@ -503,7 +528,7 @@ def compute_mmvq_launch_geometry(
             small_k = False
             rpb = 2
     else:
-        # MMVQ_PARAMETERS_GENERIC (sm_80, sm_89, sm_120)
+        # MMVQ_PARAMETERS_GENERIC (sm_80, sm_86, sm_89, sm_120)
         nwarps = 4 if b_int <= 4 else 2
         small_k = b_int == 1 and blocks_per_row_x < nwarps * blocks_per_iter_1warp
         rpb = nwarps if small_k else (1 if b_int == 1 else 2)
@@ -739,7 +764,8 @@ def predict_instruction_roofline(
         unpack_share_pct = 100.0 * qk.mmvq_unpack_inst / max(1e-9, total_inst)
         regs = qk.mmvq_regs_per_thread
         smem = qk.mmvq_smem_per_block
-        tpb = qk.mmvq_threads_per_block
+        # Match mmvq.cu:662-674: Turing sm_75 uses 2 warps (64t) for Q4_K/Q6_K at B=1, else 4 warps (128t).
+        tpb = 64 if (arch == "sm_75" and quant in ("Q4_K", "Q6_K")) else qk.mmvq_threads_per_block
         eta_coalesce = qk.coalesce_eff_128b if gpu.coalesce_sector_bytes >= 128 else qk.coalesce_eff_32b
     else:
         regime = "MMQ_TILED"

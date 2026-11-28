@@ -25,6 +25,7 @@ from typing import Any, BinaryIO, Sequence
 
 from .dag_solver import (
     SiliconModel,
+    compute_moe_admission_margin,
     evaluate_overlap_theorem1,
     loggp_control_us,
     predict_hybrid_step,
@@ -32,6 +33,7 @@ from .dag_solver import (
 from .diagnose import diagnose_session, parse_mct1_trace
 from .hw_probe import fit_silicon_parameters, profile_from_silicon_json, validate_silicon_profile
 from .hysteresis_cache import EmpiricalMRC, compute_r_min, replay_moe_trace
+from .instruction_roofline import MatrixShapeSpec
 from .spec_control import expected_unique_experts_cc
 from .vn_framework import KV_BYTES_PER_ELEM, REFERENCE_WORKLOADS, WorkloadSpec
 
@@ -183,6 +185,7 @@ class ModelGeometry:
     dtype_breakdown_bytes: dict[str, int] = field(default_factory=dict)
     preset_key: str | None = None
     router_f32_required: bool = False
+    layer_dims: tuple[MatrixShapeSpec, ...] = ()
 
     @property
     def expert_mib_each(self) -> float:
@@ -233,6 +236,7 @@ def read_gguf_model_geometry(path: str | Path, *, ctx_override: int | None = Non
         moe_exp_layers: set[int] = set()
         dense_ffn_layers: set[int] = set()
         dense_ffn_bytes_by_layer: dict[int, int] = {}
+        scanned_layer_dims: list[MatrixShapeSpec] = []
 
         for _ in range(tensor_count):
             tname = _read_str(f)
@@ -248,6 +252,37 @@ def read_gguf_model_geometry(path: str | Path, *, ctx_override: int | None = Non
             dtype_bytes[t_label] = dtype_bytes.get(t_label, 0) + nb
 
             low = tname.lower()
+            if (
+                len(dims) >= 2
+                and int(dims[0]) >= 64
+                and int(dims[1]) >= 64
+                and (
+                    (low.startswith("blk.") and (".attn_" in low or ".ffn_" in low))
+                    or low == "output.weight"
+                )
+                and "norm" not in low
+                and "bias" not in low
+                and "scale" not in low
+            ):
+                q_norm = "FP32" if t_label == "F32" else t_label
+                is_moe_t = bool(len(dims) >= 3 and _RE_MOE_EXP_TENSOR.match(tname) is not None)
+                act_exp = max(1, k_act) if is_moe_t else 1
+                eff_nb = (
+                    int(round(nb * float(act_exp) / float(max(1, int(dims[2])))))
+                    if is_moe_t and int(dims[2]) > 0
+                    else int(nb)
+                )
+                scanned_layer_dims.append(
+                    MatrixShapeSpec(
+                        name=tname,
+                        rows_m=int(dims[1]),
+                        cols_k=int(dims[0]),
+                        quant=q_norm,
+                        n_bytes=max(1, eff_nb),
+                        is_moe=is_moe_t,
+                        active_experts=act_exp,
+                    )
+                )
             if "token_embd" in low or "per_layer_embd" in low or "per_layer_token" in low or low.startswith("output."):
                 emb_b += nb
             elif (m := _RE_SHEXP_TENSOR.match(tname)) is not None:
@@ -303,6 +338,7 @@ def read_gguf_model_geometry(path: str | Path, *, ctx_override: int | None = Non
         shared_expert_mib=round(shexp_b / mib, 4),
         dtype_breakdown_bytes=dtype_bytes,
         router_f32_required=bool("gemma4" in arch.lower() and n_exp > 1),
+        layer_dims=tuple(scanned_layer_dims),
     )
 
 
@@ -628,6 +664,15 @@ def evaluate_candidate_theta(
     runtime_overhead_mib: float,
     horizon_sec: float = 60.0,
     kld_audit: dict[str, Any] | None = None,
+    total_vram_mib: float | None = None,
+    desktop_vram_mib: float = 0.0,
+    graph_vram_floor_mib: float = 144.0,
+    verify_batch_scratch_mib: float | None = None,
+    avoid_graph_cliff: bool = True,
+    quant_type: str | None = None,
+    use_instruction_roofline: bool = True,
+    layer_dims: Sequence[Any] | None = None,
+    apply_tail_wave: bool = True,
 ) -> dict[str, Any]:
     """Evaluate one candidate theta under hard constraints + coupled L4..L0 physics."""
     wl = geom.workload
@@ -733,6 +778,12 @@ def evaluate_candidate_theta(
 
     # Hard eff_max_batch = 8 cliff (src/llama-moe-cache.cpp:1324)
     w4_on = bool(w4_profile.get("guard_enabled", True))
+    admit_margin = float(w4_profile.get("admit_margin", 1.0))
+    w4_phys = compute_moe_admission_margin(
+        sil_eff,
+        max(0.25, geom.expert_mib_each) * mib,
+        async_hide_frac=0.95 if moe_cache_cpu_share > 0.0 else 0.0,
+    )
     if placement == "full_gpu":
         h_eff = 1.0 if wl.is_sparse_moe else 0.0
     elif placement == "hybrid_moe_cache":
@@ -740,6 +791,11 @@ def evaluate_candidate_theta(
             h_eff = 0.0
         else:
             h_eff = _eval_mrc_hit(eff_cache, wl.expert_weight_mib, rho_exp, mrc, delta_h_w4 if w4_on else 0.0)
+            if w4_on and h_eff > 0.0:
+                # Over-strict admission above physical break-even delays admitting genuinely hot experts
+                over_strict = max(0.0, admit_margin - float(w4_phys["admit_margin"]))
+                if over_strict > 1e-6:
+                    h_eff = max(0.0, h_eff - min(0.03, 0.015 * over_strict))
     else:
         h_eff = 0.0
     miss_rate = max(0.0, 1.0 - h_eff)
@@ -756,7 +812,6 @@ def evaluate_candidate_theta(
         bw_cpu_knee_gbps=sil_eff.bw_cpu_knee_gbps,
     )
     # Admission probability p_admit decreases when W4 guard enforces R_min^eff
-    admit_margin = float(w4_profile.get("admit_margin", 1.0))
     p_admit = _clamp(1.0 / max(1.0, rmin.r_min_eff * admit_margin), 0.05, 0.55) if w4_on else 1.0
 
     # Active bytes per tier
@@ -840,10 +895,29 @@ def evaluate_candidate_theta(
         delta_tdp_us=ovl_tdp_tax,
         g_async_us=g_split_sync,
     )
-    # Effective step prediction (System Model v3: B_k20 barrier, FLOPS roofline, S1b copy_wgt cliff, partial shadow)
+    # Effective step prediction (System Model v3.4: B_k20 barrier, FLOPS roofline, S1b copy_wgt cliff,
+    # partial shadow, and M3 144 MiB CUDA-Graph skip_low_vram cliff awareness)
     n_gpu_launches = wl.n_layers * (12 if placement != "cpu_only" else 0)
     pcie_act_bytes = float(n_splits) * float(b_ver) * float(wl.d_model) * 4.0
-    use_graph = placement == "full_gpu"
+    use_graph = placement == "full_gpu" or (avoid_graph_cliff and placement == "hybrid_moe_cache" and not silicon.is_uma)
+    eff_total_vram_mib: float | None = None
+    eff_free_vram_mib: float | None = None
+    eff_verify_scratch_mib = 0.0
+    if avoid_graph_cliff and placement != "cpu_only" and not silicon.is_uma:
+        raw_tot = float((raw_silicon.get("gpu_device") or {}).get("vram_total_mib") or 0.0)
+        if total_vram_mib is not None and float(total_vram_mib) > 0.0:
+            eff_total_vram_mib = float(total_vram_mib)
+        elif raw_tot > 0.0:
+            eff_total_vram_mib = max(float(vram_budget_mib), raw_tot)
+        else:
+            eff_total_vram_mib = float(vram_budget_mib)
+        eff_free_vram_mib = eff_total_vram_mib - peak_vram - max(0.0, float(desktop_vram_mib))
+        if verify_batch_scratch_mib is not None:
+            eff_verify_scratch_mib = max(0.0, float(verify_batch_scratch_mib))
+        else:
+            # Verify-batch activation + CUDA-Graph capture transient scratch (~8 MiB * B for B >= 2)
+            eff_verify_scratch_mib = round(8.0 * float(b_ver), 1) if b_ver >= 2 else 0.0
+
     gpu_w_bytes = max(0.0, gpu_bytes - kv_gpu_b)
     if wl.is_sparse_moe and e_act > 0.0 and gpu_w_bytes > 0.0:
         routed_gpu_b = max(0.0, gpu_w_bytes - shared_all_b)
@@ -869,6 +943,9 @@ def evaluate_candidate_theta(
 
     t_gpu_raw_us = (max(0.0, gpu_bytes) / 1e9) / max(0.1, sil_eff.bw_gpu_gbps) * 1e6
     sh_ovl_frac = _clamp(d_gpu_shadow / max(1.0, t_gpu_raw_us), 0.0, 1.0) if overlap_mode != "serial" else 0.0
+    eff_quant = quant_type if quant_type is not None else (wl.weight_dtype if use_instruction_roofline else None)
+    eff_layer_dims = layer_dims if layer_dims is not None else (geom.layer_dims if geom.layer_dims else None)
+    eff_apply_tw = bool(apply_tail_wave and eff_layer_dims)
     hyb = predict_hybrid_step(
         sil_eff,
         gpu_bytes=gpu_bytes,
@@ -889,6 +966,13 @@ def evaluate_candidate_theta(
         use_cuda_graph=use_graph,
         overlap_gpu_cpu=(overlap_mode != "serial"),
         defer_dma_after_cpu=defer_dma,
+        quant_type=eff_quant,
+        use_instruction_roofline=bool(use_instruction_roofline),
+        free_vram_mib=eff_free_vram_mib,
+        graph_vram_floor_mib=graph_vram_floor_mib,
+        verify_batch_scratch_mib=eff_verify_scratch_mib,
+        layer_dims=eff_layer_dims,
+        apply_tail_wave=eff_apply_tw,
     )
     t_sync_extra_us = (
         float(n_splits) * (sil_eff.d2h_flag_us if not sil_eff.is_uma else 0.0)
@@ -930,10 +1014,24 @@ def evaluate_candidate_theta(
         "e_tau": round(e_tau, 4),
         "tpot_ms": round(tpot_ms, 4),
         "tok_s": round(1000.0 / max(1e-6, tpot_ms), 2),
+        "graph_cliff_active": bool(hyb["graph_cliff_active"]),
+        "skip_low_vram_penalty_us": float(hyb["skip_low_vram_penalty_us"]),
+        "recommended_mc_trim_mib": float(hyb["recommended_mc_trim_mib"]),
+        "eta_gpu_mem": float(hyb["eta_gpu_mem"]),
+        "eta_source": str(hyb["eta_source"]),
+        "quant_type": hyb["quant_type"],
+        "wave_eff_lt": float(hyb["wave_eff_lt"]),
+        "tail_wave_applied": bool(hyb["tail_wave_applied"]),
         "constraint_proof": {
             "peak_vram_mib": peak_vram,
             "vram_budget_mib": round(vram_budget_mib, 1),
             "vram_headroom_mib": round(max(0.0, vram_budget_mib - peak_vram), 1),
+            "free_vram_mib": round(eff_free_vram_mib, 1) if eff_free_vram_mib is not None else None,
+            "verify_batch_scratch_mib": round(eff_verify_scratch_mib, 1),
+            "graph_vram_floor_mib": round(float(graph_vram_floor_mib), 1),
+            "graph_cliff_active": bool(hyb["graph_cliff_active"]),
+            "skip_low_vram_penalty_us": float(hyb["skip_low_vram_penalty_us"]),
+            "recommended_mc_trim_mib": float(hyb["recommended_mc_trim_mib"]),
             "peak_host_ram_mib": peak_host,
             "host_usable_cap_mib": round(host_usable_cap_mib, 1),
             "vm_swap_risk_kb": 0,
@@ -962,6 +1060,14 @@ def build_online_k_table(
     runtime_overhead_mib: float,
     horizon_sec: float,
     kld_audit: dict[str, Any] | None,
+    total_vram_mib: float | None = None,
+    desktop_vram_mib: float = 0.0,
+    graph_vram_floor_mib: float = 144.0,
+    avoid_graph_cliff: bool = True,
+    quant_type: str | None = None,
+    use_instruction_roofline: bool = True,
+    layer_dims: Sequence[Any] | None = None,
+    apply_tail_wave: bool = True,
 ) -> list[dict[str, Any]]:
     """Build merged monotone piecewise-constant K*(H_sem) lookup table over [0.0, 3.6] nats."""
     wl = geom.workload
@@ -982,6 +1088,10 @@ def build_online_k_table(
             alpha_curve=alpha_curve, mrc=mrc, delta_h_w4=delta_h_w4,
             vram_budget_mib=vram_budget_mib, host_usable_cap_mib=host_usable_cap_mib,
             runtime_overhead_mib=runtime_overhead_mib, horizon_sec=horizon_sec, kld_audit=kld_audit,
+            total_vram_mib=total_vram_mib, desktop_vram_mib=desktop_vram_mib,
+            graph_vram_floor_mib=graph_vram_floor_mib, avoid_graph_cliff=avoid_graph_cliff,
+            quant_type=quant_type, use_instruction_roofline=use_instruction_roofline,
+            layer_dims=layer_dims, apply_tail_wave=apply_tail_wave,
         )
         best_ev = ev0
         for kk in range(1, prev_k_cap + 1):
@@ -995,6 +1105,10 @@ def build_online_k_table(
                 alpha_curve=alpha_curve, mrc=mrc, delta_h_w4=delta_h_w4,
                 vram_budget_mib=vram_budget_mib, host_usable_cap_mib=host_usable_cap_mib,
                 runtime_overhead_mib=runtime_overhead_mib, horizon_sec=horizon_sec, kld_audit=kld_audit,
+                total_vram_mib=total_vram_mib, desktop_vram_mib=desktop_vram_mib,
+                graph_vram_floor_mib=graph_vram_floor_mib, avoid_graph_cliff=avoid_graph_cliff,
+                quant_type=quant_type, use_instruction_roofline=use_instruction_roofline,
+                layer_dims=layer_dims, apply_tail_wave=apply_tail_wave,
             )
             if cand["feasible"] and cand["tpot_ms"] < best_ev["tpot_ms"] - 1e-4:
                 best_ev = cand
@@ -1053,6 +1167,13 @@ def solve_coupled_optimum(
     horizon_sec: float = 60.0,
     draft_kind: str = "auto",
     shared_expert: str = "auto",
+    desktop_vram_mib: float = 0.0,
+    graph_vram_floor_mib: float = 144.0,
+    avoid_graph_cliff: bool = True,
+    quant_type: str | None = None,
+    use_instruction_roofline: bool = True,
+    layer_dims: Sequence[Any] | None = None,
+    apply_tail_wave: bool = True,
 ) -> dict[str, Any]:
     """Solve Stage 1 static config, Stage 2 online K*(H_sem), and Stage 3 5% residual guard."""
     if isinstance(silicon_path, dict):
@@ -1092,6 +1213,8 @@ def solve_coupled_optimum(
     prim = vn_prof.primary_tier()
     host = vn_prof.host_tier()
     eff_vram_cap = float(vram_budget_mib) if vram_budget_mib is not None else (prim.usable_mib if prim else 0.0)
+    raw_total_vram = float((raw_silicon.get("gpu_device") or {}).get("vram_total_mib") or (prim.capacity_mib if prim else 0.0))
+    eff_total_vram = max(eff_vram_cap, raw_total_vram) if raw_total_vram > 0.0 else eff_vram_cap
     host_cap = host.usable_mib
     ovh_mib = vn_prof.runtime_overhead_mib
 
@@ -1108,7 +1231,19 @@ def solve_coupled_optimum(
     placements = ["full_gpu", "hybrid_moe_cache", "hybrid_layer_split", "cpu_only"] if wl.is_sparse_moe else ["full_gpu", "hybrid_layer_split", "cpu_only"]
     kv_dtypes = ["q8_0", "f16"]
     overlap_modes = ["serial", "intra_gpu_cpu", "shared_expert_parallel"] if geom.has_shared_expert else ["serial", "intra_gpu_cpu"]
+    w4_phys_rec = compute_moe_admission_margin(
+        silicon,
+        max(0.25, geom.expert_mib_each) * 1024.0 * 1024.0,
+        async_hide_frac=0.95,
+    )
     w4_profiles = [
+        {
+            "name": "w4_physics_adaptive",
+            "guard_enabled": True,
+            "admit_margin": float(w4_phys_rec["admit_margin"]),
+            "ghost_margin": float(w4_phys_rec["ghost_margin"]),
+            "reset_mult": int(w4_phys_rec["reset_mult"]),
+        },
         {"name": "w4_balanced", "guard_enabled": True, "admit_margin": 1.0, "ghost_margin": 0.5, "reset_mult": 8},
         {"name": "w4_strict", "guard_enabled": True, "admit_margin": 1.25, "ghost_margin": 0.8, "reset_mult": 8},
         {"name": "w4_off", "guard_enabled": False, "admit_margin": 1.0, "ghost_margin": 0.5, "reset_mult": 8},
@@ -1136,7 +1271,19 @@ def solve_coupled_optimum(
                     else 0.0
                 )
                 max_cache = max(0.0, min(wl.expert_weight_mib, eff_vram_cap - (wl.shared_weight_mib + t0_kv_m + draft_m + eff_ovh)))
-                cache_grid = sorted({round(max_cache * frac, 1) for frac in (0.0, 0.25, 0.5, 0.75, 0.85, 0.92, 0.95)})
+                grid_pts = {round(max_cache * frac, 1) for frac in (0.0, 0.25, 0.5, 0.75, 0.85, 0.92, 0.95)}
+                if avoid_graph_cliff and not silicon.is_uma and eff_total_vram > 0.0:
+                    b_ver_est = max(1, eval_k_for_static + 1)
+                    est_scratch = 8.0 * float(b_ver_est) if b_ver_est >= 2 else 0.0
+                    fixed_vram = wl.shared_weight_mib + t0_kv_m + draft_m + eff_ovh
+                    raw_cliff_safe = eff_total_vram - max(0.0, float(desktop_vram_mib)) - float(graph_vram_floor_mib) - est_scratch - fixed_vram
+                    cliff_safe = max(0.0, min(max_cache, math.floor(raw_cliff_safe / 16.0) * 16.0))
+                    grid_pts.add(round(cliff_safe, 1))
+                    # Also include verify-B=4 cliff-safe anchor when speculative drafting is active
+                    if wl.draft_kind != "none":
+                        raw_b4_safe = eff_total_vram - max(0.0, float(desktop_vram_mib)) - float(graph_vram_floor_mib) - 32.0 - fixed_vram
+                        grid_pts.add(round(max(0.0, min(max_cache, math.floor(raw_b4_safe / 16.0) * 16.0)), 1))
+                cache_grid = sorted(grid_pts)
             else:
                 cache_grid = [0.0]
 
@@ -1159,6 +1306,10 @@ def solve_coupled_optimum(
                                 alpha_curve=alpha_curve, mrc=mrc, delta_h_w4=delta_h_w4,
                                 vram_budget_mib=eff_vram_cap, host_usable_cap_mib=host_cap,
                                 runtime_overhead_mib=ovh_mib, horizon_sec=horizon_sec, kld_audit=kld_audit,
+                                total_vram_mib=eff_total_vram, desktop_vram_mib=desktop_vram_mib,
+                                graph_vram_floor_mib=graph_vram_floor_mib, avoid_graph_cliff=avoid_graph_cliff,
+                                quant_type=quant_type, use_instruction_roofline=use_instruction_roofline,
+                                layer_dims=layer_dims, apply_tail_wave=apply_tail_wave,
                             )
                             if not probe_c["feasible"]:
                                 continue
@@ -1174,6 +1325,10 @@ def solve_coupled_optimum(
                                     alpha_curve=alpha_curve, mrc=mrc, delta_h_w4=delta_h_w4,
                                     vram_budget_mib=eff_vram_cap, host_usable_cap_mib=host_cap,
                                     runtime_overhead_mib=ovh_mib, horizon_sec=horizon_sec, kld_audit=kld_audit,
+                                    total_vram_mib=eff_total_vram, desktop_vram_mib=desktop_vram_mib,
+                                    graph_vram_floor_mib=graph_vram_floor_mib, avoid_graph_cliff=avoid_graph_cliff,
+                                    quant_type=quant_type, use_instruction_roofline=use_instruction_roofline,
+                                    layer_dims=layer_dims, apply_tail_wave=apply_tail_wave,
                                 )["tpot_ms"]
                                 for hs in h_grid
                             ]
@@ -1197,6 +1352,10 @@ def solve_coupled_optimum(
         alpha_curve=alpha_curve, mrc=mrc, delta_h_w4=delta_h_w4,
         vram_budget_mib=eff_vram_cap, host_usable_cap_mib=host_cap,
         runtime_overhead_mib=ovh_mib, horizon_sec=horizon_sec, kld_audit=kld_audit,
+        total_vram_mib=eff_total_vram, desktop_vram_mib=desktop_vram_mib,
+        graph_vram_floor_mib=graph_vram_floor_mib, avoid_graph_cliff=avoid_graph_cliff,
+        quant_type=quant_type, use_instruction_roofline=use_instruction_roofline,
+        layer_dims=layer_dims, apply_tail_wave=apply_tail_wave,
     )
 
     # Exact llama-server flags & env vars (matching llama-moe-cache-policy.h:52-61 & llama-moe-cache.cpp:355)
@@ -1230,7 +1389,19 @@ def solve_coupled_optimum(
 
     # Stage 3: Gray-Box 5.0% Residual Guard (Section 10.4, reusing diagnose_session filtering & neg-skip dedup)
     if trace_path is not None:
-        gb = diagnose_session(silicon_path=raw_silicon, trace_path=trace_path)["gray_box_residual"]
+        eff_trace_dims = layer_dims if layer_dims is not None else (geom.layer_dims if geom.layer_dims else None)
+        eff_trace_quant = quant_type if quant_type is not None else (wl.weight_dtype if use_instruction_roofline else None)
+        gb = diagnose_session(
+            silicon_path=raw_silicon,
+            trace_path=trace_path,
+            quant_type=eff_trace_quant,
+            use_instruction_roofline=bool(use_instruction_roofline),
+            layer_dims=eff_trace_dims,
+            apply_tail_wave=bool(apply_tail_wave and eff_trace_dims),
+            free_vram_mib=best_cand["constraint_proof"].get("free_vram_mib"),
+            graph_vram_floor_mib=graph_vram_floor_mib,
+            verify_batch_scratch_mib=float(best_cand["constraint_proof"].get("verify_batch_scratch_mib") or 0.0),
+        )["gray_box_residual"]
         unexpl = float(gb["unexplained_pct"])
         if unexpl > 5.0:
             guard = {
@@ -1314,6 +1485,12 @@ def solve_coupled_optimum(
                 "ghost_margin": float(w4p["ghost_margin"]),
                 "reset_mult": int(w4p["reset_mult"]),
             },
+            "w4_physics_recommendation": w4_phys_rec,
+            "eta_gpu_mem": best_cand["eta_gpu_mem"],
+            "eta_source": best_cand["eta_source"],
+            "quant_type": best_cand["quant_type"],
+            "wave_eff_lt": best_cand["wave_eff_lt"],
+            "tail_wave_applied": best_cand["tail_wave_applied"],
             "llama_server_flags": flags,
             "env_vars": env_vars,
             "constraint_proof": best_cand["constraint_proof"],

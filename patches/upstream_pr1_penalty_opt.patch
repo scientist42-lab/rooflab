@@ -1,57 +1,43 @@
-From 7daddc5742028a810ebd0249fa5d2fe024de79ca Mon Sep 17 00:00:00 2001
-From: Orion Contributor <orion-contributor@users.noreply.github.com>
-Date: Sat, 28 Nov 2026 13:23:11 +0100
-Subject: [PATCH] sampling : direct-indexed penalties for unsorted identity
- candidates
-
-When llama_sampler_penalties_apply() runs first in the sampler chain
-(the default order), cur_p is unsorted in identity order
-(cur_p->data[tok].id == tok). Previously it scanned all cur_p->size
-candidates and probed ctx->token_count for every token ID (O(V)),
-adding multi-millisecond host sampling overhead on every speculative
-verify step on large-vocab models.
-
-Pre-verify in O(penalty_last_n) that every recent token in
-ctx->token_count maps directly to cur_p->data[tok].id == tok; if so,
-apply penalties directly in O(penalty_last_n) with 0 ULP difference
-(identical arithmetic and cur_p->sorted = false). Any sorted,
-truncated, permuted, or out-of-range array falls back cleanly to the
-existing O(cur_p->size) loop before any mutation occurs.
-
-Measured on Intel Core i7-8850H (LFM3-1.7B + DFlash greedy, 4-pair
-alternating AB/BA/BA/AB): speculative verify step sampling latency
-4.57 ms -> 0.10 ms (43.7x faster); end-to-end decode throughput
-44.32 -> 47.51 tok/s (+7.19%, 95% CI [+5.31%, +9.08%], 4/4 wins,
-100% bit-exact).
-
-Tests:
-- Added test_penalties_direct_index() in tests/test-sampling.cpp
-  covering empty history, ring eviction, positive/zero/negative
-  logits, sorted top-k fallback, single-swap partial-mutation guard
-  (std::swap(perm_buf[0], perm_buf[42])), and reversed out-of-range
-  fallback with bit-exact memcmp verification.
-
-AI-assisted: Drafted and verified with LLM coding-agent assistance;
-all code, edge cases, and test assertions reviewed and tested locally.
-
-Signed-off-by: Orion Contributor <orion-contributor@users.noreply.github.com>
----
- src/llama-sampler.cpp   |  33 ++++++++++++
- tests/test-sampling.cpp | 108 ++++++++++++++++++++++++++++++++++++++++
- 2 files changed, 141 insertions(+)
-
 diff --git a/src/llama-sampler.cpp b/src/llama-sampler.cpp
-index d8cd441..48a7e38 100644
+index d8cd441..239b25c 100644
 --- a/src/llama-sampler.cpp
 +++ b/src/llama-sampler.cpp
-@@ -2927,6 +2927,39 @@ static void llama_sampler_penalties_apply(struct llama_sampler * smpl, llama_tok
+@@ -2927,26 +2927,52 @@ static void llama_sampler_penalties_apply(struct llama_sampler * smpl, llama_tok
          return;
      }
  
-+    // Fast path: full or prefix unsorted candidate arrays in identity order (cur_p->data[tok].id == tok),
-+    // which is the standard layout when penalties runs first in the sampler chain.
-+    // Pre-verify all recent tokens before mutating so arbitrarily permuted arrays fall back cleanly.
-+    if (!cur_p->sorted) {
+-    // Apply frequency and presence penalties to the cur_p
+-    for (size_t i = 0; i < cur_p->size; ++i) {
+-        const auto token_iter = ctx->token_count.find(cur_p->data[i].id);
+-        if (token_iter == ctx->token_count.end()) {
+-            continue;
+-        }
+-
+-        const int count = token_iter->second;
++    if (ctx->token_count.empty()) {
++        cur_p->sorted = false;
++        return;
++    }
+ 
++    const auto apply_penalty = [ctx](llama_token_data & cur, int count) {
+         assert(count > 0 && count <= ctx->penalty_last_n);
+ 
+         // The academic publication that described this technique actually just only divided, but that would cause tokens with negative logits to become more likely, which is obviously wrong.
+         // This is common fix for this problem, which is to multiply by the penalty instead of dividing.
+-        if (cur_p->data[i].logit <= 0) {
+-            cur_p->data[i].logit *= ctx->penalty_repeat;
++        if (cur.logit <= 0) {
++            cur.logit *= ctx->penalty_repeat;
+         } else {
+-            cur_p->data[i].logit /= ctx->penalty_repeat;
++            cur.logit /= ctx->penalty_repeat;
++        }
++
++        cur.logit -= float(count) * ctx->penalty_freq + float(count > 0) * ctx->penalty_present;
++    };
++
++    // fast path: direct index when candidates are unsorted in identity order (cur_p->data[id].id == id, unique IDs)
++    if (!cur_p->sorted && ctx->token_count.size() <= cur_p->size) {
 +        bool all_direct = true;
 +        for (const auto & kv : ctx->token_count) {
 +            const llama_token tok = kv.first;
@@ -62,162 +48,140 @@ index d8cd441..48a7e38 100644
 +        }
 +        if (all_direct) {
 +            for (const auto & kv : ctx->token_count) {
-+                const llama_token tok   = kv.first;
-+                const int         count = kv.second;
-+
-+                assert(count > 0 && count <= ctx->penalty_last_n);
-+
-+                float & logit = cur_p->data[tok].logit;
-+                if (logit <= 0) {
-+                    logit *= ctx->penalty_repeat;
-+                } else {
-+                    logit /= ctx->penalty_repeat;
-+                }
-+
-+                logit -= float(count) * ctx->penalty_freq + float(count > 0) * ctx->penalty_present;
++                apply_penalty(cur_p->data[kv.first], kv.second);
 +            }
 +            cur_p->sorted = false;
 +            return;
 +        }
 +    }
 +
-     // Apply frequency and presence penalties to the cur_p
-     for (size_t i = 0; i < cur_p->size; ++i) {
-         const auto token_iter = ctx->token_count.find(cur_p->data[i].id);
++    // Apply frequency and presence penalties to the cur_p
++    for (size_t i = 0; i < cur_p->size; ++i) {
++        const auto token_iter = ctx->token_count.find(cur_p->data[i].id);
++        if (token_iter == ctx->token_count.end()) {
++            continue;
+         }
+ 
+-        cur_p->data[i].logit -= float(count) * ctx->penalty_freq + float(count > 0) * ctx->penalty_present;
++        apply_penalty(cur_p->data[i], token_iter->second);
+     }
+ 
+     cur_p->sorted = false;
 diff --git a/tests/test-sampling.cpp b/tests/test-sampling.cpp
-index 353a5a1..21a32fc 100644
+index 353a5a1..e32301b 100644
 --- a/tests/test-sampling.cpp
 +++ b/tests/test-sampling.cpp
-@@ -8,7 +8,9 @@
+@@ -8,7 +8,10 @@
  #include <algorithm>
  #include <cmath>
  #include <cstdlib>
 +#include <cstring>
++#include <limits>
  #include <string>
 +#include <unordered_map>
  #include <vector>
  
  extern struct llama_sampler * llama_sampler_init_dry_testing(float dry_multiplier, float dry_base, int32_t dry_allowed_length, int32_t dry_penalty_last_n, const std::vector<std::vector<llama_token>>& seq_breakers);
-@@ -335,6 +337,111 @@ static void test_perf() {
+@@ -333,6 +336,94 @@ static void test_perf() {
+     BENCH(llama_sampler_init_min_p  (0.2f, 1),                data, 32);
+     BENCH(llama_sampler_init_typical(0.5f, 1),                data, 32);
      BENCH(llama_sampler_init_xtc    (1.0f, 0.1f, 1, 1),       data, 32);
- }
- 
-+static void test_penalties_direct_index() {
-+    constexpr int32_t V      = 4096;
-+    constexpr int32_t LAST_N = 64;
 +
-+    std::vector<llama_token_data> base(V);
-+    uint32_t rng = 0x5A17BEEFu;
-+    for (int32_t i = 0; i < V; ++i) {
-+        rng = rng * 1664525u + 1013904223u;
-+        const float logit = -15.0f + 30.0f * (float) (rng & 0xFFFFu) / 65535.0f;
-+        base[i] = { i, logit, 0.0f };
-+    }
-+    base[0].logit     =  0.0f;
-+    base[17].logit    = -0.0f;
-+    base[42].logit    = -7.25f;
-+    base[1024].logit  =  9.5f;
-+    base[V - 1].logit = -3.75f;
-+
-+    auto apply_ref = [&](const std::vector<llama_token> & history,
-+                         std::vector<llama_token_data> & buf,
-+                         bool & sorted,
-+                         float pr, float pf, float pp) {
-+        if (LAST_N == 0 || (pr == 1.0f && pf == 0.0f && pp == 0.0f)) {
-+            return;
++    {
++        // dedicated loop because bench() calls llama_sampler_reset(), which clears penalty history
++        llama_sampler * smpl = llama_sampler_init_penalties(n_vocab, 64, 1.1f, 0.0f, 0.0f);
++        for (int i = 0; i < 64; i++) {
++            llama_sampler_accept(smpl, (i * 7919) % n_vocab);
 +        }
-+        std::unordered_map<llama_token, int> counts;
-+        const size_t start = history.size() > (size_t) LAST_N ? history.size() - (size_t) LAST_N : 0;
-+        for (size_t i = start; i < history.size(); ++i) {
-+            counts[history[i]]++;
++        std::vector<llama_token_data> cur(data.size());
++        std::copy(data.begin(), data.end(), cur.begin());
++        llama_token_data_array cur_p = { cur.data(), cur.size(), -1, false };
++        llama_sampler_apply(smpl, &cur_p);
++        const int64_t t_start = ggml_time_us();
++        for (int i = 0; i < 32; i++) {
++            std::copy(data.begin(), data.end(), cur.begin());
++            cur_p = { cur.data(), cur.size(), -1, false };
++            llama_sampler_apply(smpl, &cur_p);
 +        }
-+        for (size_t i = 0; i < buf.size(); ++i) {
-+            const auto it = counts.find(buf[i].id);
-+            if (it == counts.end()) {
-+                continue;
-+            }
-+            const int count = it->second;
-+            if (buf[i].logit <= 0) {
-+                buf[i].logit *= pr;
-+            } else {
-+                buf[i].logit /= pr;
-+            }
-+            buf[i].logit -= float(count) * pf + float(count > 0) * pp;
-+        }
-+        sorted = false;
-+    };
-+
-+    auto verify_case = [&](const std::vector<llama_token> & history,
-+                           const std::vector<llama_token_data> & input,
-+                           bool input_sorted,
-+                           float pr, float pf, float pp) {
-+        llama_sampler * smpl = llama_sampler_init_penalties(V, LAST_N, pr, pf, pp);
-+        for (llama_token tok : history) {
-+            llama_sampler_accept(smpl, tok);
-+        }
-+
-+        std::vector<llama_token_data> got_buf = input;
-+        llama_token_data_array got_arr = { got_buf.data(), got_buf.size(), -1, input_sorted };
-+        llama_sampler_apply(smpl, &got_arr);
++        const int64_t t_end = ggml_time_us();
 +        llama_sampler_free(smpl);
-+
-+        std::vector<llama_token_data> ref_buf = input;
-+        bool ref_sorted = input_sorted;
-+        apply_ref(history, ref_buf, ref_sorted, pr, pf, pp);
-+
-+        GGML_ASSERT(got_arr.size == ref_buf.size());
-+        GGML_ASSERT(got_arr.sorted == ref_sorted);
-+        GGML_ASSERT(got_arr.selected == -1);
-+        for (size_t i = 0; i < got_buf.size(); ++i) {
-+            GGML_ASSERT(got_buf[i].id == ref_buf[i].id);
-+            GGML_ASSERT(std::memcmp(&got_buf[i].logit, &ref_buf[i].logit, sizeof(float)) == 0);
-+            GGML_ASSERT(std::memcmp(&got_buf[i].p,     &ref_buf[i].p,     sizeof(float)) == 0);
-+        }
-+    };
-+
-+    // 1. Empty history (unsorted and pre-sorted)
-+    verify_case({}, base, false, 1.10f, 0.25f, 0.50f);
-+    verify_case({}, base, true,  1.10f, 0.25f, 0.50f);
-+
-+    // 2. Full-vocab unsorted identity fast path with > LAST_N tokens (ring eviction + repeats + neg/zero/pos logits)
-+    std::vector<llama_token> hist;
-+    for (int i = 0; i < 96; ++i) {
-+        hist.push_back((i % 7 == 0) ? 42 : ((i % 11 == 0) ? 1024 : ((i % 13 == 0) ? 0 : ((i % 17 == 0) ? 17 : (i * 131) % V))));
++        printf("%-43s: %8.3f us/iter\n", "llama_sampler_init_penalties(64, 1.1f, 0, 0)", (t_end - t_start) / 32.0f);
 +    }
-+    hist.push_back(V - 1);
-+    verify_case(hist, base, false, 1.10f, 0.15f, 0.35f);
-+    verify_case(hist, base, false, 1.05f, 0.00f, 0.00f);
-+    verify_case(hist, base, false, 0.85f, -0.10f, -0.20f);
-+
-+    // 3. Sorted and truncated top-k fallback path
-+    std::vector<llama_token_data> topk_buf(base.begin(), base.begin() + 64);
-+    std::sort(topk_buf.begin(), topk_buf.end(), [](const llama_token_data & a, const llama_token_data & b) {
-+        return a.logit > b.logit;
-+    });
-+    verify_case(hist, topk_buf, true, 1.10f, 0.15f, 0.35f);
-+
-+    // 4. Permuted unsorted full-vocab fallback (two-pass pre-check prevents partial mutation)
-+    std::vector<llama_token_data> perm_buf = base;
-+    std::swap(perm_buf[0], perm_buf[42]);
-+    verify_case(hist, perm_buf, false, 1.10f, 0.15f, 0.35f);
-+
-+    // 5. Shuffled and out-of-range truncated unsorted fallback
-+    std::vector<llama_token_data> shuf_buf(base.begin(), base.begin() + 256);
-+    std::reverse(shuf_buf.begin(), shuf_buf.end());
-+    verify_case({ 0, 1, 17, 42, 42, 200, 3000 }, shuf_buf, false, 1.10f, 0.15f, 0.35f);
 +}
 +
- int main(void) {
-     ggml_time_init();
++static void test_penalties_direct_index() {
++    constexpr int32_t n_vocab        = 256;
++    constexpr int32_t penalty_last_n = 16;
++
++    std::vector<llama_token_data> base(n_vocab);
++    for (int32_t i = 0; i < n_vocab; ++i) {
++        base[i] = { i, -8.0f + 0.07f * (float) i, 0.0f };
++    }
++    base[0].logit =  0.0f;
++    base[1].logit = -0.0f;
++    base[2].logit =  std::numeric_limits<float>::quiet_NaN();
++    base[3].logit = -std::numeric_limits<float>::infinity();
++    base[4].logit =  std::numeric_limits<float>::infinity();
++
++    auto check = [&](const std::vector<llama_token> & hist, std::vector<llama_token_data> in, bool sorted, float pr, float pf, float pp) {
++        llama_sampler * smpl = llama_sampler_init_penalties(n_vocab, penalty_last_n, pr, pf, pp);
++        for (llama_token tok : hist) {
++            llama_sampler_accept(smpl, tok);
++        }
++        std::vector<llama_token_data> got = in, ref = in;
++        llama_token_data_array arr = { got.empty() ? nullptr : got.data(), got.size(), -1, sorted };
++        llama_sampler_apply(smpl, &arr);
++        llama_sampler_free(smpl);
++
++        std::unordered_map<llama_token, int> counts;
++        const size_t start = hist.size() > (size_t) penalty_last_n ? hist.size() - (size_t) penalty_last_n : 0;
++        for (size_t i = start; i < hist.size(); ++i) {
++            counts[hist[i]]++;
++        }
++        for (auto & c : ref) {
++            const auto it = counts.find(c.id);
++            if (it != counts.end()) {
++                c.logit = (c.logit <= 0.0f) ? (c.logit * pr) : (c.logit / pr);
++                c.logit -= float(it->second) * pf + float(it->second > 0) * pp;
++            }
++        }
++        GGML_ASSERT(!arr.sorted && arr.selected == -1 && got.size() == ref.size());
++        for (size_t i = 0; i < got.size(); ++i) {
++            const bool exact = std::memcmp(&got[i].logit, &ref[i].logit, sizeof(float)) == 0;
++            const bool fma_ok = (pf != 0.0f || pp != 0.0f) &&
++                std::isfinite(got[i].logit) && std::isfinite(ref[i].logit) &&
++                std::signbit(got[i].logit) == std::signbit(ref[i].logit) &&
++                std::fabs(got[i].logit - ref[i].logit) <= 1e-6f * std::max(1.0f, std::fabs(ref[i].logit));
++            GGML_ASSERT(got[i].id == ref[i].id && (exact || fma_ok));
++        }
++    };
++
++    const std::vector<llama_token> hist = {
++        10, 11, 12, 13, 14, 0, 1, 2, 3, 4, 42, 42, 63, 100, 128, 200, 255, 0, 42
++    };
++    check({}, base, false, 1.1f, 0.2f, 0.3f);
++    check({}, base, true,  1.1f, 0.2f, 0.3f);
++    check({}, {},   false, 1.1f, 0.2f, 0.3f);
++    check(hist, {}, false, 1.1f, 0.2f, 0.3f);
++    check(hist, base, false, 1.1f, 0.0f, 0.0f);
++    check(hist, base, false, 1.1f, 0.2f, 0.3f);
++    check(hist, base, true,  1.1f, 0.2f, 0.3f);
++
++    std::vector<llama_token_data> perm = base;
++    std::swap(perm[42], perm[43]);
++    check(hist, perm, false, 1.1f, 0.2f, 0.3f);
++
++    std::vector<llama_token_data> prefix(base.begin(), base.begin() + 64);
++    check({ 0, 1, 42, 42 }, prefix, false, 1.1f, 0.2f, 0.3f);
++    check({ 0, 1, 42, 200, -1 }, prefix, false, 1.1f, 0.2f, 0.3f);
+ }
  
-@@ -385,6 +492,7 @@ int main(void) {
+ int main(void) {
+@@ -384,6 +475,7 @@ int main(void) {
+     test_penalties({0.2f, 0.2f, 0.2f, 0.2f, 0.2f}, {0},             {0.000011f, 0.249997f, 0.249997f, 0.249997f, 0.249997f}, 1.0f, 5.0f, 5.0f);
      test_penalties({0.2f, 0.2f, 0.2f, 0.2f, 0.2f}, {0, 1, 2},       {0.000023f, 0.000023f, 0.000023f, 0.499966f, 0.499966f}, 1.0f, 5.0f, 5.0f);
      test_penalties({0.2f, 0.2f, 0.2f, 0.2f, 0.2f}, {0, 1, 2, 0, 0}, {0.000000f, 0.000023f, 0.000023f, 0.499977f, 0.499977f}, 1.0f, 5.0f, 5.0f);
- 
 +    test_penalties_direct_index();
  
+ 
      test_dry({0.25f, 0.25f, 0.25f, 0.25f}, {0, 1}, {0.25f, 0.25f, 0.25f, 0.25f}, 1.0f, 1.1f, 2, 4, {});
-     test_dry({0.25f, 0.25f, 0.25f, 0.25f}, {0, 1, 2, 0, 1}, {0.296923f, 0.296923f, 0.109232f, 0.296923f}, 1.0f, 1.1f, 2, 5, {});
--- 
-2.56.0
-

@@ -599,6 +599,8 @@ def sample_live_host_health() -> dict[str, Any]:
                 snap["gpu_clock_sm_mhz"] = float(s["gpu_clock_sm_mhz"])
             if s.get("gpu_power_w") is not None:
                 snap["gpu_power_w"] = float(s["gpu_power_w"])
+            if s.get("mem_free_mib") is not None:
+                snap["gpu_vram_free_mib"] = float(s["mem_free_mib"])
         finally:
             nvml.close()
     return snap
@@ -1410,6 +1412,14 @@ def compute_gray_box_residual(
     eval_diags: Sequence[dict[str, Any]],
     silicon: SiliconModel,
     raw_silicon_json: dict[str, Any],
+    *,
+    quant_type: str | None = None,
+    use_instruction_roofline: bool = False,
+    layer_dims: Sequence[Any] | None = None,
+    apply_tail_wave: bool = False,
+    free_vram_mib: float | None = None,
+    graph_vram_floor_mib: float = 144.0,
+    verify_batch_scratch_mib: float = 0.0,
 ) -> dict[str, Any]:
     """Compare observed steady-state target evals against white-box predict_hybrid_step()."""
     if not eval_diags:
@@ -1432,6 +1442,13 @@ def compute_gray_box_residual(
             "primary_residual_source": "none",
             "anti_aliasing_warning": None,
             "overlap_gpu_cpu_any": False,
+            "eta_source": None,
+            "quant_type": quant_type,
+            "wave_eff_lt": 1.0,
+            "tail_wave_applied": False,
+            "graph_cliff_active_any": False,
+            "mean_skip_low_vram_penalty_ms": 0.0,
+            "recommended_mc_trim_mib": 0.0,
         }
 
     d_gpu_bw, d_cpu_bw, d_beta_bw, align_ns = _extract_bw_ci_half(raw_silicon_json)
@@ -1450,6 +1467,13 @@ def compute_gray_box_residual(
     nis_vals: list[float] = []
     sub_gpu_v, sub_cpu_v, sub_ctrl_v, sub_sync_v = [], [], [], []
     ovl_any = False
+    eta_sources: set[str] = set()
+    wave_effs: list[float] = []
+    tw_applied_any = False
+    quant_norm_seen: str | None = None
+    cliff_active_any = False
+    skip_penalties_us: list[float] = []
+    max_trim_mib = 0.0
 
     for d in eval_diags:
         wc = d["workload_counters"]
@@ -1480,7 +1504,24 @@ def compute_gray_box_residual(
             use_cuda_graph=wc["use_cuda_graph"],
             overlap_gpu_cpu=ovl,
             defer_dma_after_cpu=wc["defer_dma_after_cpu"],
+            quant_type=quant_type,
+            use_instruction_roofline=bool(use_instruction_roofline),
+            layer_dims=layer_dims,
+            apply_tail_wave=bool(apply_tail_wave),
+            free_vram_mib=free_vram_mib,
+            graph_vram_floor_mib=float(graph_vram_floor_mib),
+            verify_batch_scratch_mib=float(verify_batch_scratch_mib),
         )
+        if pred.get("eta_source"):
+            eta_sources.add(str(pred["eta_source"]))
+        wave_effs.append(float(pred.get("wave_eff_lt", 1.0)))
+        tw_applied_any = tw_applied_any or bool(pred.get("tail_wave_applied", False))
+        if pred.get("quant_type") is not None:
+            quant_norm_seen = str(pred["quant_type"])
+        cliff_active_any = cliff_active_any or bool(pred.get("graph_cliff_active", False))
+        skip_penalties_us.append(float(pred.get("skip_low_vram_penalty_us", 0.0)))
+        max_trim_mib = max(max_trim_mib, float(pred.get("recommended_mc_trim_mib", 0.0)))
+
         t_hat = float(pred["overlapped_us"] if ovl else pred["serial_us"])
         t_wall = float(d["t_eval_us"])
         r_e = t_wall - t_hat
@@ -1579,6 +1620,17 @@ def compute_gray_box_residual(
         "primary_residual_source": primary_src,
         "anti_aliasing_warning": warn_msg,
         "overlap_gpu_cpu_any": ovl_any,
+        "eta_source": (
+            sorted(eta_sources)[0]
+            if len(eta_sources) == 1
+            else (",".join(sorted(eta_sources)) if eta_sources else None)
+        ),
+        "quant_type": quant_norm_seen or quant_type,
+        "wave_eff_lt": round(sum(wave_effs) / float(n), 4),
+        "tail_wave_applied": tw_applied_any,
+        "graph_cliff_active_any": cliff_active_any,
+        "mean_skip_low_vram_penalty_ms": round((sum(skip_penalties_us) / float(n)) / 1000.0, 3),
+        "recommended_mc_trim_mib": round(max_trim_mib, 1),
         "prof2_event_bracket_est_ms": prof2_bracket_est_ms,
         "prof2_event_bracket_note": (
             "Diagnostic-only estimate (~0.89 us/op for 2x cudaEventRecord in prof2 stream traces); "
@@ -1799,6 +1851,13 @@ def diagnose_session(
     top_levers: int = 3,
     expert_count_hint: int | None = None,
     experts_active_hint: int | None = None,
+    quant_type: str | None = None,
+    use_instruction_roofline: bool = False,
+    layer_dims: Sequence[Any] | None = None,
+    apply_tail_wave: bool = False,
+    free_vram_mib: float | None = None,
+    graph_vram_floor_mib: float = 144.0,
+    verify_batch_scratch_mib: float = 0.0,
 ) -> dict[str, Any]:
     """Run full Top-Down L4 -> L0 MECE Triage + Gray-Box NIS diagnosis."""
     if isinstance(silicon_path, dict):
@@ -1976,8 +2035,27 @@ def diagnose_session(
         for comp_name, comp_ms in host_gap_decomp["attributed_ms_per_eval"].items():
             sub_per_eval_ms[f"L4_hg_{comp_name}"] = round(float(comp_ms), 4)
 
-    # Gray-Box Residual & NIS (Section 6)
-    gray_box = compute_gray_box_residual(target_diags, silicon, raw_silicon)
+    # Gray-Box Residual & NIS (Section 6 + v3.2/v3.4 opt-in roofline/tail-wave/VRAM cliff wiring)
+    eff_free_vram = free_vram_mib
+    if eff_free_vram is None:
+        for fk in ("gpu_vram_free_mib", "mem_free_mib", "free_vram_mib"):
+            if health_snap.get(fk) is not None:
+                cand_free = _safe_float(health_snap.get(fk), -1.0)
+                if cand_free >= 0.0:
+                    eff_free_vram = cand_free
+                break
+    gray_box = compute_gray_box_residual(
+        target_diags,
+        silicon,
+        raw_silicon,
+        quant_type=quant_type,
+        use_instruction_roofline=bool(use_instruction_roofline),
+        layer_dims=layer_dims,
+        apply_tail_wave=bool(apply_tail_wave),
+        free_vram_mib=eff_free_vram,
+        graph_vram_floor_mib=float(graph_vram_floor_mib),
+        verify_batch_scratch_mib=float(verify_batch_scratch_mib),
+    )
 
     # Layer-0 Health (Section 5.5)
     l0_health = evaluate_l0_health(raw_silicon, health_snap, t_total_us / 1e6)

@@ -78,6 +78,7 @@ from .hysteresis_cache import (
     load_expert_trace_jsonl,
     replay_moe_trace,
 )
+from .instruction_roofline import QUANT_KERNEL_SPECS, MatrixShapeSpec
 from .ledger import (
     LedgerEntry,
     append_entry,
@@ -296,6 +297,83 @@ def _parse_str_list(raw: str | None) -> list[str] | None:
         return None
     items = [x.strip() for x in raw.split(",") if x.strip()]
     return items or None
+
+
+def _estimate_matrix_bytes(rows_m: int, cols_k: int, quant: str) -> int:
+    q_up = quant.strip().upper()
+    qk = QUANT_KERNEL_SPECS.get(q_up, QUANT_KERNEL_SPECS["Q4_K"])
+    n_el = max(1, int(rows_m)) * max(1, int(cols_k))
+    return max(1, ((n_el + qk.block_weights - 1) // qk.block_weights) * qk.block_bytes)
+
+
+def _parse_layer_dims_arg(raw: str | None, *, default_quant: str | None = None) -> list[MatrixShapeSpec] | None:
+    """Parse --layer-dims from a JSON file path or 'MxK[:QUANT],...' spec string."""
+    if not raw:
+        return None
+    s = str(raw).strip()
+    if not s:
+        return None
+    q_def = (default_quant or "Q4_K").strip() or "Q4_K"
+    p = Path(s)
+    if p.exists() and p.is_file():
+        data = json.loads(p.read_text(encoding="utf-8"))
+        rows = data.get("layer_dims", data) if isinstance(data, dict) else data
+        out: list[MatrixShapeSpec] = []
+        for idx, item in enumerate(rows):
+            if isinstance(item, dict):
+                rm = int(item.get("rows_m", item.get("m", item.get("n"))))
+                ck = int(item.get("cols_k", item.get("k")))
+                qv = str(item.get("quant", q_def))
+                nb = int(item.get("n_bytes") or _estimate_matrix_bytes(rm, ck, qv))
+                out.append(
+                    MatrixShapeSpec(
+                        name=str(item.get("name", f"layer_{idx}")),
+                        rows_m=rm,
+                        cols_k=ck,
+                        quant=qv,
+                        n_bytes=nb,
+                        is_moe=bool(item.get("is_moe", False)),
+                        active_experts=int(item.get("active_experts", 1)),
+                    )
+                )
+            elif isinstance(item, (list, tuple)) and len(item) >= 2:
+                rm, ck = int(item[0]), int(item[1])
+                qv = str(item[2]) if len(item) >= 3 else q_def
+                nb = int(item[3]) if len(item) >= 4 else _estimate_matrix_bytes(rm, ck, qv)
+                out.append(
+                    MatrixShapeSpec(
+                        name=f"layer_{idx}",
+                        rows_m=rm,
+                        cols_k=ck,
+                        quant=qv,
+                        n_bytes=nb,
+                    )
+                )
+        return out or None
+    specs: list[MatrixShapeSpec] = []
+    for idx, tok in enumerate(s.split(",")):
+        tok = tok.strip()
+        if not tok:
+            continue
+        if ":" in tok:
+            shape_part, q_part = tok.split(":", 1)
+            q_val = q_part.strip() or q_def
+        else:
+            shape_part, q_val = tok, q_def
+        if "x" not in shape_part.lower():
+            raise ValueError(f"Invalid --layer-dims token {tok!r}; expected 'MxK' or 'MxK:QUANT' or JSON path")
+        m_s, k_s = shape_part.lower().split("x", 1)
+        rm, ck = int(m_s.strip()), int(k_s.strip())
+        specs.append(
+            MatrixShapeSpec(
+                name=f"layer_{idx}",
+                rows_m=rm,
+                cols_k=ck,
+                quant=q_val,
+                n_bytes=_estimate_matrix_bytes(rm, ck, q_val),
+            )
+        )
+    return specs or None
 
 
 def cmd_stats(args: argparse.Namespace) -> int:
@@ -815,6 +893,7 @@ def cmd_dag_solve(args: argparse.Namespace) -> int:
             batch_size=args.batch_size,
             bt_verify_split=args.bt_verify_split,
         )
+    layer_dims = _parse_layer_dims_arg(getattr(args, "layer_dims", None), default_quant=getattr(args, "quant_type", None))
     res = predict_hybrid_step(
         model,
         gpu_bytes=args.gpu_mib * 1024.0 * 1024.0,
@@ -828,9 +907,16 @@ def cmd_dag_solve(args: argparse.Namespace) -> int:
         overlap_gpu_cpu=not args.serial,
         defer_dma_after_cpu=not args.concurrent_dma,
         batch_size=args.batch_size,
+        quant_type=getattr(args, "quant_type", None),
+        use_instruction_roofline=bool(getattr(args, "instruction_roofline", False)),
         n_moe_router_syncs=args.moe_router_syncs,
         n_experts=args.experts,
         kv_scan=kv_scan,
+        free_vram_mib=getattr(args, "free_vram_mib", None),
+        graph_vram_floor_mib=float(getattr(args, "graph_vram_floor_mib", 144.0)),
+        verify_batch_scratch_mib=float(getattr(args, "verify_batch_scratch_mib", 0.0)),
+        layer_dims=layer_dims,
+        apply_tail_wave=bool(getattr(args, "apply_tail_wave", False)),
     )
     if kv_scan is not None:
         res["kv_scan"] = kv_scan
@@ -898,6 +984,10 @@ def cmd_spec_control(args: argparse.Namespace) -> int:
 
 def cmd_diagnose(args: argparse.Namespace) -> int:
     try:
+        layer_dims = _parse_layer_dims_arg(
+            getattr(args, "layer_dims", None),
+            default_quant=getattr(args, "quant_type", None),
+        )
         report = diagnose_session(
             silicon_path=args.silicon,
             trace_path=args.trace,
@@ -911,6 +1001,13 @@ def cmd_diagnose(args: argparse.Namespace) -> int:
             expert_mib=args.expert_mib,
             moe_slots=args.moe_slots,
             top_levers=args.top_levers,
+            quant_type=getattr(args, "quant_type", None),
+            use_instruction_roofline=bool(getattr(args, "instruction_roofline", False)),
+            layer_dims=layer_dims,
+            apply_tail_wave=bool(getattr(args, "apply_tail_wave", False)),
+            free_vram_mib=getattr(args, "free_vram_mib", None),
+            graph_vram_floor_mib=float(getattr(args, "graph_vram_floor_mib", 144.0)),
+            verify_batch_scratch_mib=float(getattr(args, "verify_batch_scratch_mib", 0.0)),
         )
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
@@ -935,6 +1032,10 @@ def cmd_optimize(args: argparse.Namespace) -> int:
         print("ERROR: provide either --model <model.gguf> or --workload <preset_key>", file=sys.stderr)
         return 2
     try:
+        layer_dims = _parse_layer_dims_arg(
+            getattr(args, "layer_dims", None),
+            default_quant=getattr(args, "quant_type", None),
+        )
         plan = solve_coupled_optimum(
             silicon_path=args.silicon,
             model_path=args.model,
@@ -950,6 +1051,13 @@ def cmd_optimize(args: argparse.Namespace) -> int:
             horizon_sec=args.horizon_sec,
             draft_kind=args.draft_kind,
             shared_expert=args.shared_expert,
+            desktop_vram_mib=float(getattr(args, "desktop_vram_mib", 0.0)),
+            graph_vram_floor_mib=float(getattr(args, "graph_vram_floor_mib", 144.0)),
+            avoid_graph_cliff=not bool(getattr(args, "no_avoid_graph_cliff", False)),
+            quant_type=getattr(args, "quant_type", None),
+            use_instruction_roofline=not bool(getattr(args, "no_instruction_roofline", False)),
+            layer_dims=layer_dims,
+            apply_tail_wave=not bool(getattr(args, "no_tail_wave", False)),
         )
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
@@ -1339,6 +1447,13 @@ def build_parser() -> argparse.ArgumentParser:
     pdg.add_argument("--dma-uploads", type=int, default=0)
     pdg.add_argument("--launches", type=int, default=400)
     pdg.add_argument("--batch-size", type=int, default=1, help="Decode/verify batch size B (default: 1)")
+    pdg.add_argument("--quant-type", help="Optional weight quant type (Q4_0, Q4_K, Q6_K, Q8_0, FP32)")
+    pdg.add_argument("--instruction-roofline", action="store_true", help="Enable v3.2 instruction-issue roofline eta")
+    pdg.add_argument("--layer-dims", help="Optional JSON path or 'KxN[:QUANT],...' matrix shapes for M2 tail-wave")
+    pdg.add_argument("--apply-tail-wave", action="store_true", help="Apply M2 wave-quantization tail-wave discount")
+    pdg.add_argument("--free-vram-mib", type=float, help="Optional free VRAM (MiB) for M3 144 MiB CUDA-Graph cliff")
+    pdg.add_argument("--graph-vram-floor-mib", type=float, default=144.0, help="CUDA-Graph skip_low_vram floor in MiB")
+    pdg.add_argument("--verify-batch-scratch-mib", type=float, default=0.0, help="Transient verify-batch VRAM scratch MiB")
     pdg.add_argument("--moe-router-syncs", type=int, default=0, help="Opt-in MoE router D2H+sync+H2D boundary count")
     pdg.add_argument("--experts", type=int, default=128, help="MoE expert count for slot_map H2D sizing (default: 128)")
     pdg.add_argument("--ctx-len", type=int, default=0, help="Opt-in context length L for analytical O(L) KV scan")
@@ -1418,6 +1533,13 @@ def build_parser() -> argparse.ArgumentParser:
     pdi.add_argument("--expert-mib", type=float, default=4.27, help="Fallback single-expert weight size in MiB")
     pdi.add_argument("--moe-slots", type=int, default=0, help="Override slot capacity for MCT1 replay")
     pdi.add_argument("--top-levers", type=int, default=3, help="Max ROI levers to emit (default: 3)")
+    pdi.add_argument("--quant-type", help="Optional weight quant type (Q4_0, Q4_K, Q6_K, Q8_0, FP32)")
+    pdi.add_argument("--instruction-roofline", action="store_true", help="Enable v3.2 instruction-issue roofline eta")
+    pdi.add_argument("--layer-dims", help="Optional JSON path or 'KxN[:QUANT],...' matrix shapes for M2 tail-wave")
+    pdi.add_argument("--apply-tail-wave", action="store_true", help="Apply M2 wave-quantization tail-wave discount")
+    pdi.add_argument("--free-vram-mib", type=float, help="Optional free VRAM (MiB) for M3 144 MiB CUDA-Graph cliff")
+    pdi.add_argument("--graph-vram-floor-mib", type=float, default=144.0, help="CUDA-Graph skip_low_vram floor in MiB")
+    pdi.add_argument("--verify-batch-scratch-mib", type=float, default=0.0, help="Transient verify-batch VRAM scratch MiB")
     pdi.add_argument("--width", type=int, default=74, help="ASCII output column width (max 74)")
     pdi.add_argument("--strict-nis", action="store_true", help="Exit 3 on UNMODELED_FAULT NIS verdict")
     pdi.add_argument("--json", action="store_true", help="Print strict RFC 8259 JSON to stdout")
@@ -1446,6 +1568,13 @@ def build_parser() -> argparse.ArgumentParser:
         default="auto",
     )
     pop.add_argument("--shared-expert", choices=["auto", "yes", "no"], default="auto")
+    pop.add_argument("--quant-type", help="Optional weight quant type override (Q4_0, Q4_K, Q6_K, Q8_0, FP32)")
+    pop.add_argument("--no-instruction-roofline", action="store_true", help="Disable v3.2 instruction-issue roofline eta")
+    pop.add_argument("--layer-dims", help="Optional JSON path or 'KxN[:QUANT],...' matrix shapes for M2 tail-wave")
+    pop.add_argument("--no-tail-wave", action="store_true", help="Disable M2 wave-quantization tail-wave discount")
+    pop.add_argument("--desktop-vram-mib", type=float, default=0.0, help="Desktop/compositor VRAM reserve in MiB")
+    pop.add_argument("--graph-vram-floor-mib", type=float, default=144.0, help="CUDA-Graph skip_low_vram floor in MiB")
+    pop.add_argument("--no-avoid-graph-cliff", action="store_true", help="Disable M3 144 MiB CUDA-Graph cliff avoidance")
     pop.add_argument("--width", type=int, default=74, help="ASCII output column width (max 74)")
     pop.add_argument("--json", action="store_true", help="Print strict RFC 8259 JSON to stdout")
     pop.add_argument("--out", help="Write strict JSON plan to path")

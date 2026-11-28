@@ -24,7 +24,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
 
-from .instruction_roofline import GPU_ARCH_SPECS, QUANT_KERNEL_SPECS, predict_instruction_roofline
+from .instruction_roofline import (
+    GPU_ARCH_SPECS,
+    QUANT_KERNEL_SPECS,
+    MatrixShapeSpec,
+    compute_model_tail_wave_summary,
+    predict_instruction_roofline,
+)
 
 
 @dataclass(frozen=True)
@@ -69,6 +75,10 @@ class SiliconModel:
     beta_h2d_pageable_gbps: float = 0.0
     bw_cpu_copy_gbps: float = 0.0
     cpu_phys_cores: int = 0
+    # System Model v3.4 Layer-0 micro-probe anchors (opt-in; None/() = exact v3.3 defaults)
+    omp_barrier_us: float | None = None
+    small_op_floor_us: float | None = None
+    eta_q_anchors: tuple[tuple[str, int, float], ...] = ()
 
     @classmethod
     def from_silicon_json(cls, source: dict[str, Any] | str | Path) -> "SiliconModel":
@@ -108,6 +118,24 @@ class SiliconModel:
         else:
             log_cpus = int(cpu.get("logical_cpus") or (raw.get("host_cpu") or {}).get("logical_cpus") or 0)
             phys_cores = max(1, log_cpus // 2) if log_cpus >= 2 else max(0, log_cpus)
+        omp_bar_raw = cpu.get("omp_barrier_us")
+        if omp_bar_raw is None and isinstance(cpu.get("omp_barrier"), dict):
+            omp_bar_raw = cpu["omp_barrier"].get("omp_barrier_us", cpu["omp_barrier"].get("median_us"))
+        omp_bar_v = (
+            float(omp_bar_raw)
+            if (omp_bar_raw is not None and math.isfinite(float(omp_bar_raw)) and float(omp_bar_raw) >= 0.0)
+            else None
+        )
+        small_op_raw = ctrl.get("small_op_floor_us")
+        if small_op_raw is None and isinstance(ctrl.get("small_op_floor"), dict):
+            small_op_raw = ctrl["small_op_floor"].get("small_op_floor_us", ctrl["small_op_floor"].get("per_op_floor_us"))
+        small_op_v = (
+            float(small_op_raw)
+            if (small_op_raw is not None and math.isfinite(float(small_op_raw)) and float(small_op_raw) > 0.0)
+            else None
+        )
+        eta_anchors_raw = gmem.get("eta_q_anchors") if gmem.get("eta_q_anchors") is not None else der.get("eta_q_anchors")
+        eta_anchors = _normalize_eta_q_anchors(eta_anchors_raw)
         return cls(
             profile_id=arch_str, bw_cpu_gbps=bw_cpu, bw_gpu_gbps=bw_gpu,
             alpha_us=0.0 if is_uma else max(0.0, float(pcie.get("alpha_us") or 0.0)),
@@ -142,6 +170,9 @@ class SiliconModel:
             beta_h2d_pageable_gbps=pag_h2d,
             bw_cpu_copy_gbps=cpu_copy,
             cpu_phys_cores=phys_cores,
+            omp_barrier_us=omp_bar_v,
+            small_op_floor_us=small_op_v,
+            eta_q_anchors=eta_anchors,
         )
 
     @classmethod
@@ -154,6 +185,25 @@ class SiliconModel:
         h2d = float(profile.transfer_bw_gbs(host.tier_id, prim.tier_id)) if prim is not None else bw_cpu
         d2h = float(profile.transfer_bw_gbs(prim.tier_id, host.tier_id)) if prim is not None else bw_cpu
         knee_v = q.get("bw_cpu_knee_20pct_gbps")
+        cu_arch = ""
+        if prim is not None:
+            try:
+                cu_arch = str(profile.primary_compute_unit().arch or "")
+            except Exception:
+                cu_arch = ""
+        arch_hint = str(q.get("cuda_arch") or cu_arch or "").strip().lower()
+        cc_maj = int(q.get("gpu_cc_major", 0) or 0)
+        if cc_maj == 0 and arch_hint.startswith("sm_"):
+            suf = arch_hint[3:]
+            if suf.isdigit():
+                cc_maj = int(suf[:-1]) if len(suf) >= 2 else int(suf)
+        sm_cnt = int(q.get("gpu_sm_count", 0) or 0)
+        l2_b = int(q.get("gpu_l2_bytes", 0) or 0)
+        if arch_hint in GPU_ARCH_SPECS:
+            if sm_cnt <= 0:
+                sm_cnt = int(GPU_ARCH_SPECS[arch_hint].sm_count)
+            if l2_b <= 0:
+                l2_b = int(GPU_ARCH_SPECS[arch_hint].l2_bytes)
         return cls(
             profile_id=str(profile.profile_id), bw_cpu_gbps=bw_cpu, bw_gpu_gbps=bw_gpu,
             alpha_us=0.0 if is_uma else float(q.get("pcie_alpha_us", 8.2)),
@@ -181,14 +231,25 @@ class SiliconModel:
             gpu_clock_ret_both=float(q.get("gpu_clock_retention_under_both") or 1.0),
             shared_tdp_detected=bool(q.get("shared_tdp_detected", False)), is_uma=is_uma,
             uma_pool_alpha=float(q.get("uma_pool_alpha", 0.18 if is_uma else 0.0)),
-            gpu_cc_major=int(q.get("gpu_cc_major", 0) or 0),
-            gpu_sm_count=int(q.get("gpu_sm_count", 0) or 0),
+            gpu_cc_major=cc_maj,
+            gpu_sm_count=sm_cnt,
             gpu_fp32_tflops=float(q.get("gpu_fp32_tflops", 0.0) or 0.0),
             gpu_quant_tops=float(q.get("gpu_quant_tops", 0.0) or 0.0),
-            gpu_l2_bytes=int(q.get("gpu_l2_bytes", 0) or 0),
+            gpu_l2_bytes=l2_b,
             beta_h2d_pageable_gbps=float(q.get("beta_h2d_pageable_gbps", 0.0) or 0.0),
             bw_cpu_copy_gbps=float(q.get("bw_cpu_copy_gbps", 0.0) or 0.0),
             cpu_phys_cores=int(q.get("cpu_phys_cores", 0) or 0),
+            omp_barrier_us=(
+                float(q["omp_barrier_us"])
+                if (q.get("omp_barrier_us") is not None and math.isfinite(float(q["omp_barrier_us"])) and float(q["omp_barrier_us"]) >= 0.0)
+                else None
+            ),
+            small_op_floor_us=(
+                float(q["small_op_floor_us"])
+                if (q.get("small_op_floor_us") is not None and math.isfinite(float(q["small_op_floor_us"])) and float(q["small_op_floor_us"]) > 0.0)
+                else None
+            ),
+            eta_q_anchors=_normalize_eta_q_anchors(q.get("eta_q_anchors")),
         )
 
 
@@ -407,6 +468,90 @@ def loggp_control_us(n_gpu_launches: int, model: SiliconModel, *, use_cuda_graph
     return float(k) * model.t_launch_us
 
 
+def cuda_graph_vram_cliff_penalty(
+    n_gpu_launches: int,
+    model: SiliconModel,
+    *,
+    use_cuda_graph: bool = True,
+    free_vram_mib: float | None = None,
+    graph_vram_floor_mib: float = 144.0,
+    verify_batch_scratch_mib: float = 0.0,
+    transition_width_mib: float = 32.0,
+) -> dict[str, Any]:
+    """Model the 144 MiB CUDA-Graph skip_low_vram VRAM cliff (System Model v3.4 Slice M3).
+
+    When `free_vram_mib is None`, returns exact v3.3 `loggp_control_us` with zero penalty.
+    When `use_cuda_graph=True` on discrete GPUs and
+    `eff_free = free_vram_mib - verify_batch_scratch_mib < graph_vram_floor_mib`, smoothly
+    transitions `t_ctrl_us` from CUDA-Graph dispatch (`t_graph_node_us` / LogGP graph) to
+    unbatched direct stream launches (`max(loggp_stream, n_gpu_launches * t_launch_us)`),
+    and computes the 16 MiB-aligned `recommended_mc_trim_mib` needed to clear the cliff.
+    """
+    k = max(0, int(n_gpu_launches))
+    t_base = loggp_control_us(k, model, use_cuda_graph=use_cuda_graph)
+    t_graph = loggp_control_us(k, model, use_cuda_graph=True)
+    t_stream_loggp = loggp_control_us(k, model, use_cuda_graph=False)
+    t_stream_bubble = float(k) * max(0.0, float(model.t_launch_us))
+    t_direct = max(t_stream_loggp, t_stream_bubble)
+
+    if free_vram_mib is None or model.is_uma or not use_cuda_graph:
+        return {
+            "t_ctrl_us": float(t_base),
+            "t_ctrl_graph_us": float(t_graph),
+            "t_ctrl_direct_us": float(t_direct),
+            "graph_cliff_active": False,
+            "graph_skip_fraction": 0.0,
+            "skip_low_vram_penalty_us": 0.0,
+            "effective_free_vram_mib": (
+                round(float(free_vram_mib) - max(0.0, float(verify_batch_scratch_mib)), 2)
+                if free_vram_mib is not None
+                else None
+            ),
+            "vram_deficit_mib": 0.0,
+            "recommended_mc_trim_mib": 0.0,
+        }
+
+    floor_mib = max(0.0, float(graph_vram_floor_mib))
+    scratch_mib = max(0.0, float(verify_batch_scratch_mib))
+    eff_free = float(free_vram_mib) - scratch_mib
+    deficit = max(0.0, floor_mib - eff_free)
+    if deficit <= 0.0:
+        return {
+            "t_ctrl_us": float(t_base),
+            "t_ctrl_graph_us": float(t_graph),
+            "t_ctrl_direct_us": float(t_direct),
+            "graph_cliff_active": False,
+            "graph_skip_fraction": 0.0,
+            "skip_low_vram_penalty_us": 0.0,
+            "effective_free_vram_mib": round(eff_free, 2),
+            "vram_deficit_mib": 0.0,
+            "recommended_mc_trim_mib": 0.0,
+        }
+
+    width = float(transition_width_mib)
+    if width <= 1e-9:
+        skip_frac = 1.0
+    else:
+        u = max(0.0, min(1.0, deficit / width))
+        # C1-continuous smoothstep transition over [0, transition_width_mib]
+        skip_frac = u * u * (3.0 - 2.0 * u)
+
+    penalty = skip_frac * max(0.0, t_direct - t_graph)
+    t_ctrl_eff = t_graph + penalty
+    trim_mib = round(math.ceil(deficit / 16.0) * 16.0, 1)
+    return {
+        "t_ctrl_us": float(t_ctrl_eff),
+        "t_ctrl_graph_us": float(t_graph),
+        "t_ctrl_direct_us": float(t_direct),
+        "graph_cliff_active": True,
+        "graph_skip_fraction": round(skip_frac, 4),
+        "skip_low_vram_penalty_us": round(penalty, 3),
+        "effective_free_vram_mib": round(eff_free, 2),
+        "vram_deficit_mib": round(deficit, 2),
+        "recommended_mc_trim_mib": trim_mib,
+    }
+
+
 def xshare_skewed_occupancy(
     batch_size: int,
     expert_count: int = 128,
@@ -549,6 +694,77 @@ def _normalize_quant_type(quant_type: str | None) -> str | None:
     return "Q4_K"
 
 
+def _normalize_eta_q_anchors(raw_anchors: Any) -> tuple[tuple[str, int, float], ...]:
+    """Normalize dict/list/tuple eta_q(B) probe anchors into a canonical sorted frozen tuple."""
+    if not raw_anchors:
+        return ()
+    src = raw_anchors.get("anchors", raw_anchors) if isinstance(raw_anchors, dict) else raw_anchors
+    dedup: dict[tuple[str, int], float] = {}
+    if isinstance(src, dict):
+        for q_key, batch_map in src.items():
+            q_norm = _normalize_quant_type(str(q_key))
+            if not q_norm or not isinstance(batch_map, dict):
+                continue
+            for b_key, eta_val in batch_map.items():
+                try:
+                    b_int = int(b_key)
+                    e_f = float(eta_val)
+                except (TypeError, ValueError):
+                    continue
+                if b_int >= 1 and math.isfinite(e_f) and 0.05 <= e_f <= 1.50:
+                    dedup[(q_norm, b_int)] = round(e_f, 4)
+    elif isinstance(src, (list, tuple)):
+        for item in src:
+            if not isinstance(item, (list, tuple)) or len(item) < 3:
+                continue
+            q_norm = _normalize_quant_type(str(item[0]))
+            try:
+                b_int = int(item[1])
+                e_f = float(item[2])
+            except (TypeError, ValueError):
+                continue
+            if q_norm and b_int >= 1 and math.isfinite(e_f) and 0.05 <= e_f <= 1.50:
+                dedup[(q_norm, b_int)] = round(e_f, 4)
+    return tuple((q, b, dedup[(q, b)]) for (q, b) in sorted(dedup))
+
+
+def _interpolate_eta_q_anchor(
+    anchors: Sequence[tuple[str, int, float]],
+    quant_norm: str | None,
+    batch_size: int,
+    *,
+    eta_hi: float = 0.96,
+) -> float | None:
+    """Piecewise-linear log2(B) interpolation across measured Cold-L2 eta_q(B) anchors."""
+    if not anchors or not quant_norm:
+        return None
+    pts = sorted((int(b), float(e)) for (q, b, e) in anchors if q == quant_norm)
+    if not pts:
+        return None
+    b_int = max(1, int(batch_size))
+    for b_p, e_p in pts:
+        if b_p == b_int:
+            return e_p
+    if b_int < pts[0][0]:
+        return pts[0][1]
+    for idx in range(len(pts) - 1):
+        b0, e0 = pts[idx]
+        b1, e1 = pts[idx + 1]
+        if b0 <= b_int <= b1:
+            denom = math.log2(float(b1)) - math.log2(float(b0))
+            if denom <= 1e-12:
+                return e0
+            t = (math.log2(float(b_int)) - math.log2(float(b0))) / denom
+            return e0 + (e1 - e0) * t
+    # Above highest measured anchor (e.g. B > 8 up to B = 64): smooth monotone blend to eta_hi
+    b_max, e_max = pts[-1]
+    if eta_hi <= e_max or b_max >= 64:
+        return e_max
+    log_b_max = math.log2(float(b_max))
+    s_hi = max(0.0, min(1.0, (math.log2(float(b_int)) - log_b_max) / max(1.0, 6.0 - log_b_max)))
+    return e_max + (eta_hi - e_max) * s_hi
+
+
 def _resolve_roofline_arch(model: SiliconModel) -> str | None:
     pid = str(model.profile_id or "").lower()
     # Match explicit GPU_ARCH_SPECS keys longest-first (sm_120 before sm_80/sm_89/sm_75/sm_61),
@@ -566,10 +782,77 @@ def _resolve_roofline_arch(model: SiliconModel) -> str | None:
         return "sm_75"
     if cc >= 12 and "sm_120" in GPU_ARCH_SPECS:
         return "sm_120"
-    if cc == 8 and "sm_80" in GPU_ARCH_SPECS:
-        if "a100" in pid or (int(model.gpu_sm_count or 0) >= 100 and float(model.bw_gpu_gbps or 0.0) >= 1000.0):
+    if cc == 8:
+        if "sm_80" in GPU_ARCH_SPECS and (
+            "a100" in pid or (int(model.gpu_sm_count or 0) >= 100 and float(model.bw_gpu_gbps or 0.0) >= 1000.0)
+        ):
             return "sm_80"
+        if "sm_86" in GPU_ARCH_SPECS and (
+            any(tok in pid for tok in ("3090", "3080", "3070", "3060", "ga10", "rtx-30", "rtx_30", "rtx 30", "a40", "a6000"))
+            or (0 < int(model.gpu_l2_bytes or 0) <= 12_000_000 and float(model.bw_gpu_gbps or 0.0) >= 400.0)
+            or (int(model.gpu_sm_count or 0) >= 68 and 0 < int(model.gpu_l2_bytes or 0) <= 12_000_000)
+        ):
+            return "sm_86"
     return "sm_89"
+
+
+def _coerce_layer_dims_to_matrix_specs(
+    layer_dims: Sequence[Any],
+    default_quant: str,
+) -> list[MatrixShapeSpec]:
+    """Normalize flexible layer_dims descriptors into MatrixShapeSpec entries."""
+    q_def = _normalize_quant_type(default_quant) or "Q4_K"
+    if q_def not in QUANT_KERNEL_SPECS:
+        q_def = "Q4_K"
+    specs: list[MatrixShapeSpec] = []
+    for idx, item in enumerate(layer_dims):
+        if isinstance(item, MatrixShapeSpec):
+            specs.append(item)
+            continue
+        if isinstance(item, dict):
+            rows_m = int(item.get("rows_m", item.get("m", 0)))
+            cols_k = int(item.get("cols_k", item.get("k", 0)))
+            if rows_m <= 0 or cols_k <= 0:
+                continue
+            q_item = _normalize_quant_type(item.get("quant", item.get("quant_type"))) or q_def
+            if q_item not in QUANT_KERNEL_SPECS:
+                q_item = q_def
+            qk = QUANT_KERNEL_SPECS[q_item]
+            default_bytes = int(round((float(rows_m) * float(cols_k) / float(qk.block_weights)) * float(qk.block_bytes)))
+            n_bytes = int(item.get("n_bytes", item.get("bytes", default_bytes)))
+            specs.append(
+                MatrixShapeSpec(
+                    name=str(item.get("name", f"layer_{idx}")),
+                    rows_m=rows_m,
+                    cols_k=cols_k,
+                    quant=q_item,
+                    n_bytes=max(1, n_bytes),
+                    is_moe=bool(item.get("is_moe", False)),
+                    active_experts=max(1, int(item.get("active_experts", 1))),
+                )
+            )
+            continue
+        if isinstance(item, (tuple, list)) and len(item) >= 2:
+            rows_m = int(item[0])
+            cols_k = int(item[1])
+            if rows_m <= 0 or cols_k <= 0:
+                continue
+            q_item = _normalize_quant_type(str(item[3])) if len(item) >= 4 and item[3] is not None else q_def
+            if q_item not in QUANT_KERNEL_SPECS:
+                q_item = q_def
+            qk = QUANT_KERNEL_SPECS[q_item]
+            default_bytes = int(round((float(rows_m) * float(cols_k) / float(qk.block_weights)) * float(qk.block_bytes)))
+            n_bytes = int(item[2]) if len(item) >= 3 and item[2] is not None else default_bytes
+            specs.append(
+                MatrixShapeSpec(
+                    name=f"layer_{idx}",
+                    rows_m=rows_m,
+                    cols_k=cols_k,
+                    quant=q_item,
+                    n_bytes=max(1, n_bytes),
+                )
+            )
+    return specs
 
 
 def gpu_mem_attainment_details(
@@ -579,16 +862,24 @@ def gpu_mem_attainment_details(
     *,
     quant_type: str | None = None,
     use_instruction_roofline: bool = False,
+    layer_dims: Sequence[Any] | None = None,
+    apply_tail_wave: bool = False,
 ) -> dict[str, Any]:
     """Layer-1 GPU memory bandwidth attainment eta_gpu_mem(B, arch, quant) with source metadata.
 
-    - Default (`quant_type=None, use_instruction_roofline=False`): exact v3.1 architecture prior.
+    - Default (`quant_type=None, use_instruction_roofline=False, apply_tail_wave=False`): exact v3.1 prior.
     - v3.2 opt-in (`quant_type` provided or `use_instruction_roofline=True`): derives eta_q(B)
       analytically via Ding & Williams (SC19) Instruction Roofline (`instruction_roofline.py`).
+    - v3.4 opt-in (`apply_tail_wave=True` with `layer_dims`): scales B=1..8 MMVQ attainment by the
+      post-C3 monotonic Little's Law worst-SM tail-wave efficiency `wave_eff_LT`.
     """
     if n_gpu_launches <= 8 or model.gpu_cc_major <= 0:
         return {
             "eta": 1.0,
+            "eta_pre_tail_wave": 1.0,
+            "wave_eff_lt": 1.0,
+            "tail_wave_applied": False,
+            "split_k_gain_pct": 0.0,
             "source": "bypass_low_launch_or_cpu",
             "arch": None,
             "quant_norm": _normalize_quant_type(quant_type),
@@ -598,6 +889,23 @@ def gpu_mem_attainment_details(
         }
     b_int = max(1, int(batch_size))
     cc = model.gpu_cc_major
+
+    def _apply_optional_tail_wave(
+        eta_base: float,
+        arch_name: str | None,
+        q_default: str,
+        base_source: str,
+    ) -> tuple[float, float, bool, float, str]:
+        if not apply_tail_wave or not layer_dims or arch_name not in GPU_ARCH_SPECS or b_int > 8:
+            return eta_base, 1.0, False, 0.0, base_source
+        specs = _coerce_layer_dims_to_matrix_specs(layer_dims, q_default)
+        if not specs:
+            return eta_base, 1.0, False, 0.0, base_source
+        tw = compute_model_tail_wave_summary(arch_name, specs, batch_size=b_int, eval_split_k=True)
+        w_eff = max(0.05, min(1.0, float(tw["wave_eff_lt"])))
+        sk_gain = float(tw["split_k_gain_pct"])
+        src = "v34_instruction_roofline_tail_wave" if base_source == "v32_instruction_roofline" else f"{base_source}_tail_wave"
+        return eta_base * w_eff, w_eff, True, sk_gain, src
 
     if quant_type is not None or use_instruction_roofline:
         arch = _resolve_roofline_arch(model)
@@ -625,17 +933,33 @@ def gpu_mem_attainment_details(
                             ir.r_lsu_headroom,
                             (mem_cap ** -4.0 + ir.r_inst_headroom ** -4.0 + lsu_term) ** -0.25,
                         )
-                eta = max(0.52, eta_ir) if b_int > 8 else eta_ir
+                eta_pre = max(0.52, eta_ir) if b_int > 8 else eta_ir
             else:
-                # Tensor-Core GPUs (sm_75/sm_80/sm_89/sm_120): anchor B=1 on exact MMVQ Instruction Roofline,
-                # then scale smoothly to L2/Tensor-Core wide-batch ceiling for B>=2.
+                # Tensor-Core GPUs (sm_75/sm_80/sm_89/sm_120): use measured Cold-L2 B={1,4,8}
+                # eta_q_anchors when present, else anchor B=1 on exact MMVQ Instruction Roofline
+                # and scale smoothly via log2(B) to L2/Tensor-Core wide-batch ceiling.
                 ir = predict_instruction_roofline(arch, q_norm, batch_size=1)
-                s_b = max(0.0, min(1.0, math.log2(max(1.0, float(b_int))) / 6.0))
                 eta_hi = 0.88 if cc == 7 else (1.15 if model.gpu_l2_bytes >= 16_000_000 else 0.96)
-                eta = ir.eta_pred + (eta_hi - ir.eta_pred) * s_b
+                anchored_eta = _interpolate_eta_q_anchor(
+                    model.eta_q_anchors, q_norm, b_int, eta_hi=eta_hi
+                )
+                if anchored_eta is not None:
+                    eta_pre = anchored_eta
+                    base_src = "v34_measured_eta_q_anchors"
+                else:
+                    s_b = max(0.0, min(1.0, math.log2(max(1.0, float(b_int))) / 6.0))
+                    eta_pre = ir.eta_pred + (eta_hi - ir.eta_pred) * s_b
+                    base_src = "v32_instruction_roofline"
+            eta_eff, w_eff, tw_applied, sk_gain, src = _apply_optional_tail_wave(
+                eta_pre, arch, q_norm, base_src if cc > 6 else "v32_instruction_roofline"
+            )
             return {
-                "eta": round(float(eta), 4),
-                "source": "v32_instruction_roofline",
+                "eta": round(float(eta_eff), 4),
+                "eta_pre_tail_wave": round(float(eta_pre), 4),
+                "wave_eff_lt": round(float(w_eff), 4),
+                "tail_wave_applied": tw_applied,
+                "split_k_gain_pct": round(float(sk_gain), 2),
+                "source": src,
                 "arch": arch,
                 "quant_norm": q_norm,
                 "primary_limiter": ir.primary_limiter,
@@ -653,16 +977,31 @@ def gpu_mem_attainment_details(
         else:
             eta_v31 = 0.52
     else:
-        s_b = max(0.0, min(1.0, math.log2(max(1.0, float(b_int))) / 6.0))
-        if cc == 7:
-            eta_v31 = 0.64 + (0.88 - 0.64) * s_b
+        eta_hi = 0.88 if cc == 7 else (1.15 if model.gpu_l2_bytes >= 16_000_000 else 0.96)
+        q_fallback = _normalize_quant_type(quant_type or "Q4_K")
+        anchored_v31 = _interpolate_eta_q_anchor(model.eta_q_anchors, q_fallback, b_int, eta_hi=eta_hi)
+        if anchored_v31 is not None:
+            eta_v31 = anchored_v31
+            base_v31_src = "v34_measured_eta_q_anchors"
         else:
-            eta_hi = 1.15 if model.gpu_l2_bytes >= 16_000_000 else 0.96
-            eta_v31 = 0.78 + (eta_hi - 0.78) * s_b
+            s_b = max(0.0, min(1.0, math.log2(max(1.0, float(b_int))) / 6.0))
+            if cc == 7:
+                eta_v31 = 0.64 + (0.88 - 0.64) * s_b
+            else:
+                eta_v31 = 0.78 + (eta_hi - 0.78) * s_b
+            base_v31_src = "v31_arch_prior"
+    arch_v31 = _resolve_roofline_arch(model)
+    eta_eff, w_eff, tw_applied, sk_gain, src = _apply_optional_tail_wave(
+        eta_v31, arch_v31, "Q4_K", base_v31_src if cc > 6 else "v31_arch_prior"
+    )
     return {
-        "eta": float(eta_v31),
-        "source": "v31_arch_prior",
-        "arch": _resolve_roofline_arch(model),
+        "eta": round(float(eta_eff), 4) if tw_applied else float(eta_v31),
+        "eta_pre_tail_wave": round(float(eta_v31), 4),
+        "wave_eff_lt": round(float(w_eff), 4),
+        "tail_wave_applied": tw_applied,
+        "split_k_gain_pct": round(float(sk_gain), 2),
+        "source": src,
+        "arch": arch_v31,
         "quant_norm": None,
         "primary_limiter": "ARCH_PRIOR",
         "r_inst_headroom": None,
@@ -677,6 +1016,8 @@ def gpu_mem_attainment(
     *,
     quant_type: str | None = None,
     use_instruction_roofline: bool = False,
+    layer_dims: Sequence[Any] | None = None,
+    apply_tail_wave: bool = False,
 ) -> float:
     """Layer-1 architecture/kernel prior: GPU memory bandwidth attainment eta_gpu_mem(B, arch, quant)."""
     return float(
@@ -686,6 +1027,8 @@ def gpu_mem_attainment(
             n_gpu_launches,
             quant_type=quant_type,
             use_instruction_roofline=use_instruction_roofline,
+            layer_dims=layer_dims,
+            apply_tail_wave=apply_tail_wave,
         )["eta"]
     )
 
@@ -761,6 +1104,120 @@ def moe_router_sync_us(
         + model.l_plus_or_us
     )
     return float(n_syncs) * per_layer_us
+
+
+def compute_moe_admission_margin(
+    model: SiliconModel,
+    expert_bytes: float,
+    *,
+    async_hide_frac: float = 0.95,
+    use_knee_bw: bool = False,
+    min_admit_margin: float = 0.5,
+    max_admit_margin: float = 2.0,
+    min_ghost_margin: float = 0.25,
+    max_ghost_margin: float = 0.8,
+) -> dict[str, Any]:
+    """Physics-derived Law-4 R_min break-even & adaptive ORION_W4_ADMIT_MARGIN (Slice M5).
+
+    Derives the exact synchronous and async-effective break-even hit count:
+        R_min_sync = T_upload_pcie / max(eps, T_cpu_expert - T_gpu_expert)
+        C_up_eff   = (1 - h) * T_up_async + h * T_up_async * (1 - k_cpu_dma)
+        R_min_eff  = C_up_eff / max(eps, T_cpu_expert - T_gpu_expert)
+    Calibrated against bare-metal Gate R7b (async DMA hides ~95% of PCIe uploads on P52,
+    so admit_margin=1.5 regresses gemma4-26b-mtp by -3.40% while ~1.0 is optimal):
+      - Async PCIe 3.0/4.0/5.0 (`async_hide_frac ~ 0.92..0.95`): `admit_margin ~ 0.85..1.10`
+      - Sync / low-overlap PCIe fallback (`async_hide_frac <= 0.50`): `admit_margin ~ 1.6..2.0`
+      - UMA (`Strix Halo`, zero PCIe upload): `R_min = 0.0`, `admit_margin = 0.50`, `ghost = 0.25`
+    """
+    s_bytes = max(0.0, float(expert_bytes))
+    hide = max(0.0, min(1.0, float(async_hide_frac)))
+    lo_m = max(0.0, float(min_admit_margin))
+    hi_m = max(lo_m, float(max_admit_margin))
+    lo_g = max(0.0, float(min_ghost_margin))
+    hi_g = max(lo_g, float(max_ghost_margin))
+
+    bw_cpu_eff = (
+        min(float(model.bw_cpu_gbps), float(model.bw_cpu_knee_gbps))
+        if (use_knee_bw and model.bw_cpu_knee_gbps is not None and float(model.bw_cpu_knee_gbps) > 0.1)
+        else float(model.bw_cpu_gbps)
+    )
+    bw_cpu_eff = max(0.1, bw_cpu_eff)
+    bw_gpu_eff = max(0.1, float(model.bw_gpu_gbps))
+
+    t_cpu_expert_us = (s_bytes / 1e9) / bw_cpu_eff * 1e6
+    t_gpu_expert_us = (s_bytes / 1e9) / bw_gpu_eff * 1e6
+    delta_t_hit_us = max(0.0, t_cpu_expert_us - t_gpu_expert_us)
+
+    if model.is_uma or s_bytes <= 0.0:
+        return {
+            "expert_bytes": round(s_bytes, 1),
+            "t_upload_pcie_us": 0.0,
+            "t_cpu_expert_us": round(t_cpu_expert_us, 3),
+            "t_gpu_expert_us": round(t_gpu_expert_us, 3),
+            "delta_t_hit_us": round(delta_t_hit_us, 3),
+            "imc_contention_tax_us": 0.0,
+            "c_up_eff_us": 0.0,
+            "r_min_sync": 0.0,
+            "r_min_eff": 0.0,
+            "admit_margin": round(lo_m, 3),
+            "ghost_margin": round(lo_g, 3),
+            "reset_mult": 8,
+            "async_hide_frac": round(hide, 3),
+            "regime": "UMA_ZERO_COPY" if model.is_uma else "ZERO_EXPERT_BYTES",
+        }
+
+    t_upload_pcie_us = pcie_transfer_us(s_bytes, model, direction="h2d", cpu_concurrent=False, n_transfers=1)
+    t_upload_async_us = pcie_transfer_us(s_bytes, model, direction="h2d", cpu_concurrent=True, n_transfers=1)
+    k_cd = max(0.1, min(1.0, float(model.k_cpu_dma)))
+    imc_tax_us = (hide * t_upload_async_us * (1.0 - k_cd)) if hide > 0.0 else 0.0
+    c_up_eff_us = ((1.0 - hide) * t_upload_async_us + imc_tax_us) if hide > 0.0 else t_upload_pcie_us
+
+    if delta_t_hit_us <= 1e-9:
+        return {
+            "expert_bytes": round(s_bytes, 1),
+            "t_upload_pcie_us": round(t_upload_pcie_us, 3),
+            "t_cpu_expert_us": round(t_cpu_expert_us, 3),
+            "t_gpu_expert_us": round(t_gpu_expert_us, 3),
+            "delta_t_hit_us": 0.0,
+            "imc_contention_tax_us": round(imc_tax_us, 3),
+            "c_up_eff_us": round(c_up_eff_us, 3),
+            "r_min_sync": 999999.0,
+            "r_min_eff": 999999.0,
+            "admit_margin": round(hi_m, 3),
+            "ghost_margin": round(hi_g, 3),
+            "reset_mult": 8,
+            "async_hide_frac": round(hide, 3),
+            "regime": "NO_GPU_SPEEDUP",
+        }
+
+    r_min_sync = t_upload_pcie_us / delta_t_hit_us
+    r_min_eff = c_up_eff_us / delta_t_hit_us
+    # Discrete VRAM eviction hysteresis baseline (0.80) + Law-4 exposed/IMC upload break-even (0.40 * R_min_eff)
+    admit_margin = max(lo_m, min(hi_m, 0.80 + 0.40 * r_min_eff))
+    ghost_margin = max(lo_g, min(hi_g, 0.45 * admit_margin))
+    if admit_margin >= 1.45:
+        regime = "PCIE_STRICT_GATE"
+    elif admit_margin >= 0.75:
+        regime = "PCIE_ASYNC_BALANCED"
+    else:
+        regime = "PCIE_FAST_LIBERAL"
+
+    return {
+        "expert_bytes": round(s_bytes, 1),
+        "t_upload_pcie_us": round(t_upload_pcie_us, 3),
+        "t_cpu_expert_us": round(t_cpu_expert_us, 3),
+        "t_gpu_expert_us": round(t_gpu_expert_us, 3),
+        "delta_t_hit_us": round(delta_t_hit_us, 3),
+        "imc_contention_tax_us": round(imc_tax_us, 3),
+        "c_up_eff_us": round(c_up_eff_us, 3),
+        "r_min_sync": round(r_min_sync, 3),
+        "r_min_eff": round(r_min_eff, 3),
+        "admit_margin": round(admit_margin, 3),
+        "ghost_margin": round(ghost_margin, 3),
+        "reset_mult": 8,
+        "async_hide_frac": round(hide, 3),
+        "regime": regime,
+    }
 
 
 def predict_long_context_kv_scan_us(
@@ -854,10 +1311,15 @@ def predict_hybrid_step(
     batch_size: int = 1, gpu_weight_bytes: float | None = None, b_eff_compute: float | None = None,
     bytes_per_weight: float = 0.62, n_small_gpu_ops: int = 0, n_cpu_splits: int = 0,
     cpu_compute_bytes: float = 0.0, stage_wgt_bytes: float = 0.0, n_wgt_stages: int = 0,
-    stage_pinned: bool = False, gpu_overlap_shadow_frac: float = 1.0, cpu_split_barrier_us: float = 95.0,
+    stage_pinned: bool = False, gpu_overlap_shadow_frac: float = 1.0, cpu_split_barrier_us: float | None = None,
     quant_type: str | None = None, use_instruction_roofline: bool = False,
     n_moe_router_syncs: int = 0, n_experts: int = 128,
     kv_scan: dict[str, Any] | None = None,
+    free_vram_mib: float | None = None,
+    graph_vram_floor_mib: float = 144.0,
+    verify_batch_scratch_mib: float = 0.0,
+    layer_dims: Sequence[Any] | None = None,
+    apply_tail_wave: bool = False,
 ) -> dict[str, Any]:
     """Predict coupled hybrid CPU+GPU step time using System Model v3.1/v3.2/v3.3 Layer-0/1 physics."""
     bw_gpu_solo, bw_cpu_solo = model.bw_gpu_gbps, model.bw_cpu_gbps
@@ -886,16 +1348,22 @@ def predict_hybrid_step(
         n_gpu_launches,
         quant_type=quant_type,
         use_instruction_roofline=use_instruction_roofline,
+        layer_dims=layer_dims,
+        apply_tail_wave=apply_tail_wave,
     )
     eta_mem = float(eta_det["eta"])
     t_gpu_mem = (max(0.0, gpu_bytes) / 1e9) / max(0.1, bw_gpu * eta_mem) * 1e6
     t_gpu_mem_solo = (max(0.0, gpu_bytes) / 1e9) / max(0.1, bw_gpu_solo * eta_mem) * 1e6
     t_gpu_comp = 0.0
     t_gpu_small = 0.0
+    t_per_sm_used = (
+        float(model.small_op_floor_us)
+        if (model.small_op_floor_us is not None and float(model.small_op_floor_us) > 0.0)
+        else (max(2.5, model.l_plus_or_us) if model.l_plus_or_us > 0.0 else 4.5)
+    )
     if n_gpu_launches > 8 and model.gpu_cc_major > 0:
         n_sm_ops = n_small_gpu_ops if n_small_gpu_ops > 0 else int(round(0.45 * n_gpu_launches))
-        t_per_sm = max(2.5, model.l_plus_or_us) if model.l_plus_or_us > 0.0 else 4.5
-        t_gpu_small = float(n_sm_ops) * t_per_sm
+        t_gpu_small = float(n_sm_ops) * t_per_sm_used
         min_b_comp = 16 if model.gpu_cc_major <= 6 else 8
         if w_bytes > 0.0 and model.gpu_quant_tops > 0.0 and b_int >= min_b_comp:
             bpw = max(0.25, float(bytes_per_weight))
@@ -913,6 +1381,15 @@ def predict_hybrid_step(
     t_gpu_uncontended = max(t_gpu_mem_solo, t_gpu_comp) + t_gpu_small + t_kv_gpu
 
     # 2. CPU-MoE B_k20 loaded-latency knee + split barrier + AVX2 prefill compute roofline
+    eff_barrier_us = (
+        max(0.0, float(cpu_split_barrier_us))
+        if cpu_split_barrier_us is not None
+        else (
+            max(0.0, float(model.omp_barrier_us))
+            if (model.omp_barrier_us is not None and math.isfinite(float(model.omp_barrier_us)))
+            else 95.0
+        )
+    )
     if n_cpu_splits >= 2 and cpu_bytes > 0.0:
         bw_cpu_eff_solo = (
             model.bw_cpu_knee_gbps
@@ -928,8 +1405,8 @@ def predict_hybrid_step(
             cpu_flops = 2.0 * (cpu_compute_bytes / max(0.25, float(bytes_per_weight)))
             cpu_tops_eff = max(0.05, float(phys_c) * 0.042)
             t_cpu_comp = (cpu_flops / 1e12) / cpu_tops_eff * 1e6
-        t_cpu_ovl_base = float(n_cpu_splits) * max(0.0, float(cpu_split_barrier_us)) + max(t_cpu_mem, t_cpu_comp) + t_kv_cpu
-        t_cpu_solo = float(n_cpu_splits) * max(0.0, float(cpu_split_barrier_us)) + max(t_cpu_mem_solo, t_cpu_comp) + t_kv_cpu
+        t_cpu_ovl_base = float(n_cpu_splits) * eff_barrier_us + max(t_cpu_mem, t_cpu_comp) + t_kv_cpu
+        t_cpu_solo = float(n_cpu_splits) * eff_barrier_us + max(t_cpu_mem_solo, t_cpu_comp) + t_kv_cpu
     else:
         t_cpu_ovl_base = (max(0.0, cpu_bytes) / 1e9) / max(0.1, bw_cpu) * 1e6 + t_kv_cpu
         t_cpu_solo = (max(0.0, cpu_bytes) / 1e9) / max(0.1, bw_cpu_solo) * 1e6 + t_kv_cpu
@@ -959,7 +1436,15 @@ def predict_hybrid_step(
         n_experts=n_experts,
     )
     t_pcie_tot = t_pcie + t_sync_handoff + t_sync_router
-    t_ctrl = loggp_control_us(n_gpu_launches, model, use_cuda_graph=use_cuda_graph)
+    cliff = cuda_graph_vram_cliff_penalty(
+        n_gpu_launches,
+        model,
+        use_cuda_graph=use_cuda_graph,
+        free_vram_mib=free_vram_mib,
+        graph_vram_floor_mib=graph_vram_floor_mib,
+        verify_batch_scratch_mib=verify_batch_scratch_mib,
+    )
+    t_ctrl = float(cliff["t_ctrl_us"])
 
     # 4. Partial GPU shadow overlap + exact piecewise multiplicative shared-TDP slowdown
     sh_frac = max(0.0, min(1.0, float(gpu_overlap_shadow_frac)))
@@ -988,6 +1473,9 @@ def predict_hybrid_step(
         "t_kv_scan_total_us": round(t_kv_gpu + t_kv_cpu, 3),
         "eta_gpu_mem": round(eta_mem, 4),
         "eta_source": str(eta_det["source"]),
+        "wave_eff_lt": float(eta_det["wave_eff_lt"]),
+        "tail_wave_applied": bool(eta_det["tail_wave_applied"]),
+        "split_k_gain_pct": float(eta_det["split_k_gain_pct"]),
         "quant_type": eta_det["quant_norm"],
         "eta_primary_limiter": str(eta_det["primary_limiter"]),
         "t_cpu_solo_us": round(t_cpu_solo, 3), "t_cpu_eff_us": round(t_cpu_eff, 3),
@@ -996,11 +1484,17 @@ def predict_hybrid_step(
         "t_dma_us": round(t_dma, 3), "exposed_dma_us": round(exposed_dma, 3),
         "t_copy_wgt_us": round(t_copy_wgt, 3),
         "t_ctrl_us": round(t_ctrl, 3), "t_tdp_us": round(t_tdp, 3),
+        "graph_cliff_active": bool(cliff["graph_cliff_active"]),
+        "graph_skip_fraction": float(cliff["graph_skip_fraction"]),
+        "skip_low_vram_penalty_us": float(cliff["skip_low_vram_penalty_us"]),
+        "recommended_mc_trim_mib": float(cliff["recommended_mc_trim_mib"]),
         "serial_us": round(serial, 3), "overlapped_us": round(overlapped, 3),
         "overlap_speedup": round(serial / max(1e-6, overlapped), 3),
         "optimal_gpu_hit_fraction": round(bw_gpu / max(1e-6, bw_gpu + bw_cpu), 4),
         "e_mem_cpu_gpu": round(model.e_mem_cpu_gpu, 4),
         "cpu_knee_bw_gbps": round(model.bw_cpu_knee_gbps, 3) if model.bw_cpu_knee_gbps is not None else None,
+        "omp_barrier_us_used": round(eff_barrier_us, 3),
+        "small_op_floor_us_used": round(t_per_sm_used, 3),
     }
 
 

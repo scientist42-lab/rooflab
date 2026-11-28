@@ -78,6 +78,206 @@ def t_critical_95(df: int) -> float:
     return z + (z ** 3 + z) / (4.0 * df) + (5.0 * z ** 5 + 16.0 * z ** 3 + 3.0 * z) / (96.0 * df * df)
 
 
+def _betacf(a: float, b: float, x: float) -> float:
+    """Modified Lentz continued fraction for incomplete beta I_x(a, b)."""
+    fpmin = 1e-300
+    qab = a + b
+    qap = a + 1.0
+    qam = a - 1.0
+    c = 1.0
+    d = 1.0 - qab * x / qap
+    if abs(d) < fpmin:
+        d = fpmin
+    d = 1.0 / d
+    h = d
+    for m in range(1, 500):
+        m2 = 2 * m
+        aa = float(m) * (b - float(m)) * x / ((qam + float(m2)) * (a + float(m2)))
+        d = 1.0 + aa * d
+        if abs(d) < fpmin:
+            d = fpmin
+        c = 1.0 + aa / c
+        if abs(c) < fpmin:
+            c = fpmin
+        d = 1.0 / d
+        h *= d * c
+        aa = -(a + float(m)) * (qab + float(m)) * x / ((a + float(m2)) * (qap + float(m2)))
+        d = 1.0 + aa * d
+        if abs(d) < fpmin:
+            d = fpmin
+        c = 1.0 + aa / c
+        if abs(c) < fpmin:
+            c = fpmin
+        d = 1.0 / d
+        delta = d * c
+        h *= delta
+        if abs(delta - 1.0) <= 1e-14:
+            break
+    return h
+
+
+def _betainc_reg(a: float, b: float, x: float) -> float:
+    """Regularized incomplete beta function I_x(a, b) (pure stdlib, <1e-12 accuracy)."""
+    if x <= 0.0:
+        return 0.0
+    if x >= 1.0:
+        return 1.0
+    bt = math.exp(
+        math.lgamma(a + b)
+        - math.lgamma(a)
+        - math.lgamma(b)
+        + a * math.log(x)
+        + b * math.log(1.0 - x)
+    )
+    if x < (a + 1.0) / (a + b + 2.0):
+        return max(0.0, min(1.0, bt * _betacf(a, b, x) / a))
+    return max(0.0, min(1.0, 1.0 - bt * _betacf(b, a, 1.0 - x) / b))
+
+
+def student_t_sf_two_sided(t_abs: float, df: int) -> float:
+    """Exact two-sided Student-t tail probability P(|T_df| >= |t_abs|)."""
+    if df <= 0:
+        raise ValueError("df must be >= 1")
+    t_val = abs(float(t_abs))
+    if not math.isfinite(t_val):
+        return 0.0
+    if t_val <= 0.0:
+        return 1.0
+    x = float(df) / (float(df) + t_val * t_val)
+    return max(0.0, min(1.0, _betainc_reg(0.5 * float(df), 0.5, x)))
+
+
+def t_critical(df: int, alpha: float = 0.05) -> float:
+    """Exact two-tailed Student-t critical value for arbitrary df >= 1 and alpha in (0, 1)."""
+    if df <= 0:
+        return float("inf")
+    a = float(alpha)
+    if not math.isfinite(a) or not (0.0 < a < 1.0):
+        raise ValueError("alpha must lie strictly in (0, 1)")
+    if abs(a - 0.05) <= 1e-12:
+        return t_critical_95(df)
+    lo = 0.0
+    hi = max(2.0, _norm_ppf(1.0 - 0.5 * a))
+    while student_t_sf_two_sided(hi, df) > a and hi < 1e9:
+        hi *= 2.0
+    for _ in range(80):
+        mid = 0.5 * (lo + hi)
+        if student_t_sf_two_sided(mid, df) > a:
+            lo = mid
+        else:
+            hi = mid
+        if hi - lo <= 1e-12 * max(1.0, hi):
+            break
+    return 0.5 * (lo + hi)
+
+
+def obrien_fleming_alpha_spend(info_frac: float, alpha: float = 0.05) -> float:
+    """Lan-DeMets (1983) O'Brien-Fleming cumulative two-sided alpha-spending function."""
+    a = float(alpha)
+    if not math.isfinite(a) or not (0.0 < a < 1.0):
+        raise ValueError("alpha must lie strictly in (0, 1)")
+    t = float(info_frac)
+    if t <= 0.0:
+        return 0.0
+    if t >= 1.0:
+        return a
+    z_a = _norm_ppf(1.0 - 0.5 * a)
+    return min(a, max(0.0, float(math.erfc(z_a / math.sqrt(2.0 * t)))))
+
+
+def obrien_fleming_step_alpha(
+    n_pairs: int,
+    max_pairs: int,
+    prev_look_pairs: int = 0,
+    *,
+    alpha: float = 0.05,
+) -> float:
+    """Incremental Lan-DeMets O'Brien-Fleming alpha allocated to the interim look at n_pairs."""
+    a = float(alpha)
+    if not math.isfinite(a) or not (0.0 < a < 1.0):
+        raise ValueError("alpha must lie strictly in (0, 1)")
+    cap = max(1, int(max_pairs))
+    cur = max(1, min(cap, int(n_pairs)))
+    prev = max(0, min(cur - 1, int(prev_look_pairs)))
+    t_cur = float(cur) / float(cap)
+    t_prev = float(prev) / float(cap)
+    a_cur = obrien_fleming_alpha_spend(t_cur, alpha=a)
+    a_prev = obrien_fleming_alpha_spend(t_prev, alpha=a) if prev > 0 else 0.0
+    return max(1e-12, min(a, a_cur - a_prev))
+
+
+def newey_west_hac_sem(deltas: Sequence[float]) -> dict[str, Any]:
+    """Ljung-Box whiteness audit + Newey-West/Bartlett HAC SE inflation when lag-1 rho_1 > 0.
+
+    Preserves the exact i.i.d. SEM whenever n < 3 or rho_1 <= 0.0 (avoiding unnecessary
+    deflation on alternating AB/BA pairs with negative lag-1 correlation), and widens the
+    standard error when positive serial autocorrelation (e.g. thermal/throttling drift)
+    is present using the Bartlett-kernel Newey-West long-run variance with an AR(1)
+    Bartlett small-N floor.
+    """
+    arr = np.asarray(deltas, dtype=np.float64)
+    if arr.ndim != 1 or arr.size < 2:
+        raise ValueError("deltas must be a 1D sequence of length >= 2")
+    n = int(arr.size)
+    std_iid = float(np.std(arr, ddof=1))
+    sem_iid = std_iid / math.sqrt(float(n))
+    if n < 3:
+        return {
+            "ljung_box": None,
+            "rho_1": 0.0,
+            "bartlett_n_eff": float(n),
+            "sem_iid_pct": sem_iid,
+            "sem_hac_pct": sem_iid,
+            "sem_eff_pct": sem_iid,
+            "hac_lag": 0,
+            "hac_inflation_factor": 1.0,
+            "hac_applied": False,
+        }
+
+    lb = ljung_box_whiteness_test(arr)
+    rho_1 = float(lb["rho_1"])
+    if rho_1 <= 0.0 or std_iid <= 1e-15:
+        return {
+            "ljung_box": lb,
+            "rho_1": round(rho_1, 6),
+            "bartlett_n_eff": float(lb["bartlett_n_eff"]),
+            "sem_iid_pct": sem_iid,
+            "sem_hac_pct": sem_iid,
+            "sem_eff_pct": sem_iid,
+            "hac_lag": 0,
+            "hac_inflation_factor": 1.0,
+            "hac_applied": False,
+        }
+
+    centered = arr - float(np.mean(arr))
+    denom_df = float(n - 1)
+    g0 = float(np.sum(centered * centered)) / denom_df
+    max_lag = max(1, min(n - 2, int(math.floor(float(n) ** (1.0 / 3.0)))))
+    lrv_nw = g0
+    for k in range(1, max_lag + 1):
+        w_k = 1.0 - float(k) / float(max_lag + 1)
+        g_k = float(np.sum(centered[k:] * centered[:-k])) / denom_df
+        lrv_nw += 2.0 * w_k * g_k
+    rho_cap = min(0.90, rho_1)
+    lrv_bartlett = g0 * (1.0 + rho_cap) / max(0.05, 1.0 - rho_cap)
+    lrv_eff = max(g0, lrv_nw, lrv_bartlett)
+    sem_hac = math.sqrt(lrv_eff / float(n))
+    hac_applied = bool(sem_hac > sem_iid * (1.0 + 1e-9))
+    sem_eff = sem_hac if hac_applied else sem_iid
+    infl = sem_eff / max(1e-12, sem_iid)
+    return {
+        "ljung_box": lb,
+        "rho_1": round(rho_1, 6),
+        "bartlett_n_eff": float(lb["bartlett_n_eff"]),
+        "sem_iid_pct": sem_iid,
+        "sem_hac_pct": sem_hac,
+        "sem_eff_pct": sem_eff,
+        "hac_lag": max_lag if hac_applied else 0,
+        "hac_inflation_factor": round(infl, 4),
+        "hac_applied": hac_applied,
+    }
+
+
 def required_pairs_for_mde(
     sigma_pct: float,
     target_mde_pct: float,
@@ -184,6 +384,7 @@ class PairedABStats:
     first_arm_balanced: bool | None = None
     first_arm_imbalance_warning: bool = False
     position_bias: dict[str, Any] = field(default_factory=dict)
+    autocorrelation: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -249,7 +450,8 @@ def analyze_paired_ab(
     mean_d = float(np.mean(deltas))
     median_d = float(np.median(deltas))
     std_d = float(np.std(deltas, ddof=1))
-    sem_d = std_d / math.sqrt(n)
+    ac_info = newey_west_hac_sem(deltas)
+    sem_d = float(ac_info["sem_eff_pct"])
     t_crit = t_critical_95(n - 1)
     half_width = t_crit * sem_d
     t_lo = mean_d - half_width
@@ -270,7 +472,8 @@ def analyze_paired_ab(
     drift_warning = bool(n >= 3 and total_drift >= 1.5 and total_drift > max(1.0, abs(mean_d)))
 
     effective_mde = max(half_width, float(noise_floor_pct or 0.0))
-    sigma_for_power = max(std_d, (float(noise_floor_pct) * math.sqrt(n) / t_crit) if noise_floor_pct else 0.0)
+    std_eff_power = std_d * float(ac_info["hac_inflation_factor"])
+    sigma_for_power = max(std_eff_power, (float(noise_floor_pct) * math.sqrt(n) / t_crit) if noise_floor_pct else 0.0)
     req_0p5 = required_pairs_for_mde(sigma_for_power, 0.5)
     req_1p0 = required_pairs_for_mde(sigma_for_power, 1.0)
     req_obs = required_pairs_for_mde(sigma_for_power, max(0.1, abs(mean_d)))
@@ -302,6 +505,17 @@ def analyze_paired_ab(
     else:
         first_arm_balanced = bool(pos_bias["first_arm_balanced"])
         first_arm_imbalance_warning = not first_arm_balanced
+
+    ac_report = {
+        "ljung_box": ac_info["ljung_box"],
+        "rho_1": ac_info["rho_1"],
+        "bartlett_n_eff": ac_info["bartlett_n_eff"],
+        "sem_iid_pct": round(float(ac_info["sem_iid_pct"]), 4),
+        "sem_hac_pct": round(float(ac_info["sem_hac_pct"]), 4),
+        "hac_lag": int(ac_info["hac_lag"]),
+        "hac_inflation_factor": float(ac_info["hac_inflation_factor"]),
+        "hac_applied": bool(ac_info["hac_applied"]),
+    }
 
     summary = (
         f"{mean_d:+.2f}% +/- {half_width:.2f}% (95% t-CI [{t_lo:+.2f}%, {t_hi:+.2f}%], "
@@ -342,6 +556,7 @@ def analyze_paired_ab(
         first_arm_balanced=first_arm_balanced,
         first_arm_imbalance_warning=first_arm_imbalance_warning,
         position_bias=pos_bias,
+        autocorrelation=ac_report,
     )
 
 
@@ -447,6 +662,13 @@ def ab_stats_to_markdown(st: PairedABStats, label: str = "A/B Gate") -> str:
             f"- **First-Arm Position Bias:** effect=`{eff_s}`, debiased=`{deb_s}`, "
             f"induced_bias=`{ind_s}` (`warning={pb.get('position_bias_warning')}`, "
             f"`contaminated={pb.get('schedule_imbalance_contaminated')}`)"
+        )
+    ac = st.autocorrelation
+    if ac and ac.get("hac_applied"):
+        lines.append(
+            f"- **Autocorrelation (Newey-West HAC):** `rho_1={ac.get('rho_1')}`, "
+            f"`N_eff={ac.get('bartlett_n_eff')}`, SEM inflated `{ac.get('sem_iid_pct')}% -> "
+            f"{ac.get('sem_hac_pct')}%` (`x{ac.get('hac_inflation_factor')}`)"
         )
     return "\n".join(lines) + "\n"
 
@@ -589,8 +811,14 @@ def adaptive_stop_decision(
     max_pairs: int = 10,
     noise_floor_pct: float | None = None,
     pair_orders: Sequence[str] | None = None,
+    alpha: float = 0.05,
+    alpha_spending: str = "obf",
+    prev_look_pairs: int | None = None,
 ) -> dict[str, Any]:
-    """NVBench-inspired adaptive stopping rule for alternating AB/BA benchmark loops."""
+    """Group-sequential adaptive stopping rule with Lan-DeMets O'Brien-Fleming alpha spending."""
+    spend_mode = str(alpha_spending).strip().lower()
+    if spend_mode not in ("obf", "none"):
+        raise ValueError(f"Unsupported alpha_spending mode: {alpha_spending!r} (expected 'obf' or 'none')")
     st = analyze_paired_ab(
         off_values,
         on_values,
@@ -601,34 +829,67 @@ def adaptive_stop_decision(
     n = st.n_pairs
     stdrel_sem = st.sem_delta_pct
 
+    eff_prev = 0
+    if spend_mode == "obf" and max_pairs > min_pairs and n >= min_pairs:
+        if prev_look_pairs is not None:
+            eff_prev = max(0, min(n - 1, int(prev_look_pairs)))
+        else:
+            eff_prev = 0 if n <= min_pairs else (n - 1)
+        look_alpha = obrien_fleming_step_alpha(n, max_pairs, eff_prev, alpha=alpha)
+    else:
+        look_alpha = float(alpha)
+    t_crit_look = t_critical(n - 1, look_alpha)
+    seq_hw = t_crit_look * stdrel_sem
+    seq_lo = st.mean_delta_pct - seq_hw
+    seq_hi = st.mean_delta_pct + seq_hw
+    seq_win = bool(
+        st.stat_verdict != "DRIFT_CONTAMINATED"
+        and seq_lo > 0.0
+        and (noise_floor_pct is None or st.mean_delta_pct > noise_floor_pct)
+    )
+    seq_reg = bool(
+        st.stat_verdict != "DRIFT_CONTAMINATED"
+        and seq_hi < 0.0
+        and (noise_floor_pct is None or abs(st.mean_delta_pct) > noise_floor_pct)
+    )
+
     if st.stat_verdict == "DRIFT_CONTAMINATED":
         action = "STOP_DRIFT_REWARM"
         reason = "Thermal drift exceeds signal; discard series, re-warm hardware, and restart."
     elif n < min_pairs:
         action = "CONTINUE_NEXT_PAIR"
         reason = f"Below min_pairs ({n} < {min_pairs})."
-    elif st.stat_verdict == "STAT_WIN" and (stdrel_sem <= target_stdrel_pct or st.t_ci95_low_pct >= 1.5):
+    elif seq_win and (stdrel_sem <= target_stdrel_pct or seq_lo >= 1.5 or st.t_ci95_low_pct >= 1.5):
         action = "STOP_WIN"
-        reason = f"Statistically resolved win ({st.t_ci95_low_pct:+.2f}%..{st.t_ci95_high_pct:+.2f}%)."
-    elif st.stat_verdict == "STAT_REGRESSION" and (stdrel_sem <= target_stdrel_pct or st.t_ci95_high_pct <= -1.0):
+        reason = (
+            f"OBF-resolved win at N={n}/{max_pairs} (alpha_look={look_alpha:.5f}, "
+            f"seq CI [{seq_lo:+.2f}%, {seq_hi:+.2f}%])."
+        )
+    elif seq_reg and (stdrel_sem <= target_stdrel_pct or seq_hi <= -1.0 or st.t_ci95_high_pct <= -1.0):
         action = "STOP_REGRESSION"
-        reason = f"Statistically resolved regression ({st.t_ci95_low_pct:+.2f}%..{st.t_ci95_high_pct:+.2f}%)."
+        reason = (
+            f"OBF-resolved regression at N={n}/{max_pairs} (alpha_look={look_alpha:.5f}, "
+            f"seq CI [{seq_lo:+.2f}%, {seq_hi:+.2f}%])."
+        )
     elif n >= max_pairs:
-        if st.stat_verdict == "STAT_WIN":
+        if seq_win:
             action = "STOP_WIN"
             reason = (
-                f"Reached max_pairs={max_pairs} with statistically resolved win "
-                f"({st.t_ci95_low_pct:+.2f}%..{st.t_ci95_high_pct:+.2f}%)."
+                f"Reached max_pairs={max_pairs} with OBF-resolved win "
+                f"(seq CI [{seq_lo:+.2f}%, {seq_hi:+.2f}%])."
             )
-        elif st.stat_verdict == "STAT_REGRESSION":
+        elif seq_reg:
             action = "STOP_REGRESSION"
             reason = (
-                f"Reached max_pairs={max_pairs} with statistically resolved regression "
-                f"({st.t_ci95_low_pct:+.2f}%..{st.t_ci95_high_pct:+.2f}%)."
+                f"Reached max_pairs={max_pairs} with OBF-resolved regression "
+                f"(seq CI [{seq_lo:+.2f}%, {seq_hi:+.2f}%])."
             )
         else:
             action = "STOP_NEUTRAL_MAX_PAIRS"
-            reason = f"Reached max_pairs={max_pairs} with CI still straddling 0 ({st.t_ci95_low_pct:+.2f}%..{st.t_ci95_high_pct:+.2f}%)."
+            reason = (
+                f"Reached max_pairs={max_pairs} with sequential CI still straddling 0 "
+                f"([{seq_lo:+.2f}%, {seq_hi:+.2f}%])."
+            )
     elif stdrel_sem <= target_stdrel_pct and abs(st.mean_delta_pct) <= max(0.3, float(noise_floor_pct or 0.0)):
         action = "STOP_NEUTRAL_CONVERGED"
         reason = f"SEM ({stdrel_sem:.2f}%) <= target ({target_stdrel_pct:.2f}%) and effect is within noise."
@@ -637,8 +898,8 @@ def adaptive_stop_decision(
         est_total = max_pairs if req_obs is None else min(max_pairs, max(n + 1, req_obs))
         action = "CONTINUE_NEXT_PAIR"
         reason = (
-            f"Underpowered at N={n} (SEM={stdrel_sem:.2f}%, 95% CI [{st.t_ci95_low_pct:+.2f}%, "
-            f"{st.t_ci95_high_pct:+.2f}%]); collect up to N={est_total} pairs."
+            f"Underpowered at N={n}/{max_pairs} (SEM={stdrel_sem:.2f}%, "
+            f"OBF CI [{seq_lo:+.2f}%, {seq_hi:+.2f}%]); collect up to N={est_total} pairs."
         )
 
     return {
@@ -647,6 +908,13 @@ def adaptive_stop_decision(
         "n_pairs": n,
         "sem_delta_pct": round(stdrel_sem, 3),
         "target_stdrel_pct": target_stdrel_pct,
+        "alpha_spending": spend_mode,
+        "nominal_alpha": round(float(alpha), 6),
+        "look_alpha": round(float(look_alpha), 6),
+        "prev_look_pairs": int(eff_prev),
+        "t_crit_look": round(float(t_crit_look), 4),
+        "seq_ci_low_pct": round(float(seq_lo), 3),
+        "seq_ci_high_pct": round(float(seq_hi), 3),
         "stats": ab_stats_to_dict(st),
     }
 
@@ -992,11 +1260,16 @@ def adaptive_ab_decision(
     min_pairs: int = 3,
     noise_floor_pct: float = 0.0,
     min_effect_pct: float = 0.5,
+    alpha: float = 0.05,
+    alpha_spending: str = "obf",
+    prev_look_pairs: int | None = None,
 ) -> dict[str, Any]:
     """Group-sequential paired A/B gate recommending STOP_WIN, STOP_LOSS, EXTEND_TO_5, EXTEND_TO_7, or STOP_NEUTRAL.
 
     Takes paired relative percentage deltas (positive = improvement, negative = regression) and
-    applies exact two-tailed Student-t 95% confidence bounds with staged pair escalation (3 -> 5 -> 7).
+    applies Lan-DeMets O'Brien-Fleming alpha-spent Student-t boundaries across staged pair
+    escalation (3 -> 5 -> 7) plus Newey-West HAC SE inflation when lag-1 rho_1 > 0, keeping
+    family-wise Type-I error controlled at <= nominal alpha (default 0.05).
     """
     arr = np.asarray(pair_deltas, dtype=np.float64)
     if arr.ndim != 1 or arr.size == 0:
@@ -1005,6 +1278,9 @@ def adaptive_ab_decision(
         raise ValueError("pair_deltas must contain only finite numbers")
     if max_pairs < 1 or min_pairs < 1:
         raise ValueError("max_pairs and min_pairs must be >= 1")
+    spend_mode = str(alpha_spending).strip().lower()
+    if spend_mode not in ("obf", "none"):
+        raise ValueError(f"Unsupported alpha_spending mode: {alpha_spending!r} (expected 'obf' or 'none')")
 
     n = int(arr.size)
     wins = int(np.sum(arr > 0.0))
@@ -1041,18 +1317,50 @@ def adaptive_ab_decision(
             "sem_delta_pct": 0.0,
             "t_ci95_low_pct": None,
             "t_ci95_high_pct": None,
+            "t_ci_nominal_low_pct": None,
+            "t_ci_nominal_high_pct": None,
             "half_width_pct": None,
             "perm_p_two_sided": 1.0,
             "noise_floor_pct": round(floor, 4),
             "min_effect_pct": round(float(min_effect_pct), 4),
+            "alpha_spending": spend_mode,
+            "nominal_alpha": round(float(alpha), 6),
+            "look_alpha": None,
+            "prev_look_pairs": 0,
+            "t_crit_look": None,
+            "autocorrelation": {},
         }
 
     std_d = float(np.std(arr, ddof=1))
-    sem_d = std_d / math.sqrt(n)
-    t_crit = t_critical_95(n - 1)
-    hw = t_crit * sem_d
+    ac_info = newey_west_hac_sem(arr)
+    sem_d = float(ac_info["sem_eff_pct"])
+
+    eff_prev = 0
+    if spend_mode == "obf" and max_pairs > min_pairs and n >= min_pairs:
+        if prev_look_pairs is not None:
+            eff_prev = max(0, min(n - 1, int(prev_look_pairs)))
+        elif n <= min_pairs:
+            eff_prev = 0
+        elif n <= 5:
+            eff_prev = min_pairs
+        elif n <= 7:
+            eff_prev = max(min_pairs, 5)
+        else:
+            eff_prev = max(min_pairs, 7)
+        look_alpha = obrien_fleming_step_alpha(n, max_pairs, eff_prev, alpha=alpha)
+    else:
+        look_alpha = float(alpha)
+
+    t_crit_seq = t_critical(n - 1, look_alpha)
+    hw = t_crit_seq * sem_d
     ci_lo = mean_d - hw
     ci_hi = mean_d + hw
+
+    t_crit_nom = t_critical(n - 1, float(alpha))
+    hw_nom = t_crit_nom * sem_d
+    ci_nom_lo = mean_d - hw_nom
+    ci_nom_hi = mean_d + hw_nom
+
     perm_p = _exact_or_mc_signflip_p(arr)
 
     if n < min_pairs:
@@ -1061,28 +1369,45 @@ def adaptive_ab_decision(
     elif ci_lo > 0.0 and mean_d > floor:
         decision = "STOP_WIN"
         rec_n = n
-        reason = f"Resolved win at N={n} (95% t-CI [{ci_lo:+.2f}%, {ci_hi:+.2f}%], mean={mean_d:+.2f}%)."
+        reason = (
+            f"Resolved win at N={n}/{max_pairs} (alpha_look={look_alpha:.5f}, "
+            f"seq t-CI [{ci_lo:+.2f}%, {ci_hi:+.2f}%], mean={mean_d:+.2f}%)."
+        )
     elif ci_hi < 0.0 and abs(mean_d) > floor:
         decision = "STOP_LOSS"
         rec_n = n
-        reason = f"Resolved regression at N={n} (95% t-CI [{ci_lo:+.2f}%, {ci_hi:+.2f}%], mean={mean_d:+.2f}%)."
+        reason = (
+            f"Resolved regression at N={n}/{max_pairs} (alpha_look={look_alpha:.5f}, "
+            f"seq t-CI [{ci_lo:+.2f}%, {ci_hi:+.2f}%], mean={mean_d:+.2f}%)."
+        )
     elif n >= max_pairs:
         decision = "STOP_NEUTRAL"
         rec_n = n
-        reason = f"Reached max_pairs={max_pairs} with 95% t-CI [{ci_lo:+.2f}%, {ci_hi:+.2f}%] unresolved."
-    elif max(abs(ci_lo), abs(ci_hi)) < equiv_band:
+        reason = f"Reached max_pairs={max_pairs} with sequential t-CI [{ci_lo:+.2f}%, {ci_hi:+.2f}%] unresolved."
+    elif max(abs(ci_nom_lo), abs(ci_nom_hi)) < equiv_band:
         decision = "STOP_NEUTRAL"
         rec_n = n
         reason = (
             f"Bounded within equivalence band +/-{equiv_band:.2f}% at N={n} "
-            f"(95% t-CI [{ci_lo:+.2f}%, {ci_hi:+.2f}%])."
+            f"(nominal 95% t-CI [{ci_nom_lo:+.2f}%, {ci_nom_hi:+.2f}%])."
         )
     else:
         decision, rec_n = _extend_choice(n, max_pairs)
         reason = (
-            f"Ambiguous at N={n} (95% t-CI [{ci_lo:+.2f}%, {ci_hi:+.2f}%], "
+            f"Ambiguous at N={n}/{max_pairs} (seq t-CI [{ci_lo:+.2f}%, {ci_hi:+.2f}%], "
             f"half_width={hw:.2f}%); escalate to N={rec_n} pairs."
         )
+
+    ac_report = {
+        "ljung_box": ac_info["ljung_box"],
+        "rho_1": ac_info["rho_1"],
+        "bartlett_n_eff": ac_info["bartlett_n_eff"],
+        "sem_iid_pct": round(float(ac_info["sem_iid_pct"]), 4),
+        "sem_hac_pct": round(float(ac_info["sem_hac_pct"]), 4),
+        "hac_lag": int(ac_info["hac_lag"]),
+        "hac_inflation_factor": float(ac_info["hac_inflation_factor"]),
+        "hac_applied": bool(ac_info["hac_applied"]),
+    }
 
     return {
         "decision": decision,
@@ -1098,10 +1423,18 @@ def adaptive_ab_decision(
         "sem_delta_pct": round(sem_d, 4),
         "t_ci95_low_pct": round(ci_lo, 4),
         "t_ci95_high_pct": round(ci_hi, 4),
+        "t_ci_nominal_low_pct": round(ci_nom_lo, 4),
+        "t_ci_nominal_high_pct": round(ci_nom_hi, 4),
         "half_width_pct": round(hw, 4),
         "perm_p_two_sided": round(perm_p, 4),
         "noise_floor_pct": round(floor, 4),
         "min_effect_pct": round(float(min_effect_pct), 4),
+        "alpha_spending": spend_mode,
+        "nominal_alpha": round(float(alpha), 6),
+        "look_alpha": round(float(look_alpha), 6),
+        "prev_look_pairs": int(eff_prev),
+        "t_crit_look": round(float(t_crit_seq), 4),
+        "autocorrelation": ac_report,
     }
 
 

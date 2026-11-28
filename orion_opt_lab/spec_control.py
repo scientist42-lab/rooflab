@@ -15,13 +15,20 @@ from dataclasses import asdict, dataclass
 from typing import Any, Callable, Sequence
 
 
-def expected_unique_experts_cc(n_experts: int, k_active: int, batch_b: int, gamma: float = 0.62) -> float:
-    """Coupon-Collector MoE active expert fan-out U_eff(B) with correlation gamma."""
+def expected_unique_experts_cc(n_experts: int, k_active: int, batch_b: int, gamma: float = 0.31) -> float:
+    """Coupon-Collector MoE active expert fan-out U_eff(B) with routing correlation gamma in [0, 1].
+
+    Uses the exact same correlation convention as dag_solver.cc_logged_bytes_dedup:
+      - gamma = 0.0 -> independent uniform routing (U_unif)
+      - gamma = 1.0 -> fully correlated identical routing (k_active)
+      - U_eff(B) = k_active + (1 - gamma) * (U_unif - k_active).
+    """
     if n_experts <= 1 or k_active <= 0:
         return 1.0
     p_miss = max(0.0, 1.0 - float(k_active) / float(n_experts))
     u_unif = float(n_experts) * (1.0 - (p_miss ** max(1, int(batch_b))))
-    return float(k_active) + max(0.0, min(1.0, float(gamma))) * max(0.0, u_unif - float(k_active))
+    g_corr = max(0.0, min(1.0, float(gamma)))
+    return float(k_active) + (1.0 - g_corr) * max(0.0, u_unif - float(k_active))
 
 
 class EwmaAcceptanceEstimator:
@@ -95,7 +102,7 @@ class SpecControlResult:
 
 def make_moe_verify_cost_fn(
     *, t_verify_base_ms: float, expert_count: int = 0, experts_active: int = 0,
-    expert_time_share: float = 0.0, gamma: float = 0.62, per_token_overhead_frac: float = 0.02,
+    expert_time_share: float = 0.0, gamma: float = 0.31, per_token_overhead_frac: float = 0.02,
 ) -> Callable[[int], float]:
     base = max(1e-6, float(t_verify_base_ms))
     share = max(0.0, min(1.0, float(expert_time_share)))
@@ -210,7 +217,7 @@ def make_silicon_verify_cost_fn(
     expert_count: int = 0,
     experts_active: int = 0,
     expert_time_share: float = 0.0,
-    gamma: float = 0.62,
+    gamma: float = 0.31,
     per_token_overhead_frac: float = 0.02,
 ) -> Callable[[int], float]:
     """Build MoE/dense verify cost function incorporating Layer-0 v2 split LogGP launch overhead."""

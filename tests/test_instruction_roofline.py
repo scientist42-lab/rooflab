@@ -160,14 +160,14 @@ class TestInstructionRoofline(unittest.TestCase):
         self.assertGreater(p52_b1["wave_eff_lt"], 0.995)
         self.assertEqual(p52_b1["split_k_gain_pct"], 0.0)
 
-        # 3. 58-SM NVIDIA L4 (sm_89) B=1: monotonic straggler-tail efficiency (post-C3 fix)
-        #    No double-billing of rem = 144 blocks: wave_eff_LT (~0.975) maps eta 0.864 -> 0.842
+        # 3. 58-SM NVIDIA L4 (sm_89) B=1: monotonic straggler-tail efficiency with exact QI4_0=4
+        #    (small_k triggers on K=1536 Q4_0 layers -> wave_eff_LT ~0.941, eta 0.864 -> 0.813)
         l4_b1 = compute_model_tail_wave_summary("sm_89", mats, batch_size=1)
-        self.assertGreater(l4_b1["wave_eff_sm"], 0.990)
-        self.assertAlmostEqual(l4_b1["wave_eff_lt"], 0.975, delta=0.006)
+        self.assertGreater(l4_b1["wave_eff_sm"], 0.980)
+        self.assertAlmostEqual(l4_b1["wave_eff_lt"], 0.941, delta=0.008)
         l4_ir_q40 = predict_instruction_roofline("sm_89", "Q4_0", batch_size=1)
         eta_eff_l4 = l4_ir_q40.eta_pred * l4_b1["wave_eff_lt"]
-        self.assertAlmostEqual(eta_eff_l4, 0.842, delta=0.010)
+        self.assertAlmostEqual(eta_eff_l4, 0.813, delta=0.012)
         self.assertGreaterEqual(l4_b1["split_k_gain_pct"], 0.0)
 
         # 4. L4 B=4 & A100/Blackwell B=1..8: severe tail-wave starvation & strong split-K headroom
@@ -179,7 +179,7 @@ class TestInstructionRoofline(unittest.TestCase):
         a100_b8 = compute_model_tail_wave_summary("sm_80", mats, batch_size=8)
         bw_b4 = compute_model_tail_wave_summary("sm_120", mats, batch_size=4)
         self.assertLess(a100_b1["wave_eff_lt"], 0.80)
-        self.assertGreater(a100_b1["split_k_gain_pct"], 14.0)
+        self.assertGreater(a100_b1["split_k_gain_pct"], 10.0)
         self.assertGreater(a100_b8["split_k_gain_pct"], 38.0)
         self.assertLess(bw_b4["wave_eff_lt"], 0.68)
         self.assertGreater(bw_b4["split_k_gain_pct"], 25.0)

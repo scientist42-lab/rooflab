@@ -15,8 +15,12 @@ Implements all cross-model audited Tier-A v2 statistical and physical estimators
 from __future__ import annotations
 
 import ctypes
+import json
 import math
+import os
 import re
+import threading
+import time
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -1023,3 +1027,331 @@ class NvmlSidecar:
                     out["mem_used_mib"] = round(float(m1.used) / (1024.0 * 1024.0), 2)
                     out["mem_free_mib"] = round(float(m1.free) / (1024.0 * 1024.0), 2)
         return out
+
+
+# ---------------------------------------------------------------------------
+# 9. System Model v3.4 Layer-0 Micro-Probes (Slice M2: omp_barrier, small_op_floor, eta_q_anchors)
+# ---------------------------------------------------------------------------
+
+OMP_BARRIER_PROBE_CPP = r'''// Orion Layer-0 v3.4 Micro-Probe 1: CPU OpenMP / Thread Split Barrier Latency (us)
+// Build: g++ -O3 -std=c++17 -fopenmp omp_barrier_probe.cpp -o omp_barrier_probe
+// Fallback (no OpenMP): g++ -O3 -std=c++17 -pthread omp_barrier_probe.cpp -o omp_barrier_probe
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <ctime>
+#include <thread>
+#include <vector>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
+static inline double now_us() {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC_RAW, &ts);
+    return (double)ts.tv_sec * 1e6 + (double)ts.tv_nsec * 1e-3;
+}
+
+int main(int argc, char** argv) {
+    int n_threads = (argc > 1) ? std::atoi(argv[1]) : 6;
+    int n_samples = (argc > 2) ? std::atoi(argv[2]) : 21;
+    int iters = (argc > 3) ? std::atoi(argv[3]) : 200;
+    if (n_threads < 1) n_threads = 1;
+    if (n_samples < 3) n_samples = 3;
+    if (iters < 10) iters = 10;
+
+    std::vector<double> samples;
+    samples.reserve((size_t)n_samples);
+    volatile int sink = 0;
+
+#ifdef _OPENMP
+    omp_set_num_threads(n_threads);
+    // Warmup thread pool and barrier ring
+    for (int w = 0; w < 20; ++w) {
+        #pragma omp parallel reduction(+:sink)
+        {
+            sink += omp_get_thread_num();
+        }
+    }
+    for (int s = 0; s < n_samples; ++s) {
+        double t0 = now_us();
+        for (int i = 0; i < iters; ++i) {
+            #pragma omp parallel reduction(+:sink)
+            {
+                sink += (omp_get_thread_num() & 1);
+            }
+        }
+        double t1 = now_us();
+        samples.push_back((t1 - t0) / (double)iters);
+    }
+    const char* method = "openmp_fork_join";
+#else
+    std::atomic<int> phase{0};
+    std::atomic<int> arrived{0};
+    std::atomic<bool> stop{false};
+    std::vector<std::thread> workers;
+    for (int t = 1; t < n_threads; ++t) {
+        workers.emplace_back([&, t]() {
+            int local_phase = 0;
+            while (!stop.load(std::memory_order_acquire)) {
+                int p = phase.load(std::memory_order_acquire);
+                if (p != local_phase) {
+                    local_phase = p;
+                    arrived.fetch_add(1, std::memory_order_release);
+                }
+            }
+        });
+    }
+    int cur_phase = 0;
+    for (int s = 0; s < n_samples; ++s) {
+        double t0 = now_us();
+        for (int i = 0; i < iters; ++i) {
+            arrived.store(0, std::memory_order_relaxed);
+            phase.store(++cur_phase, std::memory_order_release);
+            while (arrived.load(std::memory_order_acquire) < n_threads - 1) {}
+        }
+        double t1 = now_us();
+        samples.push_back((t1 - t0) / (double)iters);
+    }
+    stop.store(true, std::memory_order_release);
+    for (auto& w : workers) w.join();
+    const char* method = "atomic_spin_barrier";
+#endif
+
+    std::printf(
+        "{\"mode\": \"omp_barrier_probe\", \"method\": \"%s\", \"threads\": %d, "
+        "\"iters_per_sample\": %d, \"sink\": %d, \"samples_us\": [",
+        method, n_threads, iters, (int)sink
+    );
+    for (size_t i = 0; i < samples.size(); ++i) {
+        std::printf("%s%.4f", (i > 0 ? ", " : ""), samples[i]);
+    }
+    std::printf("]}\n");
+    return 0;
+}
+'''
+
+
+def fit_omp_barrier_us(
+    samples_us: Sequence[float],
+    *,
+    threads: int = 0,
+    method: str = "unknown",
+) -> dict[str, Any]:
+    """Summarize Layer-0 CPU split/OpenMP barrier latency samples (us) with exact binomial CI."""
+    clean = [float(x) for x in samples_us if math.isfinite(float(x)) and float(x) >= 0.0]
+    if not clean:
+        return {
+            "ok": False,
+            "omp_barrier_us": None,
+            "p10_us": None,
+            "iqr_us": None,
+            "median_ci_lo": None,
+            "median_ci_hi": None,
+            "n_samples": 0,
+            "threads": int(threads),
+            "method": str(method),
+        }
+    st = summarize_samples_v2(clean)
+    return {
+        "ok": True,
+        "omp_barrier_us": st["median"],
+        "p10_us": st["p10"],
+        "iqr_us": st["iqr"],
+        "median_ci_lo": st["median_ci_lo"],
+        "median_ci_hi": st["median_ci_hi"],
+        "median_ci_level": st["median_ci_level"],
+        "n_samples": st["n"],
+        "threads": int(threads),
+        "method": str(method),
+    }
+
+
+def parse_omp_barrier_probe(stdout_text: str) -> dict[str, Any]:
+    """Parse JSON stdout emitted by OMP_BARRIER_PROBE_CPP and fit omp_barrier_us."""
+    for line in stdout_text.splitlines():
+        s = line.strip()
+        if not s or not s.startswith("{"):
+            continue
+        try:
+            obj = json.loads(s)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(obj, dict) or obj.get("mode") != "omp_barrier_probe":
+            continue
+        samples = obj.get("samples_us")
+        if isinstance(samples, list) and samples:
+            return fit_omp_barrier_us(
+                samples,
+                threads=int(obj.get("threads", 0) or 0),
+                method=str(obj.get("method", "omp_barrier_probe")),
+            )
+    return fit_omp_barrier_us([], threads=0, method="parse_failed")
+
+
+def measure_cpu_omp_barrier_us(
+    *,
+    n_threads: int | None = None,
+    n_samples: int = 15,
+    iters_per_sample: int = 100,
+    warmup: int = 3,
+) -> dict[str, Any]:
+    """Pure-CPU, zero-GPU Python thread-barrier micro-probe for CPU split synchronization cost."""
+    n_cpu = os.cpu_count() or 2
+    t_cnt = max(2, int(n_threads) if n_threads is not None else min(6, max(2, n_cpu // 2)))
+    s_cnt = max(3, int(n_samples))
+    iters = max(10, int(iters_per_sample))
+    warm = max(0, int(warmup))
+    total_rounds = (warm + s_cnt) * iters
+
+    barrier = threading.Barrier(t_cnt)
+
+    def _worker() -> None:
+        for _ in range(total_rounds):
+            barrier.wait()
+
+    workers = [threading.Thread(target=_worker, daemon=True) for _ in range(t_cnt - 1)]
+    for w in workers:
+        w.start()
+
+    samples_us: list[float] = []
+    try:
+        for _ in range(warm * iters):
+            barrier.wait()
+        for _ in range(s_cnt):
+            t0 = time.perf_counter_ns()
+            for _ in range(iters):
+                barrier.wait()
+            dt_ns = time.perf_counter_ns() - t0
+            samples_us.append((float(dt_ns) / 1000.0) / float(iters))
+    finally:
+        for w in workers:
+            w.join(timeout=5.0)
+
+    return fit_omp_barrier_us(samples_us, threads=t_cnt, method="python_threading_barrier")
+
+
+def fit_small_op_floor_us(
+    chain_samples_us: Sequence[float],
+    *,
+    ops_per_chain: int = 64,
+    graph_launch_overhead_us: float = 0.0,
+    op_mix: str = "rmsnorm_rope_silu",
+) -> dict[str, Any]:
+    """Fit per-op non-GEMM GPU execution floor T_nOL (small_op_floor_us) from chain samples."""
+    n_ops = max(1, int(ops_per_chain))
+    ovh = max(0.0, float(graph_launch_overhead_us))
+    per_op = [
+        max(0.0, (float(x) - ovh) / float(n_ops))
+        for x in chain_samples_us
+        if math.isfinite(float(x)) and float(x) > 0.0
+    ]
+    if not per_op:
+        return {
+            "ok": False,
+            "small_op_floor_us": None,
+            "p10_us": None,
+            "iqr_us": None,
+            "median_ci_lo": None,
+            "median_ci_hi": None,
+            "n_samples": 0,
+            "ops_per_chain": n_ops,
+            "graph_launch_overhead_us": round(ovh, 4),
+            "op_mix": str(op_mix),
+        }
+    st = summarize_samples_v2(per_op)
+    return {
+        "ok": True,
+        "small_op_floor_us": st["median"],
+        "p10_us": st["p10"],
+        "iqr_us": st["iqr"],
+        "median_ci_lo": st["median_ci_lo"],
+        "median_ci_hi": st["median_ci_hi"],
+        "median_ci_level": st["median_ci_level"],
+        "n_samples": st["n"],
+        "ops_per_chain": n_ops,
+        "graph_launch_overhead_us": round(ovh, 4),
+        "op_mix": str(op_mix),
+    }
+
+
+def _norm_probe_quant(raw_q: str) -> str:
+    q = str(raw_q or "").strip().upper()
+    if q in ("F32", "FP32"):
+        return "FP32"
+    if "Q8" in q:
+        return "Q8_0"
+    if "Q6_K" in q or "Q6K" in q:
+        return "Q6_K"
+    if "Q4_K" in q or "Q4K" in q or "Q5_K" in q or "Q5K" in q:
+        return "Q4_K"
+    if "Q4_0" in q or "Q4_1" in q or "IQ4" in q:
+        return "Q4_0"
+    return q or "Q4_K"
+
+
+def fit_eta_q_anchors(
+    records: Sequence[dict[str, Any]],
+    *,
+    peak_vram_bw_gbps: float,
+) -> dict[str, Any]:
+    """Fit measured Cold-L2 B={1, 4, 8} quantized GEMV/MMQ bandwidth attainment anchors."""
+    peak_bw = float(peak_vram_bw_gbps)
+    if not math.isfinite(peak_bw) or peak_bw <= 0.1:
+        return {
+            "ok": False,
+            "peak_vram_bw_gbps": 0.0,
+            "anchors": {},
+            "anchor_tuples": [],
+            "quants_covered": [],
+            "batches_covered": [],
+        }
+
+    grouped: dict[tuple[str, int], list[float]] = {}
+    for rec in records:
+        if not isinstance(rec, dict):
+            continue
+        q_raw = rec.get("quant", rec.get("quant_type"))
+        b_raw = rec.get("batch_size", rec.get("batch", rec.get("b")))
+        if q_raw is None or b_raw is None:
+            continue
+        try:
+            b_int = int(b_raw)
+        except (TypeError, ValueError):
+            continue
+        if b_int < 1:
+            continue
+
+        bw_ach: float | None = None
+        if rec.get("achieved_bw_gbps") is not None:
+            val = float(rec["achieved_bw_gbps"])
+            if math.isfinite(val) and val > 0.0:
+                bw_ach = val
+        elif rec.get("bytes_read") is not None and rec.get("median_us") is not None:
+            nb = float(rec["bytes_read"])
+            us = float(rec["median_us"])
+            if math.isfinite(nb) and math.isfinite(us) and nb > 0.0 and us > 0.0:
+                bw_ach = (nb / 1e9) / (us * 1e-6)
+        if bw_ach is None:
+            continue
+        eta = max(0.05, min(1.50, bw_ach / peak_bw))
+        q_norm = _norm_probe_quant(str(q_raw))
+        grouped.setdefault((q_norm, b_int), []).append(eta)
+
+    anchors: dict[str, dict[str, float]] = {}
+    anchor_tuples: list[tuple[str, int, float]] = []
+    batches_seen: set[int] = set()
+    for (q_norm, b_int), vals in sorted(grouped.items()):
+        med_eta = summarize_samples_v2(vals)["median"]
+        anchors.setdefault(q_norm, {})[str(b_int)] = med_eta
+        anchor_tuples.append((q_norm, b_int, med_eta))
+        batches_seen.add(b_int)
+
+    return {
+        "ok": bool(anchor_tuples),
+        "peak_vram_bw_gbps": round(peak_bw, 3),
+        "anchors": anchors,
+        "anchor_tuples": anchor_tuples,
+        "quants_covered": sorted(anchors.keys()),
+        "batches_covered": sorted(batches_seen),
+    }
