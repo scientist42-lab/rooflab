@@ -485,6 +485,18 @@ void pin_current_thread(int cpu_id) {
 #endif
 }
 
+void unpin_current_thread(int logical_cpus) {
+#ifdef __linux__
+    int n = std::max(1, std::min(logical_cpus, static_cast<int>(CPU_SETSIZE)));
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    for (int i = 0; i < n; ++i) CPU_SET(i, &set);
+    (void)sched_setaffinity(0, sizeof(set), &set);
+#else
+    (void)logical_cpus;
+#endif
+}
+
 struct EnvHygiene {
     std::string cpu_vendor = "unknown";
     std::string virtualization = "bare_metal";
@@ -4599,6 +4611,7 @@ int main(int argc, char ** argv) {
     EnvHygiene env = collect_env_hygiene(logical_cpus);
     CpuPmuResult pmu_res = run_cpu_pmu_sidecar(env, skip_pmu);
     CpuImcResult cpu_res = run_probe1_cpu_imc(env, warmup, trials, quick);
+    unpin_current_thread(logical_cpus);
     int omp_threads = std::max(2, std::min(6, cpu_res.best_read_threads > 1 ? cpu_res.best_read_threads : logical_cpus));
     OmpBarrierResult omp_res = run_probe1b_omp_barrier(omp_threads, trials, quick ? 50 : 120, warmup);
 

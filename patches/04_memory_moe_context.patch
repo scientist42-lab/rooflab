@@ -6301,7 +6301,7 @@ index f3e1d01..2cbba9f 100644
  
          ml.get_key(LLM_KV_TOKENIZER_TOKEN_TYPE_COUNT, n_token_types, false);
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index b458a17..e85fb91 100644
+index b458a17..fc32f27 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -25,6 +25,7 @@
@@ -6509,13 +6509,14 @@ index b458a17..e85fb91 100644
  
              // if the lora is temporarily disabled for an alora, re-enable it
              // for next time
-@@ -3727,6 +3836,136 @@ private:
+@@ -3727,6 +3836,146 @@ private:
          });
      }
  
 +    struct orion_w4_host_gap_stats {
 +        bool    enabled       = false;
 +        int64_t n_evals       = 0;
++        int64_t n_draft_calls = 0;
 +        int64_t smpl_clone_us = 0;
 +        int64_t verify_us     = 0;
 +        int64_t accept_us     = 0;
@@ -6528,16 +6529,25 @@ index b458a17..e85fb91 100644
 +        }
 +
 +        ~orion_w4_host_gap_stats() {
-+            if (enabled && n_evals > 0) {
-+                const double d = (double) n_evals;
-+                const double tot = (double) (smpl_clone_us + verify_us + accept_us + prompt_cpy_us + draft_us + seq_rm_us);
++            if (enabled && (n_evals > 0 || n_draft_calls > 0)) {
++                const double d_ev = n_evals > 0 ? (double) n_evals : 1.0;
++                const double smpl_clone_avg = n_evals > 0 ? (double) smpl_clone_us / d_ev : 0.0;
++                const double verify_avg     = n_evals > 0 ? (double) verify_us / d_ev : 0.0;
++                const double accept_avg     = n_evals > 0 ? (double) accept_us / d_ev : 0.0;
++                const double prompt_cpy_avg = n_evals > 0 ? (double) prompt_cpy_us / d_ev : 0.0;
++                const double draft_avg      = n_draft_calls > 0 ? (double) draft_us / (double) n_draft_calls : 0.0;
++                const double seq_rm_avg     = n_evals > 0 ? (double) seq_rm_us / d_ev : 0.0;
++                const double tot_us         = n_evals > 0
++                    ? (double) (smpl_clone_us + verify_us + accept_us + prompt_cpy_us + draft_us + seq_rm_us) / d_ev
++                    : draft_avg;
 +                std::fprintf(stderr,
 +                        "[ORION_W4_HOST_GAP] evals=%lld total_us=%.1f smpl_clone_us=%.1f verify_us=%.1f "
-+                        "accept_us=%.1f prompt_cpy_us=%.1f draft_us=%.1f seq_rm_us=%.1f\n",
-+                        (long long) n_evals, tot / d,
-+                        (double) smpl_clone_us / d, (double) verify_us / d,
-+                        (double) accept_us / d, (double) prompt_cpy_us / d,
-+                        (double) draft_us / d, (double) seq_rm_us / d);
++                        "accept_us=%.1f prompt_cpy_us=%.1f draft_us=%.1f seq_rm_us=%.1f draft_calls=%lld\n",
++                        (long long) n_evals, tot_us,
++                        smpl_clone_avg, verify_avg,
++                        accept_avg, prompt_cpy_avg,
++                        draft_avg, seq_rm_avg,
++                        (long long) n_draft_calls);
 +            }
 +        }
 +    };
@@ -6646,7 +6656,7 @@ index b458a17..e85fb91 100644
      void pre_decode() {
          // apply context-shift if needed
          // TODO: simplify and improve
-@@ -3828,7 +4067,10 @@ private:
+@@ -3828,7 +4077,10 @@ private:
                  common_speculative_get_draft_params(spec.get(), slot.id).drafting = false;
  
                  const bool use_ckpt_tgt = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
@@ -6658,7 +6668,7 @@ index b458a17..e85fb91 100644
  
                  const int n_draft_max = slot.get_n_draft_max();
  
-@@ -3853,9 +4095,23 @@ private:
+@@ -3853,9 +4105,23 @@ private:
  
                          if (use_ckpt_dft) {
                              slot.spec_ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
@@ -6683,7 +6693,7 @@ index b458a17..e85fb91 100644
  
                          const bool spec_reject = slot.use_spec_rejection();
  
-@@ -3864,7 +4120,7 @@ private:
+@@ -3864,7 +4130,7 @@ private:
                              /* .n_max    = */ n_draft_max,
                              /* .pos0     = */ slot.prompt.tokens.pos_next(),
                              /* .id_last  = */ slot.sampled,
@@ -6692,7 +6702,7 @@ index b458a17..e85fb91 100644
                              /* .result   = */ &slot.spec_draft,
                              /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
                              /* .temp     = */ slot.task->params.sampling.temp,
-@@ -3879,9 +4135,18 @@ private:
+@@ -3879,9 +4145,19 @@ private:
  
          // generate the actual drafts (if any)
          if (!drafting.empty()) {
@@ -6707,11 +6717,12 @@ index b458a17..e85fb91 100644
              });
 +            if (hg.enabled) {
 +                hg.draft_us += ggml_time_us() - t_dr0;
++                hg.n_draft_calls++;
 +            }
          }
  
          // make checkpoints if needed
-@@ -3892,11 +4157,17 @@ private:
+@@ -3892,11 +4168,17 @@ private:
              slot.stats.n_draft_tokens += draft.size();
  
              // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
@@ -6732,18 +6743,18 @@ index b458a17..e85fb91 100644
                  }
  
                  if (!llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, ckpt.pos_max + 1, -1)) {
-@@ -3905,14 +4176,11 @@ private:
+@@ -3905,14 +4187,11 @@ private:
              }
  
              if (!draft.empty()) {
 -                const bool use_ckpt_tgt =
 -                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
 -                   (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && draft.size() > llama_n_rs_seq(ctx_tgt));
--
--                const bool use_ckpt_dft =
--                   (ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && draft.size() > llama_n_rs_seq(ctx_dft));
 +                slot.spec_rb_plan = compute_spec_rollback_plan(slot, draft.size());
  
+-                const bool use_ckpt_dft =
+-                   (ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && draft.size() > llama_n_rs_seq(ctx_dft));
+-
 -                if (use_ckpt_tgt) {
 +                if (slot.spec_rb_plan.use_ckpt_replay &&
 +                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
@@ -6751,7 +6762,7 @@ index b458a17..e85fb91 100644
                      //const int64_t t_start = ggml_time_us();
  
                      ckpt.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
-@@ -3924,11 +4192,12 @@ private:
+@@ -3924,11 +4203,12 @@ private:
                              ckpt.pos_min, ckpt.pos_max, slot.prompt.n_tokens(),
                              (float) ckpt.size() / 1024 / 1024,
                              (float) ckpt.data_dft.size() / 1024 / 1024);
@@ -6768,7 +6779,7 @@ index b458a17..e85fb91 100644
              }
          });
  
-@@ -4163,11 +4432,19 @@ private:
+@@ -4163,11 +4443,19 @@ private:
                              const bool has_new_tokens = (n_past < slot.task->n_tokens());
  
                              if (n_past > 0 && n_past <= slot.prompt.n_tokens()) {
@@ -6789,7 +6800,7 @@ index b458a17..e85fb91 100644
  
                                  // when the prompt prefix does not match, print the tokens around the mismatch
                                  // this is useful for debugging prompt caching
-@@ -4348,6 +4625,8 @@ private:
+@@ -4348,6 +4636,8 @@ private:
                      do_checkpoint = do_checkpoint && (
                              ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
                              ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS ||
@@ -6798,7 +6809,7 @@ index b458a17..e85fb91 100644
                              n_swa > 0);
  
                      // TODO: do the same for all models, then remove process_mtmd_chunk()
-@@ -4644,6 +4923,21 @@ private:
+@@ -4644,6 +4934,21 @@ private:
              has_output |= batch.tokens[i].output;
          }
  
@@ -6820,7 +6831,7 @@ index b458a17..e85fb91 100644
          // yield to the queue, so we can still handle metrics tasks while decoding
          // note: the sync is done here too, so that the wait is also covered by the yield
          int ret = 0;
-@@ -4655,6 +4949,10 @@ private:
+@@ -4655,6 +4960,10 @@ private:
          });
  
          if (ret != 0) {
@@ -6831,7 +6842,7 @@ index b458a17..e85fb91 100644
              {
                  std::string err;
  
-@@ -4715,6 +5013,7 @@ private:
+@@ -4715,6 +5024,7 @@ private:
              queue_tasks.yield_to_queue([&]() {
                  ok = common_speculative_process(spec.get(), batch.view);
              });
@@ -6839,7 +6850,7 @@ index b458a17..e85fb91 100644
  
              if (!ok) {
                  SRV_ERR("%s", "failed to process speculative batch\n");
-@@ -4831,7 +5130,17 @@ private:
+@@ -4831,7 +5141,17 @@ private:
              llama_token id;
              {
                  scoped_timer timer(t_sampl, n_sampl);
@@ -6858,7 +6869,7 @@ index b458a17..e85fb91 100644
              }
  
              slot.i_batch = -1;
-@@ -4873,6 +5182,17 @@ private:
+@@ -4873,6 +5193,17 @@ private:
          });
  
          // speculative decoding - main model sample and accept
@@ -6876,7 +6887,7 @@ index b458a17..e85fb91 100644
          iterate(slots, [&](server_slot & slot) {
              if (slot.state != SLOT_STATE_GENERATING || !slot.can_speculate() ||
                      slot.spec_draft.empty() || slot.spec_i_batch.empty()) {
-@@ -4887,9 +5207,30 @@ private:
+@@ -4887,9 +5218,30 @@ private:
              // batch indices of the draft tokens, used to get the token probabilities below
              auto spec_i_batch = std::move(slot.spec_i_batch);
  
@@ -6908,7 +6919,7 @@ index b458a17..e85fb91 100644
  
                  GGML_ASSERT(spec_i_batch.size() == n_draft + 1);
                  GGML_ASSERT(slot.spec_draft_q.empty() || (slot.spec_draft_q.size() == slot.spec_draft.size()));
-@@ -4898,6 +5239,7 @@ private:
+@@ -4898,6 +5250,7 @@ private:
                  // drafters that fill no distribution fall back here
                  const bool use_rejection = slot.use_spec_rejection() && !slot.spec_draft_q.empty();
  
@@ -6916,7 +6927,7 @@ index b458a17..e85fb91 100644
                  std::vector<llama_token> accepted;
                  if (!synth_probs.empty()) {
                      // synthetic acceptance replaces verification entirely, so it comes first
-@@ -4908,22 +5250,22 @@ private:
+@@ -4908,22 +5261,22 @@ private:
                      accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
                  } else if (use_rejection) {
                      accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_draft_q);
@@ -6946,7 +6957,7 @@ index b458a17..e85fb91 100644
                          if (trace > 0) {
                              SLT_INF(slot, "accepted %2zu/%2zu draft tokens (restore checkpoint)\n", accepted.size() - 1, slot.spec_draft.size());
                          }
-@@ -4936,15 +5278,18 @@ private:
+@@ -4936,15 +5289,18 @@ private:
  
                          SLT_DBG(slot, "restoring speculative checkpoint (pos_min = %d, pos_max = %d, size = %zu)\n", ckpt.pos_min, ckpt.pos_max, ckpt.size());
  
@@ -6967,7 +6978,7 @@ index b458a17..e85fb91 100644
                          common_sampler_copy(smpl_save.get(), slot.smpl.get());
  
                          return;
-@@ -4955,12 +5300,16 @@ private:
+@@ -4955,12 +5311,16 @@ private:
                      SLT_INF(slot, "accepted %2zu/%2zu draft tokens\n", accepted.size() - 1, n_draft);
                  }
  
@@ -6985,7 +6996,7 @@ index b458a17..e85fb91 100644
  
              size_t n_accepted = ids.size() - 1;
              if (slot.spec_is_replay && n_accepted > 0) {
-@@ -4989,8 +5338,135 @@ private:
+@@ -4989,8 +5349,135 @@ private:
              slot.sampled = ids.back(); // last accepted token
              SLT_DBG(slot, "add accepted tokens: sampled=%d, ids.size=%zu, n_draft=%zu\n", slot.sampled, ids.size(), n_draft);
  
@@ -7015,7 +7026,7 @@ index b458a17..e85fb91 100644
 +                /* .need_dft_reval = */ need_dft_reval,
 +            });
 +        });
- 
++
 +        // Pass 2: if any slot rolled back a recurrent/hybrid draft context without target replay,
 +        // restore its pre-verify draft checkpoint and re-evaluate only the committed accepted tokens on ctx_dft.
 +        if (ctx_dft != nullptr &&
@@ -7080,7 +7091,7 @@ index b458a17..e85fb91 100644
 +                GGML_ASSERT(n_reval >= 1);
 +
 +                llama_pos pos = slot.prompt.tokens.pos_next(ckpt.n_tokens);
-+
+ 
 +                // Keep each slot's re-eval tokens contiguous; flush before exceeding n_batch_dft
 +                if (dft_batch.size() > 0 && dft_batch.size() + n_reval > n_batch_dft) {
 +                    if (!flush_dft_batch()) {
@@ -7122,7 +7133,7 @@ index b458a17..e85fb91 100644
              for (size_t i = 0; i < ids.size(); ++i) {
                  completion_token_output result;
  
-@@ -5010,14 +5486,19 @@ private:
+@@ -5010,14 +5497,19 @@ private:
                      send_final_response(slot);
                      slot.release();
  
@@ -7144,7 +7155,7 @@ index b458a17..e85fb91 100644
      }
  
      // context size of a single slot, capped by --kv-unified-per-slot and by the training context of the model
-@@ -6643,6 +7124,69 @@ void server_routes::init_routes() {
+@@ -6643,6 +7135,69 @@ void server_routes::init_routes() {
          res->ok(result->to_json());
          return res;
      };

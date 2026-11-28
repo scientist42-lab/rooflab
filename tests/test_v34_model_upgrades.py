@@ -414,8 +414,33 @@ class TestSliceM2Layer0MicroProbes(unittest.TestCase):
         cls.a100_raw = json.loads((REPO_ROOT / "profiles" / "colab_a100_sm80.json").read_text(encoding="utf-8"))
         cls.l4_raw = json.loads((REPO_ROOT / "profiles" / "colab_l4_v2.json").read_text(encoding="utf-8"))
 
+    @classmethod
+    def _strip_m2_fields(cls, raw: dict) -> dict:
+        stripped = json.loads(json.dumps(raw))
+        for k in ("probe1b_omp_barrier", "probe4b_small_op_floor", "probe5b_eta_q_anchors"):
+            stripped.pop(k, None)
+        derived = stripped.get("derived")
+        if isinstance(derived, dict):
+            if isinstance(derived.get("cpu"), dict):
+                derived["cpu"].pop("omp_barrier_us", None)
+                derived["cpu"].pop("omp_barrier", None)
+            if isinstance(derived.get("gpu_control"), dict):
+                derived["gpu_control"].pop("small_op_floor_us", None)
+                derived["gpu_control"].pop("small_op_floor", None)
+            if isinstance(derived.get("gpu_mem"), dict):
+                derived["gpu_mem"].pop("eta_q_anchors", None)
+                derived["gpu_mem"].pop("eta_q", None)
+        return stripped
+
     def test_m2_opt_in_backward_compatibility_defaults(self) -> None:
-        p52 = SiliconModel.from_silicon_json(self.p52_raw)
+        # Verify live P52 profile now carries populated M2 bare-metal anchors
+        p52_live = SiliconModel.from_silicon_json(self.p52_raw)
+        self.assertIsNotNone(p52_live.omp_barrier_us)
+        self.assertIsNotNone(p52_live.small_op_floor_us)
+        self.assertGreaterEqual(len(p52_live.eta_q_anchors), 12)
+
+        # Strip M2 fields to verify legacy profile backward-compatibility defaults
+        p52 = SiliconModel.from_silicon_json(self._strip_m2_fields(self.p52_raw))
         a100 = SiliconModel.from_silicon_json(self.a100_raw)
         self.assertIsNone(p52.omp_barrier_us)
         self.assertIsNone(p52.small_op_floor_us)
@@ -438,8 +463,8 @@ class TestSliceM2Layer0MicroProbes(unittest.TestCase):
         self.assertEqual(r_plain["small_op_floor_us_used"], 4.5)
 
     def test_m2_silicon_model_overrides_and_eta_q_anchors_interpolation(self) -> None:
-        # 1) omp_barrier_us + small_op_floor_us overrides on SiliconModel
-        base = SiliconModel.from_silicon_json(self.p52_raw)
+        # 1) omp_barrier_us + small_op_floor_us overrides on SiliconModel (vs uncalibrated legacy baseline)
+        base = SiliconModel.from_silicon_json(self._strip_m2_fields(self.p52_raw))
         tuned = SiliconModel(
             **{
                 **base.__dict__,

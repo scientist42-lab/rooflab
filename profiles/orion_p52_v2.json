@@ -5225,6 +5225,22 @@
         "row_conflict_delta_ns": 11.575,
         "conflict_fraction": 0.0052
       },
+      "omp_barrier_us": 1.686,
+      "omp_barrier": {
+        "ok": true,
+        "omp_barrier_us": 1.686,
+        "p10_us": 1.5591,
+        "iqr_us": 0.1277,
+        "median_ci_lo": 1.5605,
+        "median_ci_hi": 1.69,
+        "median_ci_level": 0.96484,
+        "n_samples": 15,
+        "threads": 6,
+        "method": "openmp_fork_join",
+        "provenance": "native_openmp_cpp",
+        "fallback_used": false,
+        "fallback_warning": null
+      },
       "pmu_supported": true,
       "pmu_cap_user_rdpmc": true,
       "pmu_usable_count": 2,
@@ -5381,6 +5397,20 @@
       "o_s_graph_us": 0.6813,
       "g_graph_us": 0.5771,
       "l_plus_or_us": 5.5281,
+      "small_op_floor_us": 1.568,
+      "small_op_floor": {
+        "ok": true,
+        "small_op_floor_us": 1.568,
+        "p10_us": 1.568,
+        "iqr_us": 0.008,
+        "median_ci_lo": 1.568,
+        "median_ci_hi": 1.584,
+        "median_ci_level": 0.98828,
+        "n_samples": 11,
+        "ops_per_chain": 64,
+        "graph_launch_overhead_us": 3.072,
+        "op_mix": "rmsnorm_rope_silu"
+      },
       "clock_align_ok": true,
       "clock_align_bound_ns": 629.0,
       "clock_align_rtt_min_ns": 1258.0,
@@ -5413,7 +5443,29 @@
           "next_ns": 290.669,
           "jump_ratio": 1.776
         }
-      ]
+      ],
+      "eta_q_anchors": {
+        "Q4_0": {
+          "1": 0.3978,
+          "4": 0.1016,
+          "8": 0.0651
+        },
+        "Q4_K": {
+          "1": 0.3249,
+          "4": 0.0803,
+          "8": 0.0564
+        },
+        "Q6_K": {
+          "1": 0.4227,
+          "4": 0.1219,
+          "8": 0.0873
+        },
+        "Q8_0": {
+          "1": 0.4785,
+          "4": 0.1494,
+          "8": 0.1025
+        }
+      }
     },
     "thermal_coupling": {
       "cpu_clock_retention_under_both": 0.9904,
@@ -5631,6 +5683,179 @@
       "Measured VRAM=82.41 GB/s, Host=30.37 GB/s, PCIe H2D=12.83 GB/s",
       "PCIe alpha=6.91 us, s_half=86.6 KiB",
       "Contention k_cpu_dma=0.852, k_dma_cpu=0.988, k_cpu_d2h=0.763"
+    ]
+  },
+  "probe1b_omp_barrier": {
+    "ok": true,
+    "openmp_enabled": true,
+    "method": "openmp_fork_join",
+    "threads": 6,
+    "iters_per_sample": 200,
+    "samples_us": [
+      1.7476,
+      1.5641,
+      1.5586,
+      1.5648,
+      1.5576,
+      1.5605,
+      1.5598,
+      1.665,
+      1.6889,
+      1.6935,
+      1.6945,
+      1.69,
+      1.6899,
+      1.6886,
+      1.686
+    ]
+  },
+  "probe4b_small_op_floor": {
+    "ok": true,
+    "error": "",
+    "op_mix": "rmsnorm_rope_silu",
+    "ops_per_chain": 64,
+    "hidden_dim": 2048,
+    "graph_captured": true,
+    "graph_launch_overhead_us": 3.072,
+    "chain_samples_us": [
+      104.448,
+      103.424,
+      103.424,
+      102.4,
+      103.424,
+      103.424,
+      103.424,
+      103.424,
+      104.448,
+      103.424,
+      104.448
+    ]
+  },
+  "probe5b_eta_q_anchors": {
+    "ok": true,
+    "error": "",
+    "l2_flush_bytes": 33554432,
+    "records": [
+      {
+        "quant": "Q4_K",
+        "kernel_regime": "mmvq_dp4a",
+        "batch_size": 1,
+        "rows_m": 4096,
+        "cols_k": 4096,
+        "bytes_read": 9437184,
+        "median_us": 329.728,
+        "achieved_bw_gbps": 28.621
+      },
+      {
+        "quant": "Q4_K",
+        "kernel_regime": "mmq_smem_dp4a",
+        "batch_size": 4,
+        "rows_m": 4096,
+        "cols_k": 4096,
+        "bytes_read": 9437184,
+        "median_us": 1334.272,
+        "achieved_bw_gbps": 7.073
+      },
+      {
+        "quant": "Q4_K",
+        "kernel_regime": "mmq_smem_dp4a",
+        "batch_size": 8,
+        "rows_m": 4096,
+        "cols_k": 4096,
+        "bytes_read": 9437184,
+        "median_us": 1900.544,
+        "achieved_bw_gbps": 4.966
+      },
+      {
+        "quant": "Q4_0",
+        "kernel_regime": "mmvq_dp4a",
+        "batch_size": 1,
+        "rows_m": 4096,
+        "cols_k": 4096,
+        "bytes_read": 9437184,
+        "median_us": 269.312,
+        "achieved_bw_gbps": 35.042
+      },
+      {
+        "quant": "Q4_0",
+        "kernel_regime": "mmq_smem_dp4a",
+        "batch_size": 4,
+        "rows_m": 4096,
+        "cols_k": 4096,
+        "bytes_read": 9437184,
+        "median_us": 1054.72,
+        "achieved_bw_gbps": 8.948
+      },
+      {
+        "quant": "Q4_0",
+        "kernel_regime": "mmq_smem_dp4a",
+        "batch_size": 8,
+        "rows_m": 4096,
+        "cols_k": 4096,
+        "bytes_read": 9437184,
+        "median_us": 1646.592,
+        "achieved_bw_gbps": 5.731
+      },
+      {
+        "quant": "Q6_K",
+        "kernel_regime": "mmvq_dp4a",
+        "batch_size": 1,
+        "rows_m": 4096,
+        "cols_k": 4096,
+        "bytes_read": 13762560,
+        "median_us": 369.664,
+        "achieved_bw_gbps": 37.23
+      },
+      {
+        "quant": "Q6_K",
+        "kernel_regime": "mmq_smem_dp4a",
+        "batch_size": 4,
+        "rows_m": 4096,
+        "cols_k": 4096,
+        "bytes_read": 13762560,
+        "median_us": 1282.048,
+        "achieved_bw_gbps": 10.735
+      },
+      {
+        "quant": "Q6_K",
+        "kernel_regime": "mmq_smem_dp4a",
+        "batch_size": 8,
+        "rows_m": 4096,
+        "cols_k": 4096,
+        "bytes_read": 13762560,
+        "median_us": 1788.928,
+        "achieved_bw_gbps": 7.693
+      },
+      {
+        "quant": "Q8_0",
+        "kernel_regime": "mmvq_dp4a",
+        "batch_size": 1,
+        "rows_m": 4096,
+        "cols_k": 4096,
+        "bytes_read": 17825792,
+        "median_us": 422.912,
+        "achieved_bw_gbps": 42.15
+      },
+      {
+        "quant": "Q8_0",
+        "kernel_regime": "mmq_smem_dp4a",
+        "batch_size": 4,
+        "rows_m": 4096,
+        "cols_k": 4096,
+        "bytes_read": 17825792,
+        "median_us": 1354.7519,
+        "achieved_bw_gbps": 13.158
+      },
+      {
+        "quant": "Q8_0",
+        "kernel_regime": "mmq_smem_dp4a",
+        "batch_size": 8,
+        "rows_m": 4096,
+        "cols_k": 4096,
+        "bytes_read": 17825792,
+        "median_us": 1974.272,
+        "achieved_bw_gbps": 9.029
+      }
     ]
   }
 }
