@@ -13,11 +13,12 @@
 | `05_tests.patch` | 8 | 203253 | `a88195a8599c2150` | `ORION_DISABLE_DFLY`, `ORION_DISABLE_W1_REPLAYSSM`, `ORION_DISABLE_W3_DFLY`, `ORION_DISABLE_W3_DYNAMIC_K`, `ORION_DISABLE_W3_LOOP_MOE_POLICY`, `ORION_DISABLE_W4_DYNK_GRAPH_GUARD`, `ORION_DISABLE_W4_HOST_GAP_OPT`, `ORION_DISABLE_W4_MOE_ADMISSION_GUARD`, `ORION_DISABLE_W5_PENALTY_OPT`, `ORION_W3_DYNAMIC_K_COST_RATIO`, `ORION_W3_DYNAMIC_K_DEBUG`, `ORION_W3_MOE_LOOP_POWER`, `ORION_W3_MOE_SKEW_STRENGTH`, `ORION_W4_ADMIT_MARGIN`, `ORION_W4_GHOST_MARGIN`, `ORION_W4_RESET_MULT` |
 | `06_misc.patch` | 8 | 111891 | `cbe14f489cdd82df` | `ORION_DISABLE_S1B_ASYNC_PREFETCH`, `ORION_DISABLE_S1_BORROW_SCRATCH`, `ORION_DISABLE_T3_NT_COPY`, `ORION_DISABLE_W3_ASYNC_COPY` |
 
-## Standalone Upstream PR Patches (`git format-patch`)
+## Standalone Upstream PR Patches (`git diff`)
 
 | Patch File | Size (B) | SHA-256 (16) | Notes |
 |---|---:|---|---|
-| `upstream_pr1_penalty_opt.patch` | 9663 | `2e94b110f5e94801` | Clean standalone upstream PR #1 (`llama_sampler_penalties_apply` direct-index + swap test); mutually exclusive with `04_memory_moe_context.patch` + `05_tests.patch` |
+| `upstream_pr1_penalty_opt.patch` | 8415 | `d67cb0edce0f9868` | Clean standalone upstream PR #1 (`llama_sampler_penalties_apply` direct-index + shared lambda + compact test + `test_perf()`); mutually exclusive with `04_memory_moe_context.patch` + `05_tests.patch` |
+| `upstream_pr2_ckpt_hoist.patch` | 1689 | `6bfdffeeefdfedcf` | Clean standalone upstream PR #2 Commit 1 (`tools/server/server-context.cpp` `use_ckpt_tgt` hoist skipping unnecessary `common_sampler_clone`); mutually exclusive with `03_speculative_and_models.patch` |
 
 ## Patch Coupling, Determinism & Hardware Transferability Notes
 - **Mandatory Patch Coupling (`02+03+04+06`):** `03_speculative_and_models.patch` and `04_memory_moe_context.patch` are mutually dependent, and `01`, `03`, `04`, `05` all require `06_misc.patch` (shared `ggml.h` / backend APIs). Do NOT apply `02+03+04` alone without `06_misc.patch`; apply **`02+03+04+06`** for non-CUDA builds or **`01..06`** in order for the full NVIDIA stack.

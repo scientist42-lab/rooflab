@@ -808,7 +808,7 @@ def evaluate_candidate_theta(
         beta_h2d_gbps=sil_eff.beta_h2d_gbps,
         k_cpu_dma=sil_eff.k_cpu_dma,
         k_dma_cpu=sil_eff.k_dma_cpu,
-        async_hide_frac=0.90 if moe_cache_cpu_share > 0.0 else 0.0,
+        async_hide_frac=0.95 if moe_cache_cpu_share > 0.0 else 0.0,
         bw_cpu_knee_gbps=sil_eff.bw_cpu_knee_gbps,
     )
     # Admission probability p_admit decreases when W4 guard enforces R_min^eff

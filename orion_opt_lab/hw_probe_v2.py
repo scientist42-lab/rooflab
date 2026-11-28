@@ -1062,7 +1062,7 @@ int main(int argc, char** argv) {
 
     std::vector<double> samples;
     samples.reserve((size_t)n_samples);
-    volatile int sink = 0;
+    int sink = 0;
 
 #ifdef _OPENMP
     omp_set_num_threads(n_threads);
@@ -1137,9 +1137,23 @@ def fit_omp_barrier_us(
     *,
     threads: int = 0,
     method: str = "unknown",
+    provenance: str | None = None,
+    fallback_used: bool | None = None,
+    fallback_warning: str | None = None,
 ) -> dict[str, Any]:
     """Summarize Layer-0 CPU split/OpenMP barrier latency samples (us) with exact binomial CI."""
     clean = [float(x) for x in samples_us if math.isfinite(float(x)) and float(x) >= 0.0]
+    m_str = str(method)
+    eff_fb = (
+        bool(fallback_used)
+        if fallback_used is not None
+        else (m_str == "python_threading_barrier")
+    )
+    eff_prov = provenance or (
+        "python_gil_futex_fallback"
+        if m_str == "python_threading_barrier"
+        else ("native_openmp_cpp" if "openmp" in m_str else "native_cpp")
+    )
     if not clean:
         return {
             "ok": False,
@@ -1150,7 +1164,10 @@ def fit_omp_barrier_us(
             "median_ci_hi": None,
             "n_samples": 0,
             "threads": int(threads),
-            "method": str(method),
+            "method": m_str,
+            "provenance": eff_prov,
+            "fallback_used": eff_fb,
+            "fallback_warning": fallback_warning,
         }
     st = summarize_samples_v2(clean)
     return {
@@ -1163,7 +1180,10 @@ def fit_omp_barrier_us(
         "median_ci_level": st["median_ci_level"],
         "n_samples": st["n"],
         "threads": int(threads),
-        "method": str(method),
+        "method": m_str,
+        "provenance": eff_prov,
+        "fallback_used": eff_fb,
+        "fallback_warning": fallback_warning,
     }
 
 
@@ -1181,12 +1201,144 @@ def parse_omp_barrier_probe(stdout_text: str) -> dict[str, Any]:
             continue
         samples = obj.get("samples_us")
         if isinstance(samples, list) and samples:
+            meth = str(obj.get("method", "omp_barrier_probe"))
             return fit_omp_barrier_us(
                 samples,
                 threads=int(obj.get("threads", 0) or 0),
-                method=str(obj.get("method", "omp_barrier_probe")),
+                method=meth,
+                provenance="native_openmp_cpp" if "openmp" in meth else "native_pthread_cpp",
+                fallback_used=False,
             )
-    return fit_omp_barrier_us([], threads=0, method="parse_failed")
+    return fit_omp_barrier_us([], threads=0, method="parse_failed", provenance="parse_failed", fallback_used=True)
+
+
+def _find_omp_cxx() -> str | None:
+    import shutil as _shutil
+
+    for env_key in ("ORION_CXX", "ORION_CCBIN", "CXX"):
+        val = os.environ.get(env_key, "").strip()
+        if val and (Path(val).is_file() or _shutil.which(val)):
+            return val
+    for name in ("g++", "clang++", "c++"):
+        found = _shutil.which(name)
+        if found:
+            return found
+    return None
+
+
+def _run_native_omp_barrier_probe(
+    n_threads: int,
+    n_samples: int,
+    iters_per_sample: int,
+    *,
+    cache_dir: str | Path | None = None,
+    cxx_compiler: str | None = None,
+) -> dict[str, Any] | None:
+    """Compile and execute native C++ OpenMP (or pthread) barrier probe (pure CPU, 0% GPU)."""
+    import hashlib as _hashlib
+    import subprocess as _subprocess
+    import tempfile as _tempfile
+
+    cxx = cxx_compiler or _find_omp_cxx()
+    if not cxx:
+        return None
+    src_hash = _hashlib.sha256(OMP_BARRIER_PROBE_CPP.encode("utf-8")).hexdigest()[:16]
+    key = _hashlib.sha256(f"{src_hash}|{cxx}".encode("utf-8")).hexdigest()[:16]
+
+    tmp_ctx = None
+    if cache_dir is not None:
+        work_dir = Path(cache_dir)
+        work_dir.mkdir(parents=True, exist_ok=True)
+    else:
+        xdg = os.environ.get("XDG_CACHE_HOME")
+        cand_cache = (Path(xdg) if xdg else Path(_tempfile.gettempdir())) / "orion-opt-lab" / "omp_probe"
+        try:
+            cand_cache.mkdir(parents=True, exist_ok=True)
+            work_dir = cand_cache
+        except OSError:
+            tmp_ctx = _tempfile.TemporaryDirectory()
+            work_dir = Path(tmp_ctx.name)
+
+    try:
+        bin_omp = work_dir / f"omp_barrier_probe_omp_{key}"
+        bin_pth = work_dir / f"omp_barrier_probe_pth_{key}"
+        chosen_bin: Path | None = None
+        used_omp = False
+
+        if bin_omp.is_file() and os.access(bin_omp, os.X_OK):
+            chosen_bin = bin_omp
+            used_omp = True
+        else:
+            src_file = work_dir / f"omp_barrier_probe_{src_hash}.cpp"
+            if not src_file.is_file():
+                src_file.write_text(OMP_BARRIER_PROBE_CPP, encoding="utf-8")
+            tmp_out = work_dir / f".omp_barrier_{os.getpid()}.tmp"
+            compile_env = dict(os.environ)
+            if Path("/usr/bin/as").is_file():
+                compile_env["PATH"] = "/usr/bin:/bin:" + compile_env.get("PATH", "")
+            res_omp = _subprocess.run(
+                [cxx, "-O3", "-std=c++17", "-fopenmp", str(src_file), "-o", str(tmp_out)],
+                stdin=_subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                env=compile_env,
+                timeout=30,
+                check=False,
+            )
+            if res_omp.returncode == 0 and tmp_out.is_file():
+                os.chmod(tmp_out, 0o755)
+                tmp_out.replace(bin_omp)
+                chosen_bin = bin_omp
+                used_omp = True
+            else:
+                tmp_out.unlink(missing_ok=True)
+                if bin_pth.is_file() and os.access(bin_pth, os.X_OK):
+                    chosen_bin = bin_pth
+                else:
+                    res_pth = _subprocess.run(
+                        [cxx, "-O3", "-std=c++17", "-pthread", str(src_file), "-o", str(tmp_out)],
+                        stdin=_subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        env=compile_env,
+                        timeout=30,
+                        check=False,
+                    )
+                    if res_pth.returncode == 0 and tmp_out.is_file():
+                        os.chmod(tmp_out, 0o755)
+                        tmp_out.replace(bin_pth)
+                        chosen_bin = bin_pth
+                    else:
+                        tmp_out.unlink(missing_ok=True)
+
+        if chosen_bin is None:
+            return None
+
+        run_res = _subprocess.run(
+            [str(chosen_bin), str(n_threads), str(n_samples), str(iters_per_sample)],
+            stdin=_subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        if run_res.returncode != 0 or not run_res.stdout.strip():
+            return None
+        parsed = parse_omp_barrier_probe(run_res.stdout)
+        if not parsed.get("ok"):
+            return None
+        parsed["compiler"] = cxx
+        parsed["openmp_enabled"] = used_omp
+        parsed["provenance"] = "native_openmp_cpp" if used_omp else "native_pthread_cpp"
+        parsed["fallback_used"] = not used_omp
+        if not used_omp:
+            parsed["fallback_warning"] = "Compiler lacked -fopenmp; fell back to C++ atomic spin barrier."
+        return parsed
+    except Exception:
+        return None
+    finally:
+        if tmp_ctx is not None:
+            tmp_ctx.cleanup()
 
 
 def measure_cpu_omp_barrier_us(
@@ -1195,15 +1347,34 @@ def measure_cpu_omp_barrier_us(
     n_samples: int = 15,
     iters_per_sample: int = 100,
     warmup: int = 3,
+    prefer_native_omp: bool = True,
+    cache_dir: str | Path | None = None,
+    cxx_compiler: str | None = None,
 ) -> dict[str, Any]:
-    """Pure-CPU, zero-GPU Python thread-barrier micro-probe for CPU split synchronization cost."""
+    """Pure-CPU, zero-GPU OpenMP barrier micro-probe (compiles native -fopenmp C++ first).
+
+    Falls back to Python threading.Barrier ONLY when no C++ compiler is available (or
+    prefer_native_omp=False), marking provenance='python_gil_futex_fallback' and
+    fallback_used=True so GIL/futex overhead is never silently conflated with libgomp.
+    """
     n_cpu = os.cpu_count() or 2
     t_cnt = max(2, int(n_threads) if n_threads is not None else min(6, max(2, n_cpu // 2)))
     s_cnt = max(3, int(n_samples))
     iters = max(10, int(iters_per_sample))
     warm = max(0, int(warmup))
-    total_rounds = (warm + s_cnt) * iters
 
+    if prefer_native_omp:
+        native = _run_native_omp_barrier_probe(
+            t_cnt,
+            s_cnt,
+            iters,
+            cache_dir=cache_dir,
+            cxx_compiler=cxx_compiler,
+        )
+        if native is not None:
+            return native
+
+    total_rounds = (warm + s_cnt) * iters
     barrier = threading.Barrier(t_cnt)
 
     def _worker() -> None:
@@ -1228,7 +1399,17 @@ def measure_cpu_omp_barrier_us(
         for w in workers:
             w.join(timeout=5.0)
 
-    return fit_omp_barrier_us(samples_us, threads=t_cnt, method="python_threading_barrier")
+    return fit_omp_barrier_us(
+        samples_us,
+        threads=t_cnt,
+        method="python_threading_barrier",
+        provenance="python_gil_futex_fallback",
+        fallback_used=True,
+        fallback_warning=(
+            "Native OpenMP C++ compiler unavailable or disabled; Python threading.Barrier "
+            "measures CPython GIL/futex overhead rather than libgomp barrier latency."
+        ),
+    )
 
 
 def fit_small_op_floor_us(

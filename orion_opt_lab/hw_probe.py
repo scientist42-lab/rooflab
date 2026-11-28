@@ -247,28 +247,57 @@ def compile_hw_probe(
 
     tmp_bin = cdir / f".{bin_path.name}.tmp.{os.getpid()}"
     if use_cuda:
-        cmd = [
+        cmd_omp = [
+            compiler, "-std=c++17", "-O3", f"-arch={detected_arch}",
+            "-Xcompiler", "-fopenmp,-pthread", str(src), "-o", str(tmp_bin),
+        ]
+        cmd_no_omp = [
             compiler, "-std=c++17", "-O3", f"-arch={detected_arch}",
             "-Xcompiler", "-pthread", str(src), "-o", str(tmp_bin),
         ]
         if ccbin:
-            cmd.extend(["-ccbin", ccbin])
+            cmd_omp.extend(["-ccbin", ccbin])
+            cmd_no_omp.extend(["-ccbin", ccbin])
     else:
-        cmd = [
+        cmd_omp = [
+            compiler, "-std=c++17", "-O3", "-fopenmp", "-pthread",
+            "-DORION_HW_PROBE_CPU_ONLY=1", "-x", "c++", str(src), "-o", str(tmp_bin),
+        ]
+        cmd_no_omp = [
             compiler, "-std=c++17", "-O3", "-pthread",
             "-DORION_HW_PROBE_CPU_ONLY=1", "-x", "c++", str(src), "-o", str(tmp_bin),
         ]
 
     t0 = time.monotonic()
+    compile_env = dict(os.environ)
+    if Path("/usr/bin/as").is_file():
+        compile_env["PATH"] = "/usr/bin:/bin:" + compile_env.get("PATH", "")
+    cmd = cmd_omp
+    openmp_enabled = True
     res = subprocess.run(
         cmd,
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
         errors="replace",
+        env=compile_env,
         timeout=300,
         check=False,
     )
+    if res.returncode != 0:
+        tmp_bin.unlink(missing_ok=True)
+        cmd = cmd_no_omp
+        openmp_enabled = False
+        res = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            env=compile_env,
+            timeout=300,
+            check=False,
+        )
     compile_s = round(time.monotonic() - t0, 3)
     if res.returncode != 0:
         tmp_bin.unlink(missing_ok=True)
@@ -284,6 +313,7 @@ def compile_hw_probe(
         "mode": "cuda" if use_cuda else "cpu_only",
         "arch": detected_arch if use_cuda else "cpu",
         "compiler": compiler,
+        "openmp_enabled": openmp_enabled,
         "source_sha256": src_hash,
         "cache_hit": False,
         "compile_s": compile_s,

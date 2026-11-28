@@ -26,13 +26,18 @@
 //   Probe 5     : GPU Memory Controller (0.5*L2 + >=4*L2 off-chip VRAM BW separation,
 //                 2x memoryClockRate physical ceiling, strided coalescing, L2-evicting
 //                 bounded pointer chase with advancing start indices + L2 thrash).
+//   Probe 1b    : CPU OpenMP fork-join barrier latency (#ifdef _OPENMP) or atomic
+//                 spin-barrier fallback (Layer-0 v3.4 omp_barrier_us).
+//   Probe 4b    : L2-resident 64-op RMSNorm/RoPE/SiLU CUDA Graph chain (small_op_floor_us).
+//   Probe 5b    : SASS-representative Cold-L2 __dp4a + block_q8_1 MMVQ (B=1) and
+//                 SMEM-staged MMQ (B=4,8) attainment anchors (Q4_K, Q4_0, Q6_K, Q8_0).
 //   Load mode   : --load-mode cpu|gpu|both --load-sec N --prewarm-sec P using
 //                 cudaDeviceScheduleBlockingSync for solo GPU (eliminates spin heating).
 //
 // Compile with CUDA:
-//   nvcc -std=c++17 -O3 -arch=sm_61 orion_hw_probe.cu -o orion_hw_probe -Xcompiler -pthread
+//   nvcc -std=c++17 -O3 -arch=sm_61 orion_hw_probe.cu -o orion_hw_probe -Xcompiler -fopenmp,-pthread
 // Compile CPU-only:
-//   g++ -std=c++17 -O3 -pthread -DORION_HW_PROBE_CPU_ONLY=1 -x c++ orion_hw_probe.cu -o orion_hw_probe_cpu
+//   g++ -std=c++17 -O3 -fopenmp -pthread -DORION_HW_PROBE_CPU_ONLY=1 -x c++ orion_hw_probe.cu -o orion_hw_probe_cpu
 
 #include <algorithm>
 #include <atomic>
@@ -71,7 +76,12 @@
 #include <linux/perf_event.h>
 #endif
 
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
 #ifndef ORION_HW_PROBE_CPU_ONLY
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #endif
 
@@ -1876,6 +1886,101 @@ PcieFit fit_pcie_alpha_beta(const std::vector<double> & size_bytes, const std::v
     return fit;
 }
 
+// ---------------------------------------------------------------------------
+// Probe 1b (Layer-0 v3.4 M2): CPU OpenMP Fork-Join / Split Barrier Latency
+// ---------------------------------------------------------------------------
+
+struct OmpBarrierResult {
+    bool ok = false;
+    bool openmp_enabled = false;
+    std::string method;
+    int threads = 0;
+    int iters_per_sample = 0;
+    std::vector<double> samples_us;
+};
+
+OmpBarrierResult run_probe1b_omp_barrier(int n_threads, int n_samples, int iters_per_sample, int warmup) {
+    OmpBarrierResult out;
+    int t_cnt = std::max(2, n_threads);
+    int s_cnt = std::max(3, n_samples);
+    int iters = std::max(10, iters_per_sample);
+    int w_cnt = std::max(1, warmup);
+    out.threads = t_cnt;
+    out.iters_per_sample = iters;
+    out.samples_us.reserve(static_cast<size_t>(s_cnt));
+
+    int sink = 0;
+#ifdef _OPENMP
+    out.openmp_enabled = true;
+    out.method = "openmp_fork_join";
+    omp_set_num_threads(t_cnt);
+    for (int w = 0; w < w_cnt * 4; ++w) {
+        #pragma omp parallel reduction(+:sink)
+        {
+            sink += omp_get_thread_num();
+        }
+    }
+    for (int s = 0; s < s_cnt; ++s) {
+        uint64_t t0 = read_monotonic_raw_ns();
+        for (int i = 0; i < iters; ++i) {
+            #pragma omp parallel reduction(+:sink)
+            {
+                sink += (omp_get_thread_num() & 1);
+            }
+        }
+        uint64_t t1 = read_monotonic_raw_ns();
+        double dt_us = (t1 >= t0) ? (static_cast<double>(t1 - t0) / 1000.0) : 0.0;
+        out.samples_us.push_back(dt_us / static_cast<double>(iters));
+    }
+#else
+    out.openmp_enabled = false;
+    out.method = "atomic_spin_barrier";
+    std::atomic<int> phase{0};
+    std::atomic<int> arrived{0};
+    std::atomic<bool> stop{false};
+    std::vector<std::thread> workers;
+    workers.reserve(static_cast<size_t>(t_cnt - 1));
+    for (int t = 1; t < t_cnt; ++t) {
+        workers.emplace_back([&, t]() {
+            int local_phase = 0;
+            int local_acc = 0;
+            while (!stop.load(std::memory_order_acquire)) {
+                int p = phase.load(std::memory_order_acquire);
+                if (p != local_phase) {
+                    local_phase = p;
+                    local_acc += (t & 1);
+                    arrived.fetch_add(1, std::memory_order_release);
+                }
+            }
+            g_sink_u64 = g_sink_u64 + static_cast<uint64_t>(local_acc);
+        });
+    }
+    int cur_phase = 0;
+    for (int w = 0; w < w_cnt * 4; ++w) {
+        arrived.store(0, std::memory_order_relaxed);
+        phase.store(++cur_phase, std::memory_order_release);
+        while (arrived.load(std::memory_order_acquire) < t_cnt - 1) {}
+    }
+    for (int s = 0; s < s_cnt; ++s) {
+        uint64_t t0 = read_monotonic_raw_ns();
+        for (int i = 0; i < iters; ++i) {
+            arrived.store(0, std::memory_order_relaxed);
+            phase.store(++cur_phase, std::memory_order_release);
+            while (arrived.load(std::memory_order_acquire) < t_cnt - 1) {}
+        }
+        uint64_t t1 = read_monotonic_raw_ns();
+        double dt_us = (t1 >= t0) ? (static_cast<double>(t1 - t0) / 1000.0) : 0.0;
+        out.samples_us.push_back(dt_us / static_cast<double>(iters));
+    }
+    stop.store(true, std::memory_order_release);
+    for (auto & th : workers) th.join();
+    sink = cur_phase;
+#endif
+    g_sink_u64 = g_sink_u64 + static_cast<uint64_t>(sink);
+    out.ok = !out.samples_us.empty();
+    return out;
+}
+
 #ifndef ORION_HW_PROBE_CPU_ONLY
 
 __global__ void empty_kernel() {}
@@ -3609,6 +3714,656 @@ bool run_probe5_gpu_mem(
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// Probe 4b (Layer-0 v3.4 M2): L2-Resident Non-GEMM Small-Op Execution Floor
+// ---------------------------------------------------------------------------
+
+__global__ void probe4b_rmsnorm_tiny_kernel(const float * __restrict__ x, float * __restrict__ y, int n) {
+    __shared__ float s_sum;
+    int tid = static_cast<int>(threadIdx.x);
+    float acc = 0.0f;
+    for (int i = tid; i < n; i += static_cast<int>(blockDim.x)) {
+        float v = x[i];
+        acc += v * v;
+    }
+    if (tid == 0) s_sum = 0.0f;
+    __syncthreads();
+    atomicAdd(&s_sum, acc);
+    __syncthreads();
+    float inv = rsqrtf(s_sum / static_cast<float>(n) + 1e-6f);
+    for (int i = tid; i < n; i += static_cast<int>(blockDim.x)) {
+        y[i] = x[i] * inv;
+    }
+}
+
+__global__ void probe4b_rope_tiny_kernel(float * __restrict__ y, int n) {
+    int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x) * 2;
+    if (i + 1 < n) {
+        float a = y[i];
+        float b = y[i + 1];
+        y[i] = a * 0.8660254f - b * 0.5f;
+        y[i + 1] = a * 0.5f + b * 0.8660254f;
+    }
+}
+
+__global__ void probe4b_silu_mul_tiny_kernel(const float * __restrict__ x, float * __restrict__ y, int n) {
+    int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (i < n) {
+        float g = y[i];
+        float s = g / (1.0f + expf(-g));
+        y[i] = s * x[i];
+    }
+}
+
+struct SmallOpFloorResult {
+    bool ok = false;
+    bool graph_captured = false;
+    std::string error;
+    std::string op_mix = "rmsnorm_rope_silu";
+    int ops_per_chain = 64;
+    int hidden_dim = 2048;
+    double graph_launch_overhead_us = 0.0;
+    std::vector<double> chain_samples_us;
+};
+
+bool run_probe4b_small_op_floor(int warmup, int trials, bool quick, SmallOpFloorResult & out) {
+    out.ops_per_chain = 64;
+    out.hidden_dim = 2048;
+    const int n_ops = out.ops_per_chain;
+    const int h_dim = out.hidden_dim;
+    const int n_warm = std::max(1, warmup);
+    const int n_samp = std::max(5, quick ? std::min(trials, 11) : trials);
+
+    float * d_x = nullptr;
+    float * d_y = nullptr;
+    cudaStream_t stream = nullptr;
+    cudaEvent_t ev_s = nullptr;
+    cudaEvent_t ev_e = nullptr;
+    cudaGraph_t g_empty = nullptr;
+    cudaGraphExec_t ge_empty = nullptr;
+    cudaGraph_t g_chain = nullptr;
+    cudaGraphExec_t ge_chain = nullptr;
+
+    auto cleanup = [&]() {
+        if (ge_chain) cudaGraphExecDestroy(ge_chain);
+        if (g_chain) cudaGraphDestroy(g_chain);
+        if (ge_empty) cudaGraphExecDestroy(ge_empty);
+        if (g_empty) cudaGraphDestroy(g_empty);
+        if (ev_s) cudaEventDestroy(ev_s);
+        if (ev_e) cudaEventDestroy(ev_e);
+        if (stream) cudaStreamDestroy(stream);
+        if (d_x) cudaFree(d_x);
+        if (d_y) cudaFree(d_y);
+    };
+
+    if (cudaMalloc(&d_x, static_cast<size_t>(h_dim) * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&d_y, static_cast<size_t>(h_dim) * sizeof(float)) != cudaSuccess ||
+        cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess ||
+        cudaEventCreate(&ev_s) != cudaSuccess ||
+        cudaEventCreate(&ev_e) != cudaSuccess) {
+        out.error = "probe4b_alloc_failed";
+        cleanup();
+        return false;
+    }
+    (void)cudaMemsetAsync(d_x, 0, static_cast<size_t>(h_dim) * sizeof(float), stream);
+    (void)cudaMemsetAsync(d_y, 0, static_cast<size_t>(h_dim) * sizeof(float), stream);
+    (void)cudaStreamSynchronize(stream);
+
+    // 1. Capture single-node empty anchor graph for graph_launch_overhead_us
+    if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal) == cudaSuccess) {
+        empty_kernel<<<1, 1, 0, stream>>>();
+        if (cudaStreamEndCapture(stream, &g_empty) == cudaSuccess && g_empty != nullptr) {
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12000
+            (void)cudaGraphInstantiate(&ge_empty, g_empty, 0);
+#else
+            (void)cudaGraphInstantiate(&ge_empty, g_empty, nullptr, nullptr, 0);
+#endif
+        }
+    }
+    if (ge_empty != nullptr) {
+        for (int w = 0; w < n_warm; ++w) (void)cudaGraphLaunch(ge_empty, stream);
+        (void)cudaStreamSynchronize(stream);
+        std::vector<double> ovh_samples;
+        ovh_samples.reserve(static_cast<size_t>(n_samp));
+        for (int s = 0; s < n_samp; ++s) {
+            float ms = 0.0f;
+            (void)cudaEventRecord(ev_s, stream);
+            (void)cudaGraphLaunch(ge_empty, stream);
+            (void)cudaEventRecord(ev_e, stream);
+            (void)cudaEventSynchronize(ev_e);
+            (void)cudaEventElapsedTime(&ms, ev_s, ev_e);
+            ovh_samples.push_back(static_cast<double>(ms) * 1000.0);
+        }
+        std::sort(ovh_samples.begin(), ovh_samples.end());
+        out.graph_launch_overhead_us = ovh_samples[ovh_samples.size() / 2];
+    }
+
+    // 2. Capture 64-op RMSNorm/RoPE/SiLU-mul chain inside one CUDA Graph
+    const int grid_rope = ((h_dim / 2) + 255) / 256;
+    const int grid_silu = (h_dim + 255) / 256;
+    if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal) != cudaSuccess) {
+        out.error = "probe4b_capture_begin_failed";
+        cleanup();
+        return false;
+    }
+    for (int i = 0; i < n_ops; ++i) {
+        int m = i % 3;
+        if (m == 0) {
+            probe4b_rmsnorm_tiny_kernel<<<1, 256, 0, stream>>>(d_x, d_y, h_dim);
+        } else if (m == 1) {
+            probe4b_rope_tiny_kernel<<<grid_rope, 256, 0, stream>>>(d_y, h_dim);
+        } else {
+            probe4b_silu_mul_tiny_kernel<<<grid_silu, 256, 0, stream>>>(d_x, d_y, h_dim);
+        }
+    }
+    if (cudaStreamEndCapture(stream, &g_chain) != cudaSuccess || g_chain == nullptr) {
+        out.error = "probe4b_capture_end_failed";
+        cleanup();
+        return false;
+    }
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12000
+    cudaError_t inst_err = cudaGraphInstantiate(&ge_chain, g_chain, 0);
+#else
+    cudaError_t inst_err = cudaGraphInstantiate(&ge_chain, g_chain, nullptr, nullptr, 0);
+#endif
+    if (inst_err != cudaSuccess || ge_chain == nullptr) {
+        out.error = "probe4b_graph_instantiate_failed";
+        cleanup();
+        return false;
+    }
+    out.graph_captured = true;
+
+    for (int w = 0; w < n_warm; ++w) (void)cudaGraphLaunch(ge_chain, stream);
+    (void)cudaStreamSynchronize(stream);
+
+    out.chain_samples_us.reserve(static_cast<size_t>(n_samp));
+    for (int s = 0; s < n_samp; ++s) {
+        float ms = 0.0f;
+        (void)cudaEventRecord(ev_s, stream);
+        (void)cudaGraphLaunch(ge_chain, stream);
+        (void)cudaEventRecord(ev_e, stream);
+        (void)cudaEventSynchronize(ev_e);
+        (void)cudaEventElapsedTime(&ms, ev_s, ev_e);
+        out.chain_samples_us.push_back(static_cast<double>(ms) * 1000.0);
+    }
+
+    cleanup();
+    out.ok = !out.chain_samples_us.empty();
+    return out.ok;
+}
+
+// ---------------------------------------------------------------------------
+// Probe 5b (Layer-0 v3.4 M2): SASS-Representative Cold-L2 __dp4a eta_q(B) Probe
+// ---------------------------------------------------------------------------
+
+struct probe5b_block_q8_1 {
+    half2 ds;
+    int32_t qs[8];
+};
+static_assert(sizeof(probe5b_block_q8_1) == 36, "probe5b_block_q8_1 must be 36 bytes");
+
+struct probe5b_block_q4_0 {
+    uint16_t d;
+    uint8_t qs[16];
+};
+static_assert(sizeof(probe5b_block_q4_0) == 18, "probe5b_block_q4_0 must be 18 bytes");
+
+struct probe5b_block_q8_0 {
+    uint16_t d;
+    int8_t qs[32];
+};
+static_assert(sizeof(probe5b_block_q8_0) == 34, "probe5b_block_q8_0 must be 34 bytes");
+
+struct probe5b_block_q4_K {
+    uint16_t d;
+    uint16_t dmin;
+    uint8_t scales[12];
+    uint8_t qs[128];
+};
+static_assert(sizeof(probe5b_block_q4_K) == 144, "probe5b_block_q4_K must be 144 bytes");
+
+struct probe5b_block_q6_K {
+    uint8_t ql[128];
+    uint8_t qh[64];
+    int8_t scales[16];
+    uint16_t d;
+};
+static_assert(sizeof(probe5b_block_q6_K) == 210, "probe5b_block_q6_K must be 210 bytes");
+
+static constexpr int PROBE5B_QI4_0 = 4;
+static constexpr int PROBE5B_QI8_0 = 8;
+
+__device__ __forceinline__ int probe5b_dp4a(int a, int b, int c) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
+    return __dp4a(a, b, c);
+#else
+    int sum = c;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        int8_t va = static_cast<int8_t>((a >> (8 * i)) & 0xFF);
+        int8_t vb = static_cast<int8_t>((b >> (8 * i)) & 0xFF);
+        sum += static_cast<int>(va) * static_cast<int>(vb);
+    }
+    return sum;
+#endif
+}
+
+// Exact llama.cpp 16-bit unaligned loader (get_int_b2) for 18B Q4_0, 34B Q8_0, 210B Q6_K
+__device__ __forceinline__ int32_t probe5b_get_int_b2(const void * x, int i32) {
+    const uint16_t * x16 = reinterpret_cast<const uint16_t *>(x);
+    uint32_t lo = static_cast<uint32_t>(x16[2 * i32 + 0]);
+    uint32_t hi = static_cast<uint32_t>(x16[2 * i32 + 1]);
+    return static_cast<int32_t>(lo | (hi << 16));
+}
+
+__device__ __forceinline__ float probe5b_half_to_float(uint16_t h) {
+    return __half2float(__ushort_as_half(h));
+}
+
+__device__ __forceinline__ void probe5b_unpack_q4_k_scale_min(
+    const uint8_t * scales, int is, uint8_t & sc, uint8_t & m
+) {
+    if (is < 4) {
+        sc = scales[is] & 63u;
+        m = scales[is + 4] & 63u;
+    } else {
+        sc = (scales[is + 4] & 0x0Fu) | ((scales[is - 4] >> 6) << 4);
+        m = (scales[is + 4] >> 4) | ((scales[is] >> 6) << 4);
+    }
+}
+
+__global__ void probe5b_l2_flush_kernel(uint32_t * __restrict__ buf, size_t n, uint32_t seed) {
+    size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    for (size_t i = idx; i < n; i += stride) {
+        buf[i] = static_cast<uint32_t>(i + seed);
+    }
+}
+
+__global__ void probe5b_mmvq_q4_0_dp4a_kernel(
+    const probe5b_block_q4_0 * __restrict__ w,
+    const probe5b_block_q8_1 * __restrict__ x,
+    float * __restrict__ y,
+    int rows_m,
+    int n_blocks_k
+) {
+    const int warp_id = static_cast<int>(threadIdx.x >> 5);
+    const int lane = static_cast<int>(threadIdx.x & 31);
+    const int row = static_cast<int>(blockIdx.x) * 4 + warp_id;
+    if (row >= rows_m) return;
+    const probe5b_block_q4_0 * w_row = w + static_cast<size_t>(row) * static_cast<size_t>(n_blocks_k);
+    float acc = 0.0f;
+    for (int ib = lane; ib < n_blocks_k; ib += 32) {
+        const probe5b_block_q4_0 * wb = w_row + ib;
+        const probe5b_block_q8_1 * xb = x + ib;
+        int sumi = 0;
+        #pragma unroll
+        for (int i = 0; i < PROBE5B_QI4_0; ++i) {
+            int32_t v = probe5b_get_int_b2(wb->qs, i);
+            sumi = probe5b_dp4a(v & 0x0F0F0F0F, xb->qs[i], sumi);
+            sumi = probe5b_dp4a((v >> 4) & 0x0F0F0F0F, xb->qs[i + 4], sumi);
+        }
+        float2 ds = __half22float2(xb->ds);
+        acc += probe5b_half_to_float(wb->d) * (ds.x * static_cast<float>(sumi) - 8.0f * ds.y);
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+    if (lane == 0) y[row] = acc;
+}
+
+__global__ void probe5b_mmvq_q8_0_dp4a_kernel(
+    const probe5b_block_q8_0 * __restrict__ w,
+    const probe5b_block_q8_1 * __restrict__ x,
+    float * __restrict__ y,
+    int rows_m,
+    int n_blocks_k
+) {
+    const int warp_id = static_cast<int>(threadIdx.x >> 5);
+    const int lane = static_cast<int>(threadIdx.x & 31);
+    const int row = static_cast<int>(blockIdx.x) * 4 + warp_id;
+    if (row >= rows_m) return;
+    const probe5b_block_q8_0 * w_row = w + static_cast<size_t>(row) * static_cast<size_t>(n_blocks_k);
+    float acc = 0.0f;
+    for (int ib = lane; ib < n_blocks_k; ib += 32) {
+        const probe5b_block_q8_0 * wb = w_row + ib;
+        const probe5b_block_q8_1 * xb = x + ib;
+        int sumi = 0;
+        #pragma unroll
+        for (int i = 0; i < PROBE5B_QI8_0; ++i) {
+            sumi = probe5b_dp4a(probe5b_get_int_b2(wb->qs, i), xb->qs[i], sumi);
+        }
+        float2 ds = __half22float2(xb->ds);
+        acc += probe5b_half_to_float(wb->d) * ds.x * static_cast<float>(sumi);
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+    if (lane == 0) y[row] = acc;
+}
+
+__global__ void probe5b_mmvq_q4_k_dp4a_kernel(
+    const probe5b_block_q4_K * __restrict__ w,
+    const probe5b_block_q8_1 * __restrict__ x,
+    float * __restrict__ y,
+    int rows_m,
+    int n_superblocks_k
+) {
+    const int warp_id = static_cast<int>(threadIdx.x >> 5);
+    const int lane = static_cast<int>(threadIdx.x & 31);
+    const int row = static_cast<int>(blockIdx.x) * 4 + warp_id;
+    if (row >= rows_m) return;
+    const probe5b_block_q4_K * w_row = w + static_cast<size_t>(row) * static_cast<size_t>(n_superblocks_k);
+    float acc = 0.0f;
+    for (int sb = 0; sb < n_superblocks_k; ++sb) {
+        const probe5b_block_q4_K * wb = w_row + sb;
+        const int pair = lane >> 2;
+        const int sub_lane = lane & 3;
+        const int32_t * q32 = reinterpret_cast<const int32_t *>(wb->qs);
+        int32_t v0 = q32[(pair >> 1) * 8 + sub_lane];
+        int32_t v1 = q32[(pair >> 1) * 8 + sub_lane + 4];
+        int32_t q0 = (pair & 1) ? ((v0 >> 4) & 0x0F0F0F0F) : (v0 & 0x0F0F0F0F);
+        int32_t q1 = (pair & 1) ? ((v1 >> 4) & 0x0F0F0F0F) : (v1 & 0x0F0F0F0F);
+        const probe5b_block_q8_1 * xb = x + sb * 8 + pair;
+        int sumi = probe5b_dp4a(q0, xb->qs[sub_lane], 0);
+        sumi = probe5b_dp4a(q1, xb->qs[sub_lane + 4], sumi);
+        uint8_t sc = 0, mv = 0;
+        probe5b_unpack_q4_k_scale_min(wb->scales, pair, sc, mv);
+        float2 ds = __half22float2(xb->ds);
+        acc += probe5b_half_to_float(wb->d) * static_cast<float>(sc) * ds.x * static_cast<float>(sumi)
+             - probe5b_half_to_float(wb->dmin) * static_cast<float>(mv) * ds.y * 0.25f;
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+    if (lane == 0) y[row] = acc;
+}
+
+__global__ void probe5b_mmvq_q6_k_dp4a_kernel(
+    const probe5b_block_q6_K * __restrict__ w,
+    const probe5b_block_q8_1 * __restrict__ x,
+    float * __restrict__ y,
+    int rows_m,
+    int n_superblocks_k
+) {
+    const int warp_id = static_cast<int>(threadIdx.x >> 5);
+    const int lane = static_cast<int>(threadIdx.x & 31);
+    const int row = static_cast<int>(blockIdx.x) * 4 + warp_id;
+    if (row >= rows_m) return;
+    const probe5b_block_q6_K * w_row = w + static_cast<size_t>(row) * static_cast<size_t>(n_superblocks_k);
+    float acc = 0.0f;
+    for (int sb = 0; sb < n_superblocks_k; ++sb) {
+        const probe5b_block_q6_K * wb = w_row + sb;
+        int32_t ql_v = probe5b_get_int_b2(wb->ql, lane);
+        int32_t qh_v = probe5b_get_int_b2(wb->qh, lane & 15);
+        int shift_h = ((lane >> 4) & 1) * 4;
+        int32_t q6_lo = ((ql_v & 0x0F0F0F0F) | (((qh_v >> shift_h) & 0x03030303) << 4)) - 0x20202020;
+        int32_t q6_hi = (((ql_v >> 4) & 0x0F0F0F0F) | (((qh_v >> (shift_h + 2)) & 0x03030303) << 4)) - 0x20202020;
+        const probe5b_block_q8_1 * xb = x + sb * 8 + (lane >> 2);
+        int qidx = (lane & 3) * 2;
+        int sumi = probe5b_dp4a(q6_lo, xb->qs[qidx], 0);
+        sumi = probe5b_dp4a(q6_hi, xb->qs[qidx + 1], sumi);
+        float2 ds = __half22float2(xb->ds);
+        acc += probe5b_half_to_float(wb->d) * static_cast<float>(wb->scales[lane >> 1]) * ds.x * static_cast<float>(sumi);
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+    if (lane == 0) y[row] = acc;
+}
+
+__global__ void probe5b_mmq_smem_dp4a_kernel(
+    const uint8_t * __restrict__ w_bytes,
+    const probe5b_block_q8_1 * __restrict__ x_batch,
+    float * __restrict__ y_out,
+    int rows_m,
+    int cols_k,
+    int row_stride_bytes,
+    int quant_id,
+    int batch_size
+) {
+    __shared__ int32_t tile_w[32 * 32];
+    __shared__ int32_t tile_x[8 * 32];
+    __shared__ float tile_d[32];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int row_base = static_cast<int>(blockIdx.x) * 32;
+    const int b_eff = batch_size < 8 ? batch_size : 8;
+    const int n_q8_k = cols_k / 32;
+    const int local_r = tid & 31;
+    const int k_group = tid >> 5;
+    const int global_r = row_base + local_r;
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+    const int k_tiles = cols_k / 128;
+    for (int kt = 0; kt < k_tiles; ++kt) {
+        #pragma unroll
+        for (int idx = tid; idx < 32 * 32; idx += 256) {
+            int r = idx >> 5;
+            int c = idx & 31;
+            int gr = row_base + r;
+            int32_t word = 0;
+            if (gr < rows_m) {
+                const uint8_t * rp = w_bytes + static_cast<size_t>(gr) * static_cast<size_t>(row_stride_bytes);
+                if (quant_id == 0) {
+                    int blk = kt * 4 + (c >> 3);
+                    const probe5b_block_q4_0 * wb = reinterpret_cast<const probe5b_block_q4_0 *>(rp) + blk;
+                    int32_t raw = probe5b_get_int_b2(wb->qs, (c & 7) >> 1);
+                    word = (c & 1) ? ((raw >> 4) & 0x0F0F0F0F) : (raw & 0x0F0F0F0F);
+                    if (c == 0) tile_d[r] = probe5b_half_to_float(wb->d);
+                } else if (quant_id == 1) {
+                    int blk = kt * 4 + (c >> 3);
+                    const probe5b_block_q8_0 * wb = reinterpret_cast<const probe5b_block_q8_0 *>(rp) + blk;
+                    word = probe5b_get_int_b2(wb->qs, c & 7);
+                    if (c == 0) tile_d[r] = probe5b_half_to_float(wb->d);
+                } else if (quant_id == 2) {
+                    const probe5b_block_q4_K * wb = reinterpret_cast<const probe5b_block_q4_K *>(rp) + (kt >> 1);
+                    int sub = (kt & 1) * 16 + (c >> 1);
+                    const int32_t * q32 = reinterpret_cast<const int32_t *>(wb->qs);
+                    int32_t raw = q32[sub & 31];
+                    word = (c & 1) ? ((raw >> 4) & 0x0F0F0F0F) : (raw & 0x0F0F0F0F);
+                    if (c == 0) {
+                        uint8_t sc = 0, mv = 0;
+                        probe5b_unpack_q4_k_scale_min(wb->scales, kt & 7, sc, mv);
+                        tile_d[r] = probe5b_half_to_float(wb->d) * static_cast<float>(sc + 1);
+                    }
+                } else {
+                    const probe5b_block_q6_K * wb = reinterpret_cast<const probe5b_block_q6_K *>(rp) + (kt >> 1);
+                    int32_t ql_v = probe5b_get_int_b2(wb->ql, c);
+                    int32_t qh_v = probe5b_get_int_b2(wb->qh, c & 15);
+                    word = ((ql_v & 0x0F0F0F0F) | ((qh_v & 0x03030303) << 4)) - 0x20202020;
+                    if (c == 0) tile_d[r] = probe5b_half_to_float(wb->d) * static_cast<float>(wb->scales[kt & 15]);
+                }
+            }
+            tile_w[idx] = word;
+        }
+        if (tid < b_eff * 32) {
+            int col = tid >> 5;
+            int c = tid & 31;
+            const probe5b_block_q8_1 * xb = x_batch + static_cast<size_t>(col) * static_cast<size_t>(n_q8_k)
+                                          + static_cast<size_t>(kt * 4 + (c >> 3));
+            tile_x[tid] = xb->qs[c & 7];
+        }
+        __syncthreads();
+
+        if (global_r < rows_m) {
+            float d_r = tile_d[local_r];
+            #pragma unroll
+            for (int b = 0; b < 8; ++b) {
+                if (b < b_eff) {
+                    int sumi = 0;
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        int c = k_group * 4 + j;
+                        sumi = probe5b_dp4a(tile_w[local_r * 32 + c], tile_x[b * 32 + c], sumi);
+                    }
+                    acc[b] += d_r * static_cast<float>(sumi);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    for (int b = 0; b < b_eff; ++b) {
+        tile_w[k_group * 32 + local_r] = __float_as_int(acc[b]);
+        __syncthreads();
+        if (k_group == 0 && global_r < rows_m) {
+            float s = 0.0f;
+            #pragma unroll
+            for (int g = 0; g < 8; ++g) s += __int_as_float(tile_w[g * 32 + local_r]);
+            y_out[static_cast<size_t>(b) * static_cast<size_t>(rows_m) + static_cast<size_t>(global_r)] = s;
+        }
+        __syncthreads();
+    }
+}
+
+struct EtaQAnchorRecord {
+    std::string quant;
+    std::string kernel_regime;
+    int batch_size = 1;
+    int rows_m = 0;
+    int cols_k = 0;
+    size_t bytes_read = 0;
+    double median_us = 0.0;
+    double achieved_bw_gbps = 0.0;
+};
+
+struct EtaQAnchorResult {
+    bool ok = false;
+    std::string error;
+    size_t l2_flush_bytes = 0;
+    std::vector<EtaQAnchorRecord> records;
+};
+
+bool run_probe5b_eta_q_anchors(
+    const GpuInfo & g, int warmup, int trials, bool quick, double max_vram_frac, EtaQAnchorResult & out
+) {
+    size_t budget_bytes = static_cast<size_t>(static_cast<double>(g.free_vram_bytes) * std::max(0.05, max_vram_frac));
+    size_t l2_2x = std::max<size_t>(4ULL << 20, static_cast<size_t>(std::max(1, g.l2_cache_bytes)) * 2ULL);
+    size_t l2_flush_bytes = std::max<size_t>(l2_2x, std::min<size_t>(32ULL << 20, budget_bytes / 4));
+    if (l2_flush_bytes + (16ULL << 20) > budget_bytes) {
+        l2_flush_bytes = l2_2x;
+    }
+    int rows_m = quick ? 2048 : 4096;
+    int cols_k = quick ? 2048 : 4096;
+    // Largest quant matrix (Q8_0: 34/32 bytes per weight) must stay safely within remaining budget
+    while (rows_m > 1024 &&
+           l2_flush_bytes + static_cast<size_t>(rows_m) * static_cast<size_t>(cols_k) * 2ULL > budget_bytes) {
+        rows_m /= 2;
+        cols_k /= 2;
+    }
+    const int n_warm = std::max(1, std::min(warmup, 3));
+    const int n_samp = std::max(5, quick ? std::min(trials, 7) : std::min(trials, 15));
+    out.l2_flush_bytes = l2_flush_bytes;
+
+    uint32_t * d_flush = nullptr;
+    probe5b_block_q8_1 * d_x_q8 = nullptr;
+    float * d_y = nullptr;
+    cudaEvent_t ev_s = nullptr;
+    cudaEvent_t ev_e = nullptr;
+
+    auto cleanup = [&]() {
+        if (ev_s) cudaEventDestroy(ev_s);
+        if (ev_e) cudaEventDestroy(ev_e);
+        if (d_flush) cudaFree(d_flush);
+        if (d_x_q8) cudaFree(d_x_q8);
+        if (d_y) cudaFree(d_y);
+    };
+
+    const int n_q8_k = cols_k / 32;
+    if (cudaMalloc(&d_flush, l2_flush_bytes) != cudaSuccess ||
+        cudaMalloc(&d_x_q8, static_cast<size_t>(8) * static_cast<size_t>(n_q8_k) * sizeof(probe5b_block_q8_1)) != cudaSuccess ||
+        cudaMalloc(&d_y, static_cast<size_t>(8) * static_cast<size_t>(rows_m) * sizeof(float)) != cudaSuccess ||
+        cudaEventCreate(&ev_s) != cudaSuccess ||
+        cudaEventCreate(&ev_e) != cudaSuccess) {
+        out.error = "probe5b_alloc_failed";
+        cleanup();
+        return false;
+    }
+    (void)cudaMemset(d_x_q8, 0x11, static_cast<size_t>(8) * static_cast<size_t>(n_q8_k) * sizeof(probe5b_block_q8_1));
+
+    struct QSpec { const char * name; int qid; int bw; int bb; };
+    const QSpec specs[] = {
+        {"Q4_K", 2, 256, 144},
+        {"Q4_0", 0, 32, 18},
+        {"Q6_K", 3, 256, 210},
+        {"Q8_0", 1, 32, 34}
+    };
+    const int batches[] = {1, 4, 8};
+
+    for (const auto & qs : specs) {
+        int blocks_per_row = (cols_k + qs.bw - 1) / qs.bw;
+        size_t row_bytes = static_cast<size_t>(blocks_per_row) * static_cast<size_t>(qs.bb);
+        size_t total_w_bytes = static_cast<size_t>(rows_m) * row_bytes;
+        uint8_t * d_w = nullptr;
+        if (cudaMalloc(&d_w, total_w_bytes) != cudaSuccess) continue;
+        (void)cudaMemset(d_w, 0x55, total_w_bytes);
+
+        for (int b : batches) {
+            auto launch_one = [&]() {
+                if (b == 1) {
+                    int g_mmvq = (rows_m + 3) / 4;
+                    if (qs.qid == 0) {
+                        probe5b_mmvq_q4_0_dp4a_kernel<<<g_mmvq, 128>>>(
+                            reinterpret_cast<const probe5b_block_q4_0 *>(d_w), d_x_q8, d_y, rows_m, cols_k / 32
+                        );
+                    } else if (qs.qid == 1) {
+                        probe5b_mmvq_q8_0_dp4a_kernel<<<g_mmvq, 128>>>(
+                            reinterpret_cast<const probe5b_block_q8_0 *>(d_w), d_x_q8, d_y, rows_m, cols_k / 32
+                        );
+                    } else if (qs.qid == 2) {
+                        probe5b_mmvq_q4_k_dp4a_kernel<<<g_mmvq, 128>>>(
+                            reinterpret_cast<const probe5b_block_q4_K *>(d_w), d_x_q8, d_y, rows_m, cols_k / 256
+                        );
+                    } else {
+                        probe5b_mmvq_q6_k_dp4a_kernel<<<g_mmvq, 128>>>(
+                            reinterpret_cast<const probe5b_block_q6_K *>(d_w), d_x_q8, d_y, rows_m, cols_k / 256
+                        );
+                    }
+                } else {
+                    int g_mmq = (rows_m + 31) / 32;
+                    probe5b_mmq_smem_dp4a_kernel<<<g_mmq, 256>>>(
+                        d_w, d_x_q8, d_y, rows_m, cols_k, static_cast<int>(row_bytes), qs.qid, b
+                    );
+                }
+            };
+
+            for (int w = 0; w < n_warm; ++w) {
+                probe5b_l2_flush_kernel<<<256, 256>>>(d_flush, l2_flush_bytes / 4ULL, static_cast<uint32_t>(w));
+                launch_one();
+            }
+            (void)cudaDeviceSynchronize();
+
+            std::vector<double> samples_us;
+            samples_us.reserve(static_cast<size_t>(n_samp));
+            for (int s = 0; s < n_samp; ++s) {
+                probe5b_l2_flush_kernel<<<256, 256>>>(d_flush, l2_flush_bytes / 4ULL, static_cast<uint32_t>(s + b * 17));
+                float ms = 0.0f;
+                (void)cudaEventRecord(ev_s, 0);
+                launch_one();
+                (void)cudaEventRecord(ev_e, 0);
+                (void)cudaEventSynchronize(ev_e);
+                (void)cudaEventElapsedTime(&ms, ev_s, ev_e);
+                samples_us.push_back(static_cast<double>(ms) * 1000.0);
+            }
+            std::sort(samples_us.begin(), samples_us.end());
+            double med_us = samples_us[samples_us.size() / 2];
+            double bw_gbps = (med_us > 1e-6) ? ((static_cast<double>(total_w_bytes) / 1e9) / (med_us * 1e-6)) : 0.0;
+            EtaQAnchorRecord rec;
+            rec.quant = qs.name;
+            rec.kernel_regime = (b == 1) ? "mmvq_dp4a" : "mmq_smem_dp4a";
+            rec.batch_size = b;
+            rec.rows_m = rows_m;
+            rec.cols_k = cols_k;
+            rec.bytes_read = total_w_bytes;
+            rec.median_us = med_us;
+            rec.achieved_bw_gbps = bw_gbps;
+            out.records.push_back(rec);
+        }
+        cudaFree(d_w);
+    }
+
+    cleanup();
+    out.ok = !out.records.empty();
+    return out.ok;
+}
+
 #endif // !ORION_HW_PROBE_CPU_ONLY
 
 // ---------------------------------------------------------------------------
@@ -3844,6 +4599,8 @@ int main(int argc, char ** argv) {
     EnvHygiene env = collect_env_hygiene(logical_cpus);
     CpuPmuResult pmu_res = run_cpu_pmu_sidecar(env, skip_pmu);
     CpuImcResult cpu_res = run_probe1_cpu_imc(env, warmup, trials, quick);
+    int omp_threads = std::max(2, std::min(6, cpu_res.best_read_threads > 1 ? cpu_res.best_read_threads : logical_cpus));
+    OmpBarrierResult omp_res = run_probe1b_omp_barrier(omp_threads, trials, quick ? 50 : 120, warmup);
 
     bool cuda_compiled = false;
     bool gpu_available = false;
@@ -3855,7 +4612,9 @@ int main(int argc, char ** argv) {
     ContentionResult cont_res;
     OverlapTensorResult ovl_res;
     ControlPathResult ctrl_res;
+    SmallOpFloorResult sof_res;
     GpuMemResult gmem_res;
+    EtaQAnchorResult etaq_res;
 
     if (!force_cpu_only && init_gpu_info(gpu_info)) {
         gpu_available = true;
@@ -3863,7 +4622,9 @@ int main(int argc, char ** argv) {
         (void)run_probe3_contention(gpu_info, cpu_res.best_read_threads, cpu_res.logical_cpus, warmup, trials, quick, max_vram_frac, cont_res);
         (void)run_probe3_overlap_tensor(gpu_info, cpu_res.best_read_threads, cpu_res.logical_cpus, warmup, trials, quick, max_vram_frac, ovl_res);
         (void)run_probe4_control_path(gpu_info, warmup, trials, quick, ctrl_res);
+        (void)run_probe4b_small_op_floor(warmup, trials, quick, sof_res);
         (void)run_probe5_gpu_mem(gpu_info, warmup, trials, quick, max_vram_frac, gmem_res);
+        (void)run_probe5b_eta_q_anchors(gpu_info, warmup, trials, quick, max_vram_frac, etaq_res);
     }
 #else
     (void)force_cpu_only;
@@ -4031,6 +4792,19 @@ int main(int argc, char ** argv) {
        << ",\"conflict_fraction\":" << std::fixed << std::setprecision(4) << safe_num(cpu_res.drama.conflict_fraction)
        << "}}";
 
+    // Probe 1b (v3.4 M2): CPU OpenMP / Split Barrier Latency
+    os << ",\"probe1b_omp_barrier\":{\"ok\":" << (omp_res.ok ? "true" : "false")
+       << ",\"openmp_enabled\":" << (omp_res.openmp_enabled ? "true" : "false")
+       << ",\"method\":\"" << json_escape(omp_res.method) << "\""
+       << ",\"threads\":" << omp_res.threads
+       << ",\"iters_per_sample\":" << omp_res.iters_per_sample
+       << ",\"samples_us\":[";
+    for (size_t i = 0; i < omp_res.samples_us.size(); ++i) {
+        if (i > 0) os << ",";
+        os << std::fixed << std::setprecision(4) << safe_num(omp_res.samples_us[i]);
+    }
+    os << "]}";
+
 #ifndef ORION_HW_PROBE_CPU_ONLY
     if (gpu_available) {
         os << ",\"gpu_device\":{"
@@ -4190,13 +4964,49 @@ int main(int argc, char ** argv) {
             os << "]";
         }
         os << "}";
+
+        // Probe 4b (v3.4 M2): L2-Resident Non-GEMM Small-Op Execution Floor
+        os << ",\"probe4b_small_op_floor\":{\"ok\":" << (sof_res.ok ? "true" : "false")
+           << ",\"error\":\"" << json_escape(sof_res.error) << "\""
+           << ",\"op_mix\":\"" << json_escape(sof_res.op_mix) << "\""
+           << ",\"ops_per_chain\":" << sof_res.ops_per_chain
+           << ",\"hidden_dim\":" << sof_res.hidden_dim
+           << ",\"graph_captured\":" << (sof_res.graph_captured ? "true" : "false")
+           << ",\"graph_launch_overhead_us\":" << std::fixed << std::setprecision(4) << safe_num(sof_res.graph_launch_overhead_us)
+           << ",\"chain_samples_us\":[";
+        for (size_t i = 0; i < sof_res.chain_samples_us.size(); ++i) {
+            if (i > 0) os << ",";
+            os << std::fixed << std::setprecision(4) << safe_num(sof_res.chain_samples_us[i]);
+        }
+        os << "]}";
+
+        // Probe 5b (v3.4 M2): SASS-Representative Cold-L2 __dp4a eta_q(B) Anchors
+        os << ",\"probe5b_eta_q_anchors\":{\"ok\":" << (etaq_res.ok ? "true" : "false")
+           << ",\"error\":\"" << json_escape(etaq_res.error) << "\""
+           << ",\"l2_flush_bytes\":" << etaq_res.l2_flush_bytes
+           << ",\"records\":[";
+        for (size_t i = 0; i < etaq_res.records.size(); ++i) {
+            if (i > 0) os << ",";
+            const auto & r = etaq_res.records[i];
+            os << "{\"quant\":\"" << json_escape(r.quant) << "\""
+               << ",\"kernel_regime\":\"" << json_escape(r.kernel_regime) << "\""
+               << ",\"batch_size\":" << r.batch_size
+               << ",\"rows_m\":" << r.rows_m
+               << ",\"cols_k\":" << r.cols_k
+               << ",\"bytes_read\":" << r.bytes_read
+               << ",\"median_us\":" << std::fixed << std::setprecision(4) << safe_num(r.median_us)
+               << ",\"achieved_bw_gbps\":" << std::fixed << std::setprecision(3) << safe_num(r.achieved_bw_gbps) << "}";
+        }
+        os << "]}";
     } else {
         os << ",\"gpu_device\":null,\"probe2_pcie_bus\":null,\"probe3_coupled_contention\":null"
-           << ",\"probe3_overlap_tensor\":null,\"probe4_gpu_control_path\":null,\"probe5_gpu_mem_controller\":null";
+           << ",\"probe3_overlap_tensor\":null,\"probe4_gpu_control_path\":null,\"probe5_gpu_mem_controller\":null"
+           << ",\"probe4b_small_op_floor\":null,\"probe5b_eta_q_anchors\":null";
     }
 #else
     os << ",\"gpu_device\":null,\"probe2_pcie_bus\":null,\"probe3_coupled_contention\":null"
-       << ",\"probe3_overlap_tensor\":null,\"probe4_gpu_control_path\":null,\"probe5_gpu_mem_controller\":null";
+       << ",\"probe3_overlap_tensor\":null,\"probe4_gpu_control_path\":null,\"probe5_gpu_mem_controller\":null"
+       << ",\"probe4b_small_op_floor\":null,\"probe5b_eta_q_anchors\":null";
 #endif
 
     os << "}\n";

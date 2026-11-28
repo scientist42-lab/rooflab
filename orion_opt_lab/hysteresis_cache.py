@@ -154,16 +154,54 @@ def estimate_hit_rate(cache_mib: float, expert_weight_mib: float, *, mrc: Empiri
 
 
 class GhostHitCusum:
-    """Online Page-Hinkley / CUSUM detector on ghost-hit rate to break W4 hysteresis."""
+    """Variance-normalized Page-Hinkley / z-standardized CUSUM on ghost-hit rate.
+
+    Tracks an adaptive Huber-clamped EWMA baseline rate p_hat and empirical overdispersion
+    factor phi_hat so stationary traces (at any base ghost rate or bursty dispersion) do
+    not suffer false resets, while genuine domain/phase shifts trigger immediate relaxation.
+    """
 
     def __init__(
-        self, *, baseline_rate: float = 0.08, drift_delta: float = 0.04, threshold_h: float = 0.35,
-        base_margin: float = 1.25, base_half_life: int = 128, relaxed_half_life: int = 16, relax_steps: int = 64,
+        self,
+        *,
+        baseline_rate: float = 0.08,
+        drift_delta: float = 0.04,
+        threshold_h: float = 0.35,
+        base_margin: float = 1.25,
+        base_half_life: int = 128,
+        relaxed_half_life: int = 16,
+        relax_steps: int = 64,
+        normalize_variance: bool = True,
+        k_sigma: float = 1.0,
+        h_sigma: float = 6.5,
+        ewma_eta: float = 0.08,
+        sigma_floor: float = 0.025,
+        warmup_windows: int = 3,
+        immediate_jump_z: float = 8.0,
     ) -> None:
-        self.baseline_rate, self.drift_delta, self.threshold_h = float(baseline_rate), float(drift_delta), float(threshold_h)
-        self.base_margin, self.base_half_life = float(base_margin), max(4, int(base_half_life))
-        self.relaxed_half_life, self.relax_steps = max(2, int(relaxed_half_life)), max(4, int(relax_steps))
-        self.cusum_stat, self.relax_remaining, self.shifts_detected = 0.0, 0, 0
+        self.baseline_rate = max(0.001, min(0.99, float(baseline_rate)))
+        self.drift_delta = float(drift_delta)
+        self.threshold_h = float(threshold_h)
+        self.base_margin = float(base_margin)
+        self.base_half_life = max(4, int(base_half_life))
+        self.relaxed_half_life = max(2, int(relaxed_half_life))
+        self.relax_steps = max(4, int(relax_steps))
+        self.normalize_variance = bool(normalize_variance)
+        self.k_sigma = max(0.1, float(k_sigma))
+        self.h_sigma = max(1.0, float(h_sigma))
+        self.ewma_eta = max(0.01, min(0.5, float(ewma_eta)))
+        self.sigma_floor = max(1e-4, float(sigma_floor))
+        self.warmup_windows = max(0, int(warmup_windows))
+        self.immediate_jump_z = max(self.h_sigma, float(immediate_jump_z))
+
+        self.baseline_ewma = self.baseline_rate
+        self._var_ewma = max(self.sigma_floor * self.sigma_floor, self.baseline_rate * (1.0 - self.baseline_rate) / 32.0)
+        self.dispersion_phi = 1.0
+        self.last_z_score = 0.0
+        self.n_windows = 0
+        self.cusum_stat = 0.0
+        self.relax_remaining = 0
+        self.shifts_detected = 0
 
     @property
     def admit_margin(self) -> float:
@@ -174,14 +212,56 @@ class GhostHitCusum:
         return self.relaxed_half_life if self.relax_remaining > 0 else self.base_half_life
 
     def update(self, ghost_hits: int, misses: int) -> bool:
-        rate = float(ghost_hits) / float(max(1, misses))
-        self.cusum_stat = max(0.0, self.cusum_stat + (rate - self.baseline_rate - self.drift_delta))
-        if self.cusum_stat >= self.threshold_h:
+        m = max(1, int(misses))
+        rate = max(0.0, min(1.0, float(ghost_hits) / float(m)))
+        self.n_windows += 1
+
+        if not self.normalize_variance:
+            self.cusum_stat = max(0.0, self.cusum_stat + (rate - self.baseline_rate - self.drift_delta))
+            if self.cusum_stat >= self.threshold_h:
+                self.shifts_detected += 1
+                self.cusum_stat, self.relax_remaining = 0.0, self.relax_steps
+                return True
+            if self.relax_remaining > 0:
+                self.relax_remaining -= 1
+            return False
+
+        p_hat = max(0.005, min(0.95, self.baseline_ewma))
+        v_binom = max(1e-6, p_hat * (1.0 - p_hat) / float(m))
+        phi = max(1.0, min(16.0, self._var_ewma / v_binom))
+        self.dispersion_phi = round(phi, 4)
+        sigma_t = math.sqrt(phi * v_binom + self.sigma_floor * self.sigma_floor)
+
+        resid = rate - p_hat
+        z_t = resid / max(1e-9, sigma_t)
+        self.last_z_score = round(z_t, 4)
+
+        triggered = False
+        if self.n_windows > self.warmup_windows:
+            self.cusum_stat = max(0.0, self.cusum_stat + (z_t - self.k_sigma))
+            if self.cusum_stat >= self.h_sigma:
+                triggered = True
+        elif z_t >= self.immediate_jump_z:
+            # Extreme single-window spike (>= 8 sigma) fires even before warmup finishes
+            triggered = True
+
+        if triggered:
             self.shifts_detected += 1
-            self.cusum_stat, self.relax_remaining = 0.0, self.relax_steps
+            self.cusum_stat = 0.0
+            self.relax_remaining = self.relax_steps
+            # Re-anchor baseline slowly after a confirmed shift so post-shift steady state stabilizes
+            self.baseline_ewma = max(0.005, min(0.95, 0.5 * p_hat + 0.5 * rate))
             return True
+
+        # Huber-clamped online baseline & dispersion update (prevents shift leakage into baseline)
         if self.relax_remaining > 0:
             self.relax_remaining -= 1
+            eta_p = 0.5 * self.ewma_eta
+        else:
+            eta_p = 0.35 if self.n_windows <= self.warmup_windows else self.ewma_eta
+        clamped = max(-2.5 * sigma_t, min(2.5 * sigma_t, resid))
+        self.baseline_ewma = max(0.005, min(0.95, self.baseline_ewma + eta_p * clamped))
+        self._var_ewma = (1.0 - self.ewma_eta) * self._var_ewma + self.ewma_eta * (clamped * clamped)
         return False
 
 

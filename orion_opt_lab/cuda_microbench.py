@@ -129,6 +129,29 @@ def parse_ptxas_output(text: str, threads_per_block: int = 128, arch: str = "sm_
     return out
 
 
+def verify_ptxas_zero_spill(
+    ptxas_text: str,
+    *,
+    threads_per_block: int = 128,
+    arch: str = "sm_61",
+    max_allowed_spill_bytes: int = 0,
+) -> dict[str, Any]:
+    """Verify `--ptxas-options=-v` compiler output reports zero register spills."""
+    kernels = parse_ptxas_output(ptxas_text, threads_per_block=threads_per_block, arch=arch)
+    max_spill = max((int(k["spill_total"]) for k in kernels), default=0)
+    max_regs = max((int(k["regs"]) for k in kernels), default=0)
+    spilling = [k["name"] for k in kernels if int(k["spill_total"]) > int(max_allowed_spill_bytes)]
+    return {
+        "ok": bool(kernels) and len(spilling) == 0,
+        "zero_spill_ok": bool(kernels) and (max_spill == 0),
+        "n_kernels": len(kernels),
+        "max_regs": max_regs,
+        "max_spill_bytes": max_spill,
+        "spilling_kernels": spilling,
+        "kernels": kernels,
+    }
+
+
 NVBENCH_LITE_CUH = r'''// orion_nvbench_lite.cuh - Zero-dependency NVBench-style L2-flushing & Graph-Chain CUDA microbenchmark header.
 // Inspired by NVIDIA/nvbench l2flush.cuh (Apache-2.0).
 // Prevents both fake warm-L2 speedups (via 2x L2 cache flush before every timed iteration) AND
@@ -881,9 +904,21 @@ def generate_eta_q_anchor_probe_cu(
     l2_flush_mib: int = 64,
     samples: int = 15,
 ) -> str:
-    """Generate a self-contained CUDA C++ Cold-L2 quantized GEMV/MMQ probe for B={1, 4, 8}."""
+    """Generate a SASS-representative Cold-L2 CUDA probe for quantized MMVQ (B=1) and MMQ (B=4,8).
+
+    Exercises real llama.cpp ISA & memory-controller paths:
+      - Pre-quantized block_q8_1 (36B: half2 ds + int32_t qs[8]) activations
+      - __dp4a integer dot products (sm_61+)
+      - Q4_0 (18B, QI4_0=4, unaligned 16-bit get_int_b2)
+      - Q8_0 (34B, QI8_0=8, unaligned 16-bit get_int_b2)
+      - Q4_K (144B, QI4_K=32, aligned int32 loads + branchless 6-bit scale+min unpack)
+      - Q6_K (210B, QI6_K=32, unaligned 16-bit get_int_b2 + ql/qh 6-bit reassembly)
+      - B=1: 128-thread (4-warp) MMVQ kernels; B>=2: 256-thread (8-warp) SMEM-staged MMQ tiles
+      - Dynamic >= 2x L2 cache flush before every timed iteration; build with --ptxas-options=-v
+        and validate zero register spill via verify_ptxas_zero_spill().
+    """
     m_rows = max(256, int(rows_m))
-    k_cols = max(256, int(cols_k))
+    k_cols = max(256, ((int(cols_k) + 255) // 256) * 256)
     flush_mb = max(8, int(l2_flush_mib))
     n_samp = max(5, int(samples))
     clean_quants = [str(q).strip().upper() for q in quants if str(q).strip()]
@@ -893,26 +928,112 @@ def generate_eta_q_anchor_probe_cu(
     if not clean_batches:
         clean_batches = [1, 4, 8]
 
+    q_id_map = {"Q4_0": 0, "Q8_0": 1, "Q4_K": 2, "Q6_K": 3, "FP32": 4}
     q_entries: list[str] = []
     for q in clean_quants:
         bw, bb = _QUANT_BLOCK_SPEC_CU.get(q, (256, 144))
-        q_entries.append(f'    {{"{q}", {bw}, {bb}}}')
+        qid = q_id_map.get(q, 2)
+        q_entries.append(f'    {{"{q}", {qid}, {bw}, {bb}}}')
     q_init = ",\n".join(q_entries)
     b_init = ", ".join(str(b) for b in clean_batches)
 
-    return f'''// Orion Layer-0 v3.4 Micro-Probe 3: Cold-L2 Quantized GEMV/MMQ eta_q(B) Anchors
-// Build: nvcc -O3 -std=c++17 eta_q_anchor_probe.cu -o eta_q_anchor_probe
+    return f'''// Orion Layer-0 v3.4 Micro-Probe 3: SASS-Representative Cold-L2 Quantized MMVQ/MMQ eta_q(B) Probe
+// Build (verify 0 B spill):
+//   nvcc -O3 -std=c++17 -arch=sm_61 --ptxas-options=-v eta_q_anchor_probe.cu -o eta_q_anchor_probe
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <vector>
 
+// Exact llama.cpp ggml-common.h block layouts
+struct block_q8_1 {{
+    half2 ds;      // d (scale), s (sum)
+    int32_t qs[8]; // 32 x int8 quantized activations
+}};
+static_assert(sizeof(block_q8_1) == 36, "block_q8_1 must be 36 bytes");
+
+struct block_q4_0 {{
+    uint16_t d;
+    uint8_t qs[16];
+}};
+static_assert(sizeof(block_q4_0) == 18, "block_q4_0 must be 18 bytes");
+
+struct block_q8_0 {{
+    uint16_t d;
+    int8_t qs[32];
+}};
+static_assert(sizeof(block_q8_0) == 34, "block_q8_0 must be 34 bytes");
+
+struct block_q4_K {{
+    uint16_t d;
+    uint16_t dmin;
+    uint8_t scales[12];
+    uint8_t qs[128];
+}};
+static_assert(sizeof(block_q4_K) == 144, "block_q4_K must be 144 bytes");
+
+struct block_q6_K {{
+    uint8_t ql[128];
+    uint8_t qh[64];
+    int8_t scales[16];
+    uint16_t d;
+}};
+static_assert(sizeof(block_q6_K) == 210, "block_q6_K must be 210 bytes");
+
+static constexpr int QI4_0 = 4;
+static constexpr int QI8_0 = 8;
+static constexpr int QI4_K = 32;
+static constexpr int QI6_K = 32;
+
 struct QuantSpec {{
     const char* name;
+    int quant_id;
     int block_weights;
     int block_bytes;
 }};
+
+__device__ __forceinline__ int orion_dp4a(int a, int b, int c) {{
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
+    return __dp4a(a, b, c);
+#else
+    int sum = c;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {{
+        int8_t va = (int8_t)((a >> (8 * i)) & 0xFF);
+        int8_t vb = (int8_t)((b >> (8 * i)) & 0xFF);
+        sum += (int)va * (int)vb;
+    }}
+    return sum;
+#endif
+}}
+
+// Exact llama.cpp 16-bit unaligned loader (get_int_b2) for 18B Q4_0, 34B Q8_0, and 210B Q6_K
+__device__ __forceinline__ int32_t get_int_b2(const void* x, int i32) {{
+    const uint16_t* x16 = (const uint16_t*)x;
+    uint32_t lo = (uint32_t)x16[2 * i32 + 0];
+    uint32_t hi = (uint32_t)x16[2 * i32 + 1];
+    return (int32_t)(lo | (hi << 16));
+}}
+
+__device__ __forceinline__ float half_bits_to_float(uint16_t h) {{
+    __half hv = __ushort_as_half(h);
+    return __half2float(hv);
+}}
+
+// Exact branchless 6-bit scale/min unpack for Q4_K (vecdotq.cuh get_scale_min_k4)
+__device__ __forceinline__ void unpack_q4_k_scale_min(
+    const uint8_t* scales, int is, uint8_t& sc, uint8_t& m
+) {{
+    if (is < 4) {{
+        sc = scales[is] & 63u;
+        m  = scales[is + 4] & 63u;
+    }} else {{
+        sc = (scales[is + 4] & 0x0Fu) | ((scales[is - 4] >> 6) << 4);
+        m  = (scales[is + 4] >> 4)    | ((scales[is]     >> 6) << 4);
+    }}
+}}
 
 __global__ void l2_flush_kernel(uint32_t* __restrict__ buf, size_t n, uint32_t seed) {{
     size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -922,42 +1043,297 @@ __global__ void l2_flush_kernel(uint32_t* __restrict__ buf, size_t n, uint32_t s
     }}
 }}
 
-// Cold-L2 quantized block-streaming kernel exercising unpack + B-column FMA accumulation
-__global__ void quant_gemv_anchor_kernel(
-    const uint32_t* __restrict__ w_packed,
-    const float* __restrict__ x_act,
+// B=1 MMVQ Q4_0: 128 threads (4 warps/block), QI4_0=4, unaligned get_int_b2 + __dp4a + block_q8_1
+__global__ void mmvq_q4_0_dp4a_kernel(
+    const block_q4_0* __restrict__ w,
+    const block_q8_1* __restrict__ x,
+    float* __restrict__ y,
+    int rows_m,
+    int n_blocks_k
+) {{
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + warp_id;
+    if (row >= rows_m) return;
+    const block_q4_0* w_row = w + (size_t)row * (size_t)n_blocks_k;
+    float acc = 0.0f;
+    for (int ib = lane; ib < n_blocks_k; ib += 32) {{
+        const block_q4_0* wb = w_row + ib;
+        const block_q8_1* xb = x + ib;
+        int sumi = 0;
+        #pragma unroll
+        for (int i = 0; i < QI4_0; ++i) {{
+            int32_t v = get_int_b2(wb->qs, i);
+            int32_t lo = (v & 0x0F0F0F0F);
+            int32_t hi = ((v >> 4) & 0x0F0F0F0F);
+            sumi = orion_dp4a(lo, xb->qs[i], sumi);
+            sumi = orion_dp4a(hi, xb->qs[i + 4], sumi);
+        }}
+        float2 ds = __half22float2(xb->ds);
+        float d_w = half_bits_to_float(wb->d);
+        acc += d_w * (ds.x * (float)sumi - 8.0f * ds.y);
+    }}
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {{
+        acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+    }}
+    if (lane == 0) y[row] = acc;
+}}
+
+// B=1 MMVQ Q8_0: 128 threads (4 warps/block), QI8_0=8, unaligned get_int_b2 + __dp4a + block_q8_1
+__global__ void mmvq_q8_0_dp4a_kernel(
+    const block_q8_0* __restrict__ w,
+    const block_q8_1* __restrict__ x,
+    float* __restrict__ y,
+    int rows_m,
+    int n_blocks_k
+) {{
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + warp_id;
+    if (row >= rows_m) return;
+    const block_q8_0* w_row = w + (size_t)row * (size_t)n_blocks_k;
+    float acc = 0.0f;
+    for (int ib = lane; ib < n_blocks_k; ib += 32) {{
+        const block_q8_0* wb = w_row + ib;
+        const block_q8_1* xb = x + ib;
+        int sumi = 0;
+        #pragma unroll
+        for (int i = 0; i < QI8_0; ++i) {{
+            int32_t v = get_int_b2(wb->qs, i);
+            sumi = orion_dp4a(v, xb->qs[i], sumi);
+        }}
+        float2 ds = __half22float2(xb->ds);
+        acc += half_bits_to_float(wb->d) * ds.x * (float)sumi;
+    }}
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {{
+        acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+    }}
+    if (lane == 0) y[row] = acc;
+}}
+
+// B=1 MMVQ Q4_K: 128 threads (4 warps/block), aligned int32 loads + 6-bit scale/min unpack + __dp4a
+__global__ void mmvq_q4_k_dp4a_kernel(
+    const block_q4_K* __restrict__ w,
+    const block_q8_1* __restrict__ x,
+    float* __restrict__ y,
+    int rows_m,
+    int n_superblocks_k
+) {{
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + warp_id;
+    if (row >= rows_m) return;
+    const block_q4_K* w_row = w + (size_t)row * (size_t)n_superblocks_k;
+    float acc = 0.0f;
+    for (int sb = 0; sb < n_superblocks_k; ++sb) {{
+        const block_q4_K* wb = w_row + sb;
+        const int pair = lane >> 2;      // 0..7 sub-block (32 weights each)
+        const int sub_lane = lane & 3;   // 0..3 int32 chunk inside sub-block
+        const int32_t* q32 = (const int32_t*)wb->qs;
+        int32_t v0 = q32[(pair >> 1) * 8 + sub_lane];
+        int32_t v1 = q32[(pair >> 1) * 8 + sub_lane + 4];
+        int32_t q_nib0 = (pair & 1) ? ((v0 >> 4) & 0x0F0F0F0F) : (v0 & 0x0F0F0F0F);
+        int32_t q_nib1 = (pair & 1) ? ((v1 >> 4) & 0x0F0F0F0F) : (v1 & 0x0F0F0F0F);
+        const block_q8_1* xb = x + sb * 8 + pair;
+        int sumi = orion_dp4a(q_nib0, xb->qs[sub_lane], 0);
+        sumi = orion_dp4a(q_nib1, xb->qs[sub_lane + 4], sumi);
+        uint8_t sc = 0, m = 0;
+        unpack_q4_k_scale_min(wb->scales, pair, sc, m);
+        float2 ds = __half22float2(xb->ds);
+        float d = half_bits_to_float(wb->d);
+        float dmin = half_bits_to_float(wb->dmin);
+        acc += d * (float)sc * ds.x * (float)sumi - dmin * (float)m * ds.y * 0.25f;
+    }}
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {{
+        acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+    }}
+    if (lane == 0) y[row] = acc;
+}}
+
+// B=1 MMVQ Q6_K: 128 threads (4 warps/block), unaligned get_int_b2 + 6-bit ql/qh reassembly + __dp4a
+__global__ void mmvq_q6_k_dp4a_kernel(
+    const block_q6_K* __restrict__ w,
+    const block_q8_1* __restrict__ x,
+    float* __restrict__ y,
+    int rows_m,
+    int n_superblocks_k
+) {{
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + warp_id;
+    if (row >= rows_m) return;
+    const block_q6_K* w_row = w + (size_t)row * (size_t)n_superblocks_k;
+    float acc = 0.0f;
+    for (int sb = 0; sb < n_superblocks_k; ++sb) {{
+        const block_q6_K* wb = w_row + sb;
+        int32_t ql_v = get_int_b2(wb->ql, lane);
+        int32_t qh_v = get_int_b2(wb->qh, lane & 15);
+        int shift_h = ((lane >> 4) & 1) * 4;
+        int32_t q6_lo = (ql_v & 0x0F0F0F0F) | (((qh_v >> shift_h) & 0x03030303) << 4);
+        int32_t q6_hi = ((ql_v >> 4) & 0x0F0F0F0F) | (((qh_v >> (shift_h + 2)) & 0x03030303) << 4);
+        int32_t q6_lo_s = q6_lo - 0x20202020;
+        int32_t q6_hi_s = q6_hi - 0x20202020;
+        const block_q8_1* xb = x + sb * 8 + (lane >> 2);
+        int qidx = (lane & 3) * 2;
+        int sumi = orion_dp4a(q6_lo_s, xb->qs[qidx], 0);
+        sumi = orion_dp4a(q6_hi_s, xb->qs[qidx + 1], sumi);
+        float2 ds = __half22float2(xb->ds);
+        float sc = (float)wb->scales[lane >> 1];
+        acc += half_bits_to_float(wb->d) * sc * ds.x * (float)sumi;
+    }}
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {{
+        acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+    }}
+    if (lane == 0) y[row] = acc;
+}}
+
+// B=4,8 SMEM-staged MMQ tile kernel: 256 threads (8 warps/block), unaligned vs aligned global->SMEM
+// staging + multi-column B-batch __dp4a accumulation from shared memory (mmq-config-pascal-dp4a.cuh)
+__global__ void mmq_smem_dp4a_kernel(
+    const uint8_t* __restrict__ w_bytes,
+    const block_q8_1* __restrict__ x_batch,
     float* __restrict__ y_out,
     int rows_m,
-    int words_per_row,
+    int cols_k,
+    int row_stride_bytes,
+    int quant_id,
     int batch_size
 ) {{
-    int row = blockIdx.x * blockDim.y + threadIdx.y;
-    if (row >= rows_m) return;
-    const uint32_t* w_row = w_packed + (size_t)row * (size_t)words_per_row;
+    // 32 rows x 32 int32 weight tile + 8 cols x 32 int32 q8_1 activation tile in SMEM
+    __shared__ int32_t tile_w[32 * 32];
+    __shared__ int32_t tile_x[8 * 32];
+    __shared__ float tile_d[32];
+
+    const int tid = threadIdx.x; // 0..255 (8 warps)
+    const int row_base = blockIdx.x * 32;
+    const int b_eff = batch_size < 8 ? batch_size : 8;
+    const int n_q8_k = cols_k / 32;
+
+    // Each thread computes 1 output row across B columns (8 threads per row accumulate across K/8)
+    const int local_r = tid & 31;
+    const int k_group = tid >> 5; // 0..7
+    const int global_r = row_base + local_r;
     float acc[8] = {{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}};
-    int b_eff = batch_size < 8 ? batch_size : 8;
-    for (int j = threadIdx.x; j < words_per_row; j += blockDim.x) {{
-        uint32_t packed = w_row[j];
-        float w0 = (float)((packed & 0xFFu) - 128) * 0.015625f;
-        float w1 = (float)(((packed >> 8) & 0xFFu) - 128) * 0.015625f;
-        float w2 = (float)(((packed >> 16) & 0xFFu) - 128) * 0.015625f;
-        float w3 = (float)(((packed >> 24) & 0xFFu) - 128) * 0.015625f;
-        float wsum = w0 + w1 + w2 + w3;
+
+    const int k_tiles = cols_k / 128; // 128 weights = 4 x q8_1 blocks = 32 int32 per row
+    for (int kt = 0; kt < k_tiles; ++kt) {{
+        // Stage 1: Global -> SMEM weight tile (exercising get_int_b2 for Q4_0/Q8_0/Q6_K vs aligned Q4_K)
+        #pragma unroll
+        for (int idx = tid; idx < 32 * 32; idx += 256) {{
+            int r = idx >> 5;
+            int c = idx & 31;
+            int gr = row_base + r;
+            int32_t word = 0;
+            if (gr < rows_m) {{
+                const uint8_t* rp = w_bytes + (size_t)gr * (size_t)row_stride_bytes;
+                if (quant_id == 0) {{ // Q4_0 (18B, unaligned get_int_b2)
+                    int blk = kt * 4 + (c >> 3);
+                    const block_q4_0* wb = ((const block_q4_0*)rp) + blk;
+                    int32_t raw = get_int_b2(wb->qs, (c & 7) >> 1);
+                    word = (c & 1) ? ((raw >> 4) & 0x0F0F0F0F) : (raw & 0x0F0F0F0F);
+                    if (c == 0) tile_d[r] = half_bits_to_float(wb->d);
+                }} else if (quant_id == 1) {{ // Q8_0 (34B, unaligned get_int_b2)
+                    int blk = kt * 4 + (c >> 3);
+                    const block_q8_0* wb = ((const block_q8_0*)rp) + blk;
+                    word = get_int_b2(wb->qs, c & 7);
+                    if (c == 0) tile_d[r] = half_bits_to_float(wb->d);
+                }} else if (quant_id == 2) {{ // Q4_K (144B, aligned 32-bit + scale unpack)
+                    const block_q4_K* wb = ((const block_q4_K*)rp) + (kt >> 1);
+                    int sub = (kt & 1) * 16 + (c >> 1);
+                    const int32_t* q32 = (const int32_t*)wb->qs;
+                    int32_t raw = q32[sub & 31];
+                    word = (c & 1) ? ((raw >> 4) & 0x0F0F0F0F) : (raw & 0x0F0F0F0F);
+                    if (c == 0) {{
+                        uint8_t sc = 0, mv = 0;
+                        unpack_q4_k_scale_min(wb->scales, kt & 7, sc, mv);
+                        tile_d[r] = half_bits_to_float(wb->d) * (float)(sc + 1);
+                    }}
+                }} else {{ // Q6_K (210B, unaligned get_int_b2 + ql/qh reassembly)
+                    const block_q6_K* wb = ((const block_q6_K*)rp) + (kt >> 1);
+                    int32_t ql_v = get_int_b2(wb->ql, c);
+                    int32_t qh_v = get_int_b2(wb->qh, c & 15);
+                    word = ((ql_v & 0x0F0F0F0F) | ((qh_v & 0x03030303) << 4)) - 0x20202020;
+                    if (c == 0) tile_d[r] = half_bits_to_float(wb->d) * (float)wb->scales[kt & 15];
+                }}
+            }}
+            tile_w[idx] = word;
+        }}
+        // Stage 2: Global -> SMEM block_q8_1 activation tile for B columns
+        if (tid < b_eff * 32) {{
+            int col = tid >> 5;
+            int c = tid & 31;
+            const block_q8_1* xb = x_batch + (size_t)col * (size_t)n_q8_k + (size_t)(kt * 4 + (c >> 3));
+            tile_x[tid] = xb->qs[c & 7];
+        }}
+        __syncthreads();
+
+        // Stage 3: SMEM -> __dp4a multi-column dot loop
+        if (global_r < rows_m) {{
+            float d_r = tile_d[local_r];
+            #pragma unroll
+            for (int b = 0; b < 8; ++b) {{
+                if (b < b_eff) {{
+                    int sumi = 0;
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {{
+                        int c = k_group * 4 + j;
+                        sumi = orion_dp4a(tile_w[local_r * 32 + c], tile_x[b * 32 + c], sumi);
+                    }}
+                    acc[b] += d_r * (float)sumi;
+                }}
+            }}
+        }}
+        __syncthreads();
+    }}
+
+    // Reduce partial sums across 8 k_groups in SMEM (keep __syncthreads uniform across block)
+    for (int b = 0; b < b_eff; ++b) {{
+        tile_w[k_group * 32 + local_r] = __float_as_int(acc[b]);
+        __syncthreads();
+        if (k_group == 0 && global_r < rows_m) {{
+            float s = 0.0f;
+            #pragma unroll
+            for (int g = 0; g < 8; ++g) s += __int_as_float(tile_w[g * 32 + local_r]);
+            y_out[(size_t)b * (size_t)rows_m + (size_t)global_r] = s;
+        }}
+        __syncthreads();
+    }}
+}}
+
+__global__ void fp32_gemv_anchor_kernel(
+    const float4* __restrict__ w,
+    const float4* __restrict__ x,
+    float* __restrict__ y,
+    int rows_m,
+    int cols_k4,
+    int batch_size
+) {{
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + warp_id;
+    if (row >= rows_m) return;
+    const float4* w_row = w + (size_t)row * (size_t)cols_k4;
+    const int b_eff = batch_size < 8 ? batch_size : 8;
+    float acc[8] = {{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}};
+    for (int j = lane; j < cols_k4; j += 32) {{
+        float4 wv = w_row[j];
         #pragma unroll
         for (int b = 0; b < 8; ++b) {{
             if (b < b_eff) {{
-                acc[b] = fmaf(wsum, x_act[b * 256 + (j & 255)], acc[b]);
+                float4 xv = x[(size_t)b * (size_t)cols_k4 + (size_t)j];
+                acc[b] += wv.x * xv.x + wv.y * xv.y + wv.z * xv.z + wv.w * xv.w;
             }}
         }}
     }}
     for (int b = 0; b < b_eff; ++b) {{
         float v = acc[b];
-        for (int off = 16; off > 0; off >>= 1) {{
-            v += __shfl_down_sync(0xFFFFFFFFu, v, off);
-        }}
-        if (threadIdx.x == 0) {{
-            y_out[b * rows_m + row] = v;
-        }}
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xFFFFFFFFu, v, off);
+        if (lane == 0) y[(size_t)b * (size_t)rows_m + (size_t)row] = v;
     }}
 }}
 
@@ -965,19 +1341,28 @@ int main() {{
     const int rows_m = {m_rows};
     const int cols_k = {k_cols};
     const int n_samples = {n_samp};
-    const size_t l2_flush_bytes = (size_t){flush_mb} * 1024ULL * 1024ULL;
+    int dev_l2 = 0;
+    cudaDeviceGetAttribute(&dev_l2, cudaDevAttrL2CacheSize, 0);
+    size_t min_flush = (size_t){flush_mb} * 1024ULL * 1024ULL;
+    size_t l2_2x = (dev_l2 > 0) ? ((size_t)dev_l2 * 2ULL) : min_flush;
+    const size_t l2_flush_bytes = (l2_2x > min_flush) ? l2_2x : min_flush;
+
     const QuantSpec quants[] = {{
 {q_init}
     }};
     const int batches[] = {{ {b_init} }};
 
     uint32_t* d_flush = nullptr;
-    float* d_x = nullptr;
+    block_q8_1* d_x_q8 = nullptr;
+    float* d_x_f32 = nullptr;
     float* d_y = nullptr;
+    const int n_q8_k = cols_k / 32;
     cudaMalloc(&d_flush, l2_flush_bytes);
-    cudaMalloc(&d_x, 8 * 256 * sizeof(float));
+    cudaMalloc(&d_x_q8, (size_t)8 * (size_t)n_q8_k * sizeof(block_q8_1));
+    cudaMalloc(&d_x_f32, (size_t)8 * (size_t)cols_k * sizeof(float));
     cudaMalloc(&d_y, (size_t)8 * (size_t)rows_m * sizeof(float));
-    cudaMemset(d_x, 0, 8 * 256 * sizeof(float));
+    cudaMemset(d_x_q8, 0x11, (size_t)8 * (size_t)n_q8_k * sizeof(block_q8_1));
+    cudaMemset(d_x_f32, 0, (size_t)8 * (size_t)cols_k * sizeof(float));
 
     cudaEvent_t ev_s = nullptr, ev_e = nullptr;
     cudaEventCreate(&ev_s);
@@ -986,23 +1371,40 @@ int main() {{
     for (const auto& qs : quants) {{
         int blocks_per_row = (cols_k + qs.block_weights - 1) / qs.block_weights;
         size_t row_bytes = (size_t)blocks_per_row * (size_t)qs.block_bytes;
-        int words_per_row = (int)((row_bytes + 3ULL) / 4ULL);
-        size_t total_w_bytes = (size_t)rows_m * (size_t)words_per_row * 4ULL;
-        uint32_t* d_w = nullptr;
+        size_t total_w_bytes = (size_t)rows_m * row_bytes;
+        uint8_t* d_w = nullptr;
         cudaMalloc(&d_w, total_w_bytes);
         cudaMemset(d_w, 0x55, total_w_bytes);
 
-        dim3 block(32, 4);
-        dim3 grid((rows_m + 3) / 4);
-
         for (int b : batches) {{
+            const char* regime = (qs.quant_id == 4) ? "fp32_gemv" : ((b == 1) ? "mmvq_dp4a" : "mmq_smem_dp4a");
             std::vector<double> samples_us;
             samples_us.reserve((size_t)n_samples);
             for (int s = 0; s < n_samples; ++s) {{
                 l2_flush_kernel<<<256, 256>>>(d_flush, l2_flush_bytes / 4ULL, (uint32_t)(s + b * 17));
                 float ms = 0.0f;
                 cudaEventRecord(ev_s);
-                quant_gemv_anchor_kernel<<<grid, block>>>(d_w, d_x, d_y, rows_m, words_per_row, b);
+                if (qs.quant_id == 4) {{
+                    fp32_gemv_anchor_kernel<<<(rows_m + 3) / 4, 128>>>(
+                        (const float4*)d_w, (const float4*)d_x_f32, d_y, rows_m, cols_k / 4, b
+                    );
+                }} else if (b == 1) {{
+                    int g_mmvq = (rows_m + 3) / 4;
+                    if (qs.quant_id == 0) {{
+                        mmvq_q4_0_dp4a_kernel<<<g_mmvq, 128>>>((const block_q4_0*)d_w, d_x_q8, d_y, rows_m, cols_k / 32);
+                    }} else if (qs.quant_id == 1) {{
+                        mmvq_q8_0_dp4a_kernel<<<g_mmvq, 128>>>((const block_q8_0*)d_w, d_x_q8, d_y, rows_m, cols_k / 32);
+                    }} else if (qs.quant_id == 2) {{
+                        mmvq_q4_k_dp4a_kernel<<<g_mmvq, 128>>>((const block_q4_K*)d_w, d_x_q8, d_y, rows_m, cols_k / 256);
+                    }} else {{
+                        mmvq_q6_k_dp4a_kernel<<<g_mmvq, 128>>>((const block_q6_K*)d_w, d_x_q8, d_y, rows_m, cols_k / 256);
+                    }}
+                }} else {{
+                    int g_mmq = (rows_m + 31) / 32;
+                    mmq_smem_dp4a_kernel<<<g_mmq, 256>>>(
+                        d_w, d_x_q8, d_y, rows_m, cols_k, (int)row_bytes, qs.quant_id, b
+                    );
+                }}
                 cudaEventRecord(ev_e);
                 cudaEventSynchronize(ev_e);
                 cudaEventElapsedTime(&ms, ev_s, ev_e);
@@ -1014,9 +1416,10 @@ int main() {{
             double bw_gbps = (med_us > 1e-6) ? (((double)total_w_bytes / 1e9) / (med_us * 1e-6)) : 0.0;
             std::printf(
                 "{{\\"mode\\": \\"eta_q_anchor_probe\\", \\"quant\\": \\"%s\\", \\"batch_size\\": %d, "
-                "\\"rows_m\\": %d, \\"cols_k\\": %d, \\"bytes_read\\": %zu, "
-                "\\"median_us\\": %.4f, \\"achieved_bw_gbps\\": %.3f, \\"l2_flush_bytes\\": %zu}}\\n",
-                qs.name, b, rows_m, cols_k, total_w_bytes, med_us, bw_gbps, l2_flush_bytes
+                "\\"kernel_regime\\": \\"%s\\", \\"rows_m\\": %d, \\"cols_k\\": %d, "
+                "\\"bytes_read\\": %zu, \\"median_us\\": %.4f, \\"achieved_bw_gbps\\": %.3f, "
+                "\\"l2_flush_bytes\\": %zu}}\\n",
+                qs.name, b, regime, rows_m, cols_k, total_w_bytes, med_us, bw_gbps, l2_flush_bytes
             );
         }}
         cudaFree(d_w);
@@ -1025,7 +1428,8 @@ int main() {{
     cudaEventDestroy(ev_s);
     cudaEventDestroy(ev_e);
     cudaFree(d_flush);
-    cudaFree(d_x);
+    cudaFree(d_x_q8);
+    cudaFree(d_x_f32);
     cudaFree(d_y);
     return 0;
 }}

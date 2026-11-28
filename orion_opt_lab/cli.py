@@ -636,7 +636,9 @@ def cmd_gate(args: argparse.Namespace) -> int:
         avail_ram_gib=args.avail_ram_gib,
         allow_no_vram=args.allow_no_vram,
         max_majflt_delta=args.max_majflt,
-        deterministic_moe_commit=not args.no_deterministic_moe_commit,
+        deterministic_moe_commit=bool(getattr(args, "deterministic_moe_commit", False)) and not args.no_deterministic_moe_commit,
+        separate_parity_arm=not bool(getattr(args, "inline_parity", False)),
+        use_nvml_capi=not bool(getattr(args, "no_nvml_capi", False)),
     )
     if args.json:
         Path(args.json).write_text(json.dumps(rep, indent=2, allow_nan=False), encoding="utf-8")
@@ -1304,15 +1306,30 @@ def build_parser() -> argparse.ArgumentParser:
     pg.add_argument("--allow-no-vram", action="store_true", help="Allow CPU-only runs without GPU VRAM telemetry")
     pg.add_argument("--max-majflt", type=int, help="Optional hard cap on per-run major page fault delta")
     pg.add_argument(
+        "--deterministic-moe-commit",
+        action="store_true",
+        help="Opt-in lab determinism mode: force ORION_MOE_DETERMINISTIC_COMMIT=1 on timed A/B runs (default: 0 async prod)",
+    )
+    pg.add_argument(
         "--no-deterministic-moe-commit",
         action="store_true",
-        help="Do not auto-inject ORION_MOE_DETERMINISTIC_COMMIT=1 during parity checks",
+        help="Explicitly keep ORION_MOE_DETERMINISTIC_COMMIT=0 on timed A/B runs (default)",
+    )
+    pg.add_argument(
+        "--inline-parity",
+        action="store_true",
+        help="Check parity inline during A/B runs instead of a separate deterministic parity arm",
+    )
+    pg.add_argument(
+        "--no-nvml-capi",
+        action="store_true",
+        help="Disable 50 ms ctypes NVML C-API VRAM poller and fall back to nvidia-smi",
     )
     pg.add_argument(
         "--vram-poll-ms",
         type=int,
-        default=DEFAULT_VRAM_POLL_INTERVAL_MS,
-        help="Observer-safe VRAM/swap/majflt poll interval in ms (default: 500)",
+        default=None,
+        help="VRAM poll interval in ms (default: 50 ms for NVML C-API, 500 ms for nvidia-smi fallback)",
     )
     pg.add_argument(
         "--warmup-tokens",

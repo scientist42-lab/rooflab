@@ -632,7 +632,9 @@ class TestV33MeasurementFunnel(unittest.TestCase):
             self.assertTrue(gate_j["gate_passed"])
             self.assertEqual(gate_j["pairs_executed"], 4)
             self.assertEqual(gate_j["schedule"]["schedule_str"], "AB/BA/BA/AB")
-            self.assertEqual(gate_j["vram_poll_interval_ms"], 500)
+            expected_poll_ms = 50 if gate_j.get("vram_poller_backend") == "nvml_capi" else 500
+            self.assertEqual(gate_j["vram_poll_interval_ms"], expected_poll_ms)
+            self.assertTrue(gate_j["observer_safe_polling"])
             self.assertEqual(gate_j["warmup_tokens"], 128)
 
 

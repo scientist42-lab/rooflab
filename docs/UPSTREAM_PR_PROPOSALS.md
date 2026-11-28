@@ -14,8 +14,8 @@
 
 | # | Candidate | Upstream Readiness | Upstream Files | Est. LOC | Key Requirement Before Opening PR |
 |---|---|---|---|---:|---|
-| **1** | Direct-indexed `llama_sampler_penalties_apply()` (`ref #18556`) | **Code Ready** (`patches/upstream_pr1_penalty_opt.patch`) | `src/llama-sampler.cpp`, `tests/test-sampling.cpp` | `+26` net (`+92` test/bench) | Run one standalone stock-`master` E2E timing (`--repeat-penalty 1.1`) + author writes human PR text using template |
-| **2** | Gate speculative `common_sampler_clone()` on `use_ckpt_tgt` (Commit 1 only) | **Ready After 5-LOC Rebase** | `tools/server/server-context.cpp` | `~5` | Hoist `use_ckpt_tgt` above `common_sampler_clone()` on clean `master` + measure clone delta (Commit 2 greedy SIMD fast path excluded) |
+| **1** | Direct-indexed `llama_sampler_penalties_apply()` (`ref #18556`) | **Verified Ready** (`patches/upstream_pr1_penalty_opt.patch`) | `src/llama-sampler.cpp`, `tests/test-sampling.cpp` | `+26` net (`+92` test/bench) | Author writes human PR text using `.github/pull_request_template.md` (stock `e300919` E2E verified: `+9.46%` combined at `V=262K`, `100%` bit-exact) |
+| **2** | Gate speculative `common_sampler_clone()` on `use_ckpt_tgt` (Commit 1 only) | **Code Ready** (`patches/upstream_pr2_ckpt_hoist.patch`) | `tools/server/server-context.cpp` | `+6/-6` (`0` net) | Verify speculative `llama-server` tests (`use_ckpt_tgt = false` and `true`) + clean-`master` timing + human PR text |
 | **3** | Pascal `sm_61` DP4A MMQ `occ=3/4` (`0 B` spill) | **Hold (Evidence Required)** | `mmq-config-pascal-dp4a.cuh`, `mmq-vec-dot.cuh`, `mmq.cuh`, `mmq.cu` | `~140` | Clean-`master` `llama-bench` sweeps (`-ub 1..512`, all 5 quants), multi-SKU Pascal testing (or narrowed scope), and `sm_75+`/HIP SASS invariance proof |
 | **4** | Wave-aware deterministic split-K in `mmvq.cu` (`sm_75+`, `N_SM >= 32`) | **RFC / Issue Track** | `ggml/src/ggml-cuda/mmvq.cu` | `~140` | Open upstream RFC/issue first (author-written) with silicon measurements before implementation |
 | **5** | Long-context CPU `Q8_0` FlashAttention split-KV (`neq1 <= 8`) | **Fork-Only (Blocked Upstream)** | `ggml/src/ggml-cpu/ggml-cpu.c`, `ops.cpp` | `+4` in fork | Depends on fork-only CPU `Q8_0` AVX2 FA kernel; upstream `e300919` split-KV is `neq1 == 1`, `F32/F16` only |
@@ -23,7 +23,7 @@
 
 ---
 
-## PR #1 (Priority 1 - Code Ready): Direct-Indexed Penalties Fast Path
+## PR #1 (Priority 1 - Verified Ready): Direct-Indexed Penalties Fast Path
 
 - **Standalone Clean Upstream Diff:** `patches/upstream_pr1_penalty_opt.patch` (pure `git diff` format, zero placeholder author/trailer headers, zero fork flags, `git apply --check --whitespace=error` PASS on pristine `e300919`, `0` warnings under `g++ -Wall -Wextra -Wpedantic -Wcast-qual -Wmissing-declarations`).
 - **Upstream Issue Reference:** **`ggml-org/llama.cpp#18556`** (*"Misc. bug: `llama_sampler_penalties_apply` is very inefficient"*):
@@ -60,18 +60,32 @@ Measured on Intel Core i7-8850H (`g++`, random logits, Zipf/strided history, sta
 | In-tree `test_perf()` loop (compiled `e300919`, incl. 1.5 MiB copy, `-O2`) | `131,072` | `64` | `64` | `131,072` | `1,204` | `45.9` | `26.2x` |
 
 - **Floating-Point Parity:** Bit-exact (`memcmp == 0`, `0 ULP`) across all scenarios at `-O2`, `-O3`, `-O2 -march=native`, and `-O3 -march=native -ffp-contract=off`. Under `-O3 -march=native` with GCC default `-ffp-contract=fast`, GCC may contract `(logit * pr) - (count * pf + pp)` into `vfmsub` on negative logits when `pf != 0 || pp != 0` (`<= 1 ULP`); `test_penalties_direct_index()` asserts exact `memcmp` for `pf == 0 && pp == 0` and exact signbit/NaN/Inf parity while remaining FMA-safe for `pf/pp != 0`.
-- **Required Before Opening PR #1:** Run one standalone stock-`master` E2E benchmark (`llama-completion` or `llama-server` on clean `e300919` vs `e300919 + PR #1` with `--repeat-penalty 1.1` on a large-vocab model) so the human-written PR description cites only reproducible stock-`master` measurements.
+
+### Standalone Stock-`e300919` End-to-End Verification (`llama-server`, `V = 262,144`)
+
+Measured on Intel Core i7-8850H + NVIDIA Quadro P1000 (`sm_61`, CUDA `12.8`, `Release`), comparing pristine stock `e300919` `llama-server` vs pristine `e300919` + only `patches/upstream_pr1_penalty_opt.patch` (zero fork patches) on `gemma-4-E2B-it-qat-UD-Q4_K_XL.gguf` (`V = 262,144`, `-ngl 99 -fa on -c 4096`, `repeat_last_n = 64`, `N = 6` alternating `AB/BA/BA/AB/AB/BA` pairs, `256` tokens/prompt):
+
+| Sampling Configuration | Stock `e300919` (`t/s`) | PR #1 (`t/s`) | Delta | 95% Paired t-CI | Pair Wins | Latency Delta |
+|---|---:|---:|---:|---|---:|---:|
+| `repeat_penalty=1.1, temp=0.1, top_k=0, top_p=0.95` | `29.74` | `32.56` | **`+9.52%`** | `[+8.60%, +10.44%]` | `6/6` | `-2.92 ms/tok` |
+| `presence_penalty=1.5, temp=1.0, top_k=0, top_p=0.95` | `29.54` | `32.45` | **`+9.85%`** | `[+8.72%, +10.99%]` | `6/6` | `-3.02 ms/tok` |
+| `repeat_penalty=1.1, temp=0.0` (greedy) | `31.88` | `34.73` | **`+8.93%`** | `[+8.67%, +9.20%]` | `6/6` | `-2.56 ms/tok` |
+| Combined 4-prompt (`1,024` tok/arm) | `30.25` | `33.11` | **`+9.46%`** | `[+8.75%, +10.17%]` | `6/6` | `-2.86 ms/tok` |
+
+- **Output Parity & Resource Invariants:** `100%` SHA-256 bit-exact output parity (`4/4` prompts x `6/6` pairs identical OFF == ON and repeat-deterministic), Peak VRAM `1,604 MiB`, `VmSwap = 0 kB`, `0` runtime errors.
+- **Remaining Step Before Opening PR #1:** Human author writes a concise PR description in their own words using `.github/pull_request_template.md` (referencing `#18556` and citing the verified stock-`e300919` measurements above) and commits under their real Git identity.
 
 ---
 
-## PR #2 (Priority 2 - Commit 1 Only): Skip Unused Speculative Sampler Clone
+## PR #2 (Priority 2 - Commit 1 Code Ready): Skip Unused Speculative Sampler Clone
 
-- **Scope Change After Upstream Base Audit:** Split strictly to **Commit 1 only (`~5 LOC`)**.
+- **Standalone Clean Upstream Diff:** `patches/upstream_pr2_ckpt_hoist.patch` (pure `git diff` format, `+6/-6` / `0` net LOC, zero placeholder author/trailer headers, zero fork flags, `git apply --check --whitespace=error` PASS on pristine `e300919`, full Release `llama-server` build PASS with `0` warnings on `tools/server/server-context.cpp`).
+- **Scope Change After Upstream Base Audit:** Split strictly to **Commit 1 only (`+6/-6`, `0` net LOC)**.
   - **Commit 2 (greedy AVX2/SSE2 argmax fast path) is excluded from this PR:** Hand-written SIMD intrinsics in `common/` or `tools/server/` violate `llama.cpp` layering (`ggml` owns SIMD), and a negative sampler-parameter whitelist is fragile as new samplers are added upstream. If pursued later, discuss a portable scalar fast path inside `common/sampling.cpp` in an upstream issue first.
 - **Exact Rebase Against Upstream `e300919` (`tools/server/server-context.cpp`):**
   - Fork-only variables `use_ckpt_replay` and `can_reval_dft_only` do not exist upstream.
   - In upstream `e300919`, `smpl_save` is cloned unconditionally inside the speculative verification block (`common_sampler_ptr smpl_save(common_sampler_clone(slot.smpl.get()));`), while its only reader is inside `if (n_rollback > 0) { if (use_ckpt_tgt) { common_sampler_copy(smpl_save.get(), ...); } }`.
-  - Both inputs to `use_ckpt_tgt` (`ctx_tgt_seq_rm_type` and `n_draft`) are already known before the clone. Hoisting `use_ckpt_tgt` above `smpl_save` gates the clone cleanly in ~5 LOC:
+  - Both inputs to `use_ckpt_tgt` (`ctx_tgt_seq_rm_type` and `n_draft`) are already known before the clone. `patches/upstream_pr2_ckpt_hoist.patch` hoists `use_ckpt_tgt` above `smpl_save` to gate the clone cleanly:
 
 ```cpp
 // Hoist existing upstream use_ckpt_tgt computation above smpl_save:
@@ -83,7 +97,7 @@ common_sampler_ptr smpl_save(use_ckpt_tgt ? common_sampler_clone(slot.smpl.get()
 ```
 
 - **Why It Helps:** Eliminates allocating and copying the full `n_vocab` candidate buffer (`~3.15 MiB` at `V = 262,144`, measured `~207 - 381 us/eval` on i7-8850H) on every speculative round for standard Transformer/GQA/SWA/ring-state models where `use_ckpt_tgt == false`, across all temperatures and sampling modes.
-- **Required Before Opening PR #2:** Apply the 5-LOC rebase onto clean `master`, verify speculative `llama-server` tests with both `use_ckpt_tgt = false` and `use_ckpt_tgt = true`, and record a clean-`master` timing comparison.
+- **Required Before Opening PR #2:** Run speculative `llama-server` verification on clean `master` + `patches/upstream_pr2_ckpt_hoist.patch` covering both `use_ckpt_tgt = false` and `use_ckpt_tgt = true` paths, record a clean-`master` timing comparison, and write human PR prose using `.github/pull_request_template.md`.
 
 ---
 
