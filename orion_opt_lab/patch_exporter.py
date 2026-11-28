@@ -20,6 +20,9 @@ PII_SCRUB_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"/home/[A-Za-z0-9._-]+/ai-stack"), "./ai-stack"),
     (re.compile(r"/home/[A-Za-z0-9._-]+"), "$HOME"),
     (re.compile(r"/run/user/[0-9]+"), "/run/user/<uid>"),
+]
+
+DASH_SCRUB_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\u2014"), " - "),
     (re.compile(r"\u2013"), "-"),
 ]
@@ -30,10 +33,21 @@ KILL_SWITCH_RE = re.compile(
 
 
 def scrub_patch_text(text: str) -> str:
-    out = text
-    for pat, repl in PII_SCRUB_PATTERNS:
-        out = pat.sub(repl, out)
-    return out
+    """Scrub local PII paths across diff text and em/en-dashes on added (+) lines only.
+
+    Never rewrites dashes on removed (-) or context (' ') lines so `git apply`
+    matches upstream files byte-for-byte.
+    """
+    out_lines: list[str] = []
+    for line in text.splitlines(keepends=True):
+        cur = line
+        for pat, repl in PII_SCRUB_PATTERNS:
+            cur = pat.sub(repl, cur)
+        if cur.startswith("+") and not cur.startswith("+++ "):
+            for pat, repl in DASH_SCRUB_PATTERNS:
+                cur = pat.sub(repl, cur)
+        out_lines.append(cur)
+    return "".join(out_lines)
 
 
 def extract_kill_switches(diff_text: str) -> list[str]:

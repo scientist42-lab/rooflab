@@ -892,6 +892,207 @@ index 9b8d701..10d25bb 100644
  #if 0
      // these tests are disabled to save execution time, sbut they can be handy for debugging
      test_cases.emplace_back(new test_llama(2, true));
+diff --git a/tests/test-sampling.cpp b/tests/test-sampling.cpp
+index 353a5a1..4df8a14 100644
+--- a/tests/test-sampling.cpp
++++ b/tests/test-sampling.cpp
+@@ -8,7 +8,9 @@
+ #include <algorithm>
+ #include <cmath>
+ #include <cstdlib>
++#include <cstring>
+ #include <string>
++#include <unordered_map>
+ #include <vector>
+ 
+ extern struct llama_sampler * llama_sampler_init_dry_testing(float dry_multiplier, float dry_base, int32_t dry_allowed_length, int32_t dry_penalty_last_n, const std::vector<std::vector<llama_token>>& seq_breakers);
+@@ -335,6 +337,176 @@ static void test_perf() {
+     BENCH(llama_sampler_init_xtc    (1.0f, 0.1f, 1, 1),       data, 32);
+ }
+ 
++static void test_penalties_w5_9_direct_index() {
++    // Verify 100% bit-exact parity between llama_sampler_penalties_apply (O(penalty_last_n) direct-index
++    // when OPT=0 or O(n_vocab) fallback when OPT=1) and an independent upstream reference loop across
++    // unsorted full-vocab, empty-history, ring-buffer eviction, negative/zero/positive logits,
++    // sorted/top-k, and shuffled/non-identity candidate arrays.
++    constexpr int32_t V = 131072;
++    constexpr int32_t LAST_N = 64;
++
++    std::vector<llama_token_data> base(V);
++    uint32_t rng = 0x5A17BEEFu;
++    for (int32_t i = 0; i < V; ++i) {
++        rng = rng * 1664525u + 1013904223u;
++        const float logit = -15.0f + 30.0f * (float) (rng & 0xFFFFu) / 65535.0f;
++        base[i] = { i, logit, 0.0f };
++    }
++    base[0].logit      =  0.0f;
++    base[17].logit     = -0.0f;
++    base[42].logit     = -7.25f;
++    base[12345].logit  =  9.5f;
++    base[131071].logit = -3.75f;
++
++    auto ref_penalties_apply = [](const std::vector<llama_token> & history,
++                                  int32_t last_n,
++                                  llama_token_data_array * cur_p,
++                                  float pr, float pf, float pp) {
++        if (last_n == 0 || (pr == 1.0f && pf == 0.0f && pp == 0.0f)) {
++            return;
++        }
++        std::unordered_map<llama_token, int> counts;
++        const size_t start = history.size() > (size_t) last_n ? history.size() - (size_t) last_n : 0;
++        for (size_t i = start; i < history.size(); ++i) {
++            counts[history[i]]++;
++        }
++        for (size_t i = 0; i < cur_p->size; ++i) {
++            const auto it = counts.find(cur_p->data[i].id);
++            if (it == counts.end()) {
++                continue;
++            }
++            const int count = it->second;
++            if (cur_p->data[i].logit <= 0) {
++                cur_p->data[i].logit *= pr;
++            } else {
++                cur_p->data[i].logit /= pr;
++            }
++            cur_p->data[i].logit -= float(count) * pf + float(count > 0) * pp;
++        }
++        cur_p->sorted = false;
++    };
++
++    auto run_pair = [&](const std::vector<llama_token> & history,
++                        const std::vector<llama_token_data> & input,
++                        bool input_sorted,
++                        float pr, float pf, float pp) {
++        std::vector<llama_token_data> opt_buf = input;
++        llama_token_data_array opt_arr = { opt_buf.data(), opt_buf.size(), -1, input_sorted };
++        llama_sampler * s_opt = llama_sampler_init_penalties(V, LAST_N, pr, pf, pp);
++        for (llama_token tok : history) {
++            llama_sampler_accept(s_opt, tok);
++        }
++        llama_sampler_apply(s_opt, &opt_arr);
++        llama_sampler_free(s_opt);
++
++        std::vector<llama_token_data> ref_buf = input;
++        llama_token_data_array ref_arr = { ref_buf.data(), ref_buf.size(), -1, input_sorted };
++        ref_penalties_apply(history, LAST_N, &ref_arr, pr, pf, pp);
++
++        GGML_ASSERT(opt_arr.size == ref_arr.size);
++        GGML_ASSERT(opt_arr.sorted == ref_arr.sorted);
++        GGML_ASSERT(opt_arr.selected == ref_arr.selected);
++        for (size_t i = 0; i < opt_buf.size(); ++i) {
++            GGML_ASSERT(opt_buf[i].id == ref_buf[i].id);
++            GGML_ASSERT(std::memcmp(&opt_buf[i].logit, &ref_buf[i].logit, sizeof(float)) == 0);
++            GGML_ASSERT(std::memcmp(&opt_buf[i].p, &ref_buf[i].p, sizeof(float)) == 0);
++        }
++    };
++
++    // 1. Empty history (very first token before any accept)
++    run_pair({}, base, false, 1.10f, 0.25f, 0.50f);
++
++    // 2. Full-vocab unsorted direct-index with > LAST_N tokens (exercises ring eviction + repeats + neg/zero/pos logits)
++    std::vector<llama_token> hist;
++    for (int i = 0; i < 96; ++i) {
++        hist.push_back((i % 7 == 0) ? 42 : ((i % 11 == 0) ? 12345 : ((i % 13 == 0) ? 0 : ((i % 17 == 0) ? 17 : (i * 1337) % V))));
++    }
++    hist.push_back(131071);
++    run_pair(hist, base, false, 1.10f, 0.15f, 0.35f);
++    run_pair(hist, base, false, 1.05f, 0.00f, 0.00f);
++    run_pair(hist, base, false, 0.85f, -0.10f, -0.20f);
++
++    // 3. Sorted & filtered top-k fallback path
++    std::vector<llama_token_data> topk_buf(base.begin(), base.begin() + 64);
++    std::sort(topk_buf.begin(), topk_buf.end(), [](const llama_token_data & a, const llama_token_data & b) {
++        return a.logit > b.logit;
++    });
++    run_pair(hist, topk_buf, true, 1.10f, 0.15f, 0.35f);
++
++    // 4. Shuffled / non-identity unsorted array fallback path
++    std::vector<llama_token_data> shuf_buf(base.begin(), base.begin() + 256);
++    std::reverse(shuf_buf.begin(), shuf_buf.end());
++    run_pair({ 0, 1, 17, 42, 42, 200 }, shuf_buf, false, 1.10f, 0.15f, 0.35f);
++
++    // 5. Micro-benchmark timing proof (reference O(V) vs active llama_sampler_penalties_apply)
++    llama_sampler * bench_s = llama_sampler_init_penalties(V, LAST_N, 1.10f, 0.0f, 0.0f);
++    for (llama_token tok : hist) {
++        llama_sampler_accept(bench_s, tok);
++    }
++    std::vector<llama_token_data> work = base;
++    const int64_t t0_ref = ggml_time_us();
++    for (int it = 0; it < 10; ++it) {
++        for (llama_token tok : hist) {
++            work[tok].logit = base[tok].logit;
++        }
++        llama_token_data_array arr = { work.data(), work.size(), -1, false };
++        ref_penalties_apply(hist, LAST_N, &arr, 1.10f, 0.0f, 0.0f);
++    }
++    const double us_ref = (ggml_time_us() - t0_ref) / 10.0;
++
++    const int64_t t0_opt = ggml_time_us();
++    for (int it = 0; it < 100; ++it) {
++        for (llama_token tok : hist) {
++            work[tok].logit = base[tok].logit;
++        }
++        llama_token_data_array arr = { work.data(), work.size(), -1, false };
++        llama_sampler_apply(bench_s, &arr);
++    }
++    const double us_opt = (ggml_time_us() - t0_opt) / 100.0;
++    llama_sampler_free(bench_s);
++    printf("W5-9A penalties(V=%d, last_n=%d): ref=%.1f us/tok -> active=%.2f us/tok (%.1fx faster)\n",
++           V, LAST_N, us_ref, us_opt, us_ref / std::max(0.01, us_opt));
++}
++
++static void test_temp_zero_before_penalties_order() {
++    // Verify exact sampler order semantics when temp <= 0.0 is placed before penalties:
++    // temp(0.0) zeros out all non-argmax logits to -INFINITY, so subsequent penalties
++    // cannot demote the raw argmax token even when it is in the penalty history.
++    const std::vector<float> logits = { 0.5f, 2.0f, 10.0f, 9.0f, 1.0f };
++
++    auto run_chain = [&](bool temp_first, float temp_val) -> llama_token {
++        llama_sampler * chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
++        llama_sampler * s_temp = llama_sampler_init_temp_ext(temp_val, 0.0f, 1.0f);
++        llama_sampler * s_pen  = llama_sampler_init_penalties((int32_t) logits.size(), 16, 1.5f, 0.0f, 0.0f);
++        llama_sampler_accept(s_pen, 2); // raw argmax token 2 in history: 10.0 / 1.5 = 6.67 < 9.0
++        if (temp_first) {
++            llama_sampler_chain_add(chain, s_temp);
++            llama_sampler_chain_add(chain, s_pen);
++        } else {
++            llama_sampler_chain_add(chain, s_pen);
++            llama_sampler_chain_add(chain, s_temp);
++        }
++        llama_sampler_chain_add(chain, llama_sampler_init_greedy());
++
++        std::vector<llama_token_data> cur(logits.size());
++        for (size_t i = 0; i < logits.size(); ++i) {
++            cur[i] = { (llama_token) i, logits[i], 0.0f };
++        }
++        llama_token_data_array cur_p = { cur.data(), cur.size(), -1, false };
++        llama_sampler_apply(chain, &cur_p);
++        GGML_ASSERT(cur_p.selected >= 0 && (size_t) cur_p.selected < cur_p.size);
++        const llama_token tok = cur_p.data[cur_p.selected].id;
++        llama_sampler_free(chain);
++        return tok;
++    };
++
++    // [temp(0.0), penalties, greedy] -> raw argmax (token 2) must win
++    GGML_ASSERT(run_chain(/*temp_first=*/true,  0.0f) == 2);
++    GGML_ASSERT(run_chain(/*temp_first=*/true, -1.0f) == 2);
++    // [penalties, temp(0.0), greedy] -> penalized argmax (token 3) must win
++    GGML_ASSERT(run_chain(/*temp_first=*/false, 0.0f) == 3);
++}
++
+ int main(void) {
+     ggml_time_init();
+ 
+@@ -385,6 +557,9 @@ int main(void) {
+     test_penalties({0.2f, 0.2f, 0.2f, 0.2f, 0.2f}, {0, 1, 2},       {0.000023f, 0.000023f, 0.000023f, 0.499966f, 0.499966f}, 1.0f, 5.0f, 5.0f);
+     test_penalties({0.2f, 0.2f, 0.2f, 0.2f, 0.2f}, {0, 1, 2, 0, 0}, {0.000000f, 0.000023f, 0.000023f, 0.499977f, 0.499977f}, 1.0f, 5.0f, 5.0f);
+ 
++    test_penalties_w5_9_direct_index();
++    test_temp_zero_before_penalties_order();
++
+ 
+     test_dry({0.25f, 0.25f, 0.25f, 0.25f}, {0, 1}, {0.25f, 0.25f, 0.25f, 0.25f}, 1.0f, 1.1f, 2, 4, {});
+     test_dry({0.25f, 0.25f, 0.25f, 0.25f}, {0, 1, 2, 0, 1}, {0.296923f, 0.296923f, 0.109232f, 0.296923f}, 1.0f, 1.1f, 2, 5, {});
 diff --git a/tests/test-dfly-spec.cpp b/tests/test-dfly-spec.cpp
 new file mode 100644
 index 0000000..ebd65ac
@@ -2519,10 +2720,10 @@ index 0000000..3faca16
 +}
 diff --git a/tests/test-spec-k-controller.cpp b/tests/test-spec-k-controller.cpp
 new file mode 100644
-index 0000000..f7454ed
+index 0000000..8cdd162
 --- /dev/null
 +++ b/tests/test-spec-k-controller.cpp
-@@ -0,0 +1,753 @@
+@@ -0,0 +1,933 @@
 +#include "speculative.h"
 +
 +#include "ggml.h"
@@ -3217,7 +3418,100 @@ index 0000000..f7454ed
 +        auto p_bad = p; p_bad.n_probs = 5;            GGML_ASSERT(!orion_spec_can_use_greedy_fast_path(p_bad, 0));
 +    }
 +    {
-+        auto p_bad = p; p_bad.penalty_repeat = 1.1f;  GGML_ASSERT(!orion_spec_can_use_greedy_fast_path(p_bad, 0));
++        // W5-9B: active penalties within n_prev window are accepted when OPT=0, rejected when OPT=1 or out-of-window/reordered
++        auto p_pen = p; p_pen.penalty_repeat = 1.1f;
++        set_env_var("ORION_DISABLE_W5_PENALTY_OPT", "0");
++        GGML_ASSERT( orion_spec_can_use_greedy_fast_path(p_pen, 0));
++        set_env_var("ORION_DISABLE_W5_PENALTY_OPT", "1");
++        GGML_ASSERT(!orion_spec_can_use_greedy_fast_path(p_pen, 0));
++        set_env_var("ORION_DISABLE_W5_PENALTY_OPT", nullptr);
++
++        // penalty_last_n > n_prev or < 0 must still be rejected
++        auto p_big = p_pen; p_big.penalty_last_n = 128;
++        GGML_ASSERT(!orion_spec_can_use_greedy_fast_path(p_big, 0));
++        auto p_neg = p_pen; p_neg.penalty_last_n = -1;
++        GGML_ASSERT(!orion_spec_can_use_greedy_fast_path(p_neg, 0));
++
++        // Active filter placed BEFORE penalties in sampler order must be rejected
++        auto p_ord = p_pen;
++        p_ord.top_k = 40;
++        p_ord.samplers = { COMMON_SAMPLER_TYPE_TOP_K, COMMON_SAMPLER_TYPE_PENALTIES, COMMON_SAMPLER_TYPE_TEMPERATURE };
++        GGML_ASSERT(!orion_spec_can_use_greedy_fast_path(p_ord, 0));
++
++        // M1: TEMPERATURE with temp <= 0.0 (hard argmax filter) or temp != 1.0 before PENALTIES must be rejected
++        auto p_temp0_before_pen = p_pen;
++        p_temp0_before_pen.temp = 0.0f;
++        p_temp0_before_pen.samplers = { COMMON_SAMPLER_TYPE_TEMPERATURE, COMMON_SAMPLER_TYPE_PENALTIES };
++        GGML_ASSERT(!orion_spec_can_use_greedy_fast_path(p_temp0_before_pen, 0));
++
++        auto p_temp_neg_before_pen = p_temp0_before_pen;
++        p_temp_neg_before_pen.temp = -1.0f;
++        GGML_ASSERT(!orion_spec_can_use_greedy_fast_path(p_temp_neg_before_pen, 0));
++
++        auto p_temp_scale_before_pen = p_pen;
++        p_temp_scale_before_pen.temp = 0.7f;
++        p_temp_scale_before_pen.top_k = 1;
++        p_temp_scale_before_pen.samplers = { COMMON_SAMPLER_TYPE_TEMPERATURE, COMMON_SAMPLER_TYPE_PENALTIES, COMMON_SAMPLER_TYPE_TOP_K };
++        GGML_ASSERT(!orion_spec_can_use_greedy_fast_path(p_temp_scale_before_pen, 0));
++
++        // Active penalties omitted from custom samplers list must also be rejected
++        auto p_no_pen_in_chain = p_pen;
++        p_no_pen_in_chain.samplers = { COMMON_SAMPLER_TYPE_TEMPERATURE };
++        GGML_ASSERT(!orion_spec_can_use_greedy_fast_path(p_no_pen_in_chain, 0));
++
++        // Standard order [PENALTIES, TEMPERATURE(0.0)] stays eligible
++        auto p_pen_before_temp0 = p_pen;
++        p_pen_before_temp0.temp = 0.0f;
++        p_pen_before_temp0.samplers = { COMMON_SAMPLER_TYPE_PENALTIES, COMMON_SAMPLER_TYPE_TEMPERATURE };
++        GGML_ASSERT( orion_spec_can_use_greedy_fast_path(p_pen_before_temp0, 0));
++
++        // Inactive penalties with [TEMPERATURE(0.0), PENALTIES] remains eligible
++        auto p_inact_pen = p;
++        p_inact_pen.temp = 0.0f;
++        p_inact_pen.penalty_repeat = 1.0f;
++        p_inact_pen.penalty_freq = 0.0f;
++        p_inact_pen.penalty_present = 0.0f;
++        p_inact_pen.samplers = { COMMON_SAMPLER_TYPE_TEMPERATURE, COMMON_SAMPLER_TYPE_PENALTIES };
++        GGML_ASSERT( orion_spec_can_use_greedy_fast_path(p_inact_pen, 0));
++
++        // End-to-end chain verification: when raw argmax (tok 2) is in penalty history,
++        // [temp(0.0), penalties, greedy] must select tok 2 (raw argmax), whereas
++        // [penalties, temp(0.0), greedy] must select tok 5 (matching penalized fast path).
++        {
++            const std::vector<float> logits = { 1.0f, 2.0f, 10.0f, 3.0f, 4.0f, 9.0f, 1.5f, 0.5f };
++            auto run_chain = [&](bool temp_first) -> llama_token {
++                llama_sampler * chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
++                llama_sampler * s_temp = llama_sampler_init_temp_ext(0.0f, 0.0f, 1.0f);
++                llama_sampler * s_pen  = llama_sampler_init_penalties((int32_t) logits.size(), 16, 1.5f, 0.0f, 0.0f);
++                llama_sampler_accept(s_pen, 2);
++                if (temp_first) {
++                    llama_sampler_chain_add(chain, s_temp);
++                    llama_sampler_chain_add(chain, s_pen);
++                } else {
++                    llama_sampler_chain_add(chain, s_pen);
++                    llama_sampler_chain_add(chain, s_temp);
++                }
++                llama_sampler_chain_add(chain, llama_sampler_init_greedy());
++                std::vector<llama_token_data> cur(logits.size());
++                for (size_t i = 0; i < logits.size(); ++i) {
++                    cur[i] = { (llama_token) i, logits[i], 0.0f };
++                }
++                llama_token_data_array cur_p = { cur.data(), cur.size(), -1, false };
++                llama_sampler_apply(chain, &cur_p);
++                GGML_ASSERT(cur_p.selected >= 0 && (size_t) cur_p.selected < cur_p.size);
++                const llama_token tok = cur_p.data[cur_p.selected].id;
++                llama_sampler_free(chain);
++                return tok;
++            };
++            const llama_token tok_temp_first = run_chain(/*temp_first=*/true);
++            const llama_token tok_pen_first  = run_chain(/*temp_first=*/false);
++            const std::pair<llama_token, int32_t> pen_counts[1] = { { 2, 1 } };
++            const llama_token tok_fast = orion_spec_greedy_argmax_penalized(
++                    logits.data(), (int32_t) logits.size(), pen_counts, 1, 1.5f, 0.0f, 0.0f);
++            GGML_ASSERT(tok_temp_first == 2);
++            GGML_ASSERT(tok_pen_first  == 5);
++            GGML_ASSERT(tok_fast       == tok_pen_first);
++        }
 +    }
 +    {
 +        auto p_bad = p; p_bad.dry_multiplier = 0.8f;  GGML_ASSERT(!orion_spec_can_use_greedy_fast_path(p_bad, 0));
@@ -3260,6 +3554,93 @@ index 0000000..f7454ed
 +    set_env_var("ORION_DISABLE_W4_HOST_GAP_OPT", "1");
 +    GGML_ASSERT(orion_spec_w4_host_gap_opt_disabled());
 +    GGML_ASSERT(!orion_spec_can_use_greedy_fast_path(p, 0));
++    set_env_var("ORION_DISABLE_W4_HOST_GAP_OPT", nullptr);
++
++    // 7. W5-9B: Exhaustive bit-exact test of orion_spec_greedy_argmax_penalized vs reference
++    auto ref_penalized_argmax = [](const std::vector<float> & logits,
++                                   const std::vector<std::pair<llama_token, int32_t>> & counts,
++                                   float pr, float pf, float pp) -> llama_token {
++        std::vector<float> work = logits;
++        for (const auto & kv : counts) {
++            if (kv.first >= 0 && kv.first < (llama_token) work.size() && kv.second > 0) {
++                float & x = work[kv.first];
++                if (x <= 0.0f) {
++                    x *= pr;
++                } else {
++                    x /= pr;
++                }
++                x -= float(kv.second) * pf + float(kv.second > 0) * pp;
++            }
++        }
++        int32_t best = 0;
++        for (int32_t i = 1; i < (int32_t) work.size(); ++i) {
++            if (work[i] > work[best]) {
++                best = i;
++            }
++        }
++        return best;
++    };
++
++    {
++        constexpr int32_t V = 131072;
++        std::vector<float> logits(V);
++        uint32_t rng = 0xCAFEBABEu;
++        for (int32_t i = 0; i < V; ++i) {
++            rng = rng * 1664525u + 1013904223u;
++            logits[i] = -12.0f + 24.0f * (float) (rng & 0xFFFFu) / 65535.0f;
++        }
++        std::vector<std::pair<llama_token, int32_t>> counts = {
++            { 0, 2 }, { 17, 1 }, { 42, 3 }, { 50000, 1 }, { 131071, 4 }
++        };
++
++        // Case A: raw argmax is NOT penalized (fast 1-pass AVX2 path)
++        logits[77777] = 20.0f;
++        GGML_ASSERT(orion_spec_greedy_argmax_penalized(logits.data(), V, counts.data(), counts.size(), 1.10f, 0.2f, 0.3f) ==
++                    ref_penalized_argmax(logits, counts, 1.10f, 0.2f, 0.3f));
++
++        // Case B: raw argmax IS penalized and demoted below runner-up
++        logits[50000] = 21.0f; // 21.0 / 1.10 - 0.5 = 18.5909 < 20.0 (77777 must win!)
++        GGML_ASSERT(orion_spec_greedy_argmax_penalized(logits.data(), V, counts.data(), counts.size(), 1.10f, 0.2f, 0.3f) == 77777);
++        GGML_ASSERT(orion_spec_greedy_argmax_penalized(logits.data(), V, counts.data(), counts.size(), 1.10f, 0.2f, 0.3f) ==
++                    ref_penalized_argmax(logits, counts, 1.10f, 0.2f, 0.3f));
++
++        // Case C: raw argmax IS penalized and STILL wins (stays #1)
++        logits[50000] = 30.0f;
++        GGML_ASSERT(orion_spec_greedy_argmax_penalized(logits.data(), V, counts.data(), counts.size(), 1.10f, 0.2f, 0.3f) == 50000);
++
++        // Case D: exact tie after penalty -> lowest ID wins (both unpenalized < penalized and penalized < unpenalized)
++        logits[50000] = 22.0f; // 22.0 / 1.10 = 20.0 exact tie with 77777 -> 50000 < 77777 must win!
++        GGML_ASSERT(orion_spec_greedy_argmax_penalized(logits.data(), V, counts.data(), counts.size(), 1.10f, 0.0f, 0.0f) ==
++                    ref_penalized_argmax(logits, counts, 1.10f, 0.0f, 0.0f));
++        logits[100] = 20.0f; // 100 < 50000 tie -> 100 must win!
++        GGML_ASSERT(orion_spec_greedy_argmax_penalized(logits.data(), V, counts.data(), counts.size(), 1.10f, 0.0f, 0.0f) == 100);
++        GGML_ASSERT(orion_spec_greedy_argmax_penalized(logits.data(), V, counts.data(), counts.size(), 1.10f, 0.0f, 0.0f) ==
++                    ref_penalized_argmax(logits, counts, 1.10f, 0.0f, 0.0f));
++
++        // Case E: all-negative logits (multiplied by repeat penalty!)
++        std::vector<float> neg(1024, -5.0f);
++        neg[42] = -2.0f; // penalized: -2.0 * 1.5 = -3.0; neg[200] = -2.5 unpenalized -> 200 must win!
++        neg[200] = -2.5f;
++        std::vector<std::pair<llama_token, int32_t>> c_neg = { { 42, 1 } };
++        GGML_ASSERT(orion_spec_greedy_argmax_penalized(neg.data(), 1024, c_neg.data(), c_neg.size(), 1.5f, 0.0f, 0.0f) == 200);
++        GGML_ASSERT(orion_spec_greedy_argmax_penalized(neg.data(), 1024, c_neg.data(), c_neg.size(), 1.5f, 0.0f, 0.0f) ==
++                    ref_penalized_argmax(neg, c_neg, 1.5f, 0.0f, 0.0f));
++
++        // Case F: non-monotonic boost penalty (repeat < 1.0, freq < 0)
++        GGML_ASSERT(orion_spec_greedy_argmax_penalized(neg.data(), 1024, c_neg.data(), c_neg.size(), 0.5f, -0.5f, 0.0f) ==
++                    ref_penalized_argmax(neg, c_neg, 0.5f, -0.5f, 0.0f));
++
++        // Case G: NaN at index 0 (even when penalized) returns 0; NaN at >0 ignored
++        const float nan = std::numeric_limits<float>::quiet_NaN();
++        std::vector<float> vnan(128, -3.0f);
++        vnan[5] = nan;
++        vnan[42] = 4.0f;
++        vnan[80] = 3.9f;
++        GGML_ASSERT(orion_spec_greedy_argmax_penalized(vnan.data(), 128, c_neg.data(), c_neg.size(), 1.2f, 0.0f, 0.0f) == 80);
++        vnan[0] = nan;
++        std::vector<std::pair<llama_token, int32_t>> c_zero = { { 0, 1 }, { 42, 1 } };
++        GGML_ASSERT(orion_spec_greedy_argmax_penalized(vnan.data(), 128, c_zero.data(), c_zero.size(), 1.2f, 0.0f, 0.0f) == 0);
++    }
 +}
 +
 +} // namespace

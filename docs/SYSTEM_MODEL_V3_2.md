@@ -3,31 +3,33 @@
 **Scope:** Literature-grounded, falsifiable upgrades over [System Model v3](SYSTEM_MODEL_V3.md) across `orion_opt_lab/instruction_roofline.py`, `orion_opt_lab/dag_solver.py`, `orion_opt_lab/moe_cache_benchmark.py`, `orion_opt_lab/stats_gate.py`, and `orion_opt_lab/holdout_eval.py`.
 **Design Invariant:** Zero per-model curve fitting, zero trace-leakage shortcuts, 100% opt-in backward compatibility with v3.1 (`quant_type=None` remains bit-identical to v3.1), and cryptographic SHA-256 hold-out locking. Every model parameter derives strictly from Layer-0 silicon probes (`profiles/*.json`), static GGUF/graph geometry, or pre-registered empirical routing traces.
 
-![Figure 2: System Model v3.3 3-Pipe Instruction Roofline, Zero-Refit Validation, and 4-Generation Silicon Scaling](../assets/figures/fig2_system_model_v33_physics_and_validation.png)
+![Figure 2: Six-Layer Performance Model: Hardware Ceilings to Statistical Verification & 4-GPU Scaling](../assets/figures/fig2_system_model_v33_physics_and_validation.png)
 
-*Figure 2.* **System Model v3.3 first-principles 3-pipe roofline physics, zero-refit validation, and 4-generation silicon scaling.** **(a)** Live-computed `sm_61` 3-pipe `MEM + ALU + LSU` instruction roofline (`orion_opt_lab.instruction_roofline`, Minkowski `p=4`) showing the 4:1 ALU-to-LSU ridge (`I_ridge_LSU = 0.0538` vs. `I_ridge_ALU = 0.215 warp-inst/B`), live Cold-L2 FP32 agreement (`82.37` vs. `82.39 GB/s`, `0.01%` err), `Q4_K B=1` bit-unpack ceiling (`35.9%`), the `W5-1E-v2` `Q8_0 B=6` jump (`104r -> 64r`, `+10.3%` E2E), and the honestly falsified `W5-10` `LDS.128` prediction. **(b)** Zero-refit predicted vs. measured P52 `prof2` step latency (`MAPE = 2.27%`, signed bias `+0.55%` across 5 non-flush models; MECE conservation `< 2e-8 us`), transparently exposing the `+20.05 ms` `MAX_EVENTS=4096` profiler flush artifact on Inkling-2. **(c)** Live Cold-L2 GEMV attainment `eta_q` across 4 NVIDIA generations (`P1000 -> T4 -> L4 -> A100-80G 1,702 GB/s`). **(d)** XShare skewed occupancy (`B=8`, 4 MoEs: `MAPE 62.0% -> 4.98%`, `z_WH +15.13 -> -0.06 PASS`) and zero-parameter multi-SM `wave_eff_LT` (`P1000 0.998`, `L4 0.916` closing `98.4%` of `-6.72%`, `A100/Blackwell` `split-K` `+21%..+91%`).
+*Figure 2.* **Takeaway / How to read this figure:** Instead of guessing optimizations by trial and error, a 6-layer first-principles measurement and prediction model (`L0` hardware ceilings through `L5` statistical gating) predicts real laptop speed within `2.27%` error on the 5 non-flush models (`3.7%` across all 6 including Inkling-2's `-10.9%` post-fix residual) with zero curve-fitting. **(a)** End-to-end 6-layer stack (`L0 Hardware Ceilings -> L1 Kernel Roofline -> L2 CPU||GPU Schedule -> L3 MoE Cache Model -> L4 Draft & Sampler -> L5 Statistical Gate`). **(b)** GPU roofline chart (`L1`) showing memory bandwidth (`88.1 GB/s`), math units, and the `4x` narrower Load/Store pipe that caps 8-bit batch=6 below the MEM/ALU roof until our occupancy fix delivered `+10.3%` live speed (marking the reverted `-4.1%` stride trick honestly). **(c)** Predicted vs. measured step latency across all 6 models (`5` non-flush: `2.27%` avg. error, `+0.55%` bias; all `6` incl. Inkling-2 `-10.9%` post-fix after exposing the `+20 ms` profiler flush bug: `3.7%` avg. error). **(d)** Measured VRAM utilization across 4 NVIDIA GPU generations (`P1000 -> T4 -> L4 -> A100-80GB` at `1,717 GB/s`: `98.5% / 76.9% / 53.3%`) alongside `L3` skewed expert routing (`62% -> 5.0%` error) and multi-SM wave efficiency (`98.4%` L4 closure).
 
-![Figure 3: Sparse-MoE Caching, Calibrated Miss-Rate Scaling, Lossless Speculation, and KLD Falsification](../assets/figures/fig3_moe_cache_and_speculation_economics.png)
+![Figure 3: Sparse-MoE GPU Caching, Drafter Adaptation & Strict Zero-Quality-Loss Gate](../assets/figures/fig3_moe_cache_and_speculation_economics.png)
 
-*Figure 3.* **Sparse-MoE expert caching, 1.19M-token miss-rate scaling, lossless speculative adaptation, and KLD falsification gating.** **(a)** 6-policy L3 MoE cache showdown at `10%` VRAM across 12 real `.mct1` traces: SpecMD Least-Stale refuted (`11.1%` / `12.1%`), SIEVE cyclic collapse (`55.6% -> 26.9%`, `-22.8 pp`), and Orion `ClassLRU+W4` Pareto optimal (`53.8%` decode hit rate with `-68%` to `-79%` less PCIe upload traffic vs. S3-FIFO across `48/48` cells). **(b)** Empirical miss-rate curves across `1.19M` tokens falsifying legacy `cap_frac^0.55` (`12.6-23.2 pp` MAE) and calibrating `w4_s3fifo` exponents `gamma in [0.246, 0.402]`. **(c)** `W14` drafter LoRA rank scaling (18 real L4 GGUF v3 adapters: `r=8` captures `68-74%` of `r=32` gain at `25%` VRAM, `CT-4A 54/54 BIT_EXACT`) and `34 MiB 0-KV` `VARIANT_DFLY` Qwen3.6 v3 training convergence (`1.000 -> 1.391`, `code 1.656`) vs. L4 PoC (`2.67`, `h1 = 65.6%`). **(d)** Log-scale empirical KLD falsification gate vs. `KLD <= 0.01` lossless threshold.
+*Figure 3.* **Takeaway / How to read this figure:** Smart GPU expert caching cuts slow PCIe traffic by up to `79%`, tiny `5-10 MiB` drafter adapters boost speculation without touching base weights, and a strict quality gate rejects any change exceeding `0.01` KL divergence. **(a)** 6-policy GPU expert cache showdown at `10%` VRAM across 4 MoE models: Least-Stale fails (`12%`), SIEVE collapses `-23 pp` in decode loops, and Orion Cache achieves the best decode hit rate (`53.8%`) with `68-79%` less PCIe upload traffic vs. S3-FIFO (`71.8%` theoretical oracle ceiling). **(b)** Measured miss-rate curves across `1.19M` routing tokens proving the old textbook formula is off by `13-23 pp`. **(c)** 18 trained drafter LoRAs showing `r=8` (`5-10 MiB`) captures `~70%` of max accuracy gain at `25%` VRAM, paired with the `34 MiB` zero-KV drafter learning curve (`1.00 -> 1.39`, `1.66` on code). **(d)** Strict `KL <= 0.01` quality gate separating shipped passes (teal) from rejected quality-drifting experiments (vermilion).
 
 ```text
 +-----------------------------------------------------------------------------+
-| SYSTEM MODEL v3.2 UPGRADE & VALIDATION SUMMARY (ZERO PER-MODEL REFIT)       |
+| SYSTEM MODEL v3.2/v3.3 UPGRADE & VALIDATION SUMMARY (ZERO PER-MODEL REFIT)  |
 +-----------------------------------------------------------------------------+
-| Pillar / Validation Suite            |   v3.1   |   v3.2   | Gate / Impact  |
+| Pillar / Validation Suite            |   v3.1   | v3.2/v3.3| Gate / Impact  |
 +-----------------------------------------------------------------------------+
 | sm_61 FP32 B=1 Roofline Pred vs Obs  | 0.68 pri | 82.38 vs | 0.01% err      |
 |                                      |          | 82.39GBs | MEMORY_BW_BND  |
 | sm_61 Q4_K B=1 Dequant Bottleneck    | 0.68 pri | 59.20GBs | 35.9% unpack   |
-| Live P52 W5-1E (104r->64r, occ=3/4)  | baseline | +10.0% / | LFM3 / Qwen3.6 |
-|                                      |          | +11.0%   | 3/3 STAT_WIN   |
-| P52 Q4_K/Q4_0 5-Model Signed Bias    |  -3.99%  |  -1.22%  | MAPE 4.95->3.0 |
+| Live P52 W5-1E-v2 (104r->64r, occ3/4)| baseline | +10.3% / | LFM3 / Qwen3.6 |
+|                                      |          | +10.8%   | 3/3 STAT_WIN   |
+| P52 Q4_K/Q4_0 5-Model v3.2 dag_solver|  -3.99%  |  -1.22%  | MAPE 4.95->3.0 |
+| P52 Fig 2c 5 non-flush / All-6 (ink2)|  85.1%v2 | 2.27% /  | +0.55% bias /  |
+|                                      |          | 3.7% all | -10.9% ink2    |
 | XShare Skewed Occupancy (4 MoE, B=8) |  19.37%  |   4.98%  | -14.39pp MAPE  |
 |   Wilson-Hilferty z_WH (4 MoE, B=8)  |  +5.32   |  -0.06   | PASS (|z|<1.96)|
 | L3 MoE Cache (12 .mct1, 6 Policies)  | unverified | W4 wins  | -68..-79% PCIe |
 | L5 Primary Metric & Hold-Out Lock    | MAPE only| LogRatio | SHA-256 + LB-Q |
-| Offline Unit Tests (tools & exports) |  104/104 |  143/143 | 100% PASS      |
+| Offline Unit Tests (exports / tools) |  104/104 | 163 / 154| 100% PASS      |
 +-----------------------------------------------------------------------------+
 ```
 
@@ -71,11 +73,12 @@ Motivated by Ding & Williams (PMBS@SC19) and Chen (2026, arXiv:2605.30571, showi
 | `Q4_K` `B=4` (`MMQ`) | `0.4470` | `21.8%` | `16w` | `37.71` | `0.428` | `INSTRUCTION_BOUND` |
 | `Q8_0` `B=8` (`MMQ`, pre-W5-1E `104r`) | `0.3110` | `11.5%` | `16w` (`occ=2` cap) | `55.95` (at `24w`) | `0.635` | `INSTRUCTION_BOUND` / `104r occ=2` |
 
-**Direct Live Bare-Metal Validation (`Slice W5-1E` on Quadro P1000 `sm_61`):**
-Guided directly by this roofline diagnosis, `Slice W5-1E` (`ORION_DISABLE_W5_MMQ=1`) raised `sm_61` `MMQ` `J=8..32` tile occupancy from `occ=2` (`16w`) to `occ=3/4` (`24w..32w`, cutting `Q8_0 J=8` from `104r` to `64r` with `0 B` PTX spill) plus selective `#pragma unroll`. Controlled 3-pair alternating A/B gating (`AB/BA/AB`, `3,896/3,896` `test-backend-ops` PASS, `100% BIT_EXACT`, `VRAM <= 3,873 MiB`, `VmSwap = 0 kB`) confirmed:
-- **`lfm3-dflash` (`Q8_0`, `J=8` `104r -> 64r`):** **`40.95 -> 45.03 t/s` (`+9.95%`, CI `[+8.47%, +11.44%]`, `3/3 STAT_WIN`; `code +14.85%`, `json +17.73%`)**.
-- **`qwen36-35b-dflash` (`Q4_K` + `Q6_K`, `J=8..32` `occ=3/4`):** **`24.05 -> 26.69 t/s` (`+11.00%`, CI `[+2.94%, +19.05%]`, `3/3 STAT_WIN`, all 3 domains `3/3`)**.
-- **`gemma4-e2b-mtp` (`UD-Q4_K_XL`):** **`60.49 -> 61.37 t/s` (`+1.45%`, med `+1.92%`)**.
+**Direct Live Bare-Metal Validation (`Slice W5-1E-v2` on Quadro P1000 `sm_61`):**
+Guided directly by this roofline diagnosis, `Slice W5-1E-v2` (`ORION_DISABLE_W5_MMQ=1`) raised `sm_61` `MMQ` `J=8..32` tile occupancy from `occ=2` (`16w`) to `occ=3/4` (`24w..32w`, cutting `Q8_0 J=8` from `104r` to `64r` with `0 B` PTX spill) plus selective `#pragma unroll` and a large-batch prefill fallback guard. Controlled 3-pair alternating A/B gating (`AB/BA/AB`, `3,896/3,896` `test-backend-ops` PASS, `4/5` presets `100% BIT_EXACT` with `1` late char-480 diff on `inkling2`, `VRAM <= 3,873 MiB`, `VmSwap = 0 kB`, `pp512` neutral) confirmed:
+- **`lfm3-dflash` (`Q8_0`, `J=8` `104r -> 64r`):** **`40.80 -> 45.00 t/s` (`+10.29%`, CI `[+9.81%, +10.78%]`, `3/3 STAT_WIN`, `BIT_EXACT`)**.
+- **`qwen36-35b-dflash` (`Q4_K` + `Q6_K`, `J=8..32` `occ=3/4`):** **`24.06 -> 26.66 t/s` (`+10.83%`, CI `[+4.92%, +16.74%]`, `3/3 STAT_WIN`, `BIT_EXACT`)**.
+- **`gemma4-e2b-mtp` (`UD-Q4_K_XL`):** **`60.76 -> 62.17 t/s` (`+2.32%`, CI `[+0.86%, +3.78%]`, `3/3 STAT_WIN`, `BIT_EXACT`)**.
+- *(Non-target neutral arms logged honestly: `gemma4-26b-mtp` `-2.68%` `1/3 NEUTRAL BIT_EXACT`, `inkling2-q4km-128k-solo` `-2.37%` `1/3 NEUTRAL`.)*
 
 ### 2.3 Opt-In `dag_solver.py` Integration & Honest Falsification Diagnostics
 
@@ -195,4 +198,4 @@ python3 -B scripts/privacy_audit.py .
 python3 -B scripts/repo_integrity_check.py .
 ```
 
-- **Status:** `143/143` unit tests PASS across both `tools/orion-opt-lab` and `exports/orion-opt-lab` (covering `test_instruction_roofline.py`, `test_dag_solver_v32.py`, `test_moe_cache_benchmark.py`, `test_log_ratio_and_ljung_box.py`, `test_nonparametric_gate.py`, and `test_holdout_eval.py`), `privacy_audit.py` CLEAN (`0` findings incl. PNG/SVG metadata), and `repo_integrity_check.py` CLEAN (`0` findings).
+- **Status:** `163/163` unit tests PASS in `exports/orion-opt-lab` (`154/154` in `tools/orion-opt-lab`, covering `test_instruction_roofline.py`, `test_dag_solver_v32.py`, `test_moe_cache_benchmark.py`, `test_log_ratio_and_ljung_box.py`, `test_nonparametric_gate.py`, `test_holdout_eval.py`, and `test_v33_measurement_funnel.py`), `privacy_audit.py` CLEAN (`0` findings incl. PNG/SVG metadata), and `repo_integrity_check.py` CLEAN (`0` findings).

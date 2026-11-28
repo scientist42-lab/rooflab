@@ -1968,7 +1968,7 @@ index 594da26..3905ec8 100644
 +
 +#endif // defined(__AVX2__)
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
-index 33193a5..75612b5 100644
+index 33193a5..c28a81e 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.c
 +++ b/ggml/src/ggml-cpu/ggml-cpu.c
 @@ -1544,38 +1544,187 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
@@ -2662,7 +2662,7 @@ index 33193a5..75612b5 100644
                          // Per-thread: VKQ accmulator (DV), partial M, partial S + intra-thread scratch for V, Q and VKQ
                          size_t n_chunks = n_tasks;
 -                        size_t decode   = sizeof(float)*(neq2*n_chunks*(2+DV) + n_tasks*(DK + 2*DV));
-+                        const int64_t nq_split = (node->src[0]->ne[1] <= 4) ? node->src[0]->ne[1] : 1;
++                        const int64_t nq_split = (node->src[0]->ne[1] <= 8) ? node->src[0]->ne[1] : 1;
 +                        size_t decode   = sizeof(float)*(nq_split*neq2*n_chunks*(2+DV) + n_tasks*(DK + 2*DV)) + n_tasks*CACHE_LINE_SIZE;
  
                          cur += MAX(prefill, decode);
@@ -3146,7 +3146,7 @@ index 2978340..8c76658 100644
              return true;
      }
 diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
-index cd81347..fa70014 100644
+index cd81347..1c68087 100644
 --- a/ggml/src/ggml-cpu/ops.cpp
 +++ b/ggml/src/ggml-cpu/ops.cpp
 @@ -1,6 +1,7 @@
@@ -4513,7 +4513,7 @@ index cd81347..fa70014 100644
  
      GGML_TENSOR_LOCALS(int64_t, neq, q,   ne)
      GGML_TENSOR_LOCALS(size_t,  nbq, q,   nb)
-@@ -9495,6 +10766,279 @@ static void ggml_compute_forward_flash_attn_ext_f16(
+@@ -9495,6 +10766,283 @@ static void ggml_compute_forward_flash_attn_ext_f16(
      const ggml_tensor * kv_rows = dst->src[5];
      const int64_t n_kv_cols = kv_rows ? kv_rows->ne[0] : nek1;
  
@@ -4609,8 +4609,13 @@ index cd81347..fa70014 100644
 +            }
 +        };
 +#endif
++        static const bool disable_w5_splitkv = []() {
++            const char * e = std::getenv("ORION_DISABLE_W5_LONGCTX_SPLITKV");
++            return e != nullptr && e[0] != '\0' && e[0] != '0';
++        }();
 +        const bool is_cand2_path = !is_pre_cand2_avx2;
-+        const int64_t split_max_q = is_cand2_path ? 4 : 1;
++        const int64_t orig_split_max_q = is_cand2_path ? 4 : 1;
++        const int64_t split_max_q = (!disable_w5_splitkv && use_q8_avx2 && nek1 >= 4096) ? 8 : orig_split_max_q;
 +        if (neq1 <= split_max_q && neq3 == 1 && (use_q8_avx2 || neq1 == 1)) {
 +            // Find active [active_lo, active_hi) span of mask in 64-bit chunks so split-KV balances all cores
 +            int64_t active_lo = 0;
@@ -4658,7 +4663,8 @@ index cd81347..fa70014 100644
 +            }
 +
 +            const int64_t active_span = active_hi - active_lo;
-+            const int64_t split_min   = (is_cand2_path && nek2 < nth) ? 128 : 512;
++            const bool    is_w5_ext   = (neq1 > orig_split_max_q);
++            const int64_t split_min   = is_w5_ext ? 4096 : ((is_cand2_path && nek2 < nth) ? 128 : 512);
 +            if (active_span >= split_min && nth > 1) {
 +                const int64_t chunk_size     = (active_span + nth - 1) / nth;
 +                const int64_t partial_size   = 2 + DV;
@@ -4678,13 +4684,10 @@ index cd81347..fa70014 100644
 +                    for (int64_t ik2 = 0; ik2 < nek2; ++ik2) {
 +#if defined(__AVX2__) && defined(__FMA__)
 +                        if (use_q8_avx2) {
-+                            if (rk2 > 8) {
-+                                for (int64_t t0 = 0; t0 < neq1; t0 += 2) {
-+                                    const int64_t nt = std::min<int64_t>(2, neq1 - t0);
-+                                    call_gqa_q8(0, ik2, t0, nt, ic_start, ic_end, ith == 0, chunk_partials, partial_stride);
-+                                }
-+                            } else {
-+                                call_gqa_q8(0, ik2, 0, neq1, ic_start, ic_end, ith == 0, chunk_partials, partial_stride);
++                            const int64_t t_step = std::min<int64_t>(8, std::max<int64_t>(1, 32 / rk2));
++                            for (int64_t t0 = 0; t0 < neq1; t0 += t_step) {
++                                const int64_t nt = std::min<int64_t>(t_step, neq1 - t0);
++                                call_gqa_q8(0, ik2, t0, nt, ic_start, ic_end, ith == 0, chunk_partials, partial_stride);
 +                            }
 +                        } else
 +#endif
@@ -4706,7 +4709,8 @@ index cd81347..fa70014 100644
 +
 +                ggml_barrier(params->threadpool);
 +                ggml_flash_attn_ext_reduce_partials(params, dst, nth, chunk_size, neq1);
-+            } else {
++                return;
++            } else if (!is_w5_ext) {
 +#if defined(__AVX2__) && defined(__FMA__)
 +                if (use_q8_avx2) {
 +                    const int64_t t_step   = (rk2 > 8) ? 2 : neq1;
@@ -4726,8 +4730,8 @@ index cd81347..fa70014 100644
 +                                dst, 0, ik2, 0, active_lo, active_hi, true, nullptr, 0);
 +                    }
 +                }
++                return;
 +            }
-+            return;
 +        }
 +
 +#if defined(__AVX2__) && defined(__FMA__)
@@ -4793,7 +4797,7 @@ index cd81347..fa70014 100644
      const bool kv_is_f32_or_f16 = (k->type == GGML_TYPE_F32 || k->type == GGML_TYPE_F16);
      const bool use_split_kv_path = !use_ref && !kv_rows && (neq1 == 1 && neq3 == 1) && kv_is_f32_or_f16 && (k->type == v->type) && q->type == GGML_TYPE_F32 && nek1 >= 512;
  
-@@ -9553,7 +11097,7 @@ static void ggml_compute_forward_flash_attn_ext_f16(
+@@ -9553,7 +11101,7 @@ static void ggml_compute_forward_flash_attn_ext_f16(
          const int64_t dr = (nr + nchunk - 1) / nchunk;
  
          static constexpr int64_t Q_TILE_SZ  = ggml_fa_tile_config::Q;
@@ -4802,7 +4806,7 @@ index cd81347..fa70014 100644
                                 (q->type == GGML_TYPE_F32 &&
                                  kv_is_f32_or_f16 &&
                                  k->type == v->type &&
-@@ -10512,6 +12056,10 @@ void ggml_compute_forward_glu(
+@@ -10512,6 +12060,10 @@ void ggml_compute_forward_glu(
              {
                  ggml_compute_forward_swiglu_clamp(params, dst);
              } break;
@@ -4813,7 +4817,7 @@ index cd81347..fa70014 100644
          default:
              {
                  GGML_ABORT("fatal error");
-@@ -11174,14 +12722,20 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
+@@ -11174,14 +12726,20 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
      // K (snapshot slot count) is an op param; state holds s0 only [S_v, S_v, H, n_seqs].
      const int64_t K = ggml_get_op_params_i32(dst, 0);
      GGML_ASSERT(K >= 1);
@@ -4836,7 +4840,7 @@ index cd81347..fa70014 100644
  
      // output layout: [attn_scores | new_states]
      // attn_scores: S_v * H * n_tokens * n_seqs    floats
-@@ -11191,6 +12745,14 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
+@@ -11191,6 +12749,14 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
      float * attn_out_base  = (float *)dst->data;
      float * state_out_base = (float *)dst->data + attn_score_elems;
  
@@ -4851,7 +4855,7 @@ index cd81347..fa70014 100644
      // snapshot slot mapping: slot 0 = most recent state, slot s = s tokens back.
      // When n_tokens < K only slots 0..n_tokens-1 are written; older slots are caller-owned.
  
-@@ -11213,17 +12775,61 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
+@@ -11213,17 +12779,61 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
          const int64_t iq3 = iv3 / rq3;
          const int64_t ik3 = iv3 / rk3;
  
@@ -4918,7 +4922,7 @@ index cd81347..fa70014 100644
          // attn output pointer for first token of this (head, seq)
          float * attn_data = attn_out_base + (iv3 * n_tokens * H + iv1) * S_v;
  
-@@ -11272,6 +12878,16 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
+@@ -11272,6 +12882,16 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
  
              attn_data += S_v * H; // advance to next token
  
@@ -4935,7 +4939,7 @@ index cd81347..fa70014 100644
              if (K > 1) {
                  const int64_t target_slot = n_tokens - 1 - t;
                  if (target_slot >= 0 && target_slot < K) {
-@@ -11281,6 +12897,23 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
+@@ -11281,6 +12901,23 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
                  }
              }
          }

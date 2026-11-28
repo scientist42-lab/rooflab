@@ -104,10 +104,34 @@ class TestPrivacyAuditProveIt(unittest.TestCase):
 
 class TestPatchExporterGates(unittest.TestCase):
     def test_scrub_patch_text_removes_user_paths_and_dashes(self) -> None:
-        raw = f"--- a/{'home'}/alice/ai-stack/foo.cpp\n+// path /{'home'}/alice/models/a.gguf \u2014 note\n"
+        raw = (
+            f"--- a/{'home'}/alice/ai-stack/foo.cpp\n"
+            f" // upstream context \u2014 keep verbatim\n"
+            f"-// upstream removed \u2013 keep verbatim\n"
+            f"+// path /{'home'}/alice/models/a.gguf \u2014 note\n"
+        )
         cleaned = scrub_patch_text(raw)
         self.assertNotIn("alice", cleaned)
-        self.assertNotIn("\u2014", cleaned)
+        lines = cleaned.splitlines()
+        self.assertIn("\u2014", lines[1])
+        self.assertIn("\u2013", lines[2])
+        self.assertNotIn("\u2014", lines[3])
+
+    def test_privacy_audit_allows_upstream_dash_context_in_patches_only(self) -> None:
+        pa = _load_privacy_audit()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "ok.patch").write_text(
+                "--- a/foo.cpp\n+++ b/foo.cpp\n@@ -1 +1 @@\n-// upstream \u2014 line\n+// clean - line\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(pa.scan_repo(root), [])
+            (root / "bad.patch").write_text(
+                "--- a/foo.cpp\n+++ b/foo.cpp\n@@ -1 +1 @@\n+// added \u2014 bad dash\n",
+                encoding="utf-8",
+            )
+            findings = pa.scan_repo(root)
+            self.assertTrue(any("bad.patch" in f and "FORBIDDEN_DASH" in f for f in findings), findings)
 
     def test_extract_kill_switches_and_bucket_classification(self) -> None:
         diff = "+const bool off = getenv(\"ORION_DISABLE_W4_MMVQ_MT\") != nullptr;\n+getenv(\"ORION_W3_GRAPH_STATS\");\n"
@@ -130,6 +154,15 @@ class TestLedgerInvariantsAndTamperDetection(unittest.TestCase):
                 append_entry(p, _sample_kept_entry(ab_pairs_won=2, ab_pairs_total=3))
             with self.assertRaises(ValueError):
                 append_entry(p, _sample_kept_entry(parity_status="KLD_PASS", kld_delta=0.02))
+            with self.assertRaises(ValueError):
+                append_entry(p, _sample_kept_entry(parity_status="BIT_EXACT_4OF5", kld_delta=None))
+            ok_partial = _sample_kept_entry(
+                slice_id="W5_PARTIAL_OK",
+                parity_status="BIT_EXACT_4OF5",
+                kld_delta=None,
+                metadata={"parity_exception_note": "4/5 presets 100% BIT_EXACT; 1 late tie; no KLD run."},
+            )
+            append_entry(p, ok_partial)
             errs = check_invariants({"verdict": "REVERTED", "slice_id": "X", "notes": "bad\u2014dash"})
             self.assertTrue(any("Forbidden dash" in e for e in errs))
 

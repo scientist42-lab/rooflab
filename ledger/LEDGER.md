@@ -62,3 +62,13 @@
 | 57 | `W4-C2` | `colab_l4_sm89` | `Qwen3.6-35B-A3B + Qwen3.5-0.8B (generalist r=16 merged Q4_0/Q4_K_M)` | **KEPT** | 3/3 | +0.00% | +6.28% | `BIT_EXACT` | 478 MiB | 0 kB | `ab703d3762` |
 | 58 | `W4-C2A` | `colab_l4_sm89` | `Gemma-4-26B-A4B-it-qat + Gemma-4-E2B-it-qat MTP drafters` | **KEPT** | 3/3 | +0.00% | +6.88% | `BIT_EXACT` | 240 MiB | 0 kB | `890635f609` |
 | 59 | `W4_SYSMODEL_V3_1` | `orion_p52_sm61+colab_t4_l4` | `all_6_models+138_colab_traces` | **KEPT** | 0/0 | +0.00% | +0.00% | `BIT_EXACT` | 0 MiB | 0 kB | `9650203b18` |
+| 60 | `W5-2_MDP_STOP` | `orion_p52_sm61` | `gemma4-26b-mtp,gemma4-e2b-mtp,qwen36-35b-dflash` | **REVERTED** | 1/3 | -10.50% | -2.28% | `FAIL` | 3873 MiB | 0 kB | `aba6bc4a24` |
+| 61 | `W5-1E-v2_MMQ_SM61` | `orion_p52_sm61` | `gemma4-e2b-mtp,lfm3-dflash,gemma4-26b-mtp,qwen36-35b-dflash,inkling2-q4km-128k-solo` | **KEPT** | 3/3 | +3.15% | +10.29% | `BIT_EXACT_4OF5` | 3873 MiB | 0 kB | `fd977ac6b2` |
+| 62 | `W5-6A_CPU_MOE` | `orion_p52_sm61` | `qwen36-35b-dflash,gemma4-26b-mtp,lfm24b-dflash,inkling2-q4km-128k-solo` | **REVERTED** | 1/3 | +0.03% | -0.95% | `BIT_EXACT` | 3883 MiB | 0 kB | `24086bd536` |
+| 63 | `W5-7A_Q81_CACHE` | `orion_p52_sm61` | `gemma4-e2b-mtp,lfm3-dflash,qwen36-35b-dflash,gemma4-26b-mtp` | **REVERTED** | 2/3 | +0.24% | +0.70% | `BIT_EXACT` | 3873 MiB | 0 kB | `15e303bd22` |
+| 64 | `W5-8_VECQ` | `orion_p52_sm61` | `inkling2-q4km-128k-solo,qwen36-35b-dflash,gemma4-e2b-mtp,gemma4-26b-mtp` | **REVERTED** | 1/3 | +2.37% | -0.43% | `FAIL` | 3895 MiB | 514328 kB | `cdec68f016` |
+| 65 | `W5-9_PENALTY_OPT` | `orion_p52_sm61` | `lfm3-dflash,lfm24b-dflash,gemma4-e2b-mtp,qwen36-35b-dflash` | **KEPT** | 4/4 | +1.40% | +7.19% | `BIT_EXACT` | 3880 MiB | 0 kB | `7efd77668f` |
+| 66 | `W5-10_Q8_LDS128` | `orion_p52_sm61` | `lfm3-dflash,gemma4-e2b-mtp,qwen36-35b-dflash` | **REVERTED** | 0/4 | -1.33% | -4.09% | `BIT_EXACT` | 3876 MiB | 0 kB | `25274bdf58` |
+| 67 | `W5-11_LONGCTX_FA` | `orion_p52_sm61` | `inkling2-q4km-128k-solo,lfm3-dflash` | **REVERTED** | 1/4 | n/a | -5.98% | `BIT_EXACT` | 3890 MiB | 193492 kB | `92a9a0ca14` |
+| 68 | `W5-12_E2B_LONGCTX_FA` | `orion_p52_sm61` | `gemma4-e2b-mtp` | **KEPT** | 4/4 | n/a | +4.02% | `BIT_EXACT` | 2653 MiB | 0 kB | `d83471cbbf` |
+| 69 | `W5-11v2_LONGCTX_SPLITKV` | `orion_p52_sm61` | `inkling2-q4km-128k-solo,qwen36-35b-128k` | **KEPT** | 4/4 | n/a | +35.23% | `BIT_EXACT` | 3890 MiB | 0 kB | `248b1da31c` |

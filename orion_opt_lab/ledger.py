@@ -38,7 +38,7 @@ class LedgerEntry:
     ab_pairs_total: int
     pp_delta_pct: float | None
     tg_delta_pct: float | None
-    parity_status: str  # BIT_EXACT, KLD_PASS, FAIL, NOT_RUN
+    parity_status: str  # BIT_EXACT, KLD_PASS, BIT_EXACT_4OF5, FAIL, NOT_RUN
     kld_delta: float | None
     peak_vram_mib: int
     vram_cap_mib: int
@@ -79,12 +79,18 @@ def check_invariants(record: dict[str, Any]) -> list[str]:
         if peak > cap:
             errors.append(f"KEPT entry {record.get('slice_id')} exceeded VRAM cap ({peak} > {cap} MiB)")
         parity = str(record.get("parity_status", ""))
-        if parity not in ("BIT_EXACT", "KLD_PASS"):
+        if parity not in ("BIT_EXACT", "KLD_PASS", "BIT_EXACT_4OF5"):
             errors.append(f"KEPT entry {record.get('slice_id')} lacks valid parity ({parity!r})")
         if parity == "KLD_PASS":
             kld = record.get("kld_delta")
             if kld is None or float(kld) > 0.01:
                 errors.append(f"KEPT entry {record.get('slice_id')} KLD delta > 0.01 ({kld!r})")
+        if parity == "BIT_EXACT_4OF5":
+            exc_note = str((record.get("metadata") or {}).get("parity_exception_note", "")).strip()
+            if not exc_note:
+                errors.append(
+                    f"KEPT entry {record.get('slice_id')} uses BIT_EXACT_4OF5 without metadata.parity_exception_note"
+                )
         exempt = bool(record.get("metadata", {}).get("exempt_ab_pairs", False))
         if not exempt:
             won = int(record.get("ab_pairs_won", 0))

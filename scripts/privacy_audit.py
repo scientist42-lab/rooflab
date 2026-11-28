@@ -73,8 +73,14 @@ def scan_repo(root: Path, deny_terms: list[str] | None = None) -> list[str]:
             text = p.read_text(encoding="utf-8")
         except UnicodeDecodeError:
             continue
+        is_patch = p.suffix.lower() == ".patch"
         for line_no, line in enumerate(text.splitlines(), 1):
             for label, pat in checks:
+                if is_patch and label == "FORBIDDEN_DASH":
+                    # Only enforce ASCII dashes on added (+) lines of unified diffs so
+                    # upstream context (' ') and removed (-) lines stay git-apply compatible.
+                    if not (line.startswith("+") and not line.startswith("+++ ")):
+                        continue
                 for m in pat.finditer(line):
                     val = m.group(0)
                     if label == "EMAIL_ADDRESS" and val.endswith("@users.noreply.github.com"):

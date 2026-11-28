@@ -5,9 +5,11 @@ from __future__ import annotations
 import json
 import math
 import unittest
+from pathlib import Path
 
 from orion_opt_lab.dag_solver import (
     SiliconModel,
+    _resolve_roofline_arch,
     cc_logged_bytes_dedup,
     gpu_mem_attainment,
     gpu_mem_attainment_details,
@@ -15,6 +17,7 @@ from orion_opt_lab.dag_solver import (
     predict_hybrid_step,
     xshare_skewed_occupancy,
 )
+from orion_opt_lab.instruction_roofline import predict_instruction_roofline
 from orion_opt_lab.holdout_eval import (
     HoldoutRecord,
     assert_disjoint_splits,
@@ -213,6 +216,84 @@ class TestDagSolverV32(unittest.TestCase):
         self.assertFalse(rep["underpredict_bias_flag"])
         self.assertLess(rep["mape_pct"], 10.0)
         self.assertTrue(math.isfinite(rep["z_wh"]))
+
+    def test_sm80_and_sm120_roofline_arch_resolution_and_a100_profile_roundtrip(self) -> None:
+        # Non-regression on P52 sm_61, T4 sm_75, L4 sm_89, and CPU-only
+        self.assertEqual(_resolve_roofline_arch(_p52_silicon()), "sm_61")
+        self.assertEqual(_resolve_roofline_arch(_t4_silicon()), "sm_75")
+        self.assertEqual(_resolve_roofline_arch(_l4_silicon()), "sm_89")
+        self.assertIsNone(_resolve_roofline_arch(SiliconModel(profile_id="cpu_only", gpu_cc_major=0)))
+
+        # sm_80 (A100) resolution via underscore tag, compact tag, and cc=8 high-SM/HBM fallback
+        a100_tag = SiliconModel(
+            profile_id="sm_80", bw_gpu_gbps=1717.10, gpu_cc_major=8, gpu_sm_count=108, gpu_l2_bytes=41943040
+        )
+        a100_compact = SiliconModel(
+            profile_id="colab_a100_sm80", bw_gpu_gbps=1717.10, gpu_cc_major=8, gpu_sm_count=108, gpu_l2_bytes=41943040
+        )
+        a100_fallback = SiliconModel(
+            profile_id="datacenter_hbm", bw_gpu_gbps=1702.23, gpu_cc_major=8, gpu_sm_count=108, gpu_l2_bytes=41943040
+        )
+        for m in (a100_tag, a100_compact, a100_fallback):
+            self.assertEqual(_resolve_roofline_arch(m), "sm_80")
+
+        # sm_120 (Blackwell) resolution via tag, compact tag, cc_major>=12, and from_silicon_json (omitted cc_major)
+        bw_tag = SiliconModel(
+            profile_id="sm_120", bw_gpu_gbps=1792.0, gpu_cc_major=12, gpu_sm_count=188, gpu_l2_bytes=100663296
+        )
+        bw_compact = SiliconModel(
+            profile_id="colab_g4_sm120", bw_gpu_gbps=1792.0, gpu_cc_major=12, gpu_sm_count=188, gpu_l2_bytes=100663296
+        )
+        bw_fallback = SiliconModel(
+            profile_id="blackwell_g4", bw_gpu_gbps=1792.0, gpu_cc_major=12, gpu_sm_count=188, gpu_l2_bytes=100663296
+        )
+        bw_from_json = SiliconModel.from_silicon_json({
+            "gpu_available": True,
+            "gpu_device": {
+                "arch": "sm_120",
+                "sm_count": 188,
+                "clock_khz": 2400000,
+                "l2_cache_bytes": 100663296,
+            },
+            "derived": {"gpu_mem": {"peak_read_gbps": 1792.0}, "cpu": {"peak_read_gbps": 60.0}},
+        })
+        self.assertEqual(bw_from_json.gpu_cc_major, 12)
+        for m in (bw_tag, bw_compact, bw_fallback, bw_from_json):
+            self.assertEqual(_resolve_roofline_arch(m), "sm_120")
+
+        # Exact Instruction Roofline wiring (zero fallback to sm_89!)
+        det_a100 = gpu_mem_attainment_details(a100_tag, 1, 200, quant_type="Q4_K_M")
+        exp_a100 = predict_instruction_roofline("sm_80", "Q4_K", batch_size=1)
+        self.assertEqual(det_a100["arch"], "sm_80")
+        self.assertEqual(det_a100["source"], "v32_instruction_roofline")
+        self.assertAlmostEqual(det_a100["eta"], exp_a100.eta_pred, places=4)
+        self.assertLess(det_a100["eta"], 0.55)  # Distinct from sm_89's ~0.845!
+
+        det_bw = gpu_mem_attainment_details(bw_from_json, 1, 200, quant_type="Q4_K_M")
+        exp_bw = predict_instruction_roofline("sm_120", "Q4_K", batch_size=1)
+        self.assertEqual(det_bw["arch"], "sm_120")
+        self.assertEqual(det_bw["source"], "v32_instruction_roofline")
+        self.assertAlmostEqual(det_bw["eta"], exp_bw.eta_pred, places=4)
+
+        # Roundtrip live sanitized profiles/colab_a100_sm80.json when bundled in the repo
+        prof_path = Path(__file__).resolve().parents[1] / "profiles" / "colab_a100_sm80.json"
+        if prof_path.is_file():
+            a100_prof = SiliconModel.from_silicon_json(prof_path)
+            self.assertEqual(a100_prof.profile_id, "sm_80")
+            self.assertEqual(a100_prof.gpu_cc_major, 8)
+            self.assertEqual(a100_prof.gpu_sm_count, 108)
+            self.assertEqual(a100_prof.gpu_l2_bytes, 41943040)
+            self.assertAlmostEqual(a100_prof.bw_gpu_gbps, 1717.1005, places=3)
+            self.assertEqual(_resolve_roofline_arch(a100_prof), "sm_80")
+            det_prof = gpu_mem_attainment_details(a100_prof, 1, 200, quant_type="Q4_K_M")
+            self.assertEqual(det_prof["arch"], "sm_80")
+            self.assertAlmostEqual(det_prof["eta"], exp_a100.eta_pred, places=4)
+            step_a100 = predict_hybrid_step(
+                a100_prof, gpu_bytes=4.9e9, cpu_bytes=0.0, n_gpu_launches=300, batch_size=1, quant_type="Q4_K_M"
+            )
+            self.assertEqual(step_a100["eta_source"], "v32_instruction_roofline")
+            self.assertAlmostEqual(step_a100["eta_gpu_mem"], exp_a100.eta_pred, places=4)
+            json.dumps(step_a100, allow_nan=False)
 
 
 if __name__ == "__main__":

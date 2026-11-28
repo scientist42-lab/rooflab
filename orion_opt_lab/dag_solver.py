@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
@@ -85,15 +86,17 @@ class SiliconModel:
         knee_v = ll.get("b_knee_20pct_gbps")
         arch_str = str(gdev.get("arch") or "cpu_only")
         cc_maj = int(gdev.get("cc_major") or 0)
-        if cc_maj == 0 and arch_str.startswith("sm_") and len(arch_str) >= 4 and arch_str[3].isdigit():
-            cc_maj = int(arch_str[3])
+        if cc_maj == 0 and arch_str.startswith("sm_"):
+            suffix = arch_str[3:]
+            if suffix.isdigit():
+                cc_maj = int(suffix[:-1]) if len(suffix) >= 2 else int(suffix)
         sm_cnt = max(0, int(gdev.get("sm_count") or 0))
         clk_khz = float(gdev.get("clock_khz") or 0.0)
         fp32_tflops = 0.0
         quant_tops = 0.0
         if cc_maj > 0 and sm_cnt > 0:
             clk_ghz = max(0.5, clk_khz / 1e6) if clk_khz > 0.0 else 1.5
-            cores_per_sm = 128 if cc_maj in (6, 8, 9) else 64
+            cores_per_sm = 128 if cc_maj in (6, 8, 9, 12) else 64
             fp32_tflops = (float(sm_cnt) * float(cores_per_sm) * 2.0 * clk_ghz) / 1000.0
             quant_tops = fp32_tflops * (8.0 if cc_maj >= 7 else 4.0)
         gpu_l2 = max(0, int(gdev.get("l2_cache_bytes") or 0))
@@ -532,8 +535,11 @@ def _normalize_quant_type(quant_type: str | None) -> str | None:
 
 def _resolve_roofline_arch(model: SiliconModel) -> str | None:
     pid = str(model.profile_id or "").lower()
-    for arch in ("sm_61", "sm_75", "sm_89"):
-        if arch in pid:
+    # Match explicit GPU_ARCH_SPECS keys longest-first (sm_120 before sm_80/sm_89/sm_75/sm_61),
+    # accepting both underscore ("sm_80") and compact ("sm80") tags with digit boundaries.
+    for arch in sorted(GPU_ARCH_SPECS, key=len, reverse=True):
+        compact = arch.replace("_", "")
+        if re.search(rf"(?<![0-9])(?:{re.escape(arch)}|{re.escape(compact)})(?![0-9])", pid):
             return arch
     cc = int(model.gpu_cc_major or 0)
     if cc <= 0:
@@ -542,6 +548,11 @@ def _resolve_roofline_arch(model: SiliconModel) -> str | None:
         return "sm_61"
     if cc == 7:
         return "sm_75"
+    if cc >= 12 and "sm_120" in GPU_ARCH_SPECS:
+        return "sm_120"
+    if cc == 8 and "sm_80" in GPU_ARCH_SPECS:
+        if "a100" in pid or (int(model.gpu_sm_count or 0) >= 100 and float(model.bw_gpu_gbps or 0.0) >= 1000.0):
+            return "sm_80"
     return "sm_89"
 
 
@@ -593,7 +604,7 @@ def gpu_mem_attainment_details(
                         )
                 eta = max(0.52, eta_ir) if b_int > 8 else eta_ir
             else:
-                # Tensor-Core GPUs (sm_75/sm_89): anchor B=1 on exact MMVQ Instruction Roofline,
+                # Tensor-Core GPUs (sm_75/sm_80/sm_89/sm_120): anchor B=1 on exact MMVQ Instruction Roofline,
                 # then scale smoothly to L2/Tensor-Core wide-batch ceiling for B>=2.
                 ir = predict_instruction_roofline(arch, q_norm, batch_size=1)
                 s_b = max(0.0, min(1.0, math.log2(max(1.0, float(b_int))) / 6.0))
