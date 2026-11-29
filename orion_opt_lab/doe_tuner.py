@@ -23,7 +23,16 @@ import math
 from dataclasses import asdict, dataclass
 from typing import Any
 
-import numpy as np
+try:
+    import numpy as np
+except ImportError:  # pragma: no cover - optional dependency
+    np = None  # type: ignore[assignment]
+
+
+def _require_numpy() -> Any:
+    if np is None:
+        raise ImportError("numpy is required for Morris DoE screening; install numpy")
+    return np
 
 
 @dataclass
@@ -117,7 +126,7 @@ def generate_morris_design(
         if len(f.levels) < 2:
             raise ValueError(f"Factor {f.name!r} must have at least 2 levels")
 
-    rng = np.random.default_rng(seed)
+    rng = _require_numpy().random.default_rng(seed)
     d = len(factors)
     runs: list[dict[str, Any]] = []
     run_idx = 0
@@ -195,16 +204,17 @@ def analyze_morris(
         ee = (float(responses[i]) - float(responses[i - 1])) / delta
         effects[row["changed_factor"]].append(ee)
 
+    np_mod = _require_numpy()
     ranked: list[dict[str, Any]] = []
     max_mu_star = 0.0
     for f in factors:
-        ees = np.asarray(effects[f.name], dtype=np.float64)
+        ees = np_mod.asarray(effects[f.name], dtype=np_mod.float64)
         if ees.size == 0:
             mu, mu_star, sigma = 0.0, 0.0, 0.0
         else:
-            mu = float(np.mean(ees))
-            mu_star = float(np.mean(np.abs(ees)))
-            sigma = float(np.std(ees, ddof=1)) if ees.size >= 2 else 0.0
+            mu = float(np_mod.mean(ees))
+            mu_star = float(np_mod.mean(np_mod.abs(ees)))
+            sigma = float(np_mod.std(ees, ddof=1)) if ees.size >= 2 else 0.0
         max_mu_star = max(max_mu_star, mu_star)
         ranked.append(
             {
@@ -294,16 +304,16 @@ def analyze_taguchi(
     factors = [Factor(**f) for f in design["factors"]]
     if len(runs) != len(responses):
         raise ValueError("runs and responses must have identical length")
-    y = np.asarray(responses, dtype=np.float64)
-    if np.any(y <= 0.0):
+    y = [float(v) for v in responses]
+    if not y or any((not math.isfinite(v)) or v <= 0.0 for v in y):
         raise ValueError("All responses must be strictly positive")
 
-    grand_mean = float(np.mean(y))
+    grand_mean = sum(y) / float(len(y))
     # Per-run S/N ratio (dB)
     if higher_is_better:
-        sn_runs = -10.0 * np.log10(1.0 / (y ** 2))
+        sn_runs = [-10.0 * math.log10(1.0 / (v * v)) for v in y]
     else:
-        sn_runs = -10.0 * np.log10(y ** 2)
+        sn_runs = [-10.0 * math.log10(v * v) for v in y]
 
     factor_effects: list[dict[str, Any]] = []
     best_params: dict[str, Any] = {}
@@ -317,11 +327,11 @@ def analyze_taguchi(
         best_mean_for_add = grand_mean
 
         for li, lv in enumerate(f.levels):
-            mask = np.array([r["level_indices"][fi] == li for r in runs], dtype=bool)
-            if not np.any(mask):
+            idxs = [idx for idx, r in enumerate(runs) if r["level_indices"][fi] == li]
+            if not idxs:
                 continue
-            m_y = float(np.mean(y[mask]))
-            m_sn = float(np.mean(sn_runs[mask]))
+            m_y = sum(y[idx] for idx in idxs) / float(len(idxs))
+            m_sn = sum(sn_runs[idx] for idx in idxs) / float(len(idxs))
             level_means[str(lv)] = round(m_y, 4)
             level_sn[str(lv)] = round(m_sn, 3)
             if (higher_is_better and m_y > best_val) or (not higher_is_better and m_y < best_val):
@@ -344,7 +354,7 @@ def analyze_taguchi(
         )
 
     factor_effects.sort(key=lambda x: x["response_delta"], reverse=True)
-    best_obs_idx = int(np.argmax(y) if higher_is_better else np.argmin(y))
+    best_obs_idx = max(range(len(y)), key=lambda i: y[i]) if higher_is_better else min(range(len(y)), key=lambda i: y[i])
 
     return {
         "array": design["array"],

@@ -22,6 +22,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import struct
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -44,20 +45,51 @@ QUANT_BYTES_PER_WEIGHT: dict[str, float] = {
     "F32": 4.0,
     "F16": 2.0,
     "BF16": 2.0,
+    "F8_E4M3": 1.0,
     "Q8_0": 34.0 / 32.0,
     "Q6_K": 210.0 / 256.0,
     "Q5_K": 176.0 / 256.0,
+    "Q5_1": 24.0 / 32.0,
+    "Q5_0": 22.0 / 32.0,
     "Q4_K": 144.0 / 256.0,
     "Q4_K_M": 144.0 / 256.0,
     "Q4_K_S": 144.0 / 256.0,
+    "Q4_1": 20.0 / 32.0,
     "Q4_0": 18.0 / 32.0,
+    "IQ4_NL": 18.0 / 32.0,
     "IQ4_XS": 136.0 / 256.0,
+    "MXFP4": 17.0 / 32.0,
+    "NVFP4": 36.0 / 64.0,
     "Q3_K": 110.0 / 256.0,
+    "IQ3_S": 110.0 / 256.0,
+    "IQ3_XXS": 98.0 / 256.0,
     "Q2_K": 84.0 / 256.0,
+    "Q2_0": 18.0 / 64.0,
+    "IQ2_S": 82.0 / 256.0,
+    "IQ2_XS": 74.0 / 256.0,
+    "IQ2_XXS": 66.0 / 256.0,
+    "TQ2_0": 66.0 / 256.0,
+    "TQ1_0": 54.0 / 256.0,
+    "IQ1_M": 56.0 / 256.0,
+    "IQ1_S": 50.0 / 256.0,
+    "Q1_0": 18.0 / 128.0,
 }
 
-# Pure-stdlib GGUF v2/v3 fallback tables (used only if optimize cannot be imported)
+_EMPIRICAL_MRC_GAMMA: dict[str, float] = {
+    "qwen36-35b-a3b": 0.246,
+    "qwen35moe": 0.246,
+    "inkling2-mini-256k": 0.283,
+    "inkling2": 0.283,
+    "inkling2_loop": 0.283,
+    "gemma4-26b-a4b": 0.319,
+    "gemma4moe": 0.319,
+    "lfm25-24b-a2b": 0.402,
+    "lfm2moe": 0.402,
+}
+
+# Pure-stdlib GGUF v2/v3 tables (zero numpy dependency)
 _GGUF_MAGIC = b"GGUF"
+_RE_SHARD_GGUF = re.compile(r"^(?P<base>.+)-(?P<idx>\d{4,6})-of-(?P<total>\d{4,6})\.gguf$", re.IGNORECASE)
 _SCALAR_FMT: dict[int, tuple[str, int]] = {
     0: ("<B", 1),
     1: ("<b", 1),
@@ -86,8 +118,34 @@ _GGML_TYPES: dict[int, tuple[str, int, int]] = {
     13: ("Q5_K", 256, 176),
     14: ("Q6_K", 256, 210),
     15: ("Q8_K", 256, 292),
+    16: ("IQ2_XXS", 256, 66),
+    17: ("IQ2_XS", 256, 74),
+    18: ("IQ3_XXS", 256, 98),
+    19: ("IQ1_S", 256, 50),
+    20: ("IQ4_NL", 32, 18),
+    21: ("IQ3_S", 256, 110),
+    22: ("IQ2_S", 256, 82),
     23: ("IQ4_XS", 256, 136),
+    24: ("I8", 1, 1),
+    25: ("I16", 1, 2),
+    26: ("I32", 1, 4),
+    27: ("I64", 1, 8),
+    28: ("F64", 1, 8),
+    29: ("IQ1_M", 256, 56),
     30: ("BF16", 1, 2),
+    31: ("Q4_0_4_4", 32, 18),
+    32: ("Q4_0_4_8", 32, 18),
+    33: ("Q4_0_8_8", 32, 18),
+    34: ("TQ1_0", 256, 54),
+    35: ("TQ2_0", 256, 66),
+    36: ("IQ4_NL_4_4", 32, 18),
+    37: ("IQ4_NL_4_8", 32, 18),
+    38: ("IQ4_NL_8_8", 32, 18),
+    39: ("MXFP4", 32, 17),
+    40: ("NVFP4", 64, 36),
+    41: ("Q1_0", 128, 18),
+    42: ("Q2_0", 64, 18),
+    43: ("F8_E4M3", 1, 1),
 }
 
 
@@ -103,6 +161,7 @@ class FitHardwareEnvelope:
     graph_vram_floor_mib: float = 144.0
     runtime_overhead_mib: float = 340.0
     description: str = ""
+    provenance: str = "PRIOR"
 
 
 @dataclass(frozen=True)
@@ -128,6 +187,9 @@ class FitModelSpec:
     native_ctx: int = 131072
     mrc_gamma: float = 0.31
     source: str = "catalog"
+    vision_projector_mib: float = 0.0
+    shard_count: int = 1
+    is_mla: bool = False
 
     @property
     def is_sparse_moe(self) -> bool:
@@ -179,6 +241,7 @@ class FitResult:
     pct_silicon_ceiling: float
     bottleneck: str
     reason: str
+    vision_projector_mib: float = 0.0
 
 
 def _make_builtin_envelopes() -> dict[str, FitHardwareEnvelope]:
@@ -592,6 +655,140 @@ REFERENCE_FIT_CATALOG: tuple[FitModelSpec, ...] = (
 )
 
 
+def _first_finite_float(candidates: Sequence[tuple[dict[str, Any] | None, str]]) -> float | None:
+    """Return the first finite non-boolean numeric value from (mapping, key) pairs."""
+    for mapping, key in candidates:
+        if not isinstance(mapping, dict) or key not in mapping:
+            continue
+        val = mapping.get(key)
+        if val is None or isinstance(val, bool):
+            continue
+        try:
+            fv = float(val)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(fv):
+            return fv
+    return None
+
+
+def _detect_silicon_json_provenance(raw: dict[str, Any]) -> str:
+    """Return 'MEASURED' if silicon JSON contains measured probe evidence, else 'PRIOR'."""
+    if raw.get("synthetic") is True:
+        return "PRIOR"
+    prov_raw = str(raw.get("provenance") or "").strip().upper()
+    if prov_raw == "PRIOR":
+        return "PRIOR"
+    if prov_raw == "MEASURED":
+        return "MEASURED"
+
+    probe_results = raw.get("probe_results")
+    if isinstance(probe_results, dict) and probe_results:
+        if probe_results.get("synthetic") is True:
+            return "PRIOR"
+        if probe_results.get("measured") is True or probe_results.get("ok") is True:
+            return "MEASURED"
+        for sub in probe_results.values():
+            if isinstance(sub, dict) and not sub.get("synthetic") and (sub.get("ok") is True or sub.get("measured") is True):
+                return "MEASURED"
+
+    if raw.get("probe_binary"):
+        return "MEASURED"
+
+    for pk in (
+        "probe1_cpu_imc",
+        "probe2_pcie_bus",
+        "probe3_coupled_contention",
+        "probe4_gpu_control_path",
+        "probe5_gpu_mem_controller",
+        "probe6_thermal_coupling",
+    ):
+        blk = raw.get(pk)
+        if not isinstance(blk, dict) or not blk:
+            continue
+        if blk.get("synthetic") is True or blk.get("ok") is False or blk.get("measured") is False:
+            continue
+        if blk.get("ok") is True or blk.get("measured") is True:
+            return "MEASURED"
+        for val in blk.values():
+            if isinstance(val, dict) and ("median" in val or "n" in val):
+                return "MEASURED"
+            if isinstance(val, list) and len(val) > 0:
+                return "MEASURED"
+
+    der = raw.get("derived")
+    if isinstance(der, dict):
+        ll = ((der.get("cpu") or {}).get("loaded_latency") or {}) if isinstance(der.get("cpu"), dict) else {}
+        lg = ((der.get("gpu_control") or {}).get("loggp") or {}) if isinstance(der.get("gpu_control"), dict) else {}
+        if (isinstance(ll, dict) and ll.get("ok") is True and not ll.get("synthetic")) or (
+            isinstance(lg, dict) and lg.get("ok") is True and not lg.get("synthetic")
+        ):
+            return "MEASURED"
+
+    return "PRIOR"
+
+
+def _normalize_silicon_json_for_solver(raw: dict[str, Any]) -> dict[str, Any]:
+    """Normalize diverse silicon JSON schemas (profiles/*.json, device_meta/probe_results, legacy) for SiliconModel."""
+    norm: dict[str, Any] = dict(raw)
+    dev_meta = raw.get("device_meta") if isinstance(raw.get("device_meta"), dict) else {}
+    gpu_dev = raw.get("gpu_device") if isinstance(raw.get("gpu_device"), dict) else {}
+    gdev = {**dev_meta, **gpu_dev}
+    if gdev:
+        norm["gpu_device"] = gdev
+
+    if "gpu_available" not in norm:
+        arch_s = str(gdev.get("arch") or "").strip().lower()
+        has_vram = (_first_finite_float([
+            (gdev, "total_vram_mib"),
+            (gdev, "vram_total_mib"),
+            (gdev, "usable_vram_mib"),
+            (gdev, "free_vram_mib"),
+            (gdev, "vram_mib"),
+            (gdev, "total_vram_bytes"),
+            (gdev, "total_global_mem_bytes"),
+            (raw, "total_vram_mib"),
+            (raw, "total_vram_bytes"),
+        ]) or 0.0) > 0.0
+        norm["gpu_available"] = bool(has_vram or (arch_s and arch_s not in ("cpu", "cpu_only")))
+
+    probe_results = raw.get("probe_results") if isinstance(raw.get("probe_results"), dict) else {}
+    if probe_results:
+        der = dict(norm.get("derived") or {}) if isinstance(norm.get("derived"), dict) else {}
+        cpu_d = dict(der.get("cpu") or {}) if isinstance(der.get("cpu"), dict) else {}
+        gmem_d = dict(der.get("gpu_mem") or {}) if isinstance(der.get("gpu_mem"), dict) else {}
+        pcie_d = dict(der.get("pcie") or {}) if isinstance(der.get("pcie"), dict) else {}
+        if isinstance(probe_results.get("cpu"), dict):
+            for k, v in probe_results["cpu"].items():
+                cpu_d.setdefault(k, v)
+        if isinstance(probe_results.get("cpu_imc"), dict):
+            for k, v in probe_results["cpu_imc"].items():
+                cpu_d.setdefault(k, v)
+        if "bw_cpu_gbps" in probe_results and "peak_read_gbps" not in cpu_d:
+            cpu_d["peak_read_gbps"] = probe_results["bw_cpu_gbps"]
+        if isinstance(probe_results.get("gpu_mem"), dict):
+            for k, v in probe_results["gpu_mem"].items():
+                gmem_d.setdefault(k, v)
+        if isinstance(probe_results.get("gpu_mem_controller"), dict):
+            for k, v in probe_results["gpu_mem_controller"].items():
+                gmem_d.setdefault(k, v)
+        if "bw_gpu_gbps" in probe_results and "peak_read_gbps" not in gmem_d:
+            gmem_d["peak_read_gbps"] = probe_results["bw_gpu_gbps"]
+        if isinstance(probe_results.get("pcie"), dict):
+            for k, v in probe_results["pcie"].items():
+                pcie_d.setdefault(k, v)
+        if cpu_d:
+            der["cpu"] = cpu_d
+        if gmem_d:
+            der["gpu_mem"] = gmem_d
+        if pcie_d:
+            der["pcie"] = pcie_d
+        if der:
+            norm["derived"] = der
+
+    return norm
+
+
 def resolve_fit_hardware(
     target: FitHardwareEnvelope | SiliconModel | str | Path = "p52",
     *,
@@ -622,6 +819,7 @@ def resolve_fit_hardware(
             graph_vram_floor_mib=0.0 if target.is_uma or base.topology == "cpu_only" else base.graph_vram_floor_mib,
             runtime_overhead_mib=base.runtime_overhead_mib,
             description=base.description,
+            provenance="PRIOR",
         )
     elif isinstance(target, (str, Path)):
         s = str(target).strip()
@@ -636,24 +834,167 @@ def resolve_fit_hardware(
                     f"Built-ins: {sorted(FIT_HARDWARE_PROFILES)}"
                 )
             raw = json.loads(p.read_text(encoding="utf-8"))
-            sil = SiliconModel.from_silicon_json(raw)
-            gdev = raw.get("gpu_device") or {}
-            hmem = raw.get("host_memory") or raw.get("memory") or {}
-            total_vram_b = float(gdev.get("total_vram_bytes") or gdev.get("total_global_mem_bytes") or 0.0)
-            total_vram_mib = float(gdev.get("vram_mib") or (total_vram_b / (1024.0 * 1024.0)) or 0.0)
-            host_mib = float(hmem.get("total_mib") or (float(hmem.get("total_bytes") or 0.0) / (1024.0 * 1024.0)) or 31836.0)
-            inferred = resolve_fit_hardware(sil)
-            vram_cap = max(0.0, total_vram_mib * 0.94) if total_vram_mib > 0.0 else inferred.vram_usable_mib
-            host_cap = max(1024.0, host_mib * 0.86) if host_mib > 0.0 else inferred.host_ram_usable_mib
+            norm_raw = _normalize_silicon_json_for_solver(raw)
+            sil = SiliconModel.from_silicon_json(norm_raw)
+            provenance = _detect_silicon_json_provenance(raw)
+
+            dev_meta = raw.get("device_meta") if isinstance(raw.get("device_meta"), dict) else {}
+            gpu_dev = raw.get("gpu_device") if isinstance(raw.get("gpu_device"), dict) else {}
+            gdev = {**dev_meta, **gpu_dev}
+            hmeta = raw.get("host_meta") if isinstance(raw.get("host_meta"), dict) else {}
+            hmem = raw.get("host_memory") if isinstance(raw.get("host_memory"), dict) else (
+                raw.get("memory") if isinstance(raw.get("memory"), dict) else {}
+            )
+            hcpu = raw.get("host_cpu") if isinstance(raw.get("host_cpu"), dict) else {}
+            p1 = raw.get("probe1_cpu_imc") if isinstance(raw.get("probe1_cpu_imc"), dict) else {}
+            der = raw.get("derived") if isinstance(raw.get("derived"), dict) else {}
+            dcpu = der.get("cpu") if isinstance(der.get("cpu"), dict) else {}
+            probe_results = raw.get("probe_results") if isinstance(raw.get("probe_results"), dict) else {}
+            vn_prof = raw.get("vn_profile") if isinstance(raw.get("vn_profile"), dict) else {}
+            vn_tiers = vn_prof.get("tiers") if isinstance(vn_prof.get("tiers"), dict) else {}
+            vn_vram = vn_tiers.get("vram") if isinstance(vn_tiers.get("vram"), dict) else {}
+            vn_uma = vn_tiers.get("uma") if isinstance(vn_tiers.get("uma"), dict) else {}
+            vn_ram = vn_tiers.get("host_ram") if isinstance(vn_tiers.get("host_ram"), dict) else {}
+
+            has_gpu = bool(norm_raw.get("gpu_available"))
+            is_uma = bool(gdev.get("integrated", False) or sil.is_uma)
+            arch_low = str(gdev.get("arch") or sil.gpu_arch or sil.profile_id or "").strip().lower()
+            gpu_name_low = str(gdev.get("name") or "").strip().lower()
+            vendor_low = str(gdev.get("vendor") or "").strip().lower()
+
+            if not has_gpu or arch_low in ("cpu", "cpu_only"):
+                topology = "cpu_only"
+            elif is_uma:
+                if "apple" in arch_low or "metal" in arch_low or "apple" in gpu_name_low or vendor_low == "apple":
+                    topology = "uma_apple_metal"
+                else:
+                    topology = "uma_amd_apu"
+            elif arch_low.startswith("gfx") or vendor_low == "amd":
+                topology = "discrete_rocm"
+            else:
+                topology = "discrete_cuda"
+
+            # Parse total & usable VRAM across v2 profiles/*.json, device_meta, probe_results, and legacy schemas
+            total_vram_mib = _first_finite_float([
+                (gdev, "total_vram_mib"),
+                (gdev, "vram_total_mib"),
+                (gdev, "vram_mib"),
+                (raw, "total_vram_mib"),
+                (probe_results, "total_vram_mib"),
+                (vn_vram, "capacity_mib"),
+                (vn_uma, "capacity_mib"),
+            ])
+            if total_vram_mib is None:
+                total_vram_b = _first_finite_float([
+                    (gdev, "total_vram_bytes"),
+                    (gdev, "total_global_mem_bytes"),
+                    (raw, "total_vram_bytes"),
+                    (probe_results, "total_vram_bytes"),
+                ])
+                if total_vram_b is not None:
+                    total_vram_mib = total_vram_b / (1024.0 * 1024.0)
+
+            explicit_usable_vram = _first_finite_float([
+                (gdev, "usable_vram_mib"),
+                (gdev, "gpu_usable_vram_mib"),
+                (raw, "usable_vram_mib"),
+                (probe_results, "usable_vram_mib"),
+            ])
+            free_vram_mib = _first_finite_float([
+                (gdev, "free_vram_mib"),
+                (gdev, "vram_free_mib"),
+                (probe_results, "free_vram_mib"),
+            ])
+            gtt_total_mib = _first_finite_float([(gdev, "gtt_total_mib")])
+            gtt_free_mib = _first_finite_float([(gdev, "gtt_free_mib")])
+
+            if topology == "cpu_only":
+                vram_cap = 0.0
+            elif explicit_usable_vram is not None and explicit_usable_vram >= 0.0:
+                vram_cap = float(explicit_usable_vram)
+            elif is_uma and gtt_total_mib is not None and gtt_total_mib > float(total_vram_mib or 0.0):
+                if gtt_free_mib is not None or free_vram_mib is not None:
+                    vram_cap = max(0.0, float(free_vram_mib or total_vram_mib or 0.0) + float(gtt_free_mib or gtt_total_mib or 0.0))
+                else:
+                    vram_cap = max(0.0, (float(total_vram_mib or 0.0) + float(gtt_total_mib)) * 0.94)
+            elif free_vram_mib is not None and free_vram_mib > 0.0:
+                vram_cap = float(free_vram_mib)
+                if total_vram_mib is not None and total_vram_mib > 0.0:
+                    vram_cap = min(vram_cap, float(total_vram_mib))
+            elif total_vram_mib is not None and total_vram_mib > 0.0:
+                vram_cap = float(total_vram_mib) * 0.94
+            else:
+                vram_cap = 0.0
+
+            # Parse host RAM across host_meta, probe1_cpu_imc, derived.cpu, vn_profile, and legacy host_memory
+            explicit_usable_ram = _first_finite_float([
+                (hmeta, "usable_ram_mib"),
+                (hmem, "usable_mib"),
+                (hmem, "usable_ram_mib"),
+                (raw, "usable_ram_mib"),
+                (probe_results, "usable_ram_mib"),
+            ])
+            if explicit_usable_ram is not None and explicit_usable_ram >= 0.0:
+                host_cap = float(explicit_usable_ram)
+            else:
+                host_total_mib = _first_finite_float([
+                    (hmeta, "total_ram_mib"),
+                    (p1, "total_ram_mib"),
+                    (dcpu, "total_ram_mib"),
+                    (hmem, "total_mib"),
+                    (hmem, "total_ram_mib"),
+                    (hcpu, "total_ram_mib"),
+                    (vn_ram, "capacity_mib"),
+                    (raw, "total_ram_mib"),
+                    (probe_results, "total_ram_mib"),
+                ])
+                if host_total_mib is None:
+                    host_total_b = _first_finite_float([
+                        (hmeta, "total_ram_bytes"),
+                        (hmem, "total_bytes"),
+                        (raw, "total_ram_bytes"),
+                    ])
+                    if host_total_b is not None:
+                        host_total_mib = host_total_b / (1024.0 * 1024.0)
+                if host_total_mib is not None and host_total_mib > 0.0:
+                    host_cap = float(host_total_mib) * 0.86
+                else:
+                    avail_ram = _first_finite_float([
+                        (hmeta, "available_ram_mib"),
+                        (hmeta, "avail_ram_mib"),
+                        (dcpu, "avail_ram_mib"),
+                        (hmem, "available_mib"),
+                    ])
+                    host_cap = max(0.0, float(avail_ram)) if (avail_ram is not None and avail_ram > 0.0) else 0.0
+
+            default_floor = 0.0 if topology in ("cpu_only", "uma_amd_apu", "uma_apple_metal", "discrete_rocm") else (
+                72.0 if sil.gpu_cc_major == 6 else 144.0
+            )
+            default_overhead = (
+                512.0
+                if topology == "cpu_only"
+                else (800.0 if topology == "uma_amd_apu" else (340.0 if sil.gpu_cc_major == 6 else 650.0))
+            )
+            resolved_floor = _first_finite_float([
+                (raw, "graph_vram_floor_mib"),
+                (gdev, "graph_vram_floor_mib"),
+            ])
+            resolved_overhead = _first_finite_float([
+                (raw, "runtime_overhead_mib"),
+                (vn_prof, "runtime_overhead_mib"),
+                (gdev, "runtime_overhead_mib"),
+            ])
+
             env = FitHardwareEnvelope(
-                name=str(gdev.get("name") or f"JSON ({sil.profile_id})"),
-                topology=inferred.topology,
+                name=str(gdev.get("name") or hmeta.get("cpu_model") or f"JSON ({sil.profile_id})"),
+                topology=topology,
                 silicon=sil,
-                vram_usable_mib=round(vram_cap, 1),
-                host_ram_usable_mib=round(host_cap, 1),
-                graph_vram_floor_mib=inferred.graph_vram_floor_mib,
-                runtime_overhead_mib=inferred.runtime_overhead_mib,
-                description=f"Loaded from {p.name}",
+                vram_usable_mib=round(max(0.0, vram_cap), 1),
+                host_ram_usable_mib=round(max(0.0, host_cap), 1),
+                graph_vram_floor_mib=float(default_floor if resolved_floor is None else max(0.0, resolved_floor)),
+                runtime_overhead_mib=float(default_overhead if resolved_overhead is None else max(0.0, resolved_overhead)),
+                description=f"Loaded from {p.name} (provenance={provenance})",
+                provenance=provenance,
             )
     else:
         raise TypeError(f"Unsupported hardware target type: {type(target).__name__}")
@@ -667,6 +1008,7 @@ def resolve_fit_hardware(
         graph_vram_floor_mib=float(env.graph_vram_floor_mib if graph_vram_floor_mib is None else max(0.0, graph_vram_floor_mib)),
         runtime_overhead_mib=float(env.runtime_overhead_mib if runtime_overhead_mib is None else max(0.0, runtime_overhead_mib)),
         description=env.description,
+        provenance=env.provenance,
     )
 
 
@@ -707,8 +1049,17 @@ def _read_kv_val(f: BinaryIO, vtype: int) -> Any:
     raise ValueError(f"Unsupported GGUF value type: {vtype}")
 
 
-def _read_gguf_stdlib_fallback(path: Path) -> FitModelSpec:
-    """Pure-stdlib GGUF v2/v3 header + tensor table parser (0 MiB VRAM, zero numpy)."""
+def _is_projector_tensor(tname: str) -> bool:
+    low = tname.lower()
+    return (
+        low.startswith(("vision.", "clip.", "mmproj.", "visual.", "v."))
+        or "mm_projector" in low
+        or "vision_model" in low
+    )
+
+
+def _parse_single_gguf_raw(path: Path) -> dict[str, Any]:
+    """Pure-stdlib GGUF v2/v3 header + tensor table parser returning raw metadata & byte sums."""
     with path.open("rb") as f:
         if _read_exact(f, 4) != _GGUF_MAGIC:
             raise ValueError(f"Not a valid GGUF file: {path.name}")
@@ -719,30 +1070,10 @@ def _read_gguf_stdlib_fallback(path: Path) -> FitModelSpec:
         for _ in range(kv_count):
             k = _read_str(f)
             (vt,) = struct.unpack("<I", _read_exact(f, 4))
-            val = _read_kv_val(f, vt)
-            if not k.startswith(("clip.", "vision.", "mmproj.", "audio.")):
-                meta[k] = val
-
-        arch = str(meta.get("general.architecture") or "unknown")
-        model_name = str(meta.get("general.name") or path.stem)
-
-        def _arch_int(suffix: str, default: int = 0) -> int:
-            v = meta.get(f"{arch}.{suffix}")
-            if isinstance(v, list) and v:
-                return int(max(int(x) for x in v if x is not None))
-            return int(v) if v is not None else default
-
-        n_layers = max(1, _arch_int("block_count", 32))
-        n_exp = _arch_int("expert_count", 0)
-        k_act = _arch_int("expert_used_count", 0)
-        h_kv = max(1, _arch_int("attention.head_count_kv", 4))
-        dkq = max(32, _arch_int("attention.key_length", 128))
-        swa = _arch_int("attention.sliding_window", 0)
-        d_model = max(256, _arch_int("embedding_length", 2048))
-        native_ctx = max(8192, _arch_int("context_length", 32768) or 32768)
+            meta[k] = _read_kv_val(f, vt)
 
         dtype_bytes: dict[str, int] = {}
-        total_b = emb_b = exp_b = total_params = 0
+        total_b = emb_b = exp_b = proj_b = total_params = 0
         for _ in range(tensor_count):
             tname = _read_str(f)
             (ndims,) = struct.unpack("<I", _read_exact(f, 4))
@@ -756,21 +1087,119 @@ def _read_gguf_stdlib_fallback(path: Path) -> FitModelSpec:
             nb = ((n_el + blk_sz - 1) // blk_sz) * t_sz if t_sz > 0 else 0
             total_b += nb
             dtype_bytes[t_label] = dtype_bytes.get(t_label, 0) + nb
-            if "token_embd" in tname:
+            low = tname.lower()
+            if _is_projector_tensor(tname):
+                proj_b += nb
+            elif "token_embd" in low or "per_layer_embd" in low or "per_layer_token" in low or low.startswith("output."):
                 emb_b += nb
-            elif "_exps" in tname:
+            elif "_exps" in low:
                 exp_b += nb
 
+    return {
+        "path": path,
+        "meta": meta,
+        "dtype_bytes": dtype_bytes,
+        "total_b": total_b,
+        "emb_b": emb_b,
+        "exp_b": exp_b,
+        "proj_b": proj_b,
+        "total_params": total_params,
+        "file_bytes": path.stat().st_size,
+    }
+
+
+def _aggregate_gguf_shards(
+    shards: Sequence[Path],
+    *,
+    mmproj_path: Path | None = None,
+) -> FitModelSpec:
+    """Aggregate one or more GGUF shard files (plus optional mmproj sidecar) into a FitModelSpec."""
+    parsed_shards = [_parse_single_gguf_raw(Path(s)) for s in shards]
+    if not parsed_shards:
+        raise ValueError("No GGUF shards supplied")
+
+    meta: dict[str, Any] = {}
+    dtype_bytes: dict[str, int] = {}
+    total_b = emb_b = exp_b = proj_b = total_params = total_file_bytes = 0
+    for ps in parsed_shards:
+        for k, v in ps["meta"].items():
+            if k not in meta or meta[k] is None:
+                meta[k] = v
+        total_b += int(ps["total_b"])
+        emb_b += int(ps["emb_b"])
+        exp_b += int(ps["exp_b"])
+        proj_b += int(ps["proj_b"])
+        total_params += int(ps["total_params"])
+        total_file_bytes += int(ps["file_bytes"])
+        for t_lbl, nb in ps["dtype_bytes"].items():
+            dtype_bytes[t_lbl] = dtype_bytes.get(t_lbl, 0) + int(nb)
+
+    if mmproj_path is not None and mmproj_path.is_file():
+        mm_parsed = _parse_single_gguf_raw(mmproj_path)
+        mm_bytes = int(mm_parsed["total_b"]) or int(mm_parsed["file_bytes"])
+        proj_b += mm_bytes
+        total_b += mm_bytes
+        total_params += int(mm_parsed["total_params"])
+        total_file_bytes += int(mm_parsed["file_bytes"])
+
+    first_path = Path(shards[0])
+    m_shard = _RE_SHARD_GGUF.match(first_path.name)
+    default_stem = m_shard.group("base") if m_shard else first_path.stem
+
+    arch = str(meta.get("general.architecture") or "unknown")
+    model_name = str(meta.get("general.name") or default_stem)
+
+    def _meta_int(key: str, default: int = 0) -> int:
+        v = meta.get(key)
+        if isinstance(v, list) and v:
+            nums = [int(x) for x in v if x is not None]
+            return int(max(nums)) if nums else default
+        return int(v) if v is not None else default
+
+    def _arch_int(suffix: str, default: int = 0) -> int:
+        return _meta_int(f"{arch}.{suffix}", default)
+
+    n_layers = max(1, _arch_int("block_count", 32))
+    n_exp = _arch_int("expert_count", 0)
+    k_act = _arch_int("expert_used_count", 0)
+    h_kv = max(1, _arch_int("attention.head_count_kv", 4))
+    dkq = max(32, _arch_int("attention.key_length", 128))
+    dv = _arch_int("attention.value_length", 0) or dkq
+    swa = _arch_int("attention.sliding_window", 0)
+    d_model = max(256, _arch_int("embedding_length", 2048))
+    native_ctx = max(8192, _arch_int("context_length", 32768) or 32768)
+
+    # DeepSeek MLA KV compression: (kv_lora_rank + qk_rope_head_dim) per layer per token
+    kv_lora_rank = (
+        _arch_int("attention.kv_lora_rank", 0)
+        or _arch_int("kv_lora_rank", 0)
+        or _meta_int("kv_lora_rank", 0)
+    )
+    qk_rope_head_dim = (
+        _arch_int("attention.qk_rope_head_dim", 0)
+        or _arch_int("qk_rope_head_dim", 0)
+        or _meta_int("qk_rope_head_dim", 0)
+        or _arch_int("rope.dimension_count", 0)
+        or _meta_int("rope.dimension_count", 0)
+    )
+    is_mla = kv_lora_rank > 0
+    if is_mla:
+        kv_elems = max(1, kv_lora_rank + max(0, qk_rope_head_dim))
+    else:
+        kv_elems = max(128, h_kv * (dkq + dv))
+
     mib = 1024.0 * 1024.0
-    total_mib = max(1.0, total_b / mib) if total_b > 0 else max(1.0, path.stat().st_size / mib)
+    total_mib = max(1.0, total_b / mib) if total_b > 0 else max(1.0, total_file_bytes / mib)
     emb_mib = emb_b / mib
     exp_mib = exp_b / mib
+    proj_mib = proj_b / mib
     shared_mib = max(1.0, total_mib - emb_mib - exp_mib)
     dom_quant = max(dtype_bytes.items(), key=lambda kv: kv[1])[0] if dtype_bytes else "Q4_K"
     is_q35 = "qwen35" in arch.lower() or "lfm2" in arch.lower()
     n_kv = max(1, n_layers - int(round(n_layers * 0.75))) if is_q35 else n_layers
     n_swa = int(round(n_kv * (5.0 / 6.0))) if (swa > 0 and n_kv >= 6) else 0
     params_b = round(total_params / 1e9, 2) if total_params > 0 else round(total_mib / 600.0, 2)
+    gamma = float(_EMPIRICAL_MRC_GAMMA.get(arch.lower(), 0.31))
 
     return FitModelSpec(
         model_name=model_name,
@@ -787,70 +1216,109 @@ def _read_gguf_stdlib_fallback(path: Path) -> FitModelSpec:
         n_kv_layers=n_kv,
         n_swa_layers=n_swa,
         sliding_window=swa,
-        kv_elems_per_layer_per_token=max(128, 2 * h_kv * dkq),
+        kv_elems_per_layer_per_token=kv_elems,
         d_model=d_model,
         native_ctx=native_ctx,
-        source=path.name,
+        mrc_gamma=gamma,
+        source=first_path.name,
+        vision_projector_mib=round(proj_mib, 2),
+        shard_count=len(parsed_shards),
+        is_mla=is_mla,
     )
 
 
-def load_gguf_fit_spec(path: str | Path) -> FitModelSpec:
-    """Read a GGUF file into a FitModelSpec via optimize.read_gguf_model_geometry (stdlib fallback)."""
-    p = Path(path)
-    try:
-        from .optimize import EMPIRICAL_STAGE2A_MRC_GAMMA, read_gguf_model_geometry
+def _read_gguf_stdlib_fallback(path: Path) -> FitModelSpec:
+    """Pure-stdlib GGUF v2/v3 header + tensor table parser (0 MiB VRAM, zero numpy)."""
+    return _aggregate_gguf_shards([path])
 
-        geom = read_gguf_model_geometry(p)
-        wl = geom.workload
-        bpw = QUANT_BYTES_PER_WEIGHT.get(wl.weight_dtype.upper(), 0.62)
-        est_params_b = round(((wl.total_weight_mib * 1024.0 * 1024.0) / max(0.25, bpw)) / 1e9, 2)
-        gamma = float(
-            EMPIRICAL_STAGE2A_MRC_GAMMA.get(
-                (geom.preset_key or wl.architecture or "").lower(),
-                0.31,
-            )
-        )
-        return FitModelSpec(
-            model_name=wl.model_name,
-            quant=wl.weight_dtype,
-            params_b=max(0.1, est_params_b),
-            total_weight_mib=round(wl.total_weight_mib, 2),
-            shared_weight_mib=round(wl.shared_weight_mib, 2),
-            expert_weight_mib=round(wl.expert_weight_mib, 2),
-            token_embd_mib=round(wl.token_embd_mib, 2),
-            architecture=wl.architecture,
-            expert_count=wl.expert_count,
-            experts_active=wl.experts_active,
-            n_layers=wl.n_layers,
-            n_kv_layers=wl.n_kv_layers,
-            n_swa_layers=wl.n_swa_layers,
-            sliding_window=wl.sliding_window,
-            kv_elems_per_layer_per_token=wl.kv_elems_per_layer_per_token,
-            d_model=wl.d_model,
-            native_ctx=max(8192, int(wl.ctx_size)),
-            mrc_gamma=gamma,
-            source=p.name,
-        )
-    except Exception:
-        return _read_gguf_stdlib_fallback(p)
+
+def _discover_shard_siblings(path: Path) -> list[Path]:
+    """Find all matching multi-shard GGUF files in the same directory sorted by shard index."""
+    m = _RE_SHARD_GGUF.match(path.name)
+    if m is None:
+        return [path]
+    base_low = m.group("base").lower()
+    total_i = int(m.group("total"))
+    found: list[tuple[int, Path]] = []
+    for cand in path.parent.glob("*.gguf"):
+        cm = _RE_SHARD_GGUF.match(cand.name)
+        if cm is not None and cm.group("base").lower() == base_low and int(cm.group("total")) == total_i:
+            found.append((int(cm.group("idx")), cand))
+    if not found:
+        return [path]
+    found.sort(key=lambda item: item[0])
+    return [item[1] for item in found]
+
+
+def load_gguf_fit_spec(path: str | Path, *, mmproj_path: str | Path | None = None) -> FitModelSpec:
+    """Read a single or multi-shard GGUF model (plus optional mmproj) using pure stdlib."""
+    p = Path(path)
+    shards = _discover_shard_siblings(p)
+    mm_p = Path(mmproj_path) if mmproj_path is not None else None
+    return _aggregate_gguf_shards(shards, mmproj_path=mm_p)
+
+
+def _match_mmproj_sidecar(model_base_name: str, mmproj_candidates: Sequence[Path]) -> Path | None:
+    """Match a valid mmproj sidecar in the same directory to a VLM GGUF by stem prefix."""
+    stem_low = model_base_name.lower()
+    stem_toks = [t for t in re.split(r"[^a-z0-9]+", stem_low) if t and t not in ("gguf", "q4", "q5", "q6", "q8", "k", "m", "s", "f16", "bf16")]
+    prefix = "-".join(stem_toks[:2]) if len(stem_toks) >= 2 else (stem_toks[0] if stem_toks else "")
+    for cand in mmproj_candidates:
+        cand_low = cand.name.lower()
+        if prefix and len(prefix) >= 4 and prefix in cand_low:
+            try:
+                _parse_single_gguf_raw(cand)
+                return cand
+            except Exception:
+                continue
+    return None
 
 
 def scan_models_dir(models_dir: str | Path, *, recursive: bool = True) -> list[FitModelSpec]:
-    """Scan a local directory of GGUF files (skipping mmproj/imatrix sidecars)."""
+    """Scan a local directory of GGUF files, aggregating multi-shard models and VLM mmproj sidecars."""
     root = Path(models_dir)
     if not root.is_dir():
         raise FileNotFoundError(f"Models directory does not exist: {models_dir}")
     pattern_iter = root.rglob("*.gguf") if recursive else root.glob("*.gguf")
-    specs: list[FitModelSpec] = []
+
+    mmproj_by_dir: dict[Path, list[Path]] = {}
+    shard_groups: dict[tuple[Path, str, int], list[tuple[int, Path]]] = {}
+    single_files: list[Path] = []
+
     for fp in sorted(pattern_iter):
         low = fp.name.lower()
-        if any(skip in low for skip in ("mmproj", "imatrix", "-00002-of-", "-00003-of-", "-00004-of-")):
+        if "imatrix" in low:
             continue
+        if "mmproj" in low:
+            mmproj_by_dir.setdefault(fp.parent, []).append(fp)
+            continue
+        m = _RE_SHARD_GGUF.match(fp.name)
+        if m is not None:
+            key = (fp.parent, m.group("base").lower(), int(m.group("total")))
+            shard_groups.setdefault(key, []).append((int(m.group("idx")), fp))
+        else:
+            single_files.append(fp)
+
+    logical_entries: list[tuple[Path, list[Path], str]] = []
+    for (_parent, base_low, _total), items in shard_groups.items():
+        items.sort(key=lambda it: it[0])
+        paths = [it[1] for it in items]
+        logical_entries.append((paths[0], paths, base_low))
+    for fp in single_files:
+        logical_entries.append((fp, [fp], fp.stem))
+    logical_entries.sort(key=lambda ent: str(ent[0]))
+
+    specs: list[FitModelSpec] = []
+    for first_p, shards, base_name in logical_entries:
+        mm_match = _match_mmproj_sidecar(base_name, mmproj_by_dir.get(first_p.parent, ()))
         try:
-            specs.append(load_gguf_fit_spec(fp))
+            specs.append(_aggregate_gguf_shards(shards, mmproj_path=mm_match))
         except Exception:
             continue
     return specs
+
+
+scan_gguf_dir = scan_models_dir
 
 
 def _normalize_quant_for_roofline(quant: str) -> str:
@@ -861,9 +1329,9 @@ def _normalize_quant_for_roofline(quant: str) -> str:
         return "Q6_K"
     if q.startswith("Q8"):
         return "Q8_0"
-    if q.startswith("Q4_0"):
+    if q.startswith(("Q4_0", "IQ4_", "MXFP4", "NVFP4")):
         return "Q4_0"
-    if q in ("F32", "FP32", "F16", "BF16"):
+    if q in ("F32", "FP32", "F16", "BF16", "F64"):
         return "FP32"
     return "Q4_K"
 
@@ -971,6 +1439,7 @@ def evaluate_model_fit(
             pct_silicon_ceiling=0.0,
             bottleneck="MEMORY_CAPACITY",
             reason=reason,
+            vision_projector_mib=round(model.vision_projector_mib, 2),
         )
 
     # 2. Von-Neumann Layer-0/1 step prediction for tg (B=1) and pp512 (B=512)
@@ -1118,6 +1587,7 @@ def evaluate_model_fit(
         pct_silicon_ceiling=pct_ceil,
         bottleneck=bottleneck,
         reason=reason,
+        vision_projector_mib=round(model.vision_projector_mib, 2),
     )
 
 
@@ -1182,6 +1652,7 @@ def run_fit_matrix(
             "host_ram_usable_mib": env.host_ram_usable_mib,
             "graph_vram_floor_mib": env.graph_vram_floor_mib,
             "runtime_overhead_mib": env.runtime_overhead_mib,
+            "provenance": env.provenance,
         },
         "counts": counts,
         "recommendations": {

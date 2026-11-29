@@ -23,13 +23,16 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import shlex
+import shutil
 import sys
+import threading
+import time
 from pathlib import Path
-from typing import Any, Callable, TextIO
+from typing import Any, Callable, Sequence, TextIO
 
 from .dag_solver import SiliconModel, predict_hybrid_step
-from .doe_tuner import Factor, analyze_taguchi, generate_taguchi_design
 from .hw_probe import validate_silicon_profile
 from .optimize import (
     geometry_from_preset,
@@ -37,12 +40,18 @@ from .optimize import (
     solve_coupled_optimum,
 )
 from .roofline_probe import detect_host_silicon
-from .test_runner import run_oneshot_gate
 
 __all__ = [
     "AUTOPILOT_SCHEMA_VERSION",
+    "MAX_BOX_WIDTH",
+    "MemoryWatch",
+    "build_llama_bench_flags",
     "build_physics_pruned_l9_sweep",
+    "check_aa_self_determinism",
+    "compute_hybrid_layer_offload",
+    "evaluate_safety_void",
     "render_autopilot_glass_box",
+    "resolve_llama_bench_bin",
     "run_autopilot",
 ]
 
@@ -122,6 +131,358 @@ def _sanitize_for_json(obj: Any) -> Any:
 
 
 # ---------------------------------------------------------------------------
+# Universal MemoryWatch, Hard VOID Safety Gate, and A/A Determinism Check
+# ---------------------------------------------------------------------------
+
+
+def evaluate_safety_void(
+    peak_vram_mib: float | None,
+    vram_cap_mib: float | None,
+    peak_gtt_mib: float | None = None,
+    gtt_cap_mib: float | None = None,
+    vm_swap_kb: int | float | None = 0,
+    allow_swap: bool = False,
+) -> dict[str, Any]:
+    """Evaluate hard safety invariants; any breach triggers VOID (zero deltas/rankings allowed)."""
+    reasons: list[str] = []
+
+    if peak_vram_mib is not None:
+        v_val = float(peak_vram_mib)
+        if not math.isfinite(v_val) or v_val < 0.0:
+            reasons.append(f"INVALID_VRAM_TELEMETRY: peak_vram_mib={peak_vram_mib!r}")
+        elif vram_cap_mib is not None and math.isfinite(float(vram_cap_mib)) and float(vram_cap_mib) >= 0.0:
+            if v_val > float(vram_cap_mib):
+                reasons.append(f"VRAM_CAP_EXCEEDED: {v_val:.1f} MiB > {float(vram_cap_mib):.1f} MiB")
+
+    if peak_gtt_mib is not None:
+        g_val = float(peak_gtt_mib)
+        if not math.isfinite(g_val) or g_val < 0.0:
+            reasons.append(f"INVALID_GTT_TELEMETRY: peak_gtt_mib={peak_gtt_mib!r}")
+        elif gtt_cap_mib is not None and math.isfinite(float(gtt_cap_mib)) and float(gtt_cap_mib) >= 0.0:
+            if g_val > float(gtt_cap_mib):
+                reasons.append(f"GTT_CAP_EXCEEDED: {g_val:.1f} MiB > {float(gtt_cap_mib):.1f} MiB")
+
+    if not allow_swap and vm_swap_kb is not None:
+        s_val = float(vm_swap_kb)
+        if not math.isfinite(s_val) or s_val < 0.0:
+            reasons.append(f"INVALID_VMSWAP_TELEMETRY: vm_swap_kb={vm_swap_kb!r}")
+        elif s_val > 0.0:
+            reasons.append(f"VMSWAP_NONZERO: {int(round(s_val))} kB > 0 kB")
+
+    if reasons:
+        return {"void": True, "verdict": "VOID", "reasons": reasons}
+    return {"void": False, "verdict": "SAFE", "reasons": []}
+
+
+def check_aa_self_determinism(outputs_a1: Any, outputs_a2: Any) -> str:
+    """Verify A/A self-determinism before permitting bit-exact parity claims."""
+    if isinstance(outputs_a1, (str, bytes)) and isinstance(outputs_a2, (str, bytes)):
+        if len(outputs_a1) == 0 or len(outputs_a2) == 0:
+            return "STATISTICAL_KLD_REQUIRED"
+        return "BIT_EXACT_ELIGIBLE" if outputs_a1 == outputs_a2 else "STATISTICAL_KLD_REQUIRED"
+
+    if isinstance(outputs_a1, Sequence) and isinstance(outputs_a2, Sequence):
+        seq1 = list(outputs_a1)
+        seq2 = list(outputs_a2)
+        if not seq1 or len(seq1) != len(seq2):
+            return "STATISTICAL_KLD_REQUIRED"
+        return "BIT_EXACT_ELIGIBLE" if all(a == b for a, b in zip(seq1, seq2)) else "STATISTICAL_KLD_REQUIRED"
+
+    if outputs_a1 is None or outputs_a2 is None:
+        return "STATISTICAL_KLD_REQUIRED"
+    return "BIT_EXACT_ELIGIBLE" if outputs_a1 == outputs_a2 else "STATISTICAL_KLD_REQUIRED"
+
+
+class MemoryWatch:
+    """Universal 20 Hz (50 ms) memory & swap watchdog across NVML VRAM, AMD sysfs, and /proc/<pid>/status."""
+
+    def __init__(
+        self,
+        *,
+        poll_interval_ms: int = 50,
+        pid: int | None = None,
+        drm_root: str | Path = "/sys/class/drm",
+        proc_root: str | Path = "/proc",
+        nvml_sampler: Callable[[], float | None] | None = None,
+        enable_nvml: bool = True,
+    ) -> None:
+        self.poll_interval_ms = max(10, int(poll_interval_ms))
+        self.pid: int | None = int(pid) if pid is not None else os.getpid()
+        self.drm_root = Path(drm_root)
+        self.proc_root = Path(proc_root)
+        self.nvml_sampler = nvml_sampler
+        self.enable_nvml = bool(enable_nvml)
+
+        self.peak_vram_mib: float = 0.0
+        self.peak_gtt_mib: float = 0.0
+        self.peak_vm_swap_kb: int = 0
+        self.saw_vram: bool = False
+        self.saw_gtt: bool = False
+        self.sample_count: int = 0
+
+        self._lock = threading.Lock()
+        self._stop_evt = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._nvml_poller: Any = None
+
+    def set_pid(self, pid: int | None) -> None:
+        with self._lock:
+            self.pid = int(pid) if pid is not None else None
+
+    def _read_amd_sysfs_mib(self) -> tuple[float | None, float | None]:
+        if not self.drm_root.is_dir():
+            return (None, None)
+        mib = 1024.0 * 1024.0
+        vram_vals: list[float] = []
+        gtt_vals: list[float] = []
+        try:
+            entries = sorted(self.drm_root.iterdir())
+        except OSError:
+            return (None, None)
+        for entry in entries:
+            name = entry.name
+            if not name.startswith("card") or "-" in name:
+                continue
+            dev = entry / "device"
+            if not dev.is_dir():
+                continue
+            vf = dev / "mem_info_vram_used"
+            gf = dev / "mem_info_gtt_used"
+            if vf.is_file():
+                try:
+                    vram_vals.append(float(int(vf.read_text(encoding="utf-8", errors="ignore").strip())) / mib)
+                except (OSError, ValueError):
+                    pass
+            if gf.is_file():
+                try:
+                    gtt_vals.append(float(int(gf.read_text(encoding="utf-8", errors="ignore").strip())) / mib)
+                except (OSError, ValueError):
+                    pass
+        vram_res = max(vram_vals) if vram_vals else None
+        gtt_res = max(gtt_vals) if gtt_vals else None
+        return (vram_res, gtt_res)
+
+    def _read_proc_vm_swap_kb(self, pid: int | None) -> int:
+        if pid is None:
+            return 0
+        status_path = self.proc_root / str(int(pid)) / "status"
+        try:
+            text = status_path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            return 0
+        m = re.search(r"^VmSwap:\s+(\d+)\s+kB", text, re.M)
+        return int(m.group(1)) if m else 0
+
+    def _read_nvml_vram_mib(self) -> float | None:
+        if self.nvml_sampler is not None:
+            try:
+                val = self.nvml_sampler()
+                return float(val) if val is not None else None
+            except Exception:
+                return None
+        if self._nvml_poller is not None and bool(getattr(self._nvml_poller, "available", False)):
+            try:
+                used_m, _ = self._nvml_poller.sample_vram_mib()
+                return float(used_m) if used_m is not None else None
+            except Exception:
+                return None
+        return None
+
+    def sample_once(self) -> dict[str, Any]:
+        with self._lock:
+            target_pid = self.pid
+        nvml_vram = self._read_nvml_vram_mib()
+        amd_vram, amd_gtt = self._read_amd_sysfs_mib()
+        swap_kb = self._read_proc_vm_swap_kb(target_pid)
+
+        vram_candidates = [v for v in (nvml_vram, amd_vram) if v is not None]
+        vram_cur = max(vram_candidates) if vram_candidates else None
+
+        with self._lock:
+            if vram_cur is not None:
+                self.saw_vram = True
+                self.peak_vram_mib = max(self.peak_vram_mib, float(vram_cur))
+            if amd_gtt is not None:
+                self.saw_gtt = True
+                self.peak_gtt_mib = max(self.peak_gtt_mib, float(amd_gtt))
+            self.peak_vm_swap_kb = max(self.peak_vm_swap_kb, int(swap_kb))
+            self.sample_count += 1
+
+        return {
+            "vram_used_mib": round(float(vram_cur), 2) if vram_cur is not None else None,
+            "gtt_used_mib": round(float(amd_gtt), 2) if amd_gtt is not None else None,
+            "vm_swap_kb": int(swap_kb),
+        }
+
+    def start(self) -> "MemoryWatch":
+        if self._thread is not None and self._thread.is_alive():
+            return self
+        if self.nvml_sampler is None and self.enable_nvml and self._nvml_poller is None:
+            try:
+                from .test_runner import NvmlVramPoller
+
+                poller = NvmlVramPoller(device_index=0)
+                if poller.open():
+                    self._nvml_poller = poller
+            except Exception:
+                self._nvml_poller = None
+        self._stop_evt.clear()
+        self.sample_once()
+        poll_s = max(0.01, float(self.poll_interval_ms) / 1000.0)
+
+        def _loop() -> None:
+            while not self._stop_evt.wait(poll_s):
+                try:
+                    self.sample_once()
+                except Exception:
+                    pass
+
+        self._thread = threading.Thread(target=_loop, daemon=True)
+        self._thread.start()
+        return self
+
+    def stop(self) -> dict[str, Any]:
+        self._stop_evt.set()
+        if self._thread is not None:
+            self._thread.join(timeout=1.0)
+            self._thread = None
+        try:
+            self.sample_once()
+        except Exception:
+            pass
+        if self._nvml_poller is not None:
+            try:
+                self._nvml_poller.close()
+            except Exception:
+                pass
+            self._nvml_poller = None
+        return self.summary()
+
+    def summary(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "poll_interval_ms": self.poll_interval_ms,
+                "sample_count": self.sample_count,
+                "peak_vram_mib": round(self.peak_vram_mib, 2),
+                "peak_gtt_mib": round(self.peak_gtt_mib, 2),
+                "peak_vm_swap_kb": int(self.peak_vm_swap_kb),
+                "vram_telemetry_seen": self.saw_vram,
+                "gtt_telemetry_seen": self.saw_gtt,
+            }
+
+    def check_safety(
+        self,
+        *,
+        vram_cap_mib: float | None = None,
+        gtt_cap_mib: float | None = None,
+        allow_swap: bool = False,
+    ) -> dict[str, Any]:
+        snap = self.summary()
+        return evaluate_safety_void(
+            peak_vram_mib=snap["peak_vram_mib"] if snap["vram_telemetry_seen"] else None,
+            vram_cap_mib=vram_cap_mib,
+            peak_gtt_mib=snap["peak_gtt_mib"] if snap["gtt_telemetry_seen"] else None,
+            gtt_cap_mib=gtt_cap_mib,
+            vm_swap_kb=snap["peak_vm_swap_kb"],
+            allow_swap=allow_swap,
+        )
+
+    def __enter__(self) -> "MemoryWatch":
+        return self.start()
+
+    def __exit__(self, *_: Any) -> None:
+        self.stop()
+
+
+def compute_hybrid_layer_offload(
+    *,
+    n_layers: int,
+    total_weight_mib: float,
+    token_embd_mib: float,
+    usable_vram_mib: float,
+    kv_mib: float = 0.0,
+    draft_mib: float = 0.0,
+    runtime_overhead_mib: float = 256.0,
+    graph_vram_floor_mib: float = 144.0,
+) -> int:
+    """Compute exact memory-budget GPU layer count (-ngl) without hardcoded n_layers // 2."""
+    n_l = max(1, int(n_layers))
+    layer_pool_mib = max(1.0, float(total_weight_mib) - max(0.0, float(token_embd_mib)))
+    per_layer_mib = max(1.0, layer_pool_mib / float(n_l))
+    reserve_mib = (
+        max(0.0, float(kv_mib))
+        + max(0.0, float(draft_mib))
+        + max(0.0, float(runtime_overhead_mib))
+        + max(0.0, float(graph_vram_floor_mib))
+    )
+    return max(0, min(n_l, int((float(usable_vram_mib) - reserve_mib) // max(1.0, per_layer_mib))))
+
+
+def resolve_llama_bench_bin(
+    llama_server_bin: str | None = None,
+    *,
+    which_fn: Callable[[str], str | None] | None = None,
+) -> str | None:
+    """Locate sibling `llama-bench` next to `--llama-server` or on PATH."""
+    which = which_fn or shutil.which
+    if llama_server_bin:
+        srv_p = Path(llama_server_bin)
+        candidates: list[Path] = []
+        if srv_p.parent != Path(".") or os.sep in str(llama_server_bin):
+            candidates.append(srv_p.parent / "llama-bench")
+            candidates.append(srv_p.parent / "llama-bench.exe")
+        resolved_srv = which(str(llama_server_bin))
+        if resolved_srv:
+            r_parent = Path(resolved_srv).parent
+            candidates.append(r_parent / "llama-bench")
+            candidates.append(r_parent / "llama-bench.exe")
+        for cand in candidates:
+            if cand.is_file():
+                return str(cand)
+    return which("llama-bench")
+
+
+def build_llama_bench_flags(
+    model_arg: str,
+    knobs: dict[str, Any],
+    opt_flags: list[str],
+) -> list[str]:
+    """Translate Autopilot optimized knobs into safe non-daemon `llama-bench -o json` CLI flags."""
+    flags = [
+        "-m",
+        str(model_arg),
+        "-o",
+        "json",
+        "-r",
+        "1",
+        "-p",
+        "0",
+        "-n",
+        "128",
+    ]
+    ngl_val = knobs.get("ngl")
+    if ngl_val is None and "-ngl" in opt_flags:
+        idx = opt_flags.index("-ngl")
+        if idx + 1 < len(opt_flags):
+            ngl_val = opt_flags[idx + 1]
+    if ngl_val is not None:
+        flags.extend(["-ngl", str(ngl_val)])
+    if bool(knobs.get("flash_attn", True)):
+        flags.extend(["-fa", "on"])
+    kv_dtype = str(knobs.get("kv_dtype") or "q8_0")
+    flags.extend(["-ctk", kv_dtype, "-ctv", kv_dtype])
+    flags.extend(["-ub", str(int(knobs.get("ubatch", 512)))])
+    flags.extend(["-t", str(int(knobs.get("threads", 4)))])
+    if str(knobs.get("load_mode", "mmap")) == "none":
+        flags.extend(["-lm", "none"])
+    if str(knobs.get("kv_location", "vram")) == "ddr4" and str(knobs.get("placement")) != "cpu_only":
+        flags.extend(["-nkvo", "1"])
+    if str(knobs.get("placement")) == "hybrid_moe_cache":
+        flags.extend(["-ot", r"\.ffn_.*_exps=CPU"])
+    return flags
+
+
+# ---------------------------------------------------------------------------
 # Hardware-Specific Flag Synthesis & 1-Line "Why" Rationales
 # ---------------------------------------------------------------------------
 
@@ -193,9 +554,11 @@ def _build_candidate_flags_and_why(
     model_arg: str,
     drafter_arg: str | None,
     backend_recs: list[dict[str, Any]],
+    drafter_weight_mib: float = 0.0,
 ) -> tuple[list[str], dict[str, str], list[dict[str, str]], dict[str, Any]]:
     """Build hardware-specific llama-server flags, env vars, and explicit 1-line 'Why' rationales."""
     best = opt_report["stage1_static_config"]
+    cp = best.get("constraint_proof") or {}
     ms = opt_report["model_summary"]
     wl = geom.workload
     placement = str(best["placement"])
@@ -218,6 +581,7 @@ def _build_candidate_flags_and_why(
 
     # 1. Placement / -ngl / --moe-cache-mib
     if placement == "full_gpu":
+        ngl_val = 99
         flags.extend(["-ngl", "99"])
         if topology_class in ("uma_amd_apu", "uma_apple_metal"):
             rationales.append(
@@ -234,6 +598,7 @@ def _build_candidate_flags_and_why(
                 }
             )
     elif placement == "hybrid_moe_cache":
+        ngl_val = 99
         flags.extend(["-ngl", "99", "-ot", r"\.ffn_.*_exps=CPU"])
         rationales.append(
             {
@@ -255,15 +620,33 @@ def _build_candidate_flags_and_why(
                 }
             )
     elif placement == "hybrid_layer_split":
-        ngl_val = max(1, int(wl.n_layers) // 2)
+        kv_reserve = float(wl.estimate_kv_mib(kv_dtype)) if kv_loc != "ddr4" else 0.0
+        draft_reserve = (
+            float(drafter_weight_mib)
+            if drafter_weight_mib > 0.0
+            else ((float(wl.draft_weight_mib) + float(wl.draft_kv_mib)) if has_drafter else 0.0)
+        )
+        graph_floor = float(cp.get("graph_vram_floor_mib") or 0.0) if topology_class == "discrete_cuda" else 0.0
+        rt_ovh = 256.0 if topology_class != "cpu_only" else 0.0
+        ngl_val = compute_hybrid_layer_offload(
+            n_layers=int(wl.n_layers),
+            total_weight_mib=float(wl.total_weight_mib),
+            token_embd_mib=float(wl.token_embd_mib),
+            usable_vram_mib=float(usable_gpu_mib),
+            kv_mib=kv_reserve,
+            draft_mib=draft_reserve,
+            runtime_overhead_mib=rt_ovh,
+            graph_vram_floor_mib=graph_floor,
+        )
         flags.extend(["-ngl", str(ngl_val)])
         rationales.append(
             {
                 "flag": f"-ngl {ngl_val}",
-                "why": f"Partial layer offload ({ngl_val}/{wl.n_layers} layers) fits {usable_gpu_mib:.0f} MiB VRAM safely without OOM.",
+                "why": f"Memory-budget layer offload ({ngl_val}/{wl.n_layers} layers) fits {usable_gpu_mib:.0f} MiB VRAM safely without OOM.",
             }
         )
     else:
+        ngl_val = 0
         flags.extend(["-ngl", "0"])
         rationales.append(
             {
@@ -367,6 +750,7 @@ def _build_candidate_flags_and_why(
 
     knobs = {
         "placement": placement,
+        "ngl": ngl_val,
         "kv_dtype": kv_dtype,
         "kv_location": kv_loc,
         "ubatch": ubatch,
@@ -391,6 +775,7 @@ def _compute_bottleneck_breakdown(
     geom: Any,
     silicon: SiliconModel,
     topology_class: str,
+    opt_knobs: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Decompose step latency into MEM, ALU, PCIe/UMA, Launch/Barrier, and Graph Cliff shares."""
     best = opt_report["stage1_static_config"]
@@ -412,7 +797,9 @@ def _compute_bottleneck_breakdown(
         cpu_mib = max(0.0, active_expert_mib * (1.0 - hit_est))
         pcie_kib, pcie_xfers, launches = wl.n_layers * 16.0, wl.n_layers * 2, wl.n_layers * 12
     elif placement == "hybrid_layer_split":
-        gpu_mib, cpu_mib = active_total_mib * 0.5, active_total_mib * 0.5
+        ngl_val = int(opt_knobs.get("ngl", wl.n_layers // 2)) if opt_knobs else (wl.n_layers // 2)
+        offload_frac = max(0.0, min(1.0, float(ngl_val) / float(max(1, int(wl.n_layers)))))
+        gpu_mib, cpu_mib = active_total_mib * offload_frac, active_total_mib * (1.0 - offload_frac)
         pcie_kib, pcie_xfers, launches = wl.n_layers * 8.0, wl.n_layers, wl.n_layers * 8
     else:
         gpu_mib, cpu_mib, pcie_kib, pcie_xfers, launches = 0.0, active_total_mib, 0.0, 0, 0
@@ -539,6 +926,8 @@ def build_physics_pruned_l9_sweep(
     sweep_runner: Callable[[dict[str, Any]], float] | None = None,
 ) -> dict[str, Any]:
     """Build and evaluate a physics-pruned Taguchi L9 orthogonal array centered on the VN optimum."""
+    from .doe_tuner import Factor, analyze_taguchi, generate_taguchi_design
+
     placement = str(base_knobs["placement"])
     wl = geom.workload
     best = opt_report["stage1_static_config"]
@@ -546,6 +935,7 @@ def build_physics_pruned_l9_sweep(
     base_vram = float(cp.get("peak_vram_mib") or 0.0)
     base_tpot = max(0.5, float(opt_report["search_stats"]["expected_tpot_ms"]))
     phys_t = max(1, int(base_knobs["threads"]))
+    has_drafter = int(base_knobs.get("spec_draft_n_max") or 0) > 0
 
     # Construct 4x3 Taguchi L9 factor space centered on the physics optimum
     if topology_class == "uma_amd_apu":
@@ -564,12 +954,16 @@ def build_physics_pruned_l9_sweep(
         mc_lvls = sorted({mc_lo, mc, max(mc + 192, mc_hi)})
         ub_lvls = _centered_int_levels(int(base_knobs["ubatch"]), [4, 8, 16, 32])
         t_lvls = _centered_int_levels(phys_t, [4, 5, 6, 8, 12])
-        k_lvls = _centered_int_levels(max(2, int(base_knobs["spec_draft_n_max"] or 3)), [2, 3, 4])
+        if has_drafter:
+            k_lvls = _centered_int_levels(max(2, int(base_knobs["spec_draft_n_max"])), [2, 3, 4])
+            fourth_factor = Factor("spec_draft_n_max", k_lvls)
+        else:
+            fourth_factor = Factor("kv_dtype", ["q8_0", "f16"])
         factors = [
             Factor("moe_cache_mib", mc_lvls),
             Factor("ubatch", ub_lvls),
             Factor("threads", t_lvls),
-            Factor("spec_draft_n_max", k_lvls),
+            fourth_factor,
         ]
     elif topology_class == "cpu_only":
         ub_lvls = _centered_int_levels(int(base_knobs["ubatch"]), [128, 256, 512, 1024])
@@ -583,12 +977,16 @@ def build_physics_pruned_l9_sweep(
     else:
         ub_lvls = _centered_int_levels(int(base_knobs["ubatch"]), [512, 1024, 2048])
         t_lvls = _centered_int_levels(phys_t, [2, 4, 6, 8, 12])
-        k_lvls = _centered_int_levels(max(3, int(base_knobs["spec_draft_n_max"] or 5)), [3, 5, 8])
+        if has_drafter:
+            k_lvls = _centered_int_levels(max(3, int(base_knobs["spec_draft_n_max"])), [3, 5, 8])
+            fourth_factor = Factor("spec_draft_n_max", k_lvls)
+        else:
+            fourth_factor = Factor("mmap_mode", ["mmap", "no-mmap"])
         factors = [
             Factor("ubatch", ub_lvls),
             Factor("threads", t_lvls),
             Factor("kv_dtype", ["q8_0", "f16"]),
-            Factor("spec_draft_n_max", k_lvls),
+            fourth_factor,
         ]
 
     design = generate_taguchi_design(factors)
@@ -597,33 +995,41 @@ def build_physics_pruned_l9_sweep(
     pruned_runs: list[dict[str, Any]] = []
     all_responses: list[float] = []
 
-    for run in design["runs"]:
-        params = dict(run["params"])
-        est_vram = base_vram
+    def _estimate_run_vram_and_prune(params: dict[str, Any]) -> tuple[float, str | None]:
+        est_v = base_vram
         if "moe_cache_mib" in params:
-            est_vram += float(params["moe_cache_mib"]) - float(base_knobs["moe_cache_mib"])
-        if params.get("kv_dtype") == "f16" and base_knobs["kv_dtype"] == "q8_0":
-            est_vram += kv_q8_mib
-        elif params.get("kv_dtype") == "q8_0" and base_knobs["kv_dtype"] == "f16":
-            est_vram -= 0.5 * kv_q8_mib
+            est_v += float(params["moe_cache_mib"]) - float(base_knobs["moe_cache_mib"])
+        p_kv = params.get("kv_dtype") or params.get("kv_type")
+        if p_kv == "f16" and base_knobs["kv_dtype"] == "q8_0":
+            est_v += kv_q8_mib
+        elif p_kv == "q8_0" and base_knobs["kv_dtype"] == "f16":
+            est_v -= 0.5 * kv_q8_mib
         ub_p = int(params.get("ubatch", base_knobs["ubatch"]))
         k_p = int(params.get("spec_draft_n_max", base_knobs["spec_draft_n_max"]))
         scratch_delta = 0.0
         if placement == "hybrid_moe_cache":
             scratch_delta = max(0.0, (ub_p - int(base_knobs["ubatch"])) * 1.5) + max(0.0, (k_p - 2) * 8.0)
-        est_vram = max(0.0, est_vram + scratch_delta)
+        est_v = max(0.0, est_v + scratch_delta)
 
-        prune_reason: str | None = None
-        if placement != "cpu_only" and usable_gpu_mib > 0.0 and est_vram > usable_gpu_mib:
-            prune_reason = f"OOM: est_vram={est_vram:.0f} MiB > usable_gpu={usable_gpu_mib:.0f} MiB"
+        reason: str | None = None
+        if placement != "cpu_only" and usable_gpu_mib > 0.0 and est_v > usable_gpu_mib:
+            reason = f"OOM: est_vram={est_v:.0f} MiB > usable_gpu={usable_gpu_mib:.0f} MiB"
         elif (
             topology_class == "discrete_cuda"
             and not silicon.is_uma
             and total_vram_mib > 0.0
-            and (total_vram_mib - est_vram) < graph_vram_floor_mib
+            and (total_vram_mib - est_v) < graph_vram_floor_mib
         ):
-            headroom = total_vram_mib - est_vram
-            prune_reason = f"GRAPH_CLIFF: headroom={headroom:.0f} MiB < {graph_vram_floor_mib:.0f} MiB floor"
+            headroom = total_vram_mib - est_v
+            reason = f"GRAPH_CLIFF: headroom={headroom:.0f} MiB < {graph_vram_floor_mib:.0f} MiB floor"
+        return est_v, reason
+
+    is_empirical = sweep_runner is not None
+    mode_label = "measured" if is_empirical else "physics_proxy_projection"
+
+    for run in design["runs"]:
+        params = dict(run["params"])
+        est_vram, prune_reason = _estimate_run_vram_and_prune(params)
 
         if prune_reason is not None:
             pruned_runs.append(
@@ -654,10 +1060,10 @@ def build_physics_pruned_l9_sweep(
             t_p = int(params.get("threads", phys_t))
             if t_p != phys_t:
                 mult *= max(0.88, 1.0 - 0.015 * abs(t_p - phys_t))
-            if ub_p != int(base_knobs["ubatch"]):
+            if int(params.get("ubatch", base_knobs["ubatch"])) != int(base_knobs["ubatch"]):
                 mult *= 0.985
             score_tps = round((1000.0 / base_tpot) * mult, 3)
-            source = "physics_proxy"
+            source = "physics_proxy_projection"
 
         all_responses.append(score_tps)
         feasible_runs.append(
@@ -671,7 +1077,15 @@ def build_physics_pruned_l9_sweep(
         )
 
     analysis = analyze_taguchi(design, all_responses, higher_is_better=True)
+    best_feasible = max(feasible_runs, key=lambda r: r["tok_s"]) if feasible_runs else None
+    rec_params = dict(analysis["recommended_optimal_params"])
+    _, rec_prune_reason = _estimate_run_vram_and_prune(rec_params)
+    if rec_prune_reason is not None and best_feasible is not None:
+        rec_params = dict(best_feasible["params"])
+
     return {
+        "mode": mode_label,
+        "empirical": is_empirical,
         "array": design["array"],
         "n_design_runs": design["n_runs"],
         "full_grid_runs": design["full_grid_runs"],
@@ -681,15 +1095,124 @@ def build_physics_pruned_l9_sweep(
         "pruned_runs": pruned_runs,
         "feasible_runs": feasible_runs,
         "factor_ranks": analysis["factor_ranks"],
-        "recommended_params": analysis["recommended_optimal_params"],
-        "best_feasible_run": max(feasible_runs, key=lambda r: r["tok_s"]) if feasible_runs else None,
-        "evaluation_mode": "measured" if sweep_runner is not None else "physics_proxy",
+        "recommended_params": rec_params,
+        "best_feasible_run": best_feasible,
+        "evaluation_mode": mode_label,
     }
 
 
 # ---------------------------------------------------------------------------
 # Artifact Writers (`preset.ini`, `run_optimized.sh`, `autopilot_report.md`)
 # ---------------------------------------------------------------------------
+
+
+def _set_flag_pair(flags: list[str], flag: str, value: str) -> None:
+    if flag in flags:
+        idx = flags.index(flag)
+        if idx + 1 < len(flags):
+            flags[idx + 1] = value
+            return
+    flags.extend([flag, value])
+
+
+def _remove_flag_with_arg(flags: list[str], flag: str) -> None:
+    while flag in flags:
+        idx = flags.index(flag)
+        if idx + 1 < len(flags):
+            del flags[idx : idx + 2]
+        else:
+            del flags[idx]
+
+
+def _apply_sweep_recommendations(
+    *,
+    opt_knobs: dict[str, Any],
+    opt_flags: list[str],
+    opt_env: dict[str, str],
+    flag_rationales: list[dict[str, str]],
+    sweep_result: dict[str, Any] | None,
+    has_drafter: bool,
+) -> None:
+    """Propagate Stage 1.5 recommended_params cleanly into Stage 2 & Stage 3 flags/knobs/env."""
+    if not sweep_result:
+        return
+    rec = sweep_result.get("recommended_params") or {}
+    if not rec:
+        return
+
+    applied: dict[str, Any] = {}
+    if "ubatch" in rec and rec["ubatch"] is not None:
+        ub = max(1, int(rec["ubatch"]))
+        opt_knobs["ubatch"] = ub
+        _set_flag_pair(opt_flags, "-ub", str(ub))
+        applied["ubatch"] = ub
+
+    if "threads" in rec and rec["threads"] is not None:
+        th = max(1, int(rec["threads"]))
+        opt_knobs["threads"] = th
+        _set_flag_pair(opt_flags, "-t", str(th))
+        applied["threads"] = th
+
+    kv_val = rec.get("kv_type") if rec.get("kv_type") is not None else rec.get("kv_dtype")
+    if kv_val is not None:
+        kvd = str(kv_val)
+        opt_knobs["kv_dtype"] = kvd
+        _set_flag_pair(opt_flags, "-ctk", kvd)
+        _set_flag_pair(opt_flags, "-ctv", kvd)
+        applied["kv_dtype"] = kvd
+
+    if "moe_cache_mib" in rec and rec["moe_cache_mib"] is not None:
+        mc = max(0, int(round(float(rec["moe_cache_mib"]))))
+        opt_knobs["moe_cache_mib"] = mc
+        if mc >= 64:
+            _set_flag_pair(opt_flags, "--moe-cache-mib", str(mc))
+        else:
+            _remove_flag_with_arg(opt_flags, "--moe-cache-mib")
+        applied["moe_cache_mib"] = mc
+
+    if has_drafter and "spec_draft_n_max" in rec and rec["spec_draft_n_max"] is not None:
+        k = max(0, int(rec["spec_draft_n_max"]))
+        opt_knobs["spec_draft_n_max"] = k
+        if k > 0:
+            _set_flag_pair(opt_flags, "--spec-draft-n-max", str(k))
+        else:
+            _remove_flag_with_arg(opt_flags, "--spec-draft-n-max")
+        applied["spec_draft_n_max"] = k
+
+    if "no_mmap" in rec or "mmap_mode" in rec:
+        use_no_mmap = (
+            bool(rec["no_mmap"])
+            if "no_mmap" in rec
+            else (str(rec["mmap_mode"]).strip().lower() in ("no-mmap", "none", "true", "1"))
+        )
+        opt_knobs["load_mode"] = "none" if use_no_mmap else "mmap"
+        if use_no_mmap:
+            if "--no-mmap" not in opt_flags:
+                opt_flags.append("--no-mmap")
+        else:
+            while "--no-mmap" in opt_flags:
+                opt_flags.remove("--no-mmap")
+        applied["load_mode"] = opt_knobs["load_mode"]
+
+    if "backend" in rec and rec["backend"]:
+        bk = str(rec["backend"])
+        opt_knobs["backend"] = bk
+        opt_env["ORION_PREFERRED_BACKEND"] = bk
+        if bk == "rocm-hip":
+            opt_env["HSA_ENABLE_SDMA"] = "0"
+        elif opt_env.get("HSA_ENABLE_SDMA") == "0":
+            opt_env.pop("HSA_ENABLE_SDMA", None)
+        applied["backend"] = bk
+
+    if applied:
+        sweep_result["applied_to_stage2_and_3"] = True
+        mode_tag = str(sweep_result.get("mode") or "physics_proxy_projection")
+        flag_rationales.append(
+            {
+                "flag": "Stage 1.5 Sweep",
+                "why": f"Applied {mode_tag} winning params ({json.dumps(applied, sort_keys=True)}) to Stage 2/3.",
+            }
+        )
 
 
 def _build_preset_ini(
@@ -724,8 +1247,11 @@ def _build_preset_ini(
         if knobs["moe_cache_mib"] >= 64:
             lines.append(f"moe-cache-mib = {knobs['moe_cache_mib']}")
     elif knobs["placement"] == "hybrid_layer_split":
-        ngl_idx = flags.index("-ngl") + 1 if "-ngl" in flags else -1
-        lines.append(f"n-gpu-layers = {flags[ngl_idx] if ngl_idx > 0 else 16}")
+        ngl_val = knobs.get("ngl")
+        if ngl_val is None and "-ngl" in flags:
+            ngl_idx = flags.index("-ngl") + 1
+            ngl_val = flags[ngl_idx] if ngl_idx < len(flags) else 0
+        lines.append(f"n-gpu-layers = {ngl_val if ngl_val is not None else 0}")
     else:
         lines.append("n-gpu-layers = 0")
     if knobs["load_mode"] == "none":
@@ -806,10 +1332,16 @@ def _build_markdown_report(summary: dict[str, Any]) -> str:
         ]
     )
     for cand in st1["pareto_candidates"]:
-        lines.append(
-            f"| {cand['tier']} | {cand['placement']} | {cand['ctx_size']} | {cand['parallel_slots']} | "
-            f"{cand['kv_dtype']} | {cand['ubatch']} | {cand['vram_mib']:.0f} | {cand['predicted_tok_s']:.2f} |"
-        )
+        if not cand.get("feasible", True):
+            lines.append(
+                f"| {cand['tier']} | infeasible | {cand['ctx_size']} | {cand['parallel_slots']} | "
+                f"- | - | - | - |"
+            )
+        else:
+            lines.append(
+                f"| {cand['tier']} | {cand['placement']} | {cand['ctx_size']} | {cand['parallel_slots']} | "
+                f"{cand['kv_dtype']} | {cand['ubatch']} | {cand['vram_mib']:.0f} | {cand['predicted_tok_s']:.2f} |"
+            )
 
     lines.extend(["", "### Backend Matrix"])
     for bk in st0["backend_recommendations"]:
@@ -821,10 +1353,13 @@ def _build_markdown_report(summary: dict[str, Any]) -> str:
 
     if summary.get("stage1_5_sweep"):
         sw = summary["stage1_5_sweep"]
+        sw_mode = sw.get("mode", sw.get("evaluation_mode", "physics_proxy_projection"))
+        sw_emp = sw.get("empirical", sw_mode == "measured")
         lines.extend(
             [
                 "",
                 f"## Stage 1.5: Physics-Pruned Taguchi {sw['array']} Sweep",
+                f"- **Mode:** `{sw_mode}` (`empirical={sw_emp}`)",
                 f"- **Design:** {sw['n_design_runs']} runs ({sw['speedup_vs_grid']}x smaller than {sw['full_grid_runs']}-point full grid)",
                 f"- **Physics Pruning:** {sw['n_feasible']} feasible, {sw['n_pruned']} pruned (OOM/Graph Cliff)",
                 f"- **Recommended Factors:** `{json.dumps(sw['recommended_params'], sort_keys=True)}`",
@@ -835,6 +1370,13 @@ def _build_markdown_report(summary: dict[str, Any]) -> str:
     lines.extend(["", "## Stage 2: Empirical A/B Gate"])
     if st2["status"] == "SKIPPED_PLAN_ONLY":
         lines.append("- Skipped (`--plan-only` mode). Re-run with `--run-ab --llama-server <bin>` to measure empirical AB/BA delta.")
+    elif st2["status"] == "SKIPPED_MISSING_LLAMA_BENCH":
+        lines.append(f"- **Error/Skipped (`SKIPPED_MISSING_LLAMA_BENCH`):** {st2.get('instructions', 'llama-bench missing')}")
+    elif st2.get("verdict") == "VOID" or st2.get("void"):
+        lines.append(
+            f"- **Verdict:** `VOID` (hard safety breach; zero deltas/rankings permitted) | "
+            f"Reasons: {', '.join(st2.get('failure_reasons') or [])}"
+        )
     else:
         lines.append(f"- **Verdict:** `{st2.get('verdict', 'UNKNOWN')}` | Gate Passed: `{st2.get('gate_passed')}`")
         if st2.get("stats"):
@@ -909,10 +1451,16 @@ def render_autopilot_glass_box(summary: dict[str, Any], *, width: int = MAX_BOX_
         ]
     )
     for c in st1["pareto_candidates"]:
-        s1_lines.append(
-            f"  {c['tier']:<11} {c['placement']:<18} {c['ctx_size']:<6} {c['parallel_slots']:<6} "
-            f"{c['kv_dtype']:<5} {c['vram_mib']:>5.0f}M  {c['predicted_tok_s']:>6.2f}"
-        )
+        if not c.get("feasible", True):
+            s1_lines.append(
+                f"  {c['tier']:<11} {'infeasible':<18} {c['ctx_size']:<6} {c['parallel_slots']:<6} "
+                f"{'-':<5} {'-':>6}  {'-':>6}"
+            )
+        else:
+            s1_lines.append(
+                f"  {c['tier']:<11} {c['placement']:<18} {c['ctx_size']:<6} {c['parallel_slots']:<6} "
+                f"{c['kv_dtype']:<5} {c['vram_mib']:>5.0f}M  {c['predicted_tok_s']:>6.2f}"
+            )
     s1_lines.extend(
         [
             "---",
@@ -933,10 +1481,13 @@ def render_autopilot_glass_box(summary: dict[str, Any], *, width: int = MAX_BOX_
     # Optional Stage 1.5 Taguchi L9 Sweep Panel
     if summary.get("stage1_5_sweep"):
         sw = summary["stage1_5_sweep"]
+        sw_mode = sw.get("mode", sw.get("evaluation_mode", "physics_proxy_projection"))
+        sw_emp = sw.get("empirical", sw_mode == "measured")
         sw_lines = [
             f"Array   : Taguchi {sw['array']} ({sw['n_design_runs']} runs vs {sw['full_grid_runs']} full grid = {sw['speedup_vs_grid']}x faster)",
             f"Pruning : {sw['n_feasible']} feasible, {sw['n_pruned']} pruned before run (OOM / Graph Cliff)",
-            f"Mode    : {sw['evaluation_mode']} | Best params: {json.dumps(sw['recommended_params'], sort_keys=True)}",
+            f"Mode    : {sw_mode} (empirical={sw_emp})",
+            f"Params  : {json.dumps(sw['recommended_params'], sort_keys=True)}",
         ]
         if sw["pruned_runs"]:
             for pr in sw["pruned_runs"][:3]:
@@ -949,6 +1500,14 @@ def render_autopilot_glass_box(summary: dict[str, Any], *, width: int = MAX_BOX_
     if st2["status"] == "SKIPPED_PLAN_ONLY":
         s2_lines.append("Status  : SKIPPED (--plan-only mode; 0 GPU runs executed)")
         s2_lines.append("Run live: add --run-ab --llama-server /path/to/llama-server")
+    elif st2["status"] == "SKIPPED_MISSING_LLAMA_BENCH":
+        s2_lines.append("Status  : SKIPPED_MISSING_LLAMA_BENCH (sibling llama-bench missing)")
+        s2_lines.append(f"Action  : {st2.get('instructions', 'Build llama-bench next to llama-server')}")
+    elif st2.get("verdict") == "VOID" or st2.get("void"):
+        s2_lines.append("Verdict : VOID | GatePassed=False (HARD SAFETY BREACH)")
+        s2_lines.append("Deltas  : suppressed (0 deltas/rankings allowed from a VOID trial)")
+        for r in st2.get("failure_reasons") or []:
+            s2_lines.append(f"  [VOID] {r}")
     else:
         s2_lines.append(
             f"Verdict : {st2.get('verdict', 'UNKNOWN')} | GatePassed={st2.get('gate_passed')} | Parity={st2.get('parity_status', 'N/A')}"
@@ -1014,6 +1573,9 @@ def run_autopilot(
     silicon_json_path: str | Path | None = None,
     ctx_override: int | None = None,
     parallel_slots: int = 1,
+    vram_cap_mib: float | None = None,
+    gtt_cap_mib: float | None = None,
+    allow_swap: bool = False,
     plan_only: bool = True,
     run_ab: bool = False,
     pairs: int = 3,
@@ -1061,10 +1623,37 @@ def run_autopilot(
     hw_prof = det["hardware_profile"]
     topology_class = str(det["topology_class"])
     gpu_arch = str(det["gpu_arch"])
-    mem_summary = det["memory_summary"]
+    mem_summary = dict(det["memory_summary"])
     backend_recs = det["backend_recommendations"]
 
+    eff_usable_gpu_mib = float(mem_summary["usable_gpu_mib"])
+    if vram_cap_mib is not None:
+        req_cap = max(0.0, float(vram_cap_mib))
+        eff_usable_gpu_mib = min(eff_usable_gpu_mib, req_cap) if eff_usable_gpu_mib > 0.0 else req_cap
+        mem_summary["vram_cap_override_mib"] = round(req_cap, 1)
+    vram_budget_arg = eff_usable_gpu_mib if vram_cap_mib is not None else None
+
     # --- STAGE 1: Model (+ Optional Drafter) Geometry & Top-K Pareto Solver ---
+    drafter_summary: dict[str, Any] | None = None
+    drafter_display_arg: str | None = None
+    drafter_weight_mib = 0.0
+    draft_kind_arg = "none"
+    if drafter_path is not None:
+        df = Path(drafter_path)
+        if not df.is_file():
+            raise FileNotFoundError(f"Drafter GGUF not found: {drafter_path}")
+        drafter_display_arg = df.name
+        draft_kind_arg = "draft-dflash2"
+        dgeom = read_gguf_model_geometry(df)
+        drafter_weight_mib = round(float(dgeom.workload.total_weight_mib), 2)
+        drafter_summary = {
+            "name": dgeom.workload.model_name,
+            "arch": dgeom.workload.architecture,
+            "total_weight_mib": drafter_weight_mib,
+            "weight_dtype": dgeom.workload.weight_dtype,
+            "n_layers": int(dgeom.workload.n_layers),
+        }
+
     model_file = Path(model_path) if model_path is not None else None
     use_real_gguf = bool(model_file is not None and model_file.is_file())
     if use_real_gguf:
@@ -1072,36 +1661,16 @@ def run_autopilot(
         model_display_arg = model_file.name
     else:
         preset_key = workload_preset or "qwen36-35b-a3b"
-        geom = geometry_from_preset(preset_key, ctx_override=ctx_override, parallel_slots=parallel_slots)
+        geom = geometry_from_preset(
+            preset_key,
+            ctx_override=ctx_override,
+            parallel_slots=parallel_slots,
+            draft_kind_override=draft_kind_arg,
+        )
         model_display_arg = str(model_path) if model_path is not None else f"{preset_key}.gguf"
 
-    drafter_summary: dict[str, Any] | None = None
-    drafter_display_arg: str | None = None
-    draft_kind_arg = "auto"
-    if drafter_path is not None:
-        df = Path(drafter_path)
-        drafter_display_arg = df.name if df.is_file() else str(drafter_path)
-        draft_kind_arg = "draft-dflash2"
-        if df.is_file():
-            dgeom = read_gguf_model_geometry(df)
-            drafter_summary = {
-                "name": dgeom.workload.model_name,
-                "arch": dgeom.workload.architecture,
-                "total_weight_mib": round(float(dgeom.workload.total_weight_mib), 2),
-                "weight_dtype": dgeom.workload.weight_dtype,
-                "n_layers": int(dgeom.workload.n_layers),
-            }
-        else:
-            drafter_summary = {
-                "name": df.stem,
-                "arch": "drafter",
-                "total_weight_mib": 420.0,
-                "weight_dtype": "Q8_0",
-                "n_layers": 16,
-            }
-
     base_ctx = int(ctx_override or geom.workload.ctx_size)
-    long_ctx_target = max(base_ctx * 2, 32768) if mem_summary["usable_gpu_mib"] >= 16000 else max(base_ctx, 16384)
+    long_ctx_target = max(base_ctx * 2, 32768) if eff_usable_gpu_mib >= 16000 else max(base_ctx * 2, 16384)
     multi_slot_target = max(2, int(parallel_slots))
 
     tier_specs = [
@@ -1119,6 +1688,7 @@ def run_autopilot(
                 silicon_path=sil_profile,
                 model_path=model_file if use_real_gguf else None,
                 workload_preset=None if use_real_gguf else (workload_preset or "qwen36-35b-a3b"),
+                vram_budget_mib=vram_budget_arg,
                 ctx_override=t_ctx,
                 parallel_slots=t_slots,
                 draft_kind=draft_kind_arg,
@@ -1126,19 +1696,60 @@ def run_autopilot(
                 apply_tail_wave=True,
                 avoid_graph_cliff=not sil_model.is_uma,
             )
-        except ValueError:
-            eff_ctx, eff_slots = base_ctx, 1
-            opt_r = solve_coupled_optimum(
-                silicon_path=sil_profile,
-                model_path=model_file if use_real_gguf else None,
-                workload_preset=None if use_real_gguf else (workload_preset or "qwen36-35b-a3b"),
-                ctx_override=base_ctx,
-                parallel_slots=1,
-                draft_kind=draft_kind_arg,
-                use_instruction_roofline=True,
-                apply_tail_wave=True,
-                avoid_graph_cliff=not sil_model.is_uma,
+        except ValueError as exc:
+            if tier_name == "speed":
+                raise
+            pareto_candidates.append(
+                {
+                    "tier": tier_name,
+                    "feasible": False,
+                    "status": "infeasible",
+                    "placement": "infeasible",
+                    "infeasible_reason": str(exc),
+                    "ctx_size": int(eff_ctx),
+                    "parallel_slots": int(eff_slots),
+                    "kv_dtype": "n/a",
+                    "ubatch": 0,
+                    "threads": 0,
+                    "moe_cache_mib": 0,
+                    "load_mode": "n/a",
+                    "spec_draft_n_max": 0,
+                    "vram_mib": 0.0,
+                    "host_ram_mib": 0.0,
+                    "tpot_ms": 0.0,
+                    "predicted_tok_s": 0.0,
+                    "flags": [],
+                    "env_vars": {},
+                }
             )
+            continue
+
+        if tier_name == "long_ctx" and eff_ctx <= base_ctx:
+            pareto_candidates.append(
+                {
+                    "tier": tier_name,
+                    "feasible": False,
+                    "status": "infeasible",
+                    "placement": "infeasible",
+                    "infeasible_reason": f"long_ctx target ({eff_ctx}) does not exceed speed ctx ({base_ctx})",
+                    "ctx_size": int(eff_ctx),
+                    "parallel_slots": int(eff_slots),
+                    "kv_dtype": "n/a",
+                    "ubatch": 0,
+                    "threads": 0,
+                    "moe_cache_mib": 0,
+                    "load_mode": "n/a",
+                    "spec_draft_n_max": 0,
+                    "vram_mib": 0.0,
+                    "host_ram_mib": 0.0,
+                    "tpot_ms": 0.0,
+                    "predicted_tok_s": 0.0,
+                    "flags": [],
+                    "env_vars": {},
+                }
+            )
+            continue
+
         if tier_name == "speed":
             primary_opt = opt_r
         bc = opt_r["stage1_static_config"]
@@ -1152,14 +1763,17 @@ def run_autopilot(
             topology_class=topology_class,
             gpu_arch=gpu_arch,
             phys_cores=hw_prof.cpu_cores,
-            usable_gpu_mib=float(mem_summary["usable_gpu_mib"]),
+            usable_gpu_mib=eff_usable_gpu_mib,
             model_arg=model_display_arg,
             drafter_arg=drafter_display_arg,
             backend_recs=backend_recs,
+            drafter_weight_mib=drafter_weight_mib,
         )
         pareto_candidates.append(
             {
                 "tier": tier_name,
+                "feasible": True,
+                "status": "feasible",
                 "placement": str(bc["placement"]),
                 "ctx_size": int(eff_ctx),
                 "parallel_slots": int(eff_slots),
@@ -1187,12 +1801,13 @@ def run_autopilot(
         topology_class=topology_class,
         gpu_arch=gpu_arch,
         phys_cores=hw_prof.cpu_cores,
-        usable_gpu_mib=float(mem_summary["usable_gpu_mib"]),
+        usable_gpu_mib=eff_usable_gpu_mib,
         model_arg=model_display_arg,
         drafter_arg=drafter_display_arg,
         backend_recs=backend_recs,
+        drafter_weight_mib=drafter_weight_mib,
     )
-    bottleneck = _compute_bottleneck_breakdown(primary_opt, geom, sil_model, topology_class)
+    bottleneck = _compute_bottleneck_breakdown(primary_opt, geom, sil_model, topology_class, opt_knobs=opt_knobs)
 
     # --- Optional STAGE 1.5: Physics-Pruned Taguchi L9 Sweep (`--sweep`) ---
     sweep_result: dict[str, Any] | None = None
@@ -1203,49 +1818,172 @@ def run_autopilot(
             opt_report=primary_opt,
             geom=geom,
             base_knobs=opt_knobs,
-            usable_gpu_mib=float(mem_summary["usable_gpu_mib"]),
+            usable_gpu_mib=eff_usable_gpu_mib,
             total_vram_mib=float(mem_summary["vram_total_mib"]),
             sweep_runner=sweep_runner,
         )
-
-    # --- STAGE 2: Optional Empirical AB/BA Gate (`--run-ab`) ---
-    if effective_run_ab:
-        runner_fn = ab_runner or run_oneshot_gate
-        server_bin = llama_server_bin or "llama-server"
-        baseline_cmd = f"{shlex.quote(server_bin)} -m {shlex.quote(model_display_arg)} -c {opt_knobs['ctx_size']}"
-        optimized_cmd = f"{shlex.quote(server_bin)} " + " ".join(shlex.quote(f) for f in opt_flags)
-        vram_cap = float(mem_summary["usable_gpu_mib"]) if mem_summary["usable_gpu_mib"] > 0 else 4096.0
-        ab_raw = runner_fn(
-            label=f"autopilot-{det['profile_name']}",
-            cmd_off=baseline_cmd,
-            cmd_on=optimized_cmd,
-            pairs=int(pairs),
-            vram_cap_mib=vram_cap,
-            allow_no_vram=(topology_class in ("cpu_only", "uma_apple_metal", "uma_amd_apu")),
-            cooldown=False,
+        _apply_sweep_recommendations(
+            opt_knobs=opt_knobs,
+            opt_flags=opt_flags,
+            opt_env=opt_env,
+            flag_rationales=flag_rationales,
+            sweep_result=sweep_result,
+            has_drafter=bool(drafter_display_arg),
         )
-        ab_stats = ab_raw.get("stats") or {}
-        stage2_ab: dict[str, Any] = {
-            "status": "EXECUTED",
-            "pairs": int(ab_raw.get("pairs_executed", pairs)),
-            "gate_passed": bool(ab_raw.get("gate_passed", False)),
-            "verdict": str(ab_stats.get("stat_verdict") or ("STAT_WIN" if ab_raw.get("gate_passed") else "REJECT")),
-            "parity_status": str(ab_raw.get("parity_status", "N/A")),
-            "peak_vram_mib": float(ab_raw.get("peak_vram_mib", 0.0)),
-            "max_swap_delta_kb": int(ab_raw.get("max_swap_delta_kb", 0)),
-            "off_values": list(ab_raw.get("off_values") or []),
-            "on_values": list(ab_raw.get("on_values") or []),
-            "pair_order": list(ab_raw.get("pair_order") or []),
-            "pair_lines": _format_ab_pair_lines(ab_raw),
-            "stats": ab_stats,
-            "failure_reasons": list(ab_raw.get("failure_reasons") or []),
-        }
+
+    # --- STAGE 2: Optional Empirical AB/BA Gate (`--run-ab` via sibling `llama-bench`) ---
+    eff_gtt_cap = (
+        float(gtt_cap_mib)
+        if gtt_cap_mib is not None
+        else (float(mem_summary["gtt_total_mib"]) if mem_summary.get("gtt_total_mib") is not None else None)
+    )
+    eff_vram_safety_cap: float | None = (
+        float(vram_cap_mib)
+        if vram_cap_mib is not None
+        else (eff_usable_gpu_mib if (topology_class != "cpu_only" and eff_usable_gpu_mib > 0.0) else None)
+    )
+
+    if effective_run_ab:
+        bench_bin = resolve_llama_bench_bin(llama_server_bin, which_fn=which_fn)
+        if ab_runner is None and bench_bin is None:
+            missing_msg = (
+                f"llama-bench not found next to {llama_server_bin or 'llama-server'} or on PATH. "
+                "Build sibling llama-bench (e.g. `cmake --build build --target llama-bench`) "
+                "or run with `--plan-only`."
+            )
+            stage2_ab: dict[str, Any] = {
+                "status": "SKIPPED_MISSING_LLAMA_BENCH",
+                "pairs": 0,
+                "gate_passed": False,
+                "verdict": "MISSING_LLAMA_BENCH",
+                "void": False,
+                "parity_status": "NOT_RUN",
+                "peak_vram_mib": 0.0,
+                "peak_gtt_mib": 0.0,
+                "max_swap_delta_kb": 0,
+                "pair_lines": [],
+                "stats": None,
+                "failure_reasons": [missing_msg],
+                "instructions": missing_msg,
+            }
+        else:
+            eff_bench = bench_bin or "llama-bench"
+            baseline_cmd = [
+                eff_bench,
+                "-m",
+                str(model_display_arg),
+                "-o",
+                "json",
+                "-r",
+                "1",
+                "-p",
+                "0",
+                "-n",
+                "128",
+            ]
+            optimized_cmd = [eff_bench] + build_llama_bench_flags(model_display_arg, opt_knobs, opt_flags)
+            vram_cap = float(eff_vram_safety_cap) if eff_vram_safety_cap is not None else 4096.0
+            gate_kwargs: dict[str, Any] = {
+                "label": f"autopilot-{det['profile_name']}",
+                "cmd_off": baseline_cmd,
+                "cmd_on": optimized_cmd,
+                "pairs": int(pairs),
+                "vram_cap_mib": vram_cap,
+                "allow_no_vram": (topology_class in ("cpu_only", "uma_apple_metal", "uma_amd_apu")),
+                "cooldown": False,
+            }
+            watch_summary: dict[str, Any] | None = None
+            if ab_runner is None:
+                from .test_runner import run_oneshot_gate
+
+                gate_kwargs["metric_regex"] = r'"avg_ts"\s*:\s*([0-9]+(?:\.[0-9]+)?)'
+                with MemoryWatch(
+                    poll_interval_ms=50,
+                    drm_root=drm_root or "/sys/class/drm",
+                    enable_nvml=(topology_class != "cpu_only"),
+                ) as mw:
+                    ab_raw = run_oneshot_gate(**gate_kwargs)
+                watch_summary = mw.summary()
+            else:
+                ab_raw = ab_runner(**gate_kwargs)
+
+            raw_vram = ab_raw.get("peak_vram_mib")
+            peak_vram_obs = float(raw_vram) if raw_vram is not None else 0.0
+            if watch_summary and watch_summary["vram_telemetry_seen"]:
+                peak_vram_obs = max(peak_vram_obs, float(watch_summary["peak_vram_mib"]))
+
+            raw_gtt = ab_raw.get("peak_gtt_mib")
+            peak_gtt_obs: float | None = float(raw_gtt) if raw_gtt is not None else None
+            if watch_summary and watch_summary["gtt_telemetry_seen"]:
+                wg = float(watch_summary["peak_gtt_mib"])
+                peak_gtt_obs = max(peak_gtt_obs, wg) if peak_gtt_obs is not None else wg
+
+            swap_obs = max(
+                int(ab_raw.get("max_swap_delta_kb") or 0),
+                int(watch_summary["peak_vm_swap_kb"]) if watch_summary else 0,
+            )
+
+            safety = evaluate_safety_void(
+                peak_vram_mib=peak_vram_obs if (raw_vram is not None or (watch_summary and watch_summary["vram_telemetry_seen"])) else None,
+                vram_cap_mib=eff_vram_safety_cap,
+                peak_gtt_mib=peak_gtt_obs,
+                gtt_cap_mib=eff_gtt_cap,
+                vm_swap_kb=swap_obs,
+                allow_swap=bool(allow_swap),
+            )
+
+            failure_reasons = list(ab_raw.get("failure_reasons") or [])
+            if safety["void"]:
+                for r in safety["reasons"]:
+                    if r not in failure_reasons:
+                        failure_reasons.append(r)
+                stage2_ab = {
+                    "status": "EXECUTED",
+                    "pairs": int(ab_raw.get("pairs_executed", pairs)),
+                    "gate_passed": False,
+                    "verdict": "VOID",
+                    "void": True,
+                    "safety_void": safety,
+                    "parity_status": "VOID",
+                    "peak_vram_mib": round(peak_vram_obs, 1),
+                    "peak_gtt_mib": round(peak_gtt_obs, 1) if peak_gtt_obs is not None else None,
+                    "max_swap_delta_kb": int(swap_obs),
+                    "off_values": [],
+                    "on_values": [],
+                    "pair_order": list(ab_raw.get("pair_order") or []),
+                    "pair_lines": [],
+                    "stats": None,
+                    "memory_watch": watch_summary,
+                    "failure_reasons": failure_reasons,
+                }
+            else:
+                ab_stats = ab_raw.get("stats") or {}
+                stage2_ab = {
+                    "status": "EXECUTED",
+                    "pairs": int(ab_raw.get("pairs_executed", pairs)),
+                    "gate_passed": bool(ab_raw.get("gate_passed", False)),
+                    "verdict": str(ab_stats.get("stat_verdict") or ("STAT_WIN" if ab_raw.get("gate_passed") else "REJECT")),
+                    "void": False,
+                    "safety_void": safety,
+                    "parity_status": str(ab_raw.get("parity_status", "N/A")),
+                    "peak_vram_mib": round(peak_vram_obs, 1),
+                    "peak_gtt_mib": round(peak_gtt_obs, 1) if peak_gtt_obs is not None else None,
+                    "max_swap_delta_kb": int(swap_obs),
+                    "off_values": list(ab_raw.get("off_values") or []),
+                    "on_values": list(ab_raw.get("on_values") or []),
+                    "pair_order": list(ab_raw.get("pair_order") or []),
+                    "pair_lines": _format_ab_pair_lines(ab_raw),
+                    "stats": ab_stats,
+                    "memory_watch": watch_summary,
+                    "failure_reasons": failure_reasons,
+                }
     else:
         stage2_ab = {
             "status": "SKIPPED_PLAN_ONLY",
             "pairs": 0,
             "gate_passed": None,
             "verdict": "PLAN_ONLY",
+            "void": False,
             "parity_status": "NOT_RUN",
             "peak_vram_mib": 0.0,
             "max_swap_delta_kb": 0,
@@ -1307,11 +2045,13 @@ def run_autopilot(
                     "total_weight_mib": round(float(geom.workload.total_weight_mib), 2),
                     "shared_weight_mib": round(float(geom.workload.shared_weight_mib), 2),
                     "expert_weight_mib": round(float(geom.workload.expert_weight_mib), 2),
+                    "drafter_weight_mib": drafter_weight_mib,
                     "n_layers": int(geom.workload.n_layers),
                     "weight_dtype": geom.workload.weight_dtype,
                     "is_sparse_moe": bool(geom.workload.is_sparse_moe),
                 },
                 "drafter_summary": drafter_summary,
+                "drafter_weight_mib": drafter_weight_mib,
                 "selected_knobs": opt_knobs,
                 "recommended_flags": opt_flags,
                 "env_vars": opt_env,

@@ -13,6 +13,7 @@ Supports:
 
 from __future__ import annotations
 
+import ctypes
 import math
 import os
 import platform
@@ -24,10 +25,171 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-import numpy as np
-
 from .instruction_roofline import GPU_ARCH_SPECS
 from .wsp_inspect import expected_unique_experts
+
+NVML_FI_DEV_MEMORY_TEMP: int = 82
+
+
+class _NvmlValue(ctypes.Union):
+    _fields_ = [
+        ("dVal", ctypes.c_double),
+        ("uiVal", ctypes.c_uint),
+        ("ulVal", ctypes.c_ulong),
+        ("ullVal", ctypes.c_ulonglong),
+        ("sllVal", ctypes.c_longlong),
+        ("siVal", ctypes.c_int),
+        ("usVal", ctypes.c_ushort),
+    ]
+
+
+class _NvmlFieldValue(ctypes.Structure):
+    _fields_ = [
+        ("fieldId", ctypes.c_uint),
+        ("scopeId", ctypes.c_uint),
+        ("timestamp", ctypes.c_longlong),
+        ("latencyUsec", ctypes.c_longlong),
+        ("valueType", ctypes.c_int),
+        ("nvmlReturn", ctypes.c_int),
+        ("value", _NvmlValue),
+    ]
+
+
+class _NvmlBAR1Memory(ctypes.Structure):
+    _fields_ = [
+        ("bar1Total", ctypes.c_ulonglong),
+        ("bar1Free", ctypes.c_ulonglong),
+        ("bar1Used", ctypes.c_ulonglong),
+    ]
+
+
+def _decode_nvml_field_numeric(fv: _NvmlFieldValue) -> float | None:
+    if int(fv.nvmlReturn) != 0:
+        return None
+    vtype = int(fv.valueType)
+    if vtype == 0:
+        val = float(fv.value.dVal)
+        return val if math.isfinite(val) else None
+    if vtype == 1:
+        return float(fv.value.uiVal)
+    if vtype == 2:
+        return float(fv.value.ulVal)
+    if vtype == 3:
+        return float(fv.value.ullVal)
+    if vtype == 4:
+        return float(fv.value.sllVal)
+    if vtype == 5:
+        return float(fv.value.siVal)
+    if vtype == 6:
+        return float(fv.value.usVal)
+    return None
+
+
+def probe_nvml_device_telemetry(
+    device_index: int = 0,
+    *,
+    lib_loader: Callable[[str], Any] | None = None,
+) -> dict[str, Any]:
+    """Read-only NVML C-API helper querying Field 82 memory temp, P-state, and BAR1.
+
+    Returns graceful ``None`` fields with ``available=False`` when NVML is absent
+    or unsupported (never allocates a CUDA context and never crashes on non-NVIDIA hosts).
+    """
+    out: dict[str, Any] = {
+        "available": False,
+        "device_index": int(device_index),
+        "memory_temp_c": None,
+        "pstate": None,
+        "pstate_label": None,
+        "bar1_total_mib": None,
+        "bar1_used_mib": None,
+        "bar1_free_mib": None,
+        "rebar_enabled": None,
+    }
+    loader = lib_loader or ctypes.CDLL
+    lib: Any = None
+    for libname in ("libnvidia-ml.so.1", "libnvidia-ml.so"):
+        try:
+            lib = loader(libname)
+            if lib is not None:
+                break
+        except OSError:
+            lib = None
+        except Exception:
+            lib = None
+    if lib is None:
+        return out
+
+    initialized = False
+    try:
+        init_fn = getattr(lib, "nvmlInit_v2", None) or getattr(lib, "nvmlInit", None)
+        if init_fn is None or init_fn() != 0:
+            return out
+        initialized = True
+
+        get_h = getattr(lib, "nvmlDeviceGetHandleByIndex_v2", None) or getattr(
+            lib, "nvmlDeviceGetHandleByIndex", None
+        )
+        if get_h is None:
+            return out
+        handle = ctypes.c_void_p()
+        if get_h(ctypes.c_uint(int(device_index)), ctypes.byref(handle)) != 0:
+            return out
+
+        out["available"] = True
+
+        # 1. NVML_FI_DEV_MEMORY_TEMP (Field 82) for GDDR6X/GDDR7/HBM junction monitoring
+        fv_fn = getattr(lib, "nvmlDeviceGetFieldValues", None)
+        if fv_fn is not None:
+            try:
+                fvs = (_NvmlFieldValue * 1)()
+                fvs[0].fieldId = NVML_FI_DEV_MEMORY_TEMP
+                if fv_fn(handle, ctypes.c_int(1), fvs) == 0:
+                    mem_t = _decode_nvml_field_numeric(fvs[0])
+                    if mem_t is not None and 0.0 < mem_t < 200.0:
+                        out["memory_temp_c"] = round(mem_t, 1)
+            except Exception:
+                pass
+
+        # 2. Performance state (P0..P15) to detect P2 memory-clock clamping
+        ps_fn = getattr(lib, "nvmlDeviceGetPerformanceState", None)
+        if ps_fn is not None:
+            try:
+                pstate_c = ctypes.c_int(-1)
+                if ps_fn(handle, ctypes.byref(pstate_c)) == 0 and 0 <= int(pstate_c.value) <= 32:
+                    ps_val = int(pstate_c.value)
+                    out["pstate"] = ps_val
+                    out["pstate_label"] = f"P{ps_val}"
+            except Exception:
+                pass
+
+        # 3. BAR1 aperture size (ReBAR detection: > 512 MiB vs legacy 256 MiB window)
+        bar1_fn = getattr(lib, "nvmlDeviceGetBAR1MemoryInfo", None)
+        if bar1_fn is not None:
+            try:
+                bar1 = _NvmlBAR1Memory()
+                if bar1_fn(handle, ctypes.byref(bar1)) == 0 and int(bar1.bar1Total) > 0:
+                    mib = 1024.0 * 1024.0
+                    tot_mib = round(float(bar1.bar1Total) / mib, 2)
+                    used_mib = round(float(bar1.bar1Used) / mib, 2)
+                    free_mib = round(float(bar1.bar1Free) / mib, 2)
+                    out["bar1_total_mib"] = tot_mib
+                    out["bar1_used_mib"] = used_mib
+                    out["bar1_free_mib"] = free_mib
+                    out["rebar_enabled"] = bool(tot_mib > 512.0)
+            except Exception:
+                pass
+    except Exception:
+        return out
+    finally:
+        if initialized:
+            shut_fn = getattr(lib, "nvmlShutdown", None)
+            if shut_fn is not None:
+                try:
+                    shut_fn()
+                except Exception:
+                    pass
+    return out
 
 
 @dataclass
@@ -321,6 +483,7 @@ def detect_host_hardware(
     cmd_runner: Callable[..., Any] | None = None,
     which_fn: Callable[[str], str | None] | None = None,
     system_name: str | None = None,
+    nvml_probe_fn: Callable[[int], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Detect local CPU, RAM, swap, hugepages, PCIe, TTM/GTT, and multi-vendor GPU topology."""
     sys_name = (system_name or platform.system()).strip().lower()
@@ -459,8 +622,25 @@ def detect_host_hardware(
         )
         if rc_nv == 0 and out_nv.strip():
             info["backends_detected"]["cuda"] = True
-            for line in out_nv.strip().splitlines():
+            for nv_idx, line in enumerate(out_nv.strip().splitlines()):
                 cols = [c.strip() for c in line.split(",")]
+                nv_extra: dict[str, Any] = {}
+                if nvml_probe_fn is not None:
+                    try:
+                        nv_extra = dict(nvml_probe_fn(nv_idx) or {})
+                    except Exception:
+                        nv_extra = {}
+                elif cmd_runner is None and which_fn is None:
+                    nv_extra = probe_nvml_device_telemetry(nv_idx)
+                nv_fields = {
+                    "memory_temp_c": nv_extra.get("memory_temp_c"),
+                    "pstate": nv_extra.get("pstate"),
+                    "pstate_label": nv_extra.get("pstate_label"),
+                    "bar1_total_mib": nv_extra.get("bar1_total_mib"),
+                    "bar1_used_mib": nv_extra.get("bar1_used_mib"),
+                    "bar1_free_mib": nv_extra.get("bar1_free_mib"),
+                    "rebar_enabled": nv_extra.get("rebar_enabled"),
+                }
                 if len(cols) >= 7:
                     v_tot = int(cols[1]) if cols[1].isdigit() else None
                     v_used = int(cols[2]) if cols[2].isdigit() else None
@@ -486,6 +666,7 @@ def detect_host_hardware(
                             "vram_free_mib": v_free,
                             "pcie_gen": cols[5],
                             "pcie_width": cols[6],
+                            **nv_fields,
                         }
                     )
                 elif len(cols) >= 5:
@@ -502,6 +683,7 @@ def detect_host_hardware(
                             "vram_free_mib": v_free,
                             "pcie_gen": cols[3],
                             "pcie_width": cols[4],
+                            **nv_fields,
                         }
                     )
 
@@ -522,7 +704,9 @@ def detect_host_hardware(
                 gtt_used = (gtt_used_b // (1024 * 1024)) if gtt_used_b is not None else None
                 gtt_free = max(0, gtt_tot - gtt_used) if (gtt_tot is not None and gtt_used is not None) else None
                 prod_f = card / "product_name"
-                prod_name = prod_f.read_text(encoding="utf-8", errors="ignore").strip() if prod_f.exists() else ""
+                prod_name = prod_f.read_text(encoding="utf-8", errors="ignore").strip() if prod_f.is_file() else ""
+                dev_id_f = card / "device"
+                pci_dev_id = dev_id_f.read_text(encoding="utf-8", errors="ignore").strip().lower() if dev_id_f.is_file() else ""
                 is_uma_amd = bool(
                     gtt_tot is not None
                     and gtt_tot >= 8192
@@ -535,6 +719,7 @@ def detect_host_hardware(
                         "name": prod_name or "AMD Radeon GPU",
                         "card": card.parent.name,
                         "arch": "",
+                        "pci_device_id": pci_dev_id,
                         "is_uma": is_uma_amd,
                         "vram_total_mib": vram_tot,
                         "vram_used_mib": vram_used,
@@ -611,7 +796,7 @@ def detect_host_hardware(
                 for g_idx in amd_indices:
                     if info["gpus"][g_idx]["name"] == "AMD Radeon GPU":
                         for dname in vk_devs:
-                            if any(k in dname.lower() for k in ("radeon", "amd", "gfx", "8060s", "strix")):
+                            if any(k in dname.lower() for k in ("radeon", "amd", "gfx", "8060s", "8050s", "strix")):
                                 info["gpus"][g_idx]["name"] = dname
                                 break
 
@@ -631,6 +816,19 @@ def _classify_topology_class(profile: HardwareProfile) -> str:
     if profile.gpu_arch.startswith("gfx") or profile.architecture_class == "discrete_rocm":
         return "discrete_rocm"
     return "discrete_cuda"
+
+
+def _is_strix_halo_apu(garch: str, gname_low: str, cpu_model_low: str, pci_id: str) -> bool:
+    """Strictly match AMD Strix Halo (gfx1151) using explicit hardware markers only."""
+    if garch == "gfx1151":
+        return True
+    combined = f"{gname_low} {cpu_model_low}"
+    if any(tok in combined for tok in ("strix halo", "strix-halo", "radeon 8060s", "8060s", "radeon 8050s", "8050s", "ai max")):
+        return True
+    pci_clean = pci_id.lower().strip()
+    if pci_clean.startswith("0x"):
+        pci_clean = pci_clean[2:]
+    return bool(pci_clean == "1586" or re.search(r"(?<![0-9a-f])(?:0x)?1586(?![0-9a-f])", pci_id.lower()))
 
 
 def _profile_from_detected_host(host_info: dict[str, Any]) -> tuple[HardwareProfile, str]:
@@ -784,17 +982,43 @@ def _profile_from_detected_host(host_info: dict[str, Any]) -> tuple[HardwareProf
     gtt_tot = int(gpu.get("gtt_total_mib") or 0)
     gtt_free = int(gpu.get("gtt_free_mib") or gtt_tot)
     v_free = int(gpu.get("vram_free_mib") or v_tot)
-    is_uma = bool(gpu.get("is_uma", False)) or garch in ("gfx1151", "gfx1035", "gfx1103") or ("8060s" in gname_low) or ("strix" in gname_low)
+    pci_id = str(gpu.get("pci_device_id") or gpu.get("device_id") or "").lower()
+    cpu_low = cpu_model.lower()
+    is_strix_halo = _is_strix_halo_apu(garch, gname_low, cpu_low, pci_id)
+    is_uma = bool(gpu.get("is_uma", False)) or garch in ("gfx1151", "gfx1035", "gfx1103", "gfx1150") or is_strix_halo
 
     if is_uma:
-        if garch == "gfx1151" or "8060s" in gname_low or "strix" in gname_low or ram_mib >= 49152:
+        if is_strix_halo:
             base = BUILTIN_PROFILES["strix-halo-128g"]
             garch = garch or "gfx1151"
             canon = "strix-halo-128g"
-        else:
+            uma_bw_est = round(float(bench_bw), 2) if bench_bw else base.gpu_mem_bw_gbs
+            host_bw_est = round(float(bench_bw), 2) if bench_bw else base.host_mem_bw_gbs
+            fp32_est = base.gpu_fp32_tflops
+            tops_est = base.gpu_int8_or_fp16_tops
+            notes_out = list(base.notes)
+        elif garch == "gfx1035" or "680m" in gname_low or "6800u" in cpu_low:
             base = BUILTIN_PROFILES["yoga7-6800u"]
             garch = garch or "gfx1035"
             canon = "yoga7-6800u"
+            uma_bw_est = round(float(bench_bw), 2) if bench_bw else base.gpu_mem_bw_gbs
+            host_bw_est = round(float(bench_bw), 2) if bench_bw else base.host_mem_bw_gbs
+            fp32_est = base.gpu_fp32_tflops
+            tops_est = base.gpu_int8_or_fp16_tops
+            notes_out = list(base.notes)
+        else:
+            # Generic conservative prior for uncalibrated AMD UMA APUs (e.g., Ryzen 8845HS gfx1103 64 GiB)
+            base = BUILTIN_PROFILES["yoga7-6800u"]
+            garch = garch or "amd_uma_prior"
+            canon = "amd_uma_prior"
+            uma_bw_est = round(float(bench_bw), 2) if bench_bw else 65.0
+            host_bw_est = uma_bw_est
+            fp32_est = 8.0
+            tops_est = 16.0
+            notes_out = [
+                f"uncalibrated: Generic AMD UMA prior ({garch}, {ram_mib} MiB RAM, est {uma_bw_est:.1f} GB/s). "
+                "Do not assume Strix Halo 215 GB/s without --bench-mem / llama-bench calibration."
+            ]
         ttm_lim = (host_info.get("ttm") or {}).get("pages_limit_mib")
         pool_tot = max(v_tot + gtt_tot, gtt_tot, v_tot) or int(ram_mib * 0.85)
         if ttm_lim is not None and int(ttm_lim) > 0:
@@ -810,17 +1034,17 @@ def _profile_from_detected_host(host_info: dict[str, Any]) -> tuple[HardwareProf
                 cpu_cores=phys_cores,
                 cpu_isa=cpu_isa or list(base.cpu_isa),
                 host_ram_mib=ram_mib,
-                host_mem_bw_gbs=round(float(bench_bw), 2) if bench_bw else base.host_mem_bw_gbs,
+                host_mem_bw_gbs=host_bw_est,
                 gpu_name=gname,
                 gpu_arch=garch,
                 gpu_vram_mib=pool_tot,
                 gpu_usable_vram_mib=usable,
-                gpu_mem_bw_gbs=base.gpu_mem_bw_gbs,
-                gpu_fp32_tflops=base.gpu_fp32_tflops,
-                gpu_int8_or_fp16_tops=base.gpu_int8_or_fp16_tops,
-                pcie_bw_gbs=base.gpu_mem_bw_gbs,
+                gpu_mem_bw_gbs=uma_bw_est,
+                gpu_fp32_tflops=fp32_est,
+                gpu_int8_or_fp16_tops=tops_est,
+                pcie_bw_gbs=uma_bw_est,
                 is_unified_memory=True,
-                notes=list(base.notes),
+                notes=notes_out,
             ),
             canon,
         )
@@ -881,6 +1105,8 @@ def synthesize_silicon_profile_json(
     out: dict[str, Any] = {
         "schema_version": "2.0.0",
         "source": "orion_autopilot_auto_discovery",
+        "provenance": "PRIOR",
+        "synthetic": True,
         "profile_id": str(profile_id or profile.name),
         "elapsed_s": 0.0,
         "gpu_available": has_gpu,
@@ -893,6 +1119,9 @@ def synthesize_silicon_profile_json(
             "available_ram_mib": ram_avail_mib,
         },
         "probe1_cpu_imc": {
+            "ok": False,
+            "synthetic": True,
+            "provenance": "PRIOR",
             "logical_cpus": logical_cpus,
             "physical_cores": phys_cores,
             "total_ram_mib": ram_total_mib,
@@ -928,12 +1157,14 @@ def synthesize_silicon_profile_json(
                 "tlb_delta_ns": 0.8,
                 "row_miss_ratio": 1.15,
                 "loaded_latency": {
-                    "ok": True,
+                    "ok": False,
+                    "synthetic": True,
+                    "provenance": "PRIOR",
                     "b_sat_gbps": round(host_bw, 2),
                     "b_knee_20pct_gbps": round(host_bw * 0.85, 2),
                     "n_eff_lines": 12.0,
                 },
-                "drama_row_conflict": {"ok": False},
+                "drama_row_conflict": {"ok": False, "synthetic": True, "provenance": "PRIOR"},
             },
             "pcie": None,
             "contention": None,
@@ -941,6 +1172,9 @@ def synthesize_silicon_profile_json(
             "gpu_control": None,
             "gpu_mem": None,
             "thermal_coupling": {
+                "ok": False,
+                "synthetic": True,
+                "provenance": "PRIOR",
                 "shared_tdp_detected": bool(is_uma or profile.gpu_arch == "sm_61"),
                 "cpu_clock_retention_under_both": 0.92 if (is_uma or profile.gpu_arch == "sm_61") else 0.98,
                 "gpu_clock_retention_under_both": 0.94 if (is_uma or profile.gpu_arch == "sm_61") else 0.99,
@@ -952,14 +1186,15 @@ def synthesize_silicon_profile_json(
     }
 
     if has_gpu:
-        sm_count = arch_spec.sm_count if arch_spec is not None else (5 if profile.gpu_arch == "sm_61" else 40)
+        default_sm_est = 12 if profile.name == "amd_uma_prior" else (5 if profile.gpu_arch == "sm_61" else 40)
+        sm_count = arch_spec.sm_count if arch_spec is not None else default_sm_est
         clock_khz = int(round((arch_spec.clock_ghz if arch_spec is not None else 1.8) * 1e6))
         l2_bytes = int(arch_spec.l2_bytes if arch_spec is not None else 4 * 1024 * 1024)
         smem_bytes = int(arch_spec.smem_per_sm_bytes if arch_spec is not None else 65536)
         vendor_name = (
             arch_spec.vendor
             if arch_spec is not None
-            else ("amd" if profile.gpu_arch.startswith("gfx") else ("apple" if "apple" in profile.gpu_arch else "nvidia"))
+            else ("amd" if profile.gpu_arch.startswith("gfx") or "amd" in profile.gpu_arch else ("apple" if "apple" in profile.gpu_arch else "nvidia"))
         )
         pcie_bw = max(1.0, float(profile.pcie_bw_gbs or (gpu_bw if is_uma else 13.0)))
         uma_alpha = 0.18 if is_uma else 0.0
@@ -990,25 +1225,39 @@ def synthesize_silicon_profile_json(
             "quant_tops": round(float(profile.gpu_int8_or_fp16_tops), 2),
         }
         out["probe2_pcie_bus"] = {
+            "ok": False,
+            "synthetic": True,
+            "provenance": "PRIOR",
             "h2d_pinned_gbps": round(pcie_bw, 2),
             "d2h_pinned_gbps": round(pcie_bw * 0.95, 2),
             "alpha_us": 0.0 if is_uma else (8.2 if profile.gpu_arch == "sm_61" else 5.5),
         }
         out["probe3_coupled_contention"] = {
+            "ok": False,
+            "synthetic": True,
+            "provenance": "PRIOR",
             "k_cpu_dma": 1.0 if is_uma else (0.702 if profile.gpu_arch == "sm_61" else 0.85),
             "k_dma_cpu": 1.0 if is_uma else (0.865 if profile.gpu_arch == "sm_61" else 0.90),
         }
         out["probe4_gpu_control_path"] = {
+            "ok": False,
+            "synthetic": True,
+            "provenance": "PRIOR",
             "launch_bubble_us": 6.5 if is_uma else (9.0 if profile.gpu_arch == "sm_61" else 4.5),
             "graph100_per_node_us": 0.6 if is_uma else (0.7 if profile.gpu_arch == "sm_61" else 0.45),
         }
         out["probe5_gpu_mem_controller"] = {
+            "ok": False,
+            "synthetic": True,
+            "provenance": "PRIOR",
             "peak_read_gbps": round(gpu_bw, 2),
             "peak_write_gbps": round(gpu_bw * 0.92, 2),
             "peak_copy_gbps": round(gpu_bw, 2),
             "l2_peak_read_gbps": round(gpu_bw * 3.5, 2),
         }
         out["derived"]["pcie"] = {
+            "provenance": "PRIOR",
+            "synthetic": True,
             "alpha_us": 0.0 if is_uma else (8.2 if profile.gpu_arch == "sm_61" else 5.5),
             "beta_gbps": round(pcie_bw, 2),
             "beta_d2h_gbps": round(pcie_bw * 0.95, 2),
@@ -1018,6 +1267,8 @@ def synthesize_silicon_profile_json(
             "tlp_efficiency_h2d": None if is_uma else 0.83,
         }
         out["derived"]["contention"] = {
+            "provenance": "PRIOR",
+            "synthetic": True,
             "k_cpu_dma": 1.0 if is_uma else (0.702 if profile.gpu_arch == "sm_61" else 0.85),
             "k_dma_cpu": 1.0 if is_uma else (0.865 if profile.gpu_arch == "sm_61" else 0.90),
             "k_cpu_d2h": 1.0 if is_uma else 0.88,
@@ -1025,6 +1276,8 @@ def synthesize_silicon_profile_json(
             "combined_imc_gbps": round(host_bw if is_uma else (host_bw + pcie_bw * 0.7), 2),
         }
         out["derived"]["overlap_tensor"] = {
+            "provenance": "PRIOR",
+            "synthetic": True,
             "e_mem_cpu_gpu": round(1.0 - uma_alpha, 3) if is_uma else 1.0,
             "s_ret_cpu_gpu": round(1.0 + (1.0 - uma_alpha), 3) if is_uma else 2.0,
             "k_cpu_gpu": round(1.0 - uma_alpha, 3) if is_uma else 1.0,
@@ -1033,6 +1286,8 @@ def synthesize_silicon_profile_json(
             "memory_pools_independent": not is_uma,
         }
         out["derived"]["gpu_control"] = {
+            "provenance": "PRIOR",
+            "synthetic": True,
             "launch_bubble_us": 6.5 if is_uma else (9.0 if profile.gpu_arch == "sm_61" else 4.5),
             "graph100_per_node_us": 0.6 if is_uma else (0.7 if profile.gpu_arch == "sm_61" else 0.45),
             "o_s_stream_us": 4.2 if is_uma else (6.5 if profile.gpu_arch == "sm_61" else 3.2),
@@ -1043,9 +1298,16 @@ def synthesize_silicon_profile_json(
             "event_sync_us": 2.2 if is_uma else 3.0,
             "stream_sync_rt_us": 2.0 if is_uma else 3.2,
             "d2h_4b_flag_us": 1.5 if is_uma else 7.6,
-            "loggp": {"ok": True, "stream_o_s_us": 4.2 if is_uma else 6.5},
+            "loggp": {
+                "ok": False,
+                "synthetic": True,
+                "provenance": "PRIOR",
+                "stream_o_s_us": 4.2 if is_uma else 6.5,
+            },
         }
         out["derived"]["gpu_mem"] = {
+            "provenance": "PRIOR",
+            "synthetic": True,
             "peak_read_gbps": round(gpu_bw, 2),
             "peak_write_gbps": round(gpu_bw * 0.92, 2),
             "peak_copy_gbps": round(gpu_bw, 2),
@@ -1153,6 +1415,7 @@ def detect_host_silicon(
     cmd_runner: Callable[..., Any] | None = None,
     which_fn: Callable[[str], str | None] | None = None,
     system_name: str | None = None,
+    nvml_probe_fn: Callable[[int], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Unified multi-vendor host discovery returning SiliconModel, v2 silicon_profile JSON, and OS health."""
     import json as _json
@@ -1163,17 +1426,46 @@ def detect_host_silicon(
 
     if silicon_json_path is not None:
         raw_sil = _json.loads(Path(silicon_json_path).read_text(encoding="utf-8"))
-        sil_model = SiliconModel.from_silicon_json(raw_sil)
-        gdev = raw_sil.get("gpu_device") or {}
+        dev_meta = raw_sil.get("device_meta") if isinstance(raw_sil.get("device_meta"), dict) else {}
+        gpu_dev = raw_sil.get("gpu_device") if isinstance(raw_sil.get("gpu_device"), dict) else {}
+        gdev = {**dev_meta, **gpu_dev}
+        norm_sil = dict(raw_sil)
+        if gdev and "gpu_device" not in norm_sil:
+            norm_sil["gpu_device"] = gdev
+        sil_model = SiliconModel.from_silicon_json(norm_sil)
         hmeta = raw_sil.get("host_meta") or {}
-        has_gpu = bool(raw_sil.get("gpu_available"))
+        hmem = raw_sil.get("host_memory") or raw_sil.get("memory") or {}
+        p1 = raw_sil.get("probe1_cpu_imc") or {}
+        dcpu = (raw_sil.get("derived") or {}).get("cpu", {})
+        has_gpu = bool(raw_sil.get("gpu_available", bool(gdev)))
         is_uma = bool(gdev.get("integrated", sil_model.is_uma))
         garch = str(gdev.get("arch") or sil_model.gpu_arch or ("cpu" if not has_gpu else "sm_80"))
-        v_tot = int(round(float(gdev.get("total_vram_mib") or gdev.get("vram_total_mib") or 0)))
-        v_free = int(round(float(gdev.get("free_vram_mib") or v_tot)))
+        v_tot_f = float(
+            gdev.get("total_vram_mib")
+            or gdev.get("vram_total_mib")
+            or gdev.get("vram_mib")
+            or (float(gdev.get("total_vram_bytes") or gdev.get("total_global_mem_bytes") or 0.0) / (1024.0 * 1024.0))
+            or 0.0
+        )
+        v_tot = int(round(v_tot_f))
+        v_usable_f = float(
+            gdev.get("usable_vram_mib")
+            or gdev.get("free_vram_mib")
+            or (v_tot_f * 0.94 if v_tot_f > 0 else 0.0)
+        )
+        v_free = int(round(v_usable_f))
         gtt_tot = gdev.get("gtt_total_mib")
         gtt_free = gdev.get("gtt_free_mib")
-        ram_tot = int(round(float(hmeta.get("total_ram_mib") or (raw_sil.get("derived") or {}).get("cpu", {}).get("total_ram_mib") or 32768)))
+        ram_tot_f = float(
+            hmeta.get("total_ram_mib")
+            or p1.get("total_ram_mib")
+            or dcpu.get("total_ram_mib")
+            or hmem.get("total_mib")
+            or (float(hmem.get("total_bytes") or 0.0) / (1024.0 * 1024.0))
+            or 0.0
+        )
+        ram_tot = int(round(ram_tot_f))
+        provenance = "PRIOR" if (raw_sil.get("synthetic") or str(raw_sil.get("provenance") or "").upper() == "PRIOR") else "MEASURED"
         hw_prof = HardwareProfile(
             name=str(raw_sil.get("profile_id") or sil_model.profile_id or "custom-silicon"),
             description=f"Loaded silicon_profile.json ({gdev.get('name', 'CPU-only')})",
@@ -1186,7 +1478,7 @@ def detect_host_silicon(
                     else ("uma_rocm_vulkan" if is_uma else ("discrete_rocm" if garch.startswith("gfx") else "discrete_cuda"))
                 )
             ),
-            cpu_model=str(hmeta.get("cpu_model") or "Measured CPU"),
+            cpu_model=str(hmeta.get("cpu_model") or (raw_sil.get("host_cpu") or {}).get("model_name") or "Measured CPU"),
             cpu_cores=max(1, int(sil_model.cpu_phys_cores or hmeta.get("physical_cores") or 4)),
             cpu_isa=list(hmeta.get("cpu_isa") or ["AVX2"]),
             host_ram_mib=ram_tot,
@@ -1202,9 +1494,10 @@ def detect_host_silicon(
             is_unified_memory=is_uma,
         )
         topo = _classify_topology_class(hw_prof)
+        ram_avail = int(hmeta.get("available_ram_mib") or dcpu.get("avail_ram_mib") or int(ram_tot * 0.85))
         mem_summary = {
             "ram_total_mib": ram_tot,
-            "ram_available_mib": int(hmeta.get("available_ram_mib") or int(ram_tot * 0.85)),
+            "ram_available_mib": ram_avail,
             "swap_used_mib": 0,
             "vram_total_mib": v_tot,
             "vram_used_mib": max(0, v_tot - v_free),
@@ -1223,6 +1516,7 @@ def detect_host_silicon(
             "profile_name": hw_prof.name,
             "topology_class": topo,
             "gpu_arch": garch,
+            "provenance": provenance,
             "memory_summary": mem_summary,
             "backend_recommendations": _build_backend_recommendations(topo, hw_prof, None),
             "os_warnings": os_warnings,
@@ -1246,11 +1540,18 @@ def detect_host_silicon(
                 cmd_runner=cmd_runner,
                 which_fn=which_fn,
                 system_name=system_name,
+                nvml_probe_fn=nvml_probe_fn,
             )
         hw_prof, canon_name = _profile_from_detected_host(live_host)
         os_warnings.extend(list(live_host.get("os_warnings") or []))
 
     topo = _classify_topology_class(hw_prof)
+    if canon_name == "amd_uma_prior" or any("uncalibrated" in n.lower() for n in hw_prof.notes):
+        os_warnings.append(
+            f"Uncalibrated AMD UMA APU ({hw_prof.gpu_arch}, {hw_prof.host_ram_mib} MiB RAM): "
+            f"using conservative amd_uma_prior (~{hw_prof.gpu_mem_bw_gbs:.1f} GB/s) instead of Strix Halo (215 GB/s); "
+            "run --bench-mem / llama-bench to calibrate."
+        )
     if topo in ("uma_amd_apu", "uma_apple_metal"):
         os_warnings.append(
             "UMA host: prefer --no-mmap (load-mode none) to avoid double-buffering weights across CPU page cache and GPU GTT/wired pool."
@@ -1295,6 +1596,7 @@ def detect_host_silicon(
         "profile_name": canon_name,
         "topology_class": topo,
         "gpu_arch": hw_prof.gpu_arch,
+        "provenance": "PRIOR",
         "memory_summary": mem_summary,
         "backend_recommendations": _build_backend_recommendations(topo, hw_prof, live_host),
         "os_warnings": os_warnings,
@@ -1303,24 +1605,39 @@ def detect_host_silicon(
 
 
 def benchmark_host_memory_gbs(array_mib: int = 128, repeats: int = 5) -> float:
-    """Explicit idle-only NumPy STREAM-copy/triad bandwidth probe (GB/s)."""
-    n_floats = (array_mib * 1024 * 1024) // 8
-    a = np.ones(n_floats, dtype=np.float64)
-    b = np.full(n_floats, 2.0, dtype=np.float64)
-    c = np.empty(n_floats, dtype=np.float64)
-    # Warmup
-    np.copyto(c, a)
-    best_gbs = 0.0
-    bytes_moved = 2.0 * n_floats * 8.0  # read a + write c
-    for _ in range(repeats):
-        t0 = time.perf_counter()
+    """Explicit idle-only STREAM-copy bandwidth probe (NumPy if installed, pure-stdlib bytearray fallback)."""
+    n_bytes = max(1024 * 1024, int(array_mib) * 1024 * 1024)
+    bytes_moved = 2.0 * float(n_bytes)  # read a + write c
+    try:
+        import numpy as np  # lazy optional import so stdlib CLI verbs start without numpy
+
+        n_floats = n_bytes // 8
+        a = np.ones(n_floats, dtype=np.float64)
+        b = np.full(n_floats, 2.0, dtype=np.float64)
+        c = np.empty(n_floats, dtype=np.float64)
         np.copyto(c, a)
-        dt = time.perf_counter() - t0
-        if dt > 0:
-            best_gbs = max(best_gbs, (bytes_moved / dt) / 1e9)
-    # Keep b referenced so compiler/GC cannot optimize away allocation realism
-    _ = float(b[0] + c[0])
-    return round(best_gbs, 2)
+        best_gbs = 0.0
+        for _ in range(repeats):
+            t0 = time.perf_counter()
+            np.copyto(c, a)
+            dt = time.perf_counter() - t0
+            if dt > 0:
+                best_gbs = max(best_gbs, (bytes_moved / dt) / 1e9)
+        _ = float(b[0] + c[0])
+        return round(best_gbs, 2)
+    except ImportError:
+        a_buf = bytearray(b"\x01") * n_bytes
+        c_buf = bytearray(n_bytes)
+        c_buf[:] = a_buf
+        best_gbs = 0.0
+        for _ in range(repeats):
+            t0 = time.perf_counter()
+            c_buf[:] = a_buf
+            dt = time.perf_counter() - t0
+            if dt > 0:
+                best_gbs = max(best_gbs, (bytes_moved / dt) / 1e9)
+        _ = int(c_buf[0])
+        return round(best_gbs, 2)
 
 
 def estimate_active_bytes_per_token(inspect_report: dict[str, Any]) -> dict[str, Any]:

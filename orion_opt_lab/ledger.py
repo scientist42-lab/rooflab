@@ -48,7 +48,7 @@ class LedgerEntry:
     tg_delta_pct: float | None
     parity_status: str  # BIT_EXACT, KLD_PASS, BIT_EXACT_4OF5, FAIL, NOT_RUN
     kld_delta: float | None
-    peak_vram_mib: int
+    peak_vram_mib: int | None
     vram_cap_mib: int
     vm_swap_kb: int
     unit_tests_passed: str
@@ -139,12 +139,26 @@ def check_invariants(record: dict[str, Any], *, require_exempt_reason: bool = Fa
         swap_kb = _safe_int(record.get("vm_swap_kb"))
         if swap_kb is None or swap_kb != 0:
             errors.append(f"KEPT entry {slice_id} violated vm_swap_kb == 0 ({record.get('vm_swap_kb')!r})")
-        peak = _safe_int(record.get("peak_vram_mib"))
+        hw_prof_l = str(record.get("hardware_profile") or "").strip().lower()
+        is_cpu_only = ("cpu" in hw_prof_l) or bool(meta.get("cpu_only", False))
+        raw_peak = record.get("peak_vram_mib")
+        peak = _safe_int(raw_peak)
         cap = _safe_int(record.get("vram_cap_mib"))
-        if peak is None or cap is None or peak < 0 or cap <= 0 or peak > cap:
-            errors.append(
-                f"KEPT entry {slice_id} exceeded or corrupted VRAM cap ({record.get('peak_vram_mib')!r} > {record.get('vram_cap_mib')!r} MiB)"
-            )
+        if is_cpu_only:
+            if cap is None or cap < 0:
+                errors.append(
+                    f"KEPT entry {slice_id} exceeded or corrupted VRAM cap ({raw_peak!r} > {record.get('vram_cap_mib')!r} MiB)"
+                )
+            elif raw_peak is not None:
+                if peak is None or peak < 0 or peak > cap:
+                    errors.append(
+                        f"KEPT entry {slice_id} exceeded or corrupted VRAM cap ({raw_peak!r} > {record.get('vram_cap_mib')!r} MiB)"
+                    )
+        else:
+            if peak is None or cap is None or peak < 0 or cap <= 0 or peak > cap:
+                errors.append(
+                    f"KEPT entry {slice_id} exceeded or corrupted VRAM cap ({raw_peak!r} > {record.get('vram_cap_mib')!r} MiB)"
+                )
         parity = str(record.get("parity_status", ""))
         if parity not in ("BIT_EXACT", "KLD_PASS", "BIT_EXACT_4OF5"):
             errors.append(f"KEPT entry {slice_id} lacks valid parity ({parity!r})")

@@ -30,7 +30,16 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
-import numpy as np
+try:
+    import numpy as np
+except ImportError:  # pragma: no cover - optional dependency
+    np = None  # type: ignore[assignment]
+
+
+def _require_numpy() -> Any:
+    if np is None:
+        raise ImportError("numpy is required for statistical math in stats_gate; install numpy")
+    return np
 
 # Exact two-tailed Student-t critical values for alpha = 0.05 (95% CI), df = 1..30
 _T_CRIT_95: dict[int, float] = {
@@ -215,6 +224,7 @@ def newey_west_hac_sem(deltas: Sequence[float]) -> dict[str, Any]:
     is present using the Bartlett-kernel Newey-West long-run variance with an AR(1)
     Bartlett small-N floor.
     """
+    _require_numpy()
     arr = np.asarray(deltas, dtype=np.float64)
     if arr.ndim != 1 or arr.size < 2:
         raise ValueError("deltas must be a 1D sequence of length >= 2")
@@ -414,6 +424,7 @@ def analyze_paired_ab(
     position_bias_warn_pct: float = 1.0,
 ) -> PairedABStats:
     """Compute rigorous uncertainty bounds and verdict for paired alternating AB/BA runs."""
+    _require_numpy()
     if len(off_values) != len(on_values) or len(off_values) < 2:
         raise ValueError("off_values and on_values must have equal length >= 2")
 
@@ -571,6 +582,7 @@ def _cochran_c4_df(df: int) -> float:
 
 def analyze_aa_null(values: list[float]) -> AANullCalibration:
     """Calibrate true hardware noise floor from >=4 consecutive identical (A/A) runs."""
+    _require_numpy()
     if len(values) < 4:
         raise ValueError("A/A null calibration requires at least 4 consecutive identical runs")
     arr = np.asarray(values, dtype=np.float64)
@@ -698,9 +710,9 @@ def sample_telemetry() -> dict[str, Any]:
             except Exception:
                 pass
     if freqs:
-        snap["cpu_freq_avg_mhz"] = round(float(np.mean(freqs)), 1)
-        snap["cpu_freq_min_mhz"] = round(float(np.min(freqs)), 1)
-        snap["cpu_freq_max_mhz"] = round(float(np.max(freqs)), 1)
+        snap["cpu_freq_avg_mhz"] = round(sum(freqs) / float(len(freqs)), 1)
+        snap["cpu_freq_min_mhz"] = round(min(freqs), 1)
+        snap["cpu_freq_max_mhz"] = round(max(freqs), 1)
 
     # CPU package temp via thermal_zone / hwmon (best-effort, unprivileged)
     tz_root = Path("/sys/class/thermal")
@@ -768,6 +780,7 @@ def clock_normalize(
     ref_clock_mhz: float | None = None,
 ) -> dict[str, Any]:
     """Normalize throughput or latency by observed hardware clock to suppress PL1/boost jitter."""
+    _require_numpy()
     if len(values) != len(clocks_mhz) or len(values) < 2:
         raise ValueError("values and clocks_mhz must have equal length >= 2")
     v = np.asarray(values, dtype=np.float64)
@@ -992,6 +1005,7 @@ def compute_log_accuracy_metrics(
     Uses ln(pred / obs), which is scale-symmetric across multiplicative over- and under-prediction
     and avoids MAPE's systematic bias toward underpredicting models.
     """
+    _require_numpy()
     y_pred = np.asarray(pred, dtype=np.float64)
     y_obs = np.asarray(obs, dtype=np.float64)
     if y_pred.ndim != 1 or y_obs.ndim != 1 or y_obs.size == 0 or y_obs.size != y_pred.size:
@@ -1092,6 +1106,7 @@ def ljung_box_whiteness_test(
 
     Uses pure-stdlib upper regularized incomplete gamma for exact chi-squared p-values.
     """
+    _require_numpy()
     arr = np.asarray(residuals, dtype=np.float64)
     if arr.ndim != 1 or arr.size < 3:
         raise ValueError("residuals must be a 1D sequence of length >= 3")
@@ -1161,6 +1176,7 @@ def compute_forecast_metrics(
     Companion metrics to MAPE guard against small-denominator inflation (e.g. fast dense models
     dominating cross-model MAPE) and underprediction bias (Tofallis 2015; Hoefler & Belli SC15).
     """
+    _require_numpy()
     y_obs = np.asarray(obs, dtype=np.float64)
     y_pred = np.asarray(pred, dtype=np.float64)
     if y_obs.ndim != 1 or y_pred.ndim != 1 or y_obs.size == 0 or y_obs.size != y_pred.size:
@@ -1271,6 +1287,7 @@ def adaptive_ab_decision(
     escalation (3 -> 5 -> 7) plus Newey-West HAC SE inflation when lag-1 rho_1 > 0, keeping
     family-wise Type-I error controlled at <= nominal alpha (default 0.05).
     """
+    _require_numpy()
     arr = np.asarray(pair_deltas, dtype=np.float64)
     if arr.ndim != 1 or arr.size == 0:
         raise ValueError("pair_deltas must be a non-empty 1D sequence")
@@ -1539,6 +1556,7 @@ def mann_whitney_u_test(
     Direction convention: sample_a = baseline (OFF), sample_b = candidate (ON).
     rank_biserial > 0 and cles > 0.5 indicate sample_b tends to be larger than sample_a.
     """
+    _require_numpy()
     a = np.asarray(sample_a, dtype=np.float64)
     b = np.asarray(sample_b, dtype=np.float64)
     if a.ndim != 1 or b.ndim != 1 or a.size == 0 or b.size == 0:
@@ -1658,6 +1676,7 @@ def hodges_lehmann_shift_ci(
       - higher_is_better=False: pairwise differences a_i - b_j (e.g. ms latency)
     Also computes pairwise relative percentage shift and CI when all values are strictly positive.
     """
+    _require_numpy()
     a = np.asarray(sample_a, dtype=np.float64)
     b = np.asarray(sample_b, dtype=np.float64)
     if a.ndim != 1 or b.ndim != 1 or a.size == 0 or b.size == 0:
@@ -1810,6 +1829,7 @@ def evaluate_delta_iqr_drift(
     [Q25 - k_fence * IQR_eff, Q75 + k_fence * IQR_eff] relative to historical runs, and
     checks the historical series itself for monotonic boiling-frog drift via Theil-Sen slope.
     """
+    _require_numpy()
     hist = np.asarray(history, dtype=np.float64)
     if hist.ndim != 1 or hist.size < 4:
         raise ValueError("history must be a 1D sequence with at least 4 observations")
@@ -1965,29 +1985,29 @@ def check_first_arm_position_bias(
     shift by -p%. Thus (mean_AB - mean_BA) / 2 estimates the within-pair position effect,
     and 0.5 * (mean_AB + mean_BA) gives the order-debiased effect estimate.
     """
-    deltas = np.asarray(pair_deltas_pct, dtype=np.float64)
-    if deltas.ndim != 1 or deltas.size < 2 or len(pair_orders) != deltas.size:
+    deltas = [float(d) for d in pair_deltas_pct]
+    if len(deltas) < 2 or len(pair_orders) != len(deltas):
         raise ValueError("pair_deltas_pct and pair_orders must have equal length >= 2")
-    if not bool(np.all(np.isfinite(deltas))):
+    if not all(math.isfinite(d) for d in deltas):
         raise ValueError("pair_deltas_pct must contain only finite numbers")
 
     norm_orders = [_normalize_pair_order(o) for o in pair_orders]
-    ab_vals = np.asarray([float(d) for d, o in zip(deltas, norm_orders) if o == "AB"], dtype=np.float64)
-    ba_vals = np.asarray([float(d) for d, o in zip(deltas, norm_orders) if o == "BA"], dtype=np.float64)
+    ab_vals = [float(d) for d, o in zip(deltas, norm_orders) if o == "AB"]
+    ba_vals = [float(d) for d, o in zip(deltas, norm_orders) if o == "BA"]
 
-    n_ab = int(ab_vals.size)
-    n_ba = int(ba_vals.size)
-    raw_mean = float(np.mean(deltas))
+    n_ab = len(ab_vals)
+    n_ba = len(ba_vals)
+    raw_mean = sum(deltas) / float(len(deltas))
     first_arm_balanced = bool(n_ab == n_ba)
 
     if n_ab == 0 or n_ba == 0:
         return {
-            "n_pairs": int(deltas.size),
+            "n_pairs": len(deltas),
             "n_ab": n_ab,
             "n_ba": n_ba,
             "first_arm_balanced": False,
-            "mean_ab_delta_pct": round(float(np.mean(ab_vals)), 4) if n_ab > 0 else None,
-            "mean_ba_delta_pct": round(float(np.mean(ba_vals)), 4) if n_ba > 0 else None,
+            "mean_ab_delta_pct": round(sum(ab_vals) / float(n_ab), 4) if n_ab > 0 else None,
+            "mean_ba_delta_pct": round(sum(ba_vals) / float(n_ba), 4) if n_ba > 0 else None,
             "ab_minus_ba_gap_pct": None,
             "within_pair_position_effect_pct": None,
             "raw_mean_delta_pct": round(raw_mean, 4),
@@ -1998,8 +2018,8 @@ def check_first_arm_position_bias(
             "note": "Single-order schedule (all AB or all BA) cannot separate position bias from treatment effect.",
         }
 
-    mean_ab = float(np.mean(ab_vals))
-    mean_ba = float(np.mean(ba_vals))
+    mean_ab = sum(ab_vals) / float(n_ab)
+    mean_ba = sum(ba_vals) / float(n_ba)
     gap = mean_ab - mean_ba
     pos_eff = 0.5 * gap
     debiased = 0.5 * (mean_ab + mean_ba)
@@ -2008,7 +2028,7 @@ def check_first_arm_position_bias(
     imbalance_contam = bool(bias_warn and not first_arm_balanced)
 
     return {
-        "n_pairs": int(deltas.size),
+        "n_pairs": len(deltas),
         "n_ab": n_ab,
         "n_ba": n_ba,
         "first_arm_balanced": first_arm_balanced,

@@ -9,15 +9,19 @@ AMD sysfs GTT/VRAM polling, all 4 Roofline Bottleneck Verdicts, pure-ASCII
 
 from __future__ import annotations
 
+import ctypes
 import http.server
 import json
 import pathlib
 import struct
+import sys
 import tempfile
 import threading
 import time
 import unittest
+from types import SimpleNamespace
 from typing import Any
+from unittest import mock
 
 from orion_opt_lab.api_bench import (
     ConcurrencyLevelSummary,
@@ -33,9 +37,24 @@ from orion_opt_lab.model_fit import (
     FIT_HARDWARE_PROFILES,
     FitModelSpec,
     fit_matrix_to_json,
+    load_gguf_fit_spec,
     render_fit_table,
+    resolve_fit_hardware,
     run_fit_matrix,
+    scan_gguf_dir,
+    scan_models_dir,
 )
+from orion_opt_lab.roofline_probe import (
+    BUILTIN_PROFILES,
+    NVML_FI_DEV_MEMORY_TEMP,
+    benchmark_host_memory_gbs,
+    detect_host_hardware,
+    detect_host_silicon,
+    probe_nvml_device_telemetry,
+    synthesize_silicon_profile_json,
+)
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 
 def _write_synthetic_gguf_v3(
@@ -296,6 +315,392 @@ class TestModelFitMatrix(unittest.TestCase):
                 self.assertGreater(m["pred_pp512_tps"], 0.0)
                 self.assertGreater(m["pct_silicon_ceiling"], 0.0)
                 self.assertLessEqual(m["pct_silicon_ceiling"], 100.0)
+
+    def test_resolve_fit_hardware_real_profiles_schemas_and_provenance(self) -> None:
+        a100_path = REPO_ROOT / "profiles" / "colab_a100_sm80.json"
+        p52_path = REPO_ROOT / "profiles" / "orion_p52_v2.json"
+
+        env_a100 = resolve_fit_hardware(a100_path)
+        self.assertEqual(env_a100.topology, "discrete_cuda")
+        self.assertGreater(env_a100.vram_usable_mib, 75000.0)
+        self.assertNotEqual(env_a100.vram_usable_mib, 23000.0)
+        self.assertNotEqual(env_a100.vram_usable_mib, 3900.0)
+        self.assertEqual(env_a100.host_ram_usable_mib, 0.0)
+        self.assertEqual(env_a100.provenance, "MEASURED")
+
+        rep_a100 = run_fit_matrix(a100_path)
+        self.assertEqual(rep_a100["hardware"]["provenance"], "MEASURED")
+        by_key = {(m["model_name"], m["quant"]): m for m in rep_a100["models"]}
+        self.assertEqual(by_key[("Qwen3-80B-A6B", "Q4_K_M")]["placement_mode"], "FULL_GPU")
+        self.assertEqual(by_key[("Llama-3.3-70B", "Q4_K_M")]["placement_mode"], "FULL_GPU")
+
+        env_p52 = resolve_fit_hardware(p52_path)
+        self.assertEqual(env_p52.topology, "discrete_cuda")
+        self.assertAlmostEqual(env_p52.vram_usable_mib, 3857.3, places=1)
+        self.assertAlmostEqual(env_p52.host_ram_usable_mib, round(31836.0 * 0.86, 1), places=1)
+        self.assertEqual(env_p52.provenance, "MEASURED")
+
+        with tempfile.TemporaryDirectory(prefix="orion_fit_schemas_") as td:
+            td_p = pathlib.Path(td)
+
+            # device_meta + host_meta + probe_results + usable_vram_mib schema
+            dev_meta_json = td_p / "device_meta_profile.json"
+            dev_meta_json.write_text(
+                json.dumps(
+                    {
+                        "schema_version": "2.0.0",
+                        "device_meta": {
+                            "name": "Custom L40S",
+                            "arch": "sm_89",
+                            "total_vram_mib": 49152.0,
+                            "usable_vram_mib": 47000.0,
+                        },
+                        "host_meta": {"total_ram_mib": 131072.0},
+                        "probe_results": {
+                            "measured": True,
+                            "gpu_mem": {"peak_read_gbps": 864.0},
+                            "cpu": {"peak_read_gbps": 92.0},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            env_dm = resolve_fit_hardware(dev_meta_json)
+            self.assertEqual(env_dm.vram_usable_mib, 47000.0)
+            self.assertAlmostEqual(env_dm.host_ram_usable_mib, round(131072.0 * 0.86, 1), places=1)
+            self.assertEqual(env_dm.silicon.bw_gpu_gbps, 864.0)
+            self.assertEqual(env_dm.silicon.bw_cpu_gbps, 92.0)
+            self.assertEqual(env_dm.provenance, "MEASURED")
+
+            # Legacy total_vram_bytes + host_memory schema (no P52/3090 fallback)
+            legacy_json = td_p / "legacy_profile.json"
+            legacy_json.write_text(
+                json.dumps(
+                    {
+                        "gpu_device": {
+                            "name": "Legacy 48G",
+                            "arch": "sm_86",
+                            "total_vram_bytes": 48 * 1024 * 1024 * 1024,
+                        },
+                        "host_memory": {"total_bytes": 96 * 1024 * 1024 * 1024},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            env_leg = resolve_fit_hardware(legacy_json)
+            self.assertAlmostEqual(env_leg.vram_usable_mib, round(49152.0 * 0.94, 1), places=1)
+            self.assertAlmostEqual(env_leg.host_ram_usable_mib, round(98304.0 * 0.86, 1), places=1)
+            self.assertEqual(env_leg.provenance, "PRIOR")
+
+            # Synthesized prior JSON must keep provenance="PRIOR"
+            syn_json = td_p / "syn_prior.json"
+            syn_json.write_text(
+                json.dumps(synthesize_silicon_profile_json(BUILTIN_PROFILES["rtx-3090"])),
+                encoding="utf-8",
+            )
+            env_syn = resolve_fit_hardware(syn_json)
+            self.assertEqual(env_syn.provenance, "PRIOR")
+            self.assertEqual(env_syn.vram_usable_mib, 23000.0)
+
+    def test_gguf_quant_types_31_to_40_multishard_mla_kv_and_vlm_projector(self) -> None:
+        def _pack_str(s: str) -> bytes:
+            b = s.encode("utf-8")
+            return struct.pack("<Q", len(b)) + b
+
+        def _write_custom_gguf(
+            out_path: pathlib.Path,
+            kvs: list[tuple[str, int, bytes]],
+            tensors: list[tuple[str, tuple[int, ...], int]],
+        ) -> None:
+            buf = bytearray()
+            buf += b"GGUF"
+            buf += struct.pack("<IQQ", 3, len(tensors), len(kvs))
+            for k, vt, raw_v in kvs:
+                buf += _pack_str(k)
+                buf += struct.pack("<I", vt)
+                buf += raw_v
+            offset = 0
+            for tname, dims, tid in tensors:
+                buf += _pack_str(tname)
+                buf += struct.pack("<I", len(dims))
+                for d in dims:
+                    buf += struct.pack("<Q", d)
+                buf += struct.pack("<IQ", tid, offset)
+                offset += 64
+            out_path.write_bytes(bytes(buf))
+
+        with tempfile.TemporaryDirectory(prefix="orion_gguf_adv_") as td:
+            td_p = pathlib.Path(td)
+
+            # 1. GGML quant types 34 (TQ1_0), 35 (TQ2_0), 39 (MXFP4), 40 (NVFP4)
+            for tid, label, blk, bsz in (
+                (34, "TQ1_0", 256, 54),
+                (35, "TQ2_0", 256, 66),
+                (39, "MXFP4", 32, 17),
+                (40, "NVFP4", 64, 36),
+            ):
+                n_blocks = 16384
+                n_elems = n_blocks * blk
+                expected_mib = round((n_blocks * bsz) / (1024.0 * 1024.0), 2)
+                qp = td_p / f"quant-{label.lower()}.gguf"
+                _write_custom_gguf(
+                    qp,
+                    [
+                        ("general.architecture", 8, _pack_str("llama")),
+                        ("general.name", 8, _pack_str(f"Model-{label}")),
+                        ("llama.block_count", 4, struct.pack("<I", 16)),
+                        ("llama.embedding_length", 4, struct.pack("<I", 2048)),
+                        ("llama.attention.head_count_kv", 4, struct.pack("<I", 4)),
+                        ("llama.attention.key_length", 4, struct.pack("<I", 128)),
+                    ],
+                    [("blk.0.ffn_gate.weight", (n_elems,), tid)],
+                )
+                spec_q = load_gguf_fit_spec(qp)
+                self.assertEqual(spec_q.quant, label)
+                self.assertAlmostEqual(spec_q.total_weight_mib, max(1.0, expected_mib), places=2)
+
+            # 2. Multi-shard aggregation (-00001-of-00002.gguf + -00002-of-00002.gguf) + DeepSeek MLA KV
+            shard1 = td_p / "deepseek-mla-00001-of-00002.gguf"
+            shard2 = td_p / "deepseek-mla-00002-of-00002.gguf"
+            # Type 12 (Q4_K): 256 elems -> 144 B. Use 1,048,576 blocks -> 144 MiB per shard = 288 MiB total.
+            n_el_shard = 1048576 * 256
+            _write_custom_gguf(
+                shard1,
+                [
+                    ("general.architecture", 8, _pack_str("deepseek2")),
+                    ("general.name", 8, _pack_str("DeepSeek-MLA-Test")),
+                    ("deepseek2.block_count", 4, struct.pack("<I", 61)),
+                    ("deepseek2.embedding_length", 4, struct.pack("<I", 7168)),
+                    ("deepseek2.attention.head_count_kv", 4, struct.pack("<I", 128)),
+                    ("deepseek2.attention.key_length", 4, struct.pack("<I", 192)),
+                    ("deepseek2.attention.kv_lora_rank", 4, struct.pack("<I", 512)),
+                    ("deepseek2.attention.qk_rope_head_dim", 4, struct.pack("<I", 64)),
+                    ("deepseek2.context_length", 4, struct.pack("<I", 131072)),
+                ],
+                [
+                    ("token_embd.weight", (4096, 4096), 12),
+                    ("blk.0.attn_kv_a_mqa.weight", (n_el_shard,), 12),
+                ],
+            )
+            _write_custom_gguf(
+                shard2,
+                [("general.split.no", 4, struct.pack("<I", 1))],
+                [("blk.31.ffn_gate.weight", (n_el_shard,), 12)],
+            )
+
+            # 3. VLM model with embedded vision/clip/mmproj projector tensors + matching mmproj sidecar
+            vlm_p = td_p / "qwen-vl-7b-q4_k.gguf"
+            mmproj_p = td_p / "mmproj-qwen-vl-f16.gguf"
+            # 1048576 elems F16 (type 1, 2B/elem) = 2.0 MiB projector in main + 4.0 MiB in sidecar
+            _write_custom_gguf(
+                vlm_p,
+                [
+                    ("general.architecture", 8, _pack_str("qwen2vl")),
+                    ("general.name", 8, _pack_str("Qwen-VL-Test")),
+                    ("qwen2vl.block_count", 4, struct.pack("<I", 28)),
+                    ("qwen2vl.embedding_length", 4, struct.pack("<I", 3584)),
+                    ("qwen2vl.attention.head_count_kv", 4, struct.pack("<I", 4)),
+                    ("qwen2vl.attention.key_length", 4, struct.pack("<I", 128)),
+                ],
+                [
+                    ("blk.0.attn_q.weight", (n_el_shard,), 12),
+                    ("vision.patch_embd.weight", (1048576,), 1),
+                    ("clip.merger.weight", (1048576,), 1),
+                ],
+            )
+            _write_custom_gguf(
+                mmproj_p,
+                [("general.architecture", 8, _pack_str("clip"))],
+                [("mmproj.visual.fc1.weight", (2 * 1048576,), 1)],
+            )
+
+            scanned = scan_gguf_dir(td_p)
+            self.assertEqual(len(scanned), 6)  # 4 quant files + 1 aggregated multi-shard + 1 VLM (mmproj not separate row)
+            self.assertEqual(len(scan_models_dir(td_p)), 6)
+
+            by_name = {s.model_name: s for s in scanned}
+            mla = by_name["DeepSeek-MLA-Test"]
+            self.assertEqual(mla.shard_count, 2)
+            # Both shards (144 MiB + 144 MiB + ~9 MiB embd) must be aggregated (> 280 MiB, NOT ~153 MiB!)
+            self.assertGreater(mla.total_weight_mib, 280.0)
+            self.assertTrue(mla.is_mla)
+            self.assertEqual(mla.kv_elems_per_layer_per_token, 512 + 64)
+            # Exact MLA F16 KV: 61 * 1024 * 576 * 2 / (1024*1024) = 68.625 -> 68.62 MiB (NOT ~5856 MiB GQA!)
+            self.assertAlmostEqual(mla.estimate_kv_mib(1024, "f16"), 68.62, places=1)
+
+            vlm = by_name["Qwen-VL-Test"]
+            # 2 MiB + 2 MiB embedded + 4 MiB paired mmproj sidecar = 8.0 MiB projector accounted
+            self.assertAlmostEqual(vlm.vision_projector_mib, 8.0, places=1)
+            self.assertGreaterEqual(vlm.total_weight_mib, 152.0)
+
+    def test_synthesize_silicon_profile_marks_synthetic_probes_not_ok_and_prior(self) -> None:
+        for pname, prof in BUILTIN_PROFILES.items():
+            raw = synthesize_silicon_profile_json(prof)
+            self.assertEqual(raw["provenance"], "PRIOR", msg=pname)
+            self.assertTrue(raw["synthetic"], msg=pname)
+            self.assertFalse(raw["probe1_cpu_imc"]["ok"], msg=pname)
+            self.assertTrue(raw["probe1_cpu_imc"]["synthetic"], msg=pname)
+            self.assertEqual(raw["probe1_cpu_imc"]["provenance"], "PRIOR", msg=pname)
+            self.assertFalse(raw["derived"]["cpu"]["loaded_latency"]["ok"], msg=pname)
+            self.assertGreater(raw["derived"]["cpu"]["loaded_latency"]["b_knee_20pct_gbps"], 0.0, msg=pname)
+            if raw["gpu_available"]:
+                for pkey in (
+                    "probe2_pcie_bus",
+                    "probe3_coupled_contention",
+                    "probe4_gpu_control_path",
+                    "probe5_gpu_mem_controller",
+                ):
+                    self.assertFalse(raw[pkey]["ok"], msg=f"{pname}:{pkey}")
+                    self.assertTrue(raw[pkey]["synthetic"], msg=f"{pname}:{pkey}")
+                    self.assertEqual(raw[pkey]["provenance"], "PRIOR", msg=f"{pname}:{pkey}")
+                self.assertFalse(raw["derived"]["gpu_control"]["loggp"]["ok"], msg=pname)
+                self.assertGreater(raw["derived"]["gpu_mem"]["peak_read_gbps"], 0.0, msg=pname)
+
+            # SiliconModel.from_silicon_json must still load numeric priors cleanly
+            smod = SiliconModel.from_silicon_json(raw)
+            self.assertGreater(smod.bw_cpu_gbps, 0.0)
+
+    def test_amd_ryzen_8845hs_64g_not_misclassified_as_strix_halo(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="orion_8845hs_") as td:
+            root = pathlib.Path(td)
+            drm = root / "drm"
+            card_dev = drm / "card1" / "device"
+            card_dev.mkdir(parents=True)
+            (card_dev / "vendor").write_text("0x1002\n", encoding="utf-8")
+            (card_dev / "device").write_text("0x15bf\n", encoding="utf-8")
+            (card_dev / "mem_info_vram_total").write_text(str(512 * 1024 * 1024) + "\n", encoding="utf-8")
+            (card_dev / "mem_info_vram_used").write_text(str(64 * 1024 * 1024) + "\n", encoding="utf-8")
+            (card_dev / "mem_info_gtt_total").write_text(str(49152 * 1024 * 1024) + "\n", encoding="utf-8")
+            (card_dev / "mem_info_gtt_used").write_text(str(1024 * 1024 * 1024) + "\n", encoding="utf-8")
+
+            ttm = root / "ttm"
+            ttm.mkdir(parents=True)
+            pages_48g = (49152 * 1024 * 1024) // 4096
+            (ttm / "pages_limit").write_text(f"{pages_48g}\n", encoding="utf-8")
+
+            proc = root / "proc"
+            proc.mkdir(parents=True)
+            ram_kb = 64 * 1024 * 1024
+            (proc / "meminfo").write_text(
+                f"MemTotal:       {ram_kb} kB\n"
+                f"MemAvailable:   {int(ram_kb * 0.90)} kB\n"
+                f"SwapTotal:      0 kB\n"
+                f"SwapFree:       0 kB\n",
+                encoding="utf-8",
+            )
+            (proc / "cpuinfo").write_text(
+                "processor\t: 0\nmodel name\t: AMD Ryzen 7 8845HS w/ Radeon 780M Graphics\n"
+                "physical id\t: 0\ncore id\t: 0\ncpu cores\t: 8\n"
+                "flags\t: avx2 fma f16c avx512f\n",
+                encoding="utf-8",
+            )
+
+            def _which(name: str) -> str | None:
+                return f"/usr/bin/{name}" if name == "rocminfo" else None
+
+            def _cmd(cmd: list[str], **_: Any) -> Any:
+                if cmd[0] == "rocminfo":
+                    return SimpleNamespace(returncode=0, stdout="Name: gfx1103\nMarketing Name: AMD Radeon 780M\n")
+                return SimpleNamespace(returncode=1, stdout="")
+
+            det = detect_host_silicon(
+                drm_root=drm,
+                ttm_root=ttm,
+                proc_root=proc,
+                cmd_runner=_cmd,
+                which_fn=_which,
+                system_name="Linux",
+            )
+            self.assertEqual(det["profile_name"], "amd_uma_prior")
+            self.assertEqual(det["gpu_arch"], "gfx1103")
+            self.assertNotEqual(det["gpu_arch"], "gfx1151")
+            self.assertLess(det["hardware_profile"].gpu_mem_bw_gbs, 100.0)
+            self.assertTrue(any("uncalibrated" in w.lower() for w in det["os_warnings"]))
+
+            # Explicit PCI ID 0x1586 (without gfx1151 string) DOES match Strix Halo
+            (card_dev / "device").write_text("0x1586\n", encoding="utf-8")
+            (proc / "cpuinfo").write_text(
+                "processor\t: 0\nmodel name\t: AMD Engineering Sample\ncpu cores\t: 16\nflags\t: avx2\n",
+                encoding="utf-8",
+            )
+            det_halo = detect_host_silicon(
+                drm_root=drm,
+                ttm_root=ttm,
+                proc_root=proc,
+                which_fn=lambda _: None,
+                system_name="Linux",
+            )
+            self.assertEqual(det_halo["profile_name"], "strix-halo-128g")
+            self.assertEqual(det_halo["hardware_profile"].gpu_mem_bw_gbs, 215.0)
+
+    def test_nvml_field82_pstate_bar1_helper_and_numpy_optional_mem_bench(self) -> None:
+        # 1. Unavailable NVML (non-NVIDIA host / missing library) falls back cleanly to None without crashing
+        def _missing_loader(_name: str) -> Any:
+            raise OSError("libnvidia-ml.so.1 not found")
+
+        miss = probe_nvml_device_telemetry(0, lib_loader=_missing_loader)
+        self.assertFalse(miss["available"])
+        self.assertIsNone(miss["memory_temp_c"])
+        self.assertIsNone(miss["pstate"])
+        self.assertIsNone(miss["bar1_total_mib"])
+        self.assertIsNone(miss["rebar_enabled"])
+
+        # 2. Mocked NVML returning Field 82 (94 C), P2 pstate, and 24 GiB ReBAR BAR1
+        seen_field_ids: list[int] = []
+
+        class _MockNvmlLib:
+            def __init__(self) -> None:
+                self.shutdown_called = False
+
+            def nvmlInit_v2(self) -> int:
+                return 0
+
+            def nvmlDeviceGetHandleByIndex_v2(self, idx: Any, handle_ptr: Any) -> int:
+                ctypes.cast(handle_ptr, ctypes.POINTER(ctypes.c_void_p))[0] = ctypes.c_void_p(0x1234)
+                return 0
+
+            def nvmlDeviceGetFieldValues(self, _handle: Any, count: Any, values_arr: Any) -> int:
+                for i in range(int(count.value)):
+                    seen_field_ids.append(int(values_arr[i].fieldId))
+                    if int(values_arr[i].fieldId) == NVML_FI_DEV_MEMORY_TEMP:
+                        values_arr[i].nvmlReturn = 0
+                        values_arr[i].valueType = 1  # NVML_VALUE_TYPE_UNSIGNED_INT
+                        values_arr[i].value.uiVal = 94
+                return 0
+
+            def nvmlDeviceGetPerformanceState(self, _handle: Any, pstate_ptr: Any) -> int:
+                ctypes.cast(pstate_ptr, ctypes.POINTER(ctypes.c_int))[0] = 2
+                return 0
+
+            def nvmlDeviceGetBAR1MemoryInfo(self, _handle: Any, bar1_ptr: Any) -> int:
+                mib = 1024 * 1024
+                bar1_obj = ctypes.cast(bar1_ptr, ctypes.POINTER(ctypes.c_ulonglong))
+                bar1_obj[0] = 24576 * mib  # bar1Total
+                bar1_obj[1] = 24000 * mib  # bar1Free
+                bar1_obj[2] = 576 * mib    # bar1Used
+                return 0
+
+            def nvmlShutdown(self) -> int:
+                self.shutdown_called = True
+                return 0
+
+        mock_lib = _MockNvmlLib()
+        ok_nv = probe_nvml_device_telemetry(0, lib_loader=lambda _n: mock_lib)
+        self.assertTrue(ok_nv["available"])
+        self.assertEqual(seen_field_ids, [82])
+        self.assertEqual(ok_nv["memory_temp_c"], 94.0)
+        self.assertEqual(ok_nv["pstate"], 2)
+        self.assertEqual(ok_nv["pstate_label"], "P2")
+        self.assertEqual(ok_nv["bar1_total_mib"], 24576.0)
+        self.assertEqual(ok_nv["bar1_used_mib"], 576.0)
+        self.assertEqual(ok_nv["bar1_free_mib"], 24000.0)
+        self.assertTrue(ok_nv["rebar_enabled"])
+        self.assertTrue(mock_lib.shutdown_called)
+
+        # 3. Verify benchmark_host_memory_gbs fallback runs without numpy
+        with mock.patch.dict(sys.modules, {"numpy": None}):
+            bw = benchmark_host_memory_gbs(array_mib=2, repeats=2)
+            self.assertGreater(bw, 0.0)
 
 
 class TestApiBench(unittest.TestCase):

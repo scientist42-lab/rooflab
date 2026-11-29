@@ -17,144 +17,14 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from .api_bench import api_bench_to_json, render_api_bench_table, run_api_bench
-from .auto_plan import (
-    build_auto_plan,
-    plan_to_dict,
-    plan_to_ini,
-    plan_to_markdown,
-    write_sidecar_plan,
-)
-from .autopilot import run_autopilot
-
-from .bubble_trace import (
-    analyze_trace,
-    bubble_report_to_ascii,
-    bubble_report_to_dict,
-    load_trace_jsonl,
-)
-from .cuda_microbench import (
-    compute_occupancy,
-    export_nvbench_lite_header,
-    parse_ptxas_output,
-)
-from .dag_solver import (
-    SiliconModel,
-    dag_report_to_ascii,
-    predict_hybrid_step,
-    predict_long_context_kv_scan_us,
-)
-from .diagnose import (
-    diagnose_report_to_ascii,
-    diagnose_session,
-)
-from .doe_tuner import (
-    PRESET_FACTOR_SPACES,
-    generate_morris_design,
-    generate_taguchi_design,
-)
-from .domain_bench import (
-    classify_prompt_domain,
-    collect_self_distillation_dataset,
-    export_prompts_jsonl,
-    list_domains,
-)
-from .evolve import (
-    EvolutionCandidate,
-    archive_summary,
-    init_archive,
-    record_candidate,
-    select_diverse_parents,
-)
-from .hw_probe import (
-    compile_hw_probe,
-    detect_host_silicon,
-    fit_silicon_parameters,
-    profile_from_silicon_json,
-    run_hw_probe,
-    silicon_profile_to_ascii,
-    validate_silicon_profile,
-)
-from .hysteresis_cache import (
-    build_domain_heatmap,
-    compute_r_min,
-    load_expert_trace_jsonl,
-    replay_moe_trace,
-)
-from .instruction_roofline import QUANT_KERNEL_SPECS, MatrixShapeSpec
-from .ledger import (
-    LedgerEntry,
-    append_entry,
-    export_ledger_markdown,
-    import_legacy_runs_jsonl,
-    verify_ledger,
-)
-from .model_fit import (
-    FitHardwareEnvelope,
-    fit_matrix_to_json,
-    render_fit_table,
-    run_fit_matrix,
-)
-from .optimize import (
-    optimize_report_to_ascii,
-    solve_coupled_optimum,
-)
-from .patch_exporter import export_sanitized_patches
-from .perf_gate import (
-    DEFAULT_VRAM_POLL_INTERVAL_MS,
-    MIN_WARMUP_TOKENS_T2_FLOOR,
-    _read_proc_memavailable_gib,
-    build_context_ladder,
-    build_measurement_funnel_config,
-    build_prefill_sweep,
-    check_page_cache_headroom,
-    perf_report_to_dict,
-    read_proc_majflt,
-    run_perf_gate,
-)
-from .roofline_probe import (
-    BUILTIN_PROFILES,
-    detect_host_hardware,
-    predict_roofline,
-    profile_to_dict,
-)
-from .spec_control import (
-    make_moe_verify_cost_fn,
-    solve_optimal_k,
-    spec_result_to_dict,
-)
-from .stats_gate import (
-    aa_calibration_to_dict,
-    ab_stats_to_dict,
-    ab_stats_to_markdown,
-    adaptive_stop_decision,
-    analyze_aa_null,
-    analyze_paired_ab,
-    binary_sha256,
-    build_balanced_ab_schedule,
-    check_first_arm_position_bias,
-    sample_telemetry,
-    wait_for_cooldown,
-)
-from .test_runner import (
-    run_oneshot_gate,
-    run_sharded_backend_ops,
-    sharded_report_to_dict,
-    split_shell_cmd,
-)
-from .vn_framework import (
-    REFERENCE_WORKLOADS,
-    VN_PROFILES,
-    WorkloadSpec,
-    framework_plan_to_ascii,
-    framework_plan_to_dict,
-    optimize_placement,
-    resolve_vn_profile,
-)
-from .wsp_inspect import inspect_gguf, report_to_dict, report_to_markdown
+# Kept patchable at module level for existing unit tests while avoiding eager imports.
+run_hw_probe: Any = None
+sample_telemetry: Any = None
 
 
 def cmd_inspect(args: argparse.Namespace) -> int:
+    from .wsp_inspect import inspect_gguf, report_to_dict, report_to_markdown
+
     rep = inspect_gguf(
         args.model,
         max_tensors=args.max_tensors,
@@ -172,6 +42,8 @@ def cmd_inspect(args: argparse.Namespace) -> int:
 
 
 def cmd_probe(args: argparse.Namespace) -> int:
+    from .roofline_probe import BUILTIN_PROFILES, detect_host_hardware, profile_to_dict
+
     out: dict[str, Any] = {}
     if args.profile:
         if args.profile not in BUILTIN_PROFILES:
@@ -188,6 +60,8 @@ def cmd_probe(args: argparse.Namespace) -> int:
 
 
 def cmd_predict(args: argparse.Namespace) -> int:
+    from .roofline_probe import BUILTIN_PROFILES, predict_roofline
+
     report = json.loads(Path(args.inspect).read_text(encoding="utf-8"))
     names = [n.strip() for n in args.profiles.split(",") if n.strip()]
     results = []
@@ -217,6 +91,14 @@ def cmd_predict(args: argparse.Namespace) -> int:
 
 
 def cmd_auto_plan(args: argparse.Namespace) -> int:
+    from .auto_plan import (
+        build_auto_plan,
+        plan_to_dict,
+        plan_to_ini,
+        plan_to_markdown,
+        write_sidecar_plan,
+    )
+
     plan = build_auto_plan(
         args.model,
         profile=args.profile,
@@ -242,6 +124,13 @@ def cmd_auto_plan(args: argparse.Namespace) -> int:
 
 
 def cmd_ledger(args: argparse.Namespace) -> int:
+    from .ledger import (
+        LedgerEntry,
+        append_entry,
+        export_ledger_markdown,
+        import_legacy_runs_jsonl,
+        verify_ledger,
+    )
     if args.ledger_cmd == "verify":
         res = verify_ledger(
             args.path,
@@ -309,19 +198,23 @@ def _parse_str_list(raw: str | None) -> list[str] | None:
 
 
 def _estimate_matrix_bytes(rows_m: int, cols_k: int, quant: str) -> int:
+    from .instruction_roofline import QUANT_KERNEL_SPECS
+
     q_up = quant.strip().upper()
     qk = QUANT_KERNEL_SPECS.get(q_up, QUANT_KERNEL_SPECS["Q4_K"])
     n_el = max(1, int(rows_m)) * max(1, int(cols_k))
     return max(1, ((n_el + qk.block_weights - 1) // qk.block_weights) * qk.block_bytes)
 
 
-def _parse_layer_dims_arg(raw: str | None, *, default_quant: str | None = None) -> list[MatrixShapeSpec] | None:
+def _parse_layer_dims_arg(raw: str | None, *, default_quant: str | None = None) -> list[Any] | None:
     """Parse --layer-dims from a JSON file path or 'MxK[:QUANT],...' spec string."""
     if not raw:
         return None
     s = str(raw).strip()
     if not s:
         return None
+    from .instruction_roofline import MatrixShapeSpec
+
     q_def = (default_quant or "Q4_K").strip() or "Q4_K"
     p = Path(s)
     if p.exists() and p.is_file():
@@ -386,6 +279,19 @@ def _parse_layer_dims_arg(raw: str | None, *, default_quant: str | None = None) 
 
 
 def cmd_stats(args: argparse.Namespace) -> int:
+    from .stats_gate import (
+        aa_calibration_to_dict,
+        ab_stats_to_dict,
+        ab_stats_to_markdown,
+        adaptive_stop_decision,
+        analyze_aa_null,
+        analyze_paired_ab,
+        binary_sha256,
+        build_balanced_ab_schedule,
+        check_first_arm_position_bias,
+        wait_for_cooldown,
+    )
+
     if args.stats_cmd == "ab":
         off_v = _parse_float_list(args.off)
         on_v = _parse_float_list(args.on)
@@ -437,7 +343,10 @@ def cmd_stats(args: argparse.Namespace) -> int:
         print(json.dumps(dec, indent=2, allow_nan=False))
         return 0
     if args.stats_cmd == "telemetry":
-        print(json.dumps(sample_telemetry(), indent=2, allow_nan=False))
+        tel_fn = sample_telemetry
+        if tel_fn is None:
+            from .stats_gate import sample_telemetry as tel_fn
+        print(json.dumps(tel_fn(), indent=2, allow_nan=False))
         return 0
     if args.stats_cmd == "wait-cool":
         res = wait_for_cooldown(
@@ -455,6 +364,17 @@ def cmd_stats(args: argparse.Namespace) -> int:
 
 
 def cmd_perf(args: argparse.Namespace) -> int:
+    from .perf_gate import (
+        _read_proc_memavailable_gib,
+        build_context_ladder,
+        build_measurement_funnel_config,
+        build_prefill_sweep,
+        check_page_cache_headroom,
+        perf_report_to_dict,
+        read_proc_majflt,
+        run_perf_gate,
+    )
+
     if args.perf_cmd == "funnel":
         vp_override: dict[str, Any] | None = None
         vp_patch: dict[str, Any] = {}
@@ -546,6 +466,12 @@ def cmd_perf(args: argparse.Namespace) -> int:
 
 
 def cmd_doe(args: argparse.Namespace) -> int:
+    from .doe_tuner import (
+        PRESET_FACTOR_SPACES,
+        generate_morris_design,
+        generate_taguchi_design,
+    )
+
     if args.doe_cmd == "presets":
         print(json.dumps({k: [{"name": f.name, "levels": f.levels} for f in v] for k, v in PRESET_FACTOR_SPACES.items()}, indent=2))
         return 0
@@ -562,6 +488,13 @@ def cmd_doe(args: argparse.Namespace) -> int:
 
 
 def cmd_domain(args: argparse.Namespace) -> int:
+    from .domain_bench import (
+        classify_prompt_domain,
+        collect_self_distillation_dataset,
+        export_prompts_jsonl,
+        list_domains,
+    )
+
     if args.domain_cmd == "list":
         print(json.dumps(list_domains(), indent=2))
         return 0
@@ -589,6 +522,8 @@ def cmd_domain(args: argparse.Namespace) -> int:
 
 
 def cmd_test_shard(args: argparse.Namespace) -> int:
+    from .test_runner import run_sharded_backend_ops, sharded_report_to_dict, split_shell_cmd
+
     ops = [x.strip() for x in args.ops.split(",") if x.strip()] if args.ops else None
     extra = split_shell_cmd(args.extra) if args.extra else []
     rep = run_sharded_backend_ops(
@@ -608,6 +543,8 @@ def cmd_test_shard(args: argparse.Namespace) -> int:
 
 
 def cmd_gate(args: argparse.Namespace) -> int:
+    from .test_runner import run_oneshot_gate, split_shell_cmd
+
     if args.cmd:
         cmd_off = split_shell_cmd(args.cmd)
         cmd_on = split_shell_cmd(args.cmd)
@@ -659,6 +596,8 @@ def cmd_gate(args: argparse.Namespace) -> int:
 
 
 def cmd_cuda_bench(args: argparse.Namespace) -> int:
+    from .cuda_microbench import compute_occupancy, export_nvbench_lite_header, parse_ptxas_output
+
     if args.cb_cmd == "export-header":
         out = export_nvbench_lite_header(args.out)
         print(json.dumps({"header": str(out), "bytes": out.stat().st_size}, indent=2))
@@ -676,6 +615,14 @@ def cmd_cuda_bench(args: argparse.Namespace) -> int:
 
 
 def cmd_evolve(args: argparse.Namespace) -> int:
+    from .evolve import (
+        EvolutionCandidate,
+        archive_summary,
+        init_archive,
+        record_candidate,
+        select_diverse_parents,
+    )
+
     if args.ev_cmd == "init":
         res = init_archive(args.archive, slice_id=args.slice_id, arch=args.arch, baseline_bw_gbs=args.baseline_bw)
         print(json.dumps(res, indent=2))
@@ -683,7 +630,17 @@ def cmd_evolve(args: argparse.Namespace) -> int:
     if args.ev_cmd == "record":
         import time as _t
 
-        stages = {k.strip(): True for k in args.stages_passed.split(",") if k.strip()}
+        stages_explicit = args.stages_passed is not None
+        if stages_explicit:
+            stages = {k.strip(): True for k in str(args.stages_passed).split(",") if k.strip()}
+            audit_warning: str | None = None
+        else:
+            stages = {}
+            audit_warning = (
+                "WARNING: --stages-passed was not supplied explicitly; "
+                "candidate recorded as unverified (0 stages passed, not promoted)."
+            )
+            print(audit_warning, file=sys.stderr)
         cand = EvolutionCandidate(
             cand_id=args.cand_id,
             slice_id=args.slice_id,
@@ -701,6 +658,8 @@ def cmd_evolve(args: argparse.Namespace) -> int:
             notes=args.notes,
         )
         res = record_candidate(args.archive, cand)
+        res["stages_passed_explicit"] = stages_explicit
+        res["audit_warning"] = audit_warning
         print(json.dumps(res, indent=2))
         return 0 if res["all_stages_passed"] else 2
     if args.ev_cmd == "select":
@@ -713,6 +672,8 @@ def cmd_evolve(args: argparse.Namespace) -> int:
 
 
 def cmd_export_patches(args: argparse.Namespace) -> int:
+    from .patch_exporter import export_sanitized_patches
+
     res = export_sanitized_patches(
         repo_dir=args.repo,
         out_dir=args.out,
@@ -740,6 +701,17 @@ def cmd_wave(args: argparse.Namespace) -> int:
 
 
 def cmd_vn_plan(args: argparse.Namespace) -> int:
+    from .hw_probe import profile_from_silicon_json
+    from .vn_framework import (
+        REFERENCE_WORKLOADS,
+        VN_PROFILES,
+        WorkloadSpec,
+        framework_plan_to_ascii,
+        framework_plan_to_dict,
+        optimize_placement,
+        resolve_vn_profile,
+    )
+
     if args.model:
         wl = WorkloadSpec.from_gguf_file(
             args.model,
@@ -823,6 +795,15 @@ def cmd_vn_plan(args: argparse.Namespace) -> int:
 
 
 def cmd_hw_probe(args: argparse.Namespace) -> int:
+    from .hw_probe import (
+        compile_hw_probe,
+        fit_silicon_parameters,
+        profile_from_silicon_json,
+        run_hw_probe as _default_run_hw_probe,
+        silicon_profile_to_ascii,
+        validate_silicon_profile,
+    )
+
     if args.compile_only:
         meta = compile_hw_probe(
             cpu_only=args.cpu_only,
@@ -841,7 +822,8 @@ def cmd_hw_probe(args: argparse.Namespace) -> int:
             print("Invalid silicon profile: " + "; ".join(errs), file=sys.stderr)
             return 2
     else:
-        data = run_hw_probe(
+        probe_fn = run_hw_probe if run_hw_probe is not None else _default_run_hw_probe
+        data = probe_fn(
             cpu_only=args.cpu_only,
             arch=args.arch,
             warmup=args.warmup,
@@ -874,6 +856,13 @@ def cmd_hw_probe(args: argparse.Namespace) -> int:
 
 
 def cmd_bubble_trace(args: argparse.Namespace) -> int:
+    from .bubble_trace import (
+        analyze_trace,
+        bubble_report_to_ascii,
+        bubble_report_to_dict,
+        load_trace_jsonl,
+    )
+
     events = load_trace_jsonl(args.trace)
     rep = analyze_trace(events, top_k=args.top_k)
     payload = bubble_report_to_dict(rep)
@@ -888,6 +877,13 @@ def cmd_bubble_trace(args: argparse.Namespace) -> int:
 
 
 def cmd_dag_solve(args: argparse.Namespace) -> int:
+    from .dag_solver import (
+        SiliconModel,
+        dag_report_to_ascii,
+        predict_hybrid_step,
+        predict_long_context_kv_scan_us,
+    )
+
     model = SiliconModel.from_silicon_json(args.silicon) if args.silicon else SiliconModel()
     kv_scan: dict[str, Any] | None = None
     if args.ctx_len > 0 and (args.kv_layers_gpu > 0 or args.kv_layers_cpu > 0 or args.swa_layers_gpu > 0):
@@ -939,6 +935,14 @@ def cmd_dag_solve(args: argparse.Namespace) -> int:
 
 
 def cmd_cache_replay(args: argparse.Namespace) -> int:
+    from .dag_solver import SiliconModel
+    from .hysteresis_cache import (
+        build_domain_heatmap,
+        compute_r_min,
+        load_expert_trace_jsonl,
+        replay_moe_trace,
+    )
+
     model = SiliconModel.from_silicon_json(args.silicon) if args.silicon else SiliconModel()
     rmin = compute_r_min(
         expert_mib=args.expert_mib,
@@ -974,6 +978,8 @@ def cmd_cache_replay(args: argparse.Namespace) -> int:
 
 
 def cmd_spec_control(args: argparse.Namespace) -> int:
+    from .spec_control import make_moe_verify_cost_fn, solve_optimal_k, spec_result_to_dict
+
     v_fn = make_moe_verify_cost_fn(
         t_verify_base_ms=args.t_verify_base,
         expert_count=args.experts,
@@ -994,6 +1000,8 @@ def cmd_spec_control(args: argparse.Namespace) -> int:
 
 
 def cmd_diagnose(args: argparse.Namespace) -> int:
+    from .diagnose import diagnose_report_to_ascii, diagnose_session
+
     try:
         layer_dims = _parse_layer_dims_arg(
             getattr(args, "layer_dims", None),
@@ -1039,6 +1047,8 @@ def cmd_diagnose(args: argparse.Namespace) -> int:
 
 
 def cmd_optimize(args: argparse.Namespace) -> int:
+    from .optimize import optimize_report_to_ascii, solve_coupled_optimum
+
     if not args.model and not args.workload:
         print("ERROR: provide either --model <model.gguf> or --workload <preset_key>", file=sys.stderr)
         return 2
@@ -1091,9 +1101,11 @@ def cmd_autopilot(args: argparse.Namespace) -> int:
         print("ERROR: provide either --model <model.gguf> or --workload <preset_key>", file=sys.stderr)
         return 2
     try:
+        from .autopilot import run_autopilot
+
         run_ab = bool(getattr(args, "run_ab", False))
         plan_only = not run_ab if run_ab else bool(getattr(args, "plan_only", True))
-        run_autopilot(
+        summary = run_autopilot(
             model_path=args.model,
             workload_preset=args.workload,
             drafter_path=getattr(args, "drafter", None),
@@ -1102,6 +1114,8 @@ def cmd_autopilot(args: argparse.Namespace) -> int:
             silicon_json_path=getattr(args, "silicon_json", None),
             ctx_override=getattr(args, "ctx", None),
             parallel_slots=int(getattr(args, "slots", 1)),
+            vram_cap_mib=getattr(args, "vram_cap", None),
+            allow_swap=bool(getattr(args, "allow_swap", False)),
             plan_only=plan_only,
             run_ab=run_ab,
             pairs=int(getattr(args, "pairs", 3)),
@@ -1113,10 +1127,18 @@ def cmd_autopilot(args: argparse.Namespace) -> int:
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
+    st2 = summary.get("stage2_ab_gate") or {}
+    if st2.get("status") == "SKIPPED_MISSING_LLAMA_BENCH":
+        print(f"ERROR: {st2.get('instructions', 'llama-bench not found')}", file=sys.stderr)
+        return 2
+    if st2.get("verdict") == "VOID" or st2.get("void"):
+        return 2
     return 0
 
 
-def _envelope_from_detected(det: dict[str, Any]) -> FitHardwareEnvelope:
+def _envelope_from_detected(det: dict[str, Any]) -> Any:
+    from .model_fit import FitHardwareEnvelope
+
     hw_prof = det["hardware_profile"]
     mem = det["memory_summary"]
     topo = str(det["topology_class"])
@@ -1141,13 +1163,19 @@ def _envelope_from_detected(det: dict[str, Any]) -> FitHardwareEnvelope:
 
 
 def cmd_fit(args: argparse.Namespace) -> int:
+    from .model_fit import fit_matrix_to_json, render_fit_table, run_fit_matrix
+
     try:
         profile_arg = str(getattr(args, "profile", "auto") or "auto").strip().lower()
         sil_json = getattr(args, "silicon_json", None)
         if sil_json:
+            from .roofline_probe import detect_host_silicon
+
             det = detect_host_silicon(silicon_json_path=sil_json)
             target: Any = _envelope_from_detected(det)
         elif profile_arg == "auto":
+            from .roofline_probe import detect_host_silicon
+
             det = detect_host_silicon()
             target = _envelope_from_detected(det)
         else:
@@ -1173,6 +1201,8 @@ def cmd_fit(args: argparse.Namespace) -> int:
 
 
 def cmd_bench_api(args: argparse.Namespace) -> int:
+    from .api_bench import api_bench_to_json, render_api_bench_table, run_api_bench
+
     try:
         conc_raw = str(getattr(args, "concurrency", "1,2,4"))
         conc_levels = [int(tok.strip()) for tok in conc_raw.split(",") if tok.strip()]
@@ -1203,6 +1233,11 @@ def cmd_bench_api(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
+    from .doe_tuner import PRESET_FACTOR_SPACES
+    from .perf_gate import DEFAULT_VRAM_POLL_INTERVAL_MS, MIN_WARMUP_TOKENS_T2_FLOOR
+    from .roofline_probe import BUILTIN_PROFILES
+    from .vn_framework import REFERENCE_WORKLOADS, VN_PROFILES
+
     p = argparse.ArgumentParser(prog="orion-opt-lab", description="Portable Multi-Hardware Roofline & GGUF WSP Lab")
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -1508,7 +1543,11 @@ def build_parser() -> argparse.ArgumentParser:
     evr.add_argument("--occ", type=float, required=True)
     evr.add_argument("--bw", type=float, required=True)
     evr.add_argument("--speedup", type=float, required=True)
-    evr.add_argument("--stages-passed", default="ptx_gate,smoke,edge_sweep,parity_kld,l2_cold_bench")
+    evr.add_argument(
+        "--stages-passed",
+        default=None,
+        help="Comma-separated verified anti-cheat stages (must be supplied explicitly to promote)",
+    )
     evr.add_argument("--notes", default="")
     evs = evsub.add_parser("select")
     evs.add_argument("archive")
@@ -1742,6 +1781,17 @@ def build_parser() -> argparse.ArgumentParser:
     pau.add_argument("--silicon-json", help="Optional Layer-0 silicon_profile.json overriding hardware discovery")
     pau.add_argument("--ctx", type=int, help="Optional context length override")
     pau.add_argument("--slots", type=int, default=1, help="Parallel serving slots (default: 1)")
+    pau.add_argument(
+        "--vram-cap",
+        type=float,
+        default=None,
+        help="Explicit VRAM/GPU safety cap in MiB (triggers VOID if exceeded)",
+    )
+    pau.add_argument(
+        "--allow-swap",
+        action="store_true",
+        help="Allow non-zero VmSwap without triggering Stage 2 VOID safety breach",
+    )
     mode_grp = pau.add_mutually_exclusive_group()
     mode_grp.add_argument("--plan-only", action="store_true", default=True, help="Plan & emit artifacts without live GPU runs (default)")
     mode_grp.add_argument("--run-ab", action="store_true", help="Run live alternating AB/BA benchmark gate via test_runner")

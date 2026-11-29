@@ -10,17 +10,25 @@ import json
 import os
 import stat
 import struct
+import subprocess
+import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 from orion_opt_lab.autopilot import (
     MAX_BOX_WIDTH,
+    MemoryWatch,
+    _build_candidate_flags_and_why,
     build_physics_pruned_l9_sweep,
+    check_aa_self_determinism,
+    compute_hybrid_layer_offload,
+    evaluate_safety_void,
     render_autopilot_glass_box,
+    resolve_llama_bench_bin,
     run_autopilot,
 )
 from orion_opt_lab.cli import main as cli_main
@@ -32,6 +40,7 @@ from orion_opt_lab.dag_solver import (
 )
 from orion_opt_lab.hw_probe import profile_from_silicon_json, validate_silicon_profile
 from orion_opt_lab.instruction_roofline import GPU_ARCH_SPECS, predict_instruction_roofline
+from orion_opt_lab.ledger import LedgerEntry, append_entry, verify_ledger
 from orion_opt_lab.roofline_probe import (
     BUILTIN_PROFILES,
     detect_host_hardware,
@@ -521,6 +530,463 @@ class TestAutopilotCrossHardware(unittest.TestCase):
             parsed = json.loads(buf_json.getvalue())
             self.assertEqual(parsed["stage0_hardware"]["gpu_arch"], "sm_86")
             self.assertNotIn("glass_box_ascii", parsed)
+
+    def test_dynamic_ngl_budget_zero_drafter_and_no_long_ctx_duplication(self) -> None:
+        # (a) Exact memory-budget layer sizing instead of hardcoded n_layers // 2
+        ngl_fit = compute_hybrid_layer_offload(
+            n_layers=32,
+            total_weight_mib=10000.0,
+            token_embd_mib=400.0,  # 300 MiB/layer
+            usable_vram_mib=7000.0,
+            kv_mib=500.0,
+            draft_mib=0.0,
+            runtime_overhead_mib=256.0,
+            graph_vram_floor_mib=144.0,
+        )
+        self.assertEqual(ngl_fit, 20)  # (7000 - 900) // 300 == 20, NOT 32 // 2 == 16
+        self.assertEqual(
+            compute_hybrid_layer_offload(
+                n_layers=32,
+                total_weight_mib=10000.0,
+                token_embd_mib=400.0,
+                usable_vram_mib=500.0,
+                kv_mib=500.0,
+            ),
+            0,
+        )
+
+        # Verify _build_candidate_flags_and_why uses memory-budget -ngl for hybrid_layer_split
+        fake_wl = SimpleNamespace(
+            n_layers=32,
+            total_weight_mib=10000.0,
+            token_embd_mib=400.0,
+            is_sparse_moe=False,
+            draft_kind="none",
+            draft_weight_mib=0.0,
+            draft_kv_mib=0.0,
+            estimate_kv_mib=lambda _kv: 500.0,
+        )
+        fake_opt = {
+            "stage1_static_config": {
+                "placement": "hybrid_layer_split",
+                "kv_dtype": "q8_0",
+                "kv_location": "vram",
+                "moe_cache_mib": 0.0,
+                "ubatch": 512,
+                "env_vars": {},
+                "constraint_proof": {"graph_vram_floor_mib": 144.0},
+            },
+            "model_summary": {"draft_kind": "none"},
+            "stage2_online_policy": {"table": []},
+        }
+        flags, _, _, knobs = _build_candidate_flags_and_why(
+            opt_report=fake_opt,
+            geom=SimpleNamespace(workload=fake_wl),
+            ctx_size=8192,
+            slots=1,
+            topology_class="discrete_cuda",
+            gpu_arch="sm_86",
+            phys_cores=8,
+            usable_gpu_mib=7000.0,
+            model_arg="model.gguf",
+            drafter_arg=None,
+            backend_recs=[],
+        )
+        self.assertIn("-ngl", flags)
+        self.assertEqual(flags[flags.index("-ngl") + 1], "20")
+        self.assertEqual(knobs["ngl"], 20)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            dense_gguf = _write_synthetic_gguf(root / "dense-8b.gguf", model_name="Dense-8B", n_layers=32)
+
+            # Missing --drafter must NOT fabricate 420 MiB
+            with self.assertRaises(FileNotFoundError):
+                run_autopilot(
+                    model_path=dense_gguf,
+                    drafter_path=root / "does_not_exist_drafter.gguf",
+                    profile="rtx3090",
+                    plan_only=True,
+                    out_dir=root / "bad_draft",
+                    quiet=True,
+                )
+
+            # Omitted --drafter -> 0.0 MiB drafter footprint, even on preset workload
+            summary = run_autopilot(
+                workload_preset="qwen36-35b-a3b",
+                profile="p52",
+                drafter_path=None,
+                plan_only=True,
+                out_dir=root / "p52_nodraft",
+                quiet=True,
+            )
+            st1 = summary["stage1_plan"]
+            self.assertIsNone(st1["drafter_summary"])
+            self.assertEqual(st1["drafter_weight_mib"], 0.0)
+            self.assertEqual(st1["model_summary"]["drafter_weight_mib"], 0.0)
+            self.assertEqual(st1["selected_knobs"]["spec_draft_n_max"], 0)
+            self.assertNotIn("-md", st1["recommended_flags"])
+            self.assertNotIn("--spec-type", st1["recommended_flags"])
+
+            # long_ctx tier must not silently duplicate speed tier on tight 4 GiB P52
+            cands = {c["tier"]: c for c in st1["pareto_candidates"]}
+            speed_c = cands["speed"]
+            long_c = cands["long_ctx"]
+            if long_c["feasible"]:
+                self.assertGreater(long_c["ctx_size"], speed_c["ctx_size"])
+            else:
+                self.assertEqual(long_c["status"], "infeasible")
+                self.assertEqual(long_c["placement"], "infeasible")
+
+    def test_stage15_propagation_physics_proxy_label_and_llama_bench_target(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            dense_gguf = _write_synthetic_gguf(root / "qwen-8b.gguf", model_name="Qwen-8B", n_layers=32)
+
+            # 1) Without sweep_runner: explicitly labeled physics_proxy_projection & empirical=False
+            out_proxy = root / "proxy_out"
+            buf_proxy = io.StringIO()
+            sum_proxy = run_autopilot(
+                model_path=dense_gguf,
+                profile="rtx3090",
+                plan_only=True,
+                sweep=True,
+                out_dir=out_proxy,
+                stream=buf_proxy,
+            )
+            sw_p = sum_proxy["stage1_5_sweep"]
+            self.assertEqual(sw_p["mode"], "physics_proxy_projection")
+            self.assertEqual(sw_p["evaluation_mode"], "physics_proxy_projection")
+            self.assertFalse(sw_p["empirical"])
+            self.assertIn("physics_proxy_projection", buf_proxy.getvalue())
+            self.assertIn("empirical=False", buf_proxy.getvalue())
+            report_md = (out_proxy / "autopilot_report.md").read_text(encoding="utf-8")
+            self.assertIn("physics_proxy_projection", report_md)
+
+            # 2) With sweep_runner: winning params propagate to Stage 2 (--run-ab) and Stage 3 artifacts
+            def _prefer_custom(params: dict[str, Any]) -> float:
+                score = 20.0
+                if params.get("ubatch") == 2048:
+                    score += 10.0
+                if params.get("threads") == 6:
+                    score += 5.0
+                if params.get("kv_dtype") == "f16":
+                    score += 4.0
+                if params.get("mmap_mode") == "no-mmap":
+                    score += 3.0
+                return score
+
+            fake_bin_dir = root / "bin"
+            fake_bin_dir.mkdir()
+            fake_srv = fake_bin_dir / "llama-server"
+            fake_srv.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_bench = fake_bin_dir / "llama-bench"
+            fake_bench.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            self.assertEqual(resolve_llama_bench_bin(str(fake_srv)), str(fake_bench))
+
+            captured_ab: dict[str, Any] = {}
+
+            def _capture_ab(**kwargs: Any) -> dict[str, Any]:
+                captured_ab.update(kwargs)
+                return {
+                    "label": kwargs["label"],
+                    "pairs_executed": 3,
+                    "off_values": [20.0, 20.1, 19.9],
+                    "on_values": [28.0, 28.2, 28.1],
+                    "pair_order": ["OFF/ON", "ON/OFF", "OFF/ON"],
+                    "parity_status": "BIT_EXACT",
+                    "peak_vram_mib": 12000.0,
+                    "max_swap_delta_kb": 0,
+                    "gate_passed": True,
+                    "failure_reasons": [],
+                    "stats": {"pct_delta": 40.5, "ci_low_pct": 39.0, "ci_high_pct": 42.0, "stat_verdict": "STAT_WIN"},
+                }
+
+            out_meas = root / "meas_out"
+            sum_meas = run_autopilot(
+                model_path=dense_gguf,
+                profile="rtx3090",
+                llama_server_bin=str(fake_srv),
+                plan_only=False,
+                run_ab=True,
+                sweep=True,
+                sweep_runner=_prefer_custom,
+                ab_runner=_capture_ab,
+                out_dir=out_meas,
+                quiet=True,
+            )
+            sw_m = sum_meas["stage1_5_sweep"]
+            self.assertEqual(sw_m["mode"], "measured")
+            self.assertTrue(sw_m["empirical"])
+            self.assertTrue(sw_m["applied_to_stage2_and_3"])
+            self.assertEqual(sum_meas["stage1_plan"]["selected_knobs"]["ubatch"], 2048)
+            self.assertEqual(sum_meas["stage1_plan"]["selected_knobs"]["threads"], 6)
+            self.assertEqual(sum_meas["stage1_plan"]["selected_knobs"]["kv_dtype"], "f16")
+            self.assertEqual(sum_meas["stage1_plan"]["selected_knobs"]["load_mode"], "none")
+
+            # Stage 3 preset.ini and run_optimized.sh got the sweep winners
+            ini_txt = (out_meas / "autopilot_preset.ini").read_text(encoding="utf-8")
+            self.assertIn("ubatch-size = 2048", ini_txt)
+            self.assertIn("threads = 6", ini_txt)
+            self.assertIn("cache-type-k = f16", ini_txt)
+            self.assertIn("no-mmap = true", ini_txt)
+            sh_txt = (out_meas / "run_optimized.sh").read_text(encoding="utf-8")
+            sh_norm = " ".join(sh_txt.replace("\\\n", " ").split())
+            self.assertIn("-ub 2048", sh_norm)
+            self.assertIn("-t 6", sh_norm)
+            self.assertIn("-ctk f16", sh_norm)
+            self.assertIn("--no-mmap", sh_norm)
+
+            # Stage 2 used sibling llama-bench (NOT llama-server) with sweep params
+            cmd_on = captured_ab["cmd_on"]
+            self.assertIsInstance(cmd_on, list)
+            self.assertEqual(Path(cmd_on[0]).name, "llama-bench")
+            self.assertIn("-o", cmd_on)
+            self.assertIn("json", cmd_on)
+            self.assertIn("2048", cmd_on[cmd_on.index("-ub") + 1 : cmd_on.index("-ub") + 2])
+            self.assertIn("f16", cmd_on[cmd_on.index("-ctk") + 1 : cmd_on.index("-ctk") + 2])
+            self.assertIn("none", cmd_on[cmd_on.index("-lm") + 1 : cmd_on.index("-lm") + 2])
+
+            # 3) Missing sibling llama-bench without override errors/skips cleanly instead of running llama-server
+            no_bench_srv = root / "only_srv_dir" / "llama-server"
+            no_bench_srv.parent.mkdir()
+            no_bench_srv.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            sum_nobench = run_autopilot(
+                model_path=dense_gguf,
+                profile="rtx3090",
+                llama_server_bin=str(no_bench_srv),
+                plan_only=False,
+                run_ab=True,
+                which_fn=lambda _: None,
+                out_dir=root / "nobench_out",
+                quiet=True,
+            )
+            self.assertEqual(sum_nobench["stage2_ab_gate"]["status"], "SKIPPED_MISSING_LLAMA_BENCH")
+            self.assertFalse(sum_nobench["stage2_ab_gate"]["gate_passed"])
+            self.assertIn("llama-bench", sum_nobench["stage2_ab_gate"]["instructions"])
+
+    def test_memory_watch_safety_void_and_aa_self_determinism(self) -> None:
+        # evaluate_safety_void hard breaches
+        self.assertEqual(
+            evaluate_safety_void(3400.0, 3900.0, 2048.0, 98304.0, 0, allow_swap=False),
+            {"void": False, "verdict": "SAFE", "reasons": []},
+        )
+        vram_bad = evaluate_safety_void(3950.0, 3900.0, 0.0, None, 0)
+        self.assertTrue(vram_bad["void"])
+        self.assertEqual(vram_bad["verdict"], "VOID")
+        gtt_bad = evaluate_safety_void(500.0, 512.0, 100000.0, 98304.0, 0)
+        self.assertTrue(gtt_bad["void"])
+        self.assertEqual(gtt_bad["verdict"], "VOID")
+        swap_bad = evaluate_safety_void(500.0, 3900.0, None, None, 128, allow_swap=False)
+        self.assertTrue(swap_bad["void"])
+        self.assertEqual(swap_bad["verdict"], "VOID")
+        swap_ok = evaluate_safety_void(500.0, 3900.0, None, None, 128, allow_swap=True)
+        self.assertFalse(swap_ok["void"])
+
+        # A/A self-determinism check
+        self.assertEqual(check_aa_self_determinism(["tokA", "tokB"], ["tokA", "tokB"]), "BIT_EXACT_ELIGIBLE")
+        self.assertEqual(check_aa_self_determinism(["tokA", "tokB"], ["tokA", "tokC"]), "STATISTICAL_KLD_REQUIRED")
+        self.assertEqual(check_aa_self_determinism([], []), "STATISTICAL_KLD_REQUIRED")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            drm = root / "drm"
+            card_dev = drm / "card10" / "device"
+            card_dev.mkdir(parents=True)
+            (card_dev / "mem_info_vram_used").write_text(str(256 * 1024 * 1024) + "\n", encoding="utf-8")
+            (card_dev / "mem_info_gtt_used").write_text(str(4096 * 1024 * 1024) + "\n", encoding="utf-8")
+
+            proc = root / "proc"
+            pdir = proc / "4242"
+            pdir.mkdir(parents=True)
+            (pdir / "status").write_text("Name:\ttest\nVmSwap:\t   512 kB\n", encoding="utf-8")
+
+            with MemoryWatch(
+                poll_interval_ms=20,
+                pid=4242,
+                drm_root=drm,
+                proc_root=proc,
+                nvml_sampler=lambda: 3980.0,
+                enable_nvml=False,
+            ) as mw:
+                snap = mw.sample_once()
+                self.assertAlmostEqual(snap["vram_used_mib"], 3980.0, places=1)
+                self.assertAlmostEqual(snap["gtt_used_mib"], 4096.0, places=1)
+                self.assertEqual(snap["vm_swap_kb"], 512)
+            safety = mw.check_safety(vram_cap_mib=3900.0, gtt_cap_mib=2048.0, allow_swap=False)
+            self.assertTrue(safety["void"])
+            self.assertEqual(safety["verdict"], "VOID")
+            self.assertEqual(len(safety["reasons"]), 3)
+
+            # Stage 2 VOID suppresses deltas & rankings completely
+            def _void_ab_runner(**kwargs: Any) -> dict[str, Any]:
+                return {
+                    "label": kwargs["label"],
+                    "pairs_executed": 3,
+                    "off_values": [10.0, 10.0, 10.0],
+                    "on_values": [15.0, 15.0, 15.0],
+                    "pair_order": ["OFF/ON", "ON/OFF", "OFF/ON"],
+                    "parity_status": "BIT_EXACT",
+                    "peak_vram_mib": 4100.0,
+                    "max_swap_delta_kb": 64,
+                    "gate_passed": True,
+                    "failure_reasons": [],
+                    "stats": {"pct_delta": 50.0, "stat_verdict": "STAT_WIN"},
+                }
+
+            dense_gguf = _write_synthetic_gguf(root / "dense.gguf", n_layers=16)
+            sum_void = run_autopilot(
+                model_path=dense_gguf,
+                profile="p52",
+                vram_cap_mib=3900.0,
+                plan_only=False,
+                run_ab=True,
+                ab_runner=_void_ab_runner,
+                out_dir=root / "void_out",
+                quiet=True,
+            )
+            st2 = sum_void["stage2_ab_gate"]
+            self.assertEqual(st2["verdict"], "VOID")
+            self.assertTrue(st2["void"])
+            self.assertFalse(st2["gate_passed"])
+            self.assertIsNone(st2["stats"])
+            self.assertEqual(st2["off_values"], [])
+            self.assertEqual(st2["on_values"], [])
+
+    def test_cpu_only_kept_ledger_entry_and_gpu_cap_enforcement(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            lp = Path(td) / "cpu_ledger.jsonl"
+            cpu_zero = LedgerEntry(
+                seq=0,
+                timestamp_utc="2026-11-29T00:00:00Z",
+                slice_id="CPU_SLICE_1",
+                hardware_profile="epyc-cpu-only",
+                target_model="Dense-8B",
+                hypothesis="Enable AVX512 repacking",
+                kill_switch="ORION_CPU_REPACK",
+                verdict="KEPT",
+                ab_pairs_won=3,
+                ab_pairs_total=3,
+                pp_delta_pct=8.5,
+                tg_delta_pct=6.2,
+                parity_status="BIT_EXACT",
+                kld_delta=None,
+                peak_vram_mib=0,
+                vram_cap_mib=0,
+                vm_swap_kb=0,
+                unit_tests_passed="10/10",
+                notes="CPU-only run with 0 MiB VRAM cap",
+            )
+            append_entry(lp, cpu_zero, enforce_invariants=True)
+            cpu_none_peak = LedgerEntry(
+                seq=0,
+                timestamp_utc="2026-11-29T00:01:00Z",
+                slice_id="CPU_SLICE_2",
+                hardware_profile="host-server",
+                target_model="Dense-8B",
+                hypothesis="NUMA pin",
+                kill_switch="ORION_NUMA_PIN",
+                verdict="KEPT",
+                ab_pairs_won=3,
+                ab_pairs_total=3,
+                pp_delta_pct=2.1,
+                tg_delta_pct=3.4,
+                parity_status="BIT_EXACT",
+                kld_delta=None,
+                peak_vram_mib=None,
+                vram_cap_mib=0,
+                vm_swap_kb=0,
+                unit_tests_passed="10/10",
+                metadata={"cpu_only": True},
+            )
+            append_entry(lp, cpu_none_peak, enforce_invariants=True)
+            ver = verify_ledger(lp, min_entries=2)
+            self.assertTrue(ver["ok"], msg=ver["issues"])
+
+            # GPU profile with vram_cap_mib=0 MUST still fail!
+            bad_gpu = LedgerEntry(
+                seq=0,
+                timestamp_utc="2026-11-29T00:02:00Z",
+                slice_id="GPU_BAD_CAP",
+                hardware_profile="orion-p52",
+                target_model="Dense-8B",
+                hypothesis="Invalid zero cap on GPU",
+                kill_switch="KS",
+                verdict="KEPT",
+                ab_pairs_won=3,
+                ab_pairs_total=3,
+                pp_delta_pct=1.0,
+                tg_delta_pct=1.0,
+                parity_status="BIT_EXACT",
+                kld_delta=None,
+                peak_vram_mib=0,
+                vram_cap_mib=0,
+                vm_swap_kb=0,
+                unit_tests_passed="10/10",
+            )
+            with self.assertRaises(ValueError):
+                append_entry(lp, bad_gpu, enforce_invariants=True)
+
+    def test_zero_numpy_cli_smoke_fit_autopilot_and_evolve_audit(self) -> None:
+        repo_root = Path(__file__).resolve().parent.parent
+        with tempfile.TemporaryDirectory() as td:
+            out_ap = Path(td) / "no_np_ap"
+            script = (
+                "import sys\n"
+                "sys.modules['numpy'] = None\n"
+                "from orion_opt_lab import cli\n"
+                "rc_fit = cli.main(['fit', '--profile', 'strix-halo'])\n"
+                "assert rc_fit == 0, f'fit rc={rc_fit}'\n"
+                "rc_ap = cli.main(['autopilot', '--workload', 'qwen36-35b-a3b', '--profile', 'rtx3090', "
+                "'--plan-only', '--out-dir', sys.argv[1]])\n"
+                "assert rc_ap == 0, f'autopilot rc={rc_ap}'\n"
+            )
+            proc = subprocess.run(
+                [sys.executable, "-B", "-c", script, str(out_ap)],
+                cwd=str(repo_root),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
+            self.assertIn("ORION AUTOPILOT // STAGE 0", proc.stdout)
+            self.assertTrue((out_ap / "autopilot_summary.json").is_file())
+
+            # evolve record without explicit --stages-passed emits explicit audit warning & is not promoted
+            arch_p = Path(td) / "ev_arch.jsonl"
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(cli_main(["evolve", "init", str(arch_p), "--slice-id", "S1"]), 0)
+            out_ev = io.StringIO()
+            err_ev = io.StringIO()
+            with redirect_stdout(out_ev), redirect_stderr(err_ev):
+                rc_ev = cli_main(
+                    [
+                        "evolve",
+                        "record",
+                        str(arch_p),
+                        "--cand-id",
+                        "c1",
+                        "--slice-id",
+                        "S1",
+                        "--mutation",
+                        "test",
+                        "--regs",
+                        "40",
+                        "--occ",
+                        "50.0",
+                        "--bw",
+                        "60.0",
+                        "--speedup",
+                        "5.0",
+                    ]
+                )
+            self.assertEqual(rc_ev, 2)
+            ev_data = json.loads(out_ev.getvalue())
+            self.assertFalse(ev_data["stages_passed_explicit"])
+            self.assertFalse(ev_data["all_stages_passed"])
+            self.assertFalse(ev_data["promoted_to_elite"])
+            self.assertIn("--stages-passed", ev_data["audit_warning"])
+            self.assertIn("--stages-passed", err_ev.getvalue())
 
 
 if __name__ == "__main__":

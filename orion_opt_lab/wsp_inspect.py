@@ -24,7 +24,10 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, BinaryIO
 
-import numpy as np
+try:
+    import numpy as np
+except ImportError:  # pragma: no cover - optional dependency
+    np = None  # type: ignore[assignment]
 
 GGUF_MAGIC = b"GGUF"
 
@@ -276,11 +279,24 @@ def parse_gguf_header(path: str | Path) -> tuple[int, dict[str, Any], list[Tenso
 
 def shannon_entropy_bits(arr: np.ndarray, alphabet_size: int = 256) -> float:
     """Compute empirical Shannon entropy in bits per symbol."""
+    if np is None:
+        raise ImportError("numpy is required for shannon_entropy_bits; install numpy")
     if arr.size == 0:
         return 0.0
     counts = np.bincount(arr.ravel(), minlength=alphabet_size)
     probs = counts[counts > 0].astype(np.float64) / float(arr.size)
     return float(-np.sum(probs * np.log2(probs)))
+
+
+def _shannon_entropy_bytes_stdlib(raw: bytes) -> float:
+    n = len(raw)
+    if n == 0:
+        return 0.0
+    counts = [0] * 256
+    for b in raw:
+        counts[b] += 1
+    inv_n = 1.0 / float(n)
+    return -sum((c * inv_n) * math.log2(c * inv_n) for c in counts if c > 0)
 
 
 def analyze_slice_entropy(raw: bytes, ggml_type: str) -> EntropyMetrics:
@@ -289,10 +305,32 @@ def analyze_slice_entropy(raw: bytes, ggml_type: str) -> EntropyMetrics:
     if n == 0:
         return EntropyMetrics(0, 0.0, 0.0, 1.0, 1.0, 0.0, "EMPTY")
 
+    zlib_ratio = len(zlib.compress(raw, level=6)) / float(n)
+    if np is None:
+        byte_h = _shannon_entropy_bytes_stdlib(raw)
+        byte_ratio = byte_h / 8.0
+        structured_ratio = byte_ratio
+        savings_pct = max(0.0, (1.0 - structured_ratio) * 100.0)
+        if savings_pct >= 14.0:
+            verdict = "HIGH_LOSSLESS_GAIN"
+        elif savings_pct >= 6.0:
+            verdict = "MODERATE_GAIN"
+        else:
+            verdict = "SHANNON_SATURATED"
+        return EntropyMetrics(
+            sample_bytes=n,
+            byte_entropy_bits=round(byte_h, 4),
+            byte_entropy_ratio=round(byte_ratio, 4),
+            zlib_ratio=round(zlib_ratio, 4),
+            structured_ideal_ratio=round(structured_ratio, 4),
+            estimated_lossless_savings_pct=round(savings_pct, 2),
+            verdict=verdict,
+            detail={},
+        )
+
     u8 = np.frombuffer(raw, dtype=np.uint8)
     byte_h = shannon_entropy_bits(u8, 256)
     byte_ratio = byte_h / 8.0
-    zlib_ratio = len(zlib.compress(raw, level=6)) / float(n)
 
     detail: dict[str, float] = {}
     structured_ratio = byte_ratio
@@ -394,6 +432,8 @@ def analyze_slice_entropy(raw: bytes, ggml_type: str) -> EntropyMetrics:
 
 def dequantize_slice(raw: bytes, ggml_type: str) -> np.ndarray | None:
     """Dequantize a bounded byte slice into FP32 for structural weight-space diagnostics."""
+    if np is None:
+        return None
     n = len(raw)
     if n == 0:
         return None
@@ -433,6 +473,8 @@ def analyze_weight_structure(
     max_svd_cols: int = 192,
 ) -> StructureMetrics | None:
     """Compute outlier sensitivity, sampled SVD effective rank, and router skew."""
+    if np is None:
+        raise ImportError("numpy is required for analyze_weight_structure; install numpy")
     finite = vals[np.isfinite(vals)]
     if finite.size < 16:
         return None
@@ -802,7 +844,7 @@ def inspect_gguf(
     per_dtype_avg: dict[str, float] = {}
     for dt, bcount in dtype_breakdown.items():
         if dt in dtype_savings and dtype_savings[dt]:
-            avg_pct = float(np.mean(dtype_savings[dt]))
+            avg_pct = sum(dtype_savings[dt]) / float(len(dtype_savings[dt]))
             per_dtype_avg[dt] = round(avg_pct, 2)
             weighted_saved += bcount * (avg_pct / 100.0)
     overall_savings_pct = (weighted_saved / float(total_tensor_bytes) * 100.0) if total_tensor_bytes > 0 else 0.0
@@ -928,6 +970,8 @@ class DrafterProvenanceReport:
 
 def _compare_f32_vectors(va_f32: np.ndarray, vb_f32: np.ndarray) -> tuple[float, float, float, bool]:
     """Numerically stable cosine similarity, symmetric relative L2, and max abs diff on F32 tensors."""
+    if np is None:
+        raise ImportError("numpy is required for F32 vector comparison; install numpy")
     va = va_f32.astype(np.float64, copy=False).ravel()
     vb = vb_f32.astype(np.float64, copy=False).ravel()
     if va.size == 0 or va.size != vb.size:
@@ -1056,6 +1100,8 @@ def check_drafter_provenance(
                 if mm_a is None or mm_b is None or sa_start + ta.n_bytes > size_a or sb_start + tb.n_bytes > size_b:
                     schema_issues.append(f"Truncated F32 tensor slice for {ta.name}")
                     continue
+                if np is None:
+                    raise ImportError("numpy is required for check_drafter_provenance; install numpy")
                 va = np.frombuffer(mm_a[sa_start : sa_start + ta.n_bytes], dtype=np.float32)
                 vb = np.frombuffer(mm_b[sb_start : sb_start + tb.n_bytes], dtype=np.float32)
                 cos, rel_l2, max_abs, is_finite = _compare_f32_vectors(va, vb)
