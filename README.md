@@ -1,6 +1,6 @@
-# orion-opt-lab
+# rooflab *(formerly `orion-opt-lab`)*
 
-**Roofline-Driven Local LLM Optimization Toolkit, Layer-0 Silicon System Identification, 5-Law Control Plane (`diagnose` / `optimize`), Weight-Space GGUF Inspector, Statistical Uncertainty Gate, and Research Playbook.**
+**Cross-Hardware Roofline-Driven Local LLM Optimization Lab, Layer-0 Silicon System Identification, 5-Law Control Plane (`autopilot` / `fit` / `bench-api` / `diagnose` / `optimize`), Weight-Space GGUF Inspector, Statistical Uncertainty Gate, and Research Playbook.**
 
 Built during a systematic, strict-parity (`BIT_EXACT` per A/B or `KLD <= 0.0061` max measured under the `KLD <= 0.01` gate across kept runs; `< 3,900 MiB` VRAM on `33/51` measured KEPT runs [`18/51` legacy/offline rows unmeasured `n/a`] and `0 kB` swap on all KEPT runs; desktop sweep/`tb_sweep` excursions and `#61` `W5-1E-v2` Pair-2 OFF async-DMA race disclosed below) optimization campaign squeezing modern 24B-35B sparse MoE models and 128K-256K contexts onto a 2018 Lenovo ThinkPad P52 (`i7-8850H` 6C AVX2 @ `30.37 GB/s` peak / `34.5 GB/s` saturated DDR4 + NVIDIA Quadro P1000 Mobile `4 GiB` `sm_61` @ `82.41 GB/s` copy / `88.09 GB/s` read GDDR5, `hw-probe v2`, `E_mem = 0.968`), validated across **4 discrete GPU generations (`Quadro P1000 sm_61`, `Tesla T4 sm_75`, `NVIDIA L4 sm_89`, `NVIDIA A100-SXM4-80GB sm_80`)**, and engineered to transfer cleanly to **RTX 3090 (`24 GiB` `sm_86`)** and **AMD Strix Halo (`128 GiB` `gfx1151` UMA)**.
 
@@ -215,14 +215,14 @@ python3 -B -m orion_opt_lab diagnose --silicon profiles/orion_p52_v2.json --trac
 # 11. Compute coupled 5-Layer optimal config & online K*(H_sem) policy
 python3 -B -m orion_opt_lab optimize --silicon profiles/orion_p52_v2.json --workload qwen36-35b-a3b
 
-# 12. 1-Command Cross-Hardware Autopilot (auto-detects RTX 3090, Strix Halo UMA, Apple Metal, P52, or CPU)
-python3 -B -m orion_opt_lab autopilot --model /path/to/model.gguf --profile auto --plan-only --out-dir ./orion_out
+# 12. 1-Command Cross-Hardware Autopilot (zero-numpy stdlib; auto-detects RTX 3090, Strix Halo UMA, Apple Metal, P52, or CPU)
+python3 -B -m rooflab autopilot --model /path/to/model.gguf --profile auto --plan-only --out-dir ./rooflab_out
 
 # 13. Physics-powered model fit matrix (auto-detects host or pass --profile strix-halo / rtx3090)
-python3 -B -m orion_opt_lab fit --profile auto --models-dir /path/to/models
+python3 -B -m rooflab fit --profile auto --models-dir /path/to/models
 
 # 14. Universal OpenAI SSE concurrency & roofline bottleneck benchmark (llama-server / vLLM / SGLang / Ollama)
-python3 -B -m orion_opt_lab bench-api --url http://127.0.0.1:8081/v1 --concurrency 1,2,4 --max-tokens 128
+python3 -B -m rooflab bench-api --url http://127.0.0.1:8081/v1 --concurrency 1,2,4 --max-tokens 128
 ```
 
 ## License

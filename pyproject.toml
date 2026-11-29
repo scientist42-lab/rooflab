@@ -3,19 +3,23 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "orion-opt-lab"
-version = "0.1.0"
-description = "Portable multi-hardware roofline, GGUF weight-space inspector, statistical A/B gate, DoE tuner, and hash-chained experiment ledger."
+name = "rooflab"
+version = "0.2.0"
+description = "rooflab (formerly orion-opt-lab): Cross-hardware roofline-driven local LLM optimization lab, zero-alloc GGUF inspector, paired statistical A/B gate, DoE tuner, and hash-chained experiment ledger."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
-dependencies = ["numpy>=1.24"]
+dependencies = []
+
+[project.optional-dependencies]
+forensics = ["numpy>=1.24"]
 
 [project.scripts]
+rooflab = "rooflab.cli:main"
 orion-opt-lab = "orion_opt_lab.cli:main"
 
 [tool.setuptools.packages.find]
-include = ["orion_opt_lab*"]
+include = ["rooflab*", "orion_opt_lab*"]
 
 [tool.setuptools.package-data]
 orion_opt_lab = ["csrc/*.cu"]
