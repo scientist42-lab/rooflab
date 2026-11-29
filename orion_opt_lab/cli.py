@@ -17,6 +17,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from .api_bench import api_bench_to_json, render_api_bench_table, run_api_bench
 from .auto_plan import (
     build_auto_plan,
     plan_to_dict,
@@ -24,6 +25,7 @@ from .auto_plan import (
     plan_to_markdown,
     write_sidecar_plan,
 )
+from .autopilot import run_autopilot
 
 from .bubble_trace import (
     analyze_trace,
@@ -66,6 +68,7 @@ from .evolve import (
 )
 from .hw_probe import (
     compile_hw_probe,
+    detect_host_silicon,
     fit_silicon_parameters,
     profile_from_silicon_json,
     run_hw_probe,
@@ -85,6 +88,12 @@ from .ledger import (
     export_ledger_markdown,
     import_legacy_runs_jsonl,
     verify_ledger,
+)
+from .model_fit import (
+    FitHardwareEnvelope,
+    fit_matrix_to_json,
+    render_fit_table,
+    run_fit_matrix,
 )
 from .optimize import (
     optimize_report_to_ascii,
@@ -1077,6 +1086,122 @@ def cmd_optimize(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_autopilot(args: argparse.Namespace) -> int:
+    if not args.model and not args.workload:
+        print("ERROR: provide either --model <model.gguf> or --workload <preset_key>", file=sys.stderr)
+        return 2
+    try:
+        run_ab = bool(getattr(args, "run_ab", False))
+        plan_only = not run_ab if run_ab else bool(getattr(args, "plan_only", True))
+        run_autopilot(
+            model_path=args.model,
+            workload_preset=args.workload,
+            drafter_path=getattr(args, "drafter", None),
+            llama_server_bin=getattr(args, "llama_server", None),
+            profile=str(getattr(args, "profile", "auto")),
+            silicon_json_path=getattr(args, "silicon_json", None),
+            ctx_override=getattr(args, "ctx", None),
+            parallel_slots=int(getattr(args, "slots", 1)),
+            plan_only=plan_only,
+            run_ab=run_ab,
+            pairs=int(getattr(args, "pairs", 3)),
+            sweep=bool(getattr(args, "sweep", False)),
+            out_dir=str(getattr(args, "out_dir", ".")),
+            json_mode=bool(getattr(args, "json", False)),
+            quiet=bool(getattr(args, "quiet", False)),
+        )
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    return 0
+
+
+def _envelope_from_detected(det: dict[str, Any]) -> FitHardwareEnvelope:
+    hw_prof = det["hardware_profile"]
+    mem = det["memory_summary"]
+    topo = str(det["topology_class"])
+    garch = str(det.get("gpu_arch") or "")
+    is_cpu = topo == "cpu_only"
+    is_uma = topo in ("uma_amd_apu", "uma_apple_metal")
+    vram_usable = 0.0 if is_cpu else float(mem.get("usable_gpu_mib") or hw_prof.gpu_usable_vram_mib or 0.0)
+    ram_tot = float(mem.get("ram_total_mib") or hw_prof.host_ram_mib or 32768.0)
+    host_usable = max(1024.0, ram_tot * 0.86)
+    floor_mib = 0.0 if (is_cpu or is_uma) else (72.0 if garch == "sm_61" else 144.0)
+    overhead_mib = 800.0 if topo == "uma_amd_apu" else (340.0 if garch == "sm_61" else 650.0)
+    return FitHardwareEnvelope(
+        name=str(hw_prof.description or hw_prof.name),
+        topology=topo,
+        silicon=det["silicon_model"],
+        vram_usable_mib=round(vram_usable, 1),
+        host_ram_usable_mib=round(host_usable, 1),
+        graph_vram_floor_mib=floor_mib,
+        runtime_overhead_mib=overhead_mib,
+        description=str(hw_prof.description or ""),
+    )
+
+
+def cmd_fit(args: argparse.Namespace) -> int:
+    try:
+        profile_arg = str(getattr(args, "profile", "auto") or "auto").strip().lower()
+        sil_json = getattr(args, "silicon_json", None)
+        if sil_json:
+            det = detect_host_silicon(silicon_json_path=sil_json)
+            target: Any = _envelope_from_detected(det)
+        elif profile_arg == "auto":
+            det = detect_host_silicon()
+            target = _envelope_from_detected(det)
+        else:
+            target = profile_arg
+        report = run_fit_matrix(
+            target,
+            models_dir=getattr(args, "models_dir", None),
+            kv_dtype=str(getattr(args, "kv_dtype", "q8_0")),
+        )
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    if getattr(args, "out", None):
+        out_p = Path(args.out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(fit_matrix_to_json(report), encoding="utf-8")
+    if getattr(args, "json", False):
+        print(fit_matrix_to_json(report), end="")
+    else:
+        print(render_fit_table(report), end="")
+    return 0
+
+
+def cmd_bench_api(args: argparse.Namespace) -> int:
+    try:
+        conc_raw = str(getattr(args, "concurrency", "1,2,4"))
+        conc_levels = [int(tok.strip()) for tok in conc_raw.split(",") if tok.strip()]
+        if not conc_levels:
+            raise ValueError("Empty --concurrency list")
+        report = run_api_bench(
+            url=str(args.url),
+            model=getattr(args, "model", None),
+            concurrency=conc_levels,
+            rounds=int(getattr(args, "rounds", 1)),
+            warmup=int(getattr(args, "warmup", 1)),
+            max_tokens=int(getattr(args, "max_tokens", 128)),
+            poll_memory=not bool(getattr(args, "no_mem_poll", False)),
+        )
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    if getattr(args, "out", None):
+        out_p = Path(args.out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(api_bench_to_json(report), encoding="utf-8")
+    if getattr(args, "json", False):
+        print(api_bench_to_json(report), end="")
+    else:
+        print(render_api_bench_table(report), end="")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="orion-opt-lab", description="Portable Multi-Hardware Roofline & GGUF WSP Lab")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -1597,6 +1722,71 @@ def build_parser() -> argparse.ArgumentParser:
     pop.add_argument("--out", help="Write strict JSON plan to path")
     pop.set_defaults(func=cmd_optimize)
 
+    pau = sub.add_parser(
+        "autopilot",
+        help="1-Command Cross-Hardware Autonomous Optimizer (Discovery -> Physics Plan -> Optional Sweep/AB -> Artifacts)",
+    )
+    pau.add_argument("--model", help="Path to target .gguf model (read-only GGUF geometry parse)")
+    pau.add_argument(
+        "--workload",
+        choices=sorted(REFERENCE_WORKLOADS.keys()),
+        help="Optional built-in reference workload preset if --model is omitted",
+    )
+    pau.add_argument("--drafter", help="Optional path to drafter .gguf model for speculative decoding")
+    pau.add_argument("--llama-server", help="Optional path to llama-server binary (used in --run-ab & run_optimized.sh)")
+    pau.add_argument(
+        "--profile",
+        default="auto",
+        help="Hardware profile override: auto, p52, rtx3090, strix-halo, apple, cpu (default: auto)",
+    )
+    pau.add_argument("--silicon-json", help="Optional Layer-0 silicon_profile.json overriding hardware discovery")
+    pau.add_argument("--ctx", type=int, help="Optional context length override")
+    pau.add_argument("--slots", type=int, default=1, help="Parallel serving slots (default: 1)")
+    mode_grp = pau.add_mutually_exclusive_group()
+    mode_grp.add_argument("--plan-only", action="store_true", default=True, help="Plan & emit artifacts without live GPU runs (default)")
+    mode_grp.add_argument("--run-ab", action="store_true", help="Run live alternating AB/BA benchmark gate via test_runner")
+    pau.add_argument("--pairs", type=int, default=3, help="Number of alternating AB/BA pairs when --run-ab is active (default: 3)")
+    pau.add_argument(
+        "--sweep",
+        action="store_true",
+        help="Run physics-pruned Taguchi L9 orthogonal sweep (doe_tuner) centered on the Von-Neumann optimum",
+    )
+    pau.add_argument("--out-dir", default=".", help="Output directory for generated artifacts (default: current directory)")
+    pau.add_argument("--json", action="store_true", help="Print strict finite JSON summary instead of Glass-Box ASCII")
+    pau.add_argument("--quiet", action="store_true", help="Suppress stdout output (artifacts are still written)")
+    pau.set_defaults(func=cmd_autopilot)
+
+    pfit = sub.add_parser(
+        "fit",
+        help="Physics-powered model fit matrix across local GGUFs or built-in dense/MoE catalog",
+    )
+    pfit.add_argument("--models-dir", help="Optional local directory of .gguf files to scan")
+    pfit.add_argument(
+        "--profile",
+        default="auto",
+        help="Target hardware profile: auto, p52, rtx3090, strix-halo, apple, cpu (default: auto)",
+    )
+    pfit.add_argument("--silicon-json", help="Optional Layer-0 silicon_profile.json overriding hardware discovery")
+    pfit.add_argument("--kv-dtype", choices=["q8_0", "f16", "q4_0"], default="q8_0", help="KV cache dtype (default: q8_0)")
+    pfit.add_argument("--json", action="store_true", help="Print strict finite JSON report to stdout")
+    pfit.add_argument("--out", help="Optional path to save strict finite JSON report")
+    pfit.set_defaults(func=cmd_fit)
+
+    pba = sub.add_parser(
+        "bench-api",
+        help="Universal OpenAI SSE concurrency & Roofline bottleneck benchmark (llama-server/vLLM/SGLang/Ollama)",
+    )
+    pba.add_argument("--url", default="http://127.0.0.1:8081/v1", help="OpenAI-compatible base URL")
+    pba.add_argument("--model", help="Optional model ID override (auto-detected via GET /models if omitted)")
+    pba.add_argument("--concurrency", default="1,2,4", help="Comma-separated concurrency levels (default: 1,2,4)")
+    pba.add_argument("--max-tokens", type=int, default=128, help="Max output tokens per request (default: 128)")
+    pba.add_argument("--rounds", type=int, default=1, help="Timed rounds per concurrency level (default: 1)")
+    pba.add_argument("--warmup", type=int, default=1, help="Warmup requests before sweep (default: 1)")
+    pba.add_argument("--no-mem-poll", action="store_true", help="Disable background NVML/AMD sysfs memory polling")
+    pba.add_argument("--json", action="store_true", help="Print strict finite JSON report to stdout")
+    pba.add_argument("--out", help="Optional path to save strict finite JSON report")
+    pba.set_defaults(func=cmd_bench_api)
+
     return p
 
 
@@ -1604,3 +1794,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

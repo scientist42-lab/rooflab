@@ -51,6 +51,9 @@ class GpuArchSpec:
     has_tensor_cores: bool
     dp4a_native: bool = True
     lsu_warp_inst_per_cycle_per_sm: float = 1.0  # 32 LD/ST units per SM -> 1 warp/cycle/SM
+    vendor: str = "nvidia"
+    is_uma: bool = False
+    wave_size: int = 32
 
 
 @dataclass(frozen=True)
@@ -307,6 +310,122 @@ GPU_ARCH_SPECS: dict[str, GpuArchSpec] = {
         coalesce_sector_bytes=32,
         has_tensor_cores=True,
         lsu_warp_inst_per_cycle_per_sm=1.0,
+    ),
+    "gfx1151": GpuArchSpec(
+        arch="gfx1151",
+        name="AMD Radeon 8060S (Strix Halo RDNA 3.5 UMA)",
+        sm_count=40,  # 40 RDNA 3.5 CUs (20 WGPs)
+        clock_ghz=2.900,
+        cuda_cores_per_sm=64,  # 64 SPs/CU (2560 SPs, Wave32/Wave64)
+        warp_schedulers_per_sm=4,
+        int_warp_inst_per_cycle_per_sm=2.0,
+        fp_warp_inst_per_cycle_per_sm=4.0,  # Dual-issue FP32 + WMMA Wave32
+        issue_efficiency=0.80,
+        bw_peak_gbps=256.000,  # 256-bit LPDDR5X-8000 unified memory peak
+        dram_controller_eff=0.84,  # ~215 GB/s realistic sustained UMA bandwidth
+        vram_latency_ns=120.000,
+        l2_bytes=33554432,  # 32 MiB MALL Infinity Cache
+        smem_per_sm_bytes=65536,  # 64 KiB LDS per CU
+        max_smem_per_block_bytes=65536,
+        smem_alloc_gran=256,
+        regs_per_sm=65536,  # 256 KiB VGPR/WGP -> 64K 32-bit regs per CU
+        reg_alloc_gran=256,
+        max_warps_per_sm=32,  # Wave32 occupancy ceiling per CU
+        max_blocks_per_sm=16,
+        coalesce_sector_bytes=64,
+        has_tensor_cores=True,  # RDNA 3.5 WMMA FP16/BF16/INT8
+        dp4a_native=True,
+        lsu_warp_inst_per_cycle_per_sm=1.0,
+        vendor="amd",
+        is_uma=True,
+        wave_size=32,
+    ),
+    "gfx1100": GpuArchSpec(
+        arch="gfx1100",
+        name="AMD Radeon RX 7900 XTX (RDNA 3 Discrete)",
+        sm_count=96,
+        clock_ghz=2.500,
+        cuda_cores_per_sm=64,
+        warp_schedulers_per_sm=4,
+        int_warp_inst_per_cycle_per_sm=2.0,
+        fp_warp_inst_per_cycle_per_sm=4.0,
+        issue_efficiency=0.82,
+        bw_peak_gbps=960.000,  # 384-bit GDDR6 discrete peak
+        dram_controller_eff=0.88,
+        vram_latency_ns=260.000,
+        l2_bytes=100663296,  # 96 MiB Infinity Cache
+        smem_per_sm_bytes=65536,
+        max_smem_per_block_bytes=65536,
+        smem_alloc_gran=256,
+        regs_per_sm=65536,
+        reg_alloc_gran=256,
+        max_warps_per_sm=32,
+        max_blocks_per_sm=16,
+        coalesce_sector_bytes=64,
+        has_tensor_cores=True,
+        dp4a_native=True,
+        lsu_warp_inst_per_cycle_per_sm=1.0,
+        vendor="amd",
+        is_uma=False,
+        wave_size=32,
+    ),
+    "gfx1030": GpuArchSpec(
+        arch="gfx1030",
+        name="AMD Radeon RX 6900 XT (RDNA 2 Discrete)",
+        sm_count=80,
+        clock_ghz=2.250,
+        cuda_cores_per_sm=64,
+        warp_schedulers_per_sm=4,
+        int_warp_inst_per_cycle_per_sm=2.0,
+        fp_warp_inst_per_cycle_per_sm=2.0,
+        issue_efficiency=0.80,
+        bw_peak_gbps=512.000,  # 256-bit GDDR6 discrete peak
+        dram_controller_eff=0.86,
+        vram_latency_ns=290.000,
+        l2_bytes=134217728,  # 128 MiB Infinity Cache
+        smem_per_sm_bytes=65536,
+        max_smem_per_block_bytes=65536,
+        smem_alloc_gran=256,
+        regs_per_sm=65536,
+        reg_alloc_gran=256,
+        max_warps_per_sm=32,
+        max_blocks_per_sm=16,
+        coalesce_sector_bytes=64,
+        has_tensor_cores=False,
+        dp4a_native=True,
+        lsu_warp_inst_per_cycle_per_sm=1.0,
+        vendor="amd",
+        is_uma=False,
+        wave_size=32,
+    ),
+    "apple_metal_uma": GpuArchSpec(
+        arch="apple_metal_uma",
+        name="Apple Silicon Metal GPU (UMA)",
+        sm_count=40,
+        clock_ghz=1.400,
+        cuda_cores_per_sm=128,
+        warp_schedulers_per_sm=4,
+        int_warp_inst_per_cycle_per_sm=2.0,
+        fp_warp_inst_per_cycle_per_sm=4.0,
+        issue_efficiency=0.82,
+        bw_peak_gbps=400.000,  # Unified LPDDR5X reference (M3/M4 Max tier)
+        dram_controller_eff=0.86,
+        vram_latency_ns=110.000,
+        l2_bytes=25165824,  # 24 MiB System Level Cache / L2
+        smem_per_sm_bytes=32768,  # 32 KiB threadgroup memory per core
+        max_smem_per_block_bytes=32768,
+        smem_alloc_gran=256,
+        regs_per_sm=65536,
+        reg_alloc_gran=256,
+        max_warps_per_sm=32,
+        max_blocks_per_sm=16,
+        coalesce_sector_bytes=64,
+        has_tensor_cores=True,  # simdgroup_matrix multiply-accumulate
+        dp4a_native=False,  # Apple Metal uses simdgroup/FP16 paths, not NVIDIA __dp4a
+        lsu_warp_inst_per_cycle_per_sm=1.0,
+        vendor="apple",
+        is_uma=True,
+        wave_size=32,
     ),
 }
 

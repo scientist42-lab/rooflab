@@ -153,9 +153,14 @@ Clean, PII-free, kill-switch-gated patch buckets exported directly against upstr
 - **`orion_opt_lab/cuda_microbench.py` & `orion_opt_lab/evolve.py`**: NVBench-Lite `2x L2` cold-cache header (`headers/orion_nvbench_lite.cuh`), multi-arch PTX occupancy gate, and MAP-Elites 5-stage anti-cheat kernel evolution archive.
 - **`orion_opt_lab/patch_exporter.py`**: PII-free grouped `llama.cpp` patch + kill-switch manifest exporter supporting both tracked diffs and untracked new files without mutating git index.
 - **`orion_opt_lab/ledger.py`**: SHA-256 hash-chained experiment ledger ([ledger/LEDGER.md](ledger/LEDGER.md), pinned head [ledger/HEAD](ledger/HEAD)).
-- **`configs/rtx-3090/` & `configs/strix-halo-128g/`**: ready-to-run deployment kits (`sm_86` CUDA vs. Strix Halo Vulkan RADV / ROCm HIP + `models.ini` templates).
+- **`orion_opt_lab/autopilot.py`, `model_fit.py`, `api_bench.py`** (Cross-Hardware 1-Command Autopilot, Physics Fit Matrix & Universal API Benchmark):
+  - **`autopilot`**: Zero-config hardware discovery (`NVIDIA sm_61..sm_120`, `AMD gfx1151` Strix Halo UMA + `ttm.pages_limit` check, `Apple Metal UMA`, `CPU-only`) -> read-only GGUF inspection -> physics-constrained optimal placement + Glass-Box ASCII report -> optional Taguchi L9 `--sweep` & alternating `--run-ab` gate -> emits `orion_plan.json`, `models.ini.snippet`, `run_optimized.sh`.
+  - **`fit`**: Physics-powered model fit matrix across local `.gguf` directories or built-in dense/MoE catalog (`PERFECT` / `GOOD` / `HYBRID_MOE` / `TIGHT` / `NO_FIT`, predicted `t/s`, exact headroom, recommended flags).
+  - **`bench-api`**: Universal OpenAI SSE concurrency (`c=1,2,4...`) & roofline bottleneck benchmark for `llama-server`, `vLLM`, `SGLang`, and `Ollama` (`TTFT`, `TPOT`, `ITL p50/p95/p99`, peak VRAM/GTT polling).
+- **`configs/rtx-3090/`, `configs/strix-halo-128g/`, & `kits/chandra2_rtx3090/`**: ready-to-run deployment kits (`sm_86` CUDA vs. Strix Halo Vulkan RADV / ROCm HIP + `models.ini` templates + RTX 3090 Chandra-OCR-2 MMFlash & stock native MTP benchmark/launch kit).
 
 ### 3. Engineering Playbooks, Falsification Reports & Methodology
+- **[docs/UNIVERSAL_V4_BLUEPRINT.md](docs/UNIVERSAL_V4_BLUEPRINT.md)** *(English)*: Universal `orion-opt-lab v4.0` architecture blueprint (provenance-tagged `HardwareFacts`, 3-tier probing, `EngineAdapter`, hard-gate `VOID` semantics, Top-10 ROI build matrix, and Strix Halo `gfx1151` / RTX 3090 `sm_86` field checklists).
 - **[docs/HARDWARE_TUNING_METHODOLOGY.md](docs/HARDWARE_TUNING_METHODOLOGY.md)** *(English)*: Portable Linux hardware & OS tuning playbook separating silicon physics from firmware locks (`I2C` DDR4 SPD decoding, `NVML` clock-offset probing, `MSR 0x194` undervolt verification, hybrid iGPU desktop offload with external-monitor caveat, Linux 6.12 `ext4` `mmap` vs. 2 MiB `AnonHugePages` + hardware PMU `dTLB` auditing, and 2025-2026 MatMul/KV frontiers).
 - **[docs/SYSTEM_MODEL_V3.md](docs/SYSTEM_MODEL_V3.md)** *(English)*: Wave-3 first-principles System Model v3 specification closing all 5 predictive defects (P52 6-model decode MAPE `85.07% -> 4.46%`, Colab 138-trace MAPE `49.40% -> 15.08%`).
 - **[docs/SYSTEM_MODEL_V3_2.md](docs/SYSTEM_MODEL_V3_2.md)** *(English)*: System Model v3.2 instruction roofline, XShare skewed MoE occupancy, post-C4 6-policy L3 cache showdown, and L5 frozen hold-out protocol.
@@ -208,6 +213,15 @@ python3 -B -m orion_opt_lab diagnose --silicon profiles/orion_p52_v2.json --trac
 
 # 11. Compute coupled 5-Layer optimal config & online K*(H_sem) policy
 python3 -B -m orion_opt_lab optimize --silicon profiles/orion_p52_v2.json --workload qwen36-35b-a3b
+
+# 12. 1-Command Cross-Hardware Autopilot (auto-detects RTX 3090, Strix Halo UMA, Apple Metal, P52, or CPU)
+python3 -B -m orion_opt_lab autopilot --model /path/to/model.gguf --profile auto --plan-only --out-dir ./orion_out
+
+# 13. Physics-powered model fit matrix (auto-detects host or pass --profile strix-halo / rtx3090)
+python3 -B -m orion_opt_lab fit --profile auto --models-dir /path/to/models
+
+# 14. Universal OpenAI SSE concurrency & roofline bottleneck benchmark (llama-server / vLLM / SGLang / Ollama)
+python3 -B -m orion_opt_lab bench-api --url http://127.0.0.1:8081/v1 --concurrency 1,2,4 --max-tokens 128
 ```
 
 ## License

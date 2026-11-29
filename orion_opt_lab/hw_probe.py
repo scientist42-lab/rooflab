@@ -45,6 +45,7 @@ from .hw_probe_v2 import (
     sample_host_hygiene_sysctls,
     summarize_samples_v2,
 )
+from .instruction_roofline import GPU_ARCH_SPECS
 from .stats_gate import sample_telemetry
 from .vn_framework import (
     ComputeUnitSpec,
@@ -70,6 +71,7 @@ __all__ = [
     "compute_pcie_wire_efficiency",
     "detect_cache_knees",
     "detect_cuda_arch",
+    "detect_host_silicon",
     "enforce_no_core_dumps",
     "evaluate_overlap_tensor",
     "find_cxx",
@@ -94,6 +96,7 @@ __all__ = [
     "sample_host_hygiene_sysctls",
     "silicon_profile_to_ascii",
     "summarize_samples_v2",
+    "synthesize_silicon_profile_json",
     "validate_silicon_profile",
 ]
 
@@ -1321,10 +1324,15 @@ def profile_from_silicon_json(
     gdev = raw.get("gpu_device") or {}
     gpu_name = str(gdev.get("name", "CUDA GPU"))
     gpu_arch = str(gdev.get("arch", "sm_80"))
-    cc_major = int(gdev.get("cc_major", 8))
-    sm_count = max(1, int(gdev.get("sm_count", 16)))
-    clock_ghz = max(0.5, float(gdev.get("clock_khz", 1500000)) / 1e6)
-    total_vram_mib = max(256.0, float(gdev.get("total_vram_mib", 4096.0)))
+    arch_spec = GPU_ARCH_SPECS.get(gpu_arch)
+    is_cuda_arch = gpu_arch.startswith("sm_")
+    default_cc = int(gpu_arch.split("_", 1)[1][0]) if (is_cuda_arch and len(gpu_arch.split("_", 1)[1]) >= 1 and gpu_arch.split("_", 1)[1][0].isdigit()) else (8 if is_cuda_arch else 0)
+    cc_major = int(gdev.get("cc_major", default_cc))
+    default_sm = arch_spec.sm_count if arch_spec is not None else 16
+    sm_count = max(1, int(gdev.get("sm_count", default_sm)))
+    default_clk_khz = int(round(arch_spec.clock_ghz * 1e6)) if arch_spec is not None else 1500000
+    clock_ghz = max(0.5, float(gdev.get("clock_khz", default_clk_khz)) / 1e6)
+    total_vram_mib = max(256.0, float(gdev.get("total_vram_mib", gdev.get("vram_total_mib", 4096.0))))
     free_vram_mib = float(gdev.get("free_vram_mib", total_vram_mib * 0.95))
     bg_vram = (
         float(vram_bg_headroom_mib)
@@ -1332,27 +1340,60 @@ def profile_from_silicon_json(
         else max(128.0, min(total_vram_mib * 0.10, max(128.0, total_vram_mib - free_vram_mib)))
     )
 
-    # Decide UMA domain STRICTLY via cudaDevAttrIntegrated (never alpha_p or PageableMemoryAccess!)
-    is_uma = bool(gdev.get("integrated", False))
+    # Decide UMA domain STRICTLY via integrated flag or UMA arch spec (never alpha_p or PageableMemoryAccess!)
+    is_uma = bool(gdev.get("integrated", arch_spec.is_uma if arch_spec is not None else False))
     if gdev.get("async_engine_count") is not None:
         quirks["async_engine_count"] = int(gdev["async_engine_count"])
     quirks["integrated_gpu"] = is_uma
+    quirks["gpu_arch"] = gpu_arch
+    quirks["gpu_sm_count"] = sm_count
+    quirks["uma_pool_alpha"] = float(gdev.get("uma_pool_alpha", 0.18 if is_uma else 0.0))
+    if arch_spec is not None:
+        quirks["gpu_l2_bytes"] = int(gdev.get("l2_bytes", arch_spec.l2_bytes))
+    elif gdev.get("l2_bytes"):
+        quirks["gpu_l2_bytes"] = int(gdev["l2_bytes"])
     quirks["pageable_uses_host_page_tables"] = bool(gdev.get("pageable_uses_host_page_tables", False))
 
     vram_bw = max(1.0, float(gmem.get("peak_copy_gbps") or gmem.get("peak_read_gbps") or 50.0))
     vram_lat_us = max(0.05, float(gmem.get("vram_ns") or 250.0) / 1000.0)
-    pcie_h2d = max(1.0, float(pcie.get("beta_gbps") or 12.0))
+    pcie_h2d = max(1.0, float(pcie.get("beta_gbps") or (vram_bw if is_uma else 12.0)))
     pcie_d2h = max(1.0, float(pcie.get("beta_d2h_gbps") or pcie_h2d))
 
-    cores_per_sm = 128 if cc_major in (6, 8, 9) else 64
-    fp32_tflops = round((sm_count * cores_per_sm * 2.0 * clock_ghz) / 1000.0, 2)
+    if gdev.get("fp32_tflops") is not None and float(gdev["fp32_tflops"]) > 0.0:
+        fp32_tflops = round(float(gdev["fp32_tflops"]), 2)
+    elif cc_major > 0:
+        cores_per_sm = 128 if cc_major in (6, 8, 9) else 64
+        fp32_tflops = round((sm_count * cores_per_sm * 2.0 * clock_ghz) / 1000.0, 2)
+    elif arch_spec is not None:
+        fp32_tflops = round((sm_count * 64 * 2.0 * clock_ghz) / 1000.0, 2)
+    else:
+        fp32_tflops = 10.0
+
     has_tc = cc_major >= 7
-    quant_tops = round(fp32_tflops * (8.0 if has_tc else 4.0), 2)
-    gpu_isa = ("__dp4a", "tensor_core", "fp16") if has_tc else ("__dp4a",)
+    if gdev.get("quant_tops") is not None and float(gdev["quant_tops"]) > 0.0:
+        quant_tops = round(float(gdev["quant_tops"]), 2)
+    elif cc_major > 0:
+        quant_tops = round(fp32_tflops * (8.0 if has_tc else 4.0), 2)
+    else:
+        quant_tops = round(fp32_tflops * 2.5, 2)
+
+    if gpu_arch.startswith("gfx"):
+        gpu_isa = ("wmma", "fp16", "dp4a")
+    elif "apple" in gpu_arch or "metal" in gpu_arch:
+        gpu_isa = ("simdgroup_matrix", "fp16")
+    else:
+        gpu_isa = ("__dp4a", "tensor_core", "fp16") if has_tc else ("__dp4a",)
+    quirks["gpu_fp32_tflops"] = fp32_tflops
+    quirks["gpu_quant_tops"] = quant_tops
     slow_f2f = 0.25 if gpu_arch == "sm_61" else 1.0
     # Query cudaDevAttrMaxSharedMemoryPerMultiprocessor (fixes hardcoded 49152/102400 bug!)
     raw_smem = int(gdev.get("smem_per_sm_bytes") or 0)
-    smem_sm = raw_smem if raw_smem > 0 else (98304 if gpu_arch == "sm_61" else (65536 if gpu_arch == "sm_75" else 102400))
+    if raw_smem > 0:
+        smem_sm = raw_smem
+    elif arch_spec is not None:
+        smem_sm = int(arch_spec.smem_per_sm_bytes)
+    else:
+        smem_sm = 98304 if gpu_arch == "sm_61" else (65536 if gpu_arch == "sm_75" else 102400)
     overhead = 340.0 if total_vram_mib <= 6144.0 else 650.0
 
     pid = profile_id or f"silicon-{gpu_arch}-{int(round(total_vram_mib))}m"
@@ -1511,3 +1552,6 @@ def silicon_profile_to_ascii(data: dict[str, Any], max_width: int = 74) -> str:
 
     lines.append(border)
     return "\n".join(lines) + "\n"
+
+
+from .roofline_probe import detect_host_silicon, synthesize_silicon_profile_json  # noqa: E402, F401

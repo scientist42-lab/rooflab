@@ -1767,10 +1767,10 @@ index 0000000..ebd65ac
 +}
 diff --git a/tests/test-moe-cache-w4.cpp b/tests/test-moe-cache-w4.cpp
 new file mode 100644
-index 0000000..3faca16
+index 0000000..d8bf7e4
 --- /dev/null
 +++ b/tests/test-moe-cache-w4.cpp
-@@ -0,0 +1,954 @@
+@@ -0,0 +1,1180 @@
 +#include "llama-moe-cache-policy.h"
 +
 +#include <algorithm>
@@ -1783,6 +1783,7 @@ index 0000000..3faca16
 +#include <numeric>
 +#include <random>
 +#include <string>
++#include <tuple>
 +#include <unordered_map>
 +#include <unordered_set>
 +#include <vector>
@@ -2710,6 +2711,229 @@ index 0000000..3faca16
 +                p1_l01, p1_l23, p2_l01, p2_l23, w3_meta);
 +}
 +
++static void test_slice_o1_bug_a10_cur_weights_and_top_p() {
++    // 1. Graph-structural cur_weights resolution & Bug-A10 graph-reuse / stale-pointer rejection
++    {
++        const size_t mem_sz = 4u * 1024u * 1024u;
++        std::vector<uint8_t> mem(mem_sz);
++        ggml_init_params params = { mem_sz, mem.data(), /*no_alloc=*/ true };
++        ggml_context * ctx = ggml_init(params);
++        GGML_ASSERT(ctx != nullptr);
++
++        auto build_router_and_mul = [&](int64_t n_tok, bool use_scale, bool wrap_cont) {
++            ggml_tensor * probs = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, 64, n_tok);
++            ggml_tensor * raw_sel = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 8, n_tok);
++            ggml_tensor * sel_in = wrap_cont ? ggml_cont(ctx, raw_sel) : raw_sel;
++            ggml_tensor * sel_1d = ggml_reshape_1d(ctx, sel_in, 8 * n_tok);
++
++            ggml_tensor * w = ggml_get_rows(ctx, probs, raw_sel); // [1, 8, n_tok]
++            w = ggml_reshape_2d(ctx, w, 8, n_tok);
++            ggml_tensor * wsum = ggml_sum_rows(ctx, w);
++            w = ggml_div(ctx, w, wsum);
++            w = ggml_reshape_3d(ctx, w, 1, 8, n_tok);
++            if (use_scale) {
++                w = ggml_scale(ctx, w, 1.5f);
++            }
++            ggml_tensor * exp_out = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 128, 8, n_tok);
++            ggml_tensor * weighted = ggml_mul(ctx, exp_out, w);
++            return std::tuple<ggml_tensor *, ggml_tensor *, ggml_tensor *>{ sel_1d, w, weighted };
++        };
++
++        auto [g1_sel, g1_w, g1_mul] = build_router_and_mul(/*n_tok=*/ 2, /*use_scale=*/ false, /*wrap_cont=*/ false);
++        auto [g2_sel, g2_w, g2_mul] = build_router_and_mul(/*n_tok=*/ 2, /*use_scale=*/ true,  /*wrap_cont=*/ true);
++
++        // Positive structural match for own sel; strict negative match for foreign graph G2 (Bug A10!)
++        GGML_ASSERT(llama_moe_cache_weights_matches_sel(g1_w, g1_sel) == true);
++        GGML_ASSERT(llama_moe_cache_weights_matches_sel(g2_w, g2_sel) == true);
++        GGML_ASSERT(llama_moe_cache_weights_matches_sel(g2_w, g1_sel) == false);
++        GGML_ASSERT(llama_moe_cache_weights_matches_sel(g1_w, g2_sel) == false);
++
++        // Full graph has g1_w inside the same split -> MUST NOT resolve (uncomputed VRAM safety guard!)
++        ggml_cgraph * full_g1 = ggml_new_graph(ctx);
++        ggml_build_forward_expand(full_g1, g1_mul);
++        GGML_ASSERT(llama_moe_cache_resolve_weights_in_graph(full_g1, g1_sel, 16u) == nullptr);
++
++        // Post-lookup split graph containing ONLY g1_mul (g1_w computed in earlier split) -> resolves exact g1_w
++        ggml_cgraph * split_g1 = ggml_new_graph(ctx);
++        ggml_graph_add_node(split_g1, g1_mul);
++        GGML_ASSERT(llama_moe_cache_resolve_weights_in_graph(split_g1, g1_sel, 16u) == g1_w);
++        // Foreign sel against split_g1 MUST return nullptr (never borrow another graph's weights!)
++        GGML_ASSERT(llama_moe_cache_resolve_weights_in_graph(split_g1, g2_sel, 16u) == nullptr);
++
++        // Scaled + cont-wrapped router graph G2 resolves cleanly too
++        ggml_cgraph * full_g2 = ggml_new_graph(ctx);
++        ggml_build_forward_expand(full_g2, g2_mul);
++        GGML_ASSERT(llama_moe_cache_resolve_weights_in_graph(full_g2, g2_sel, 16u) == nullptr);
++        ggml_cgraph * split_g2 = ggml_new_graph(ctx);
++        ggml_graph_add_node(split_g2, g2_mul);
++        GGML_ASSERT(llama_moe_cache_resolve_weights_in_graph(split_g2, g2_sel, 16u) == g2_w);
++
++        ggml_free(ctx);
++    }
++
++    // 2. Exact mathematical top-p pruning + renormalization (sorted & unsorted bias-routed weights)
++    {
++        const float raw_sorted[8] = { 0.42f, 0.28f, 0.14f, 0.08f, 0.04f, 0.02f, 0.01f, 0.01f };
++        float out[8] = {};
++        // top_p = 1.0 (default OFF): bit-exact identity (0 pruned)
++        const size_t p_off = llama_moe_cache_top_p_prune_and_renorm(raw_sorted, out, 8, 1.0f, 4, true);
++        GGML_ASSERT(p_off == 0u);
++        for (int i = 0; i < 8; ++i) {
++            GGML_ASSERT(std::fabs(out[i] - raw_sorted[i]) < 1e-6f);
++        }
++
++        // top_p = 0.90, min_k = 4: cum_before = [0, 0.42, 0.70, 0.84, 0.92, ...] -> keeps top 4, prunes 4, renorm sum = 1.0
++        const size_t p_on = llama_moe_cache_top_p_prune_and_renorm(raw_sorted, out, 8, 0.90f, 4, true);
++        GGML_ASSERT(p_on == 4u);
++        float sum_kept = 0.0f;
++        for (int i = 0; i < 4; ++i) {
++            GGML_ASSERT(out[i] > 0.0f);
++            sum_kept += out[i];
++        }
++        for (int i = 4; i < 8; ++i) {
++            GGML_ASSERT(out[i] == 0.0f);
++        }
++        GGML_ASSERT(std::fabs(sum_kept - 1.0f) < 1e-6f);
++
++        // Unsorted (bias-routed) weights: min_k=3 + top_p=0.80 keeps highest-weight slots and renormalizes exactly to 1.0
++        const float raw_unsorted[8] = { 0.03f, 0.45f, 0.01f, 0.30f, 0.02f, 0.14f, 0.03f, 0.02f };
++        const size_t p_uns = llama_moe_cache_top_p_prune_and_renorm(raw_unsorted, out, 8, 0.80f, 3, true);
++        GGML_ASSERT(p_uns == 5u);
++        GGML_ASSERT(out[1] > 0.0f && out[3] > 0.0f && out[5] > 0.0f);
++        GGML_ASSERT(out[0] == 0.0f && out[2] == 0.0f && out[4] == 0.0f && out[6] == 0.0f && out[7] == 0.0f);
++        const float expected_sum = 0.45f + 0.30f + 0.14f;
++        GGML_ASSERT(std::fabs(out[1] - 0.45f / expected_sum) < 1e-6f);
++        GGML_ASSERT(std::fabs(out[3] - 0.30f / expected_sum) < 1e-6f);
++        GGML_ASSERT(std::fabs(out[5] - 0.14f / expected_sum) < 1e-6f);
++    }
++
++    // 3. Safe id filtering (normal prune + degenerate all-zero / NaN fallback) + moe_cache_lru::plan(-1) integration
++    {
++        const int32_t ids_in[12] = {
++            1, 2, 3, 4,   // tok 0: valid (2 pruned)
++            5, 6, 7, 8,   // tok 1: degenerate all-zero -> MUST NOT prune
++            9, 10, 11, 12 // tok 2: contains NaN -> MUST NOT prune
++        };
++        const float wts_in[12] = {
++            0.6f, 0.4f, 0.0f, 0.0f,
++            0.0f, 0.0f, 0.0f, 0.0f,
++            0.5f, std::numeric_limits<float>::quiet_NaN(), 0.0f, 0.5f
++        };
++        int32_t ids_out[12] = {};
++        const size_t pruned = llama_moe_cache_filter_top_p_ids(ids_in, wts_in, 3, 4, ids_out);
++        GGML_ASSERT(pruned == 2u);
++        GGML_ASSERT(ids_out[0] == 1 && ids_out[1] == 2 && ids_out[2] == -1 && ids_out[3] == -1);
++        for (int i = 4; i < 12; ++i) {
++            GGML_ASSERT(ids_out[i] == ids_in[i]);
++        }
++
++        moe_cache_lru lru;
++        lru.init(2, 32, 16);
++        llama_moe_cache_w4_config o1_cfg;
++        o1_cfg.guard_enabled       = true;
++        o1_cfg.loop_policy_enabled = false;
++        lru.configure_w4(o1_cfg);
++        std::vector<std::vector<int32_t>> storage(2, std::vector<int32_t>(32, lru.empty));
++        lru.slot_map[0] = storage[0].data();
++        lru.slot_map[1] = storage[1].data();
++        std::vector<moe_cache_lru::fill> fills, cpu;
++        size_t n_hit = 0, n_rej = 0;
++        const bool ok = lru.plan(
++            0, ids_out, 12u, 3, 4, 0,
++            [](size_t) -> size_t { return 0u; },
++            [](int32_t, int32_t) -> bool { return false; },
++            fills, cpu, n_hit, true, true, true, &n_rej);
++        GGML_ASSERT(ok);
++        GGML_ASSERT(fills.size() == 10u); // 12 - 2 pruned = 10 active distinct experts
++        GGML_ASSERT(lru.slot_map[0][3] == lru.empty && lru.slot_map[0][4] == lru.empty);
++        GGML_ASSERT(lru.tiny_freq[lru.make_key(0, 3)] == 0u && lru.tiny_freq[lru.make_key(0, 4)] == 0u);
++    }
++
++    std::printf("[PASS] test_slice_o1_bug_a10_cur_weights_and_top_p (graph-resolve + stale-reject + renorm + safe-filter ok)\n");
++}
++
++static void test_m5_adaptive_admit_margin_controller() {
++    scoped_env_guard g_m5 ("ORION_W4_M5_ADAPTIVE_MARGIN");
++    scoped_env_guard g_dis("ORION_DISABLE_W4_MOE_ADMISSION_GUARD");
++    scoped_env_guard g_am ("ORION_W4_ADMIT_MARGIN");
++
++    // 1. Default OFF (0 overhead / 0 margin mutation)
++    set_env_var("ORION_W4_M5_ADAPTIVE_MARGIN", nullptr);
++    set_env_var("ORION_DISABLE_W4_MOE_ADMISSION_GUARD", nullptr);
++    set_env_var("ORION_W4_ADMIT_MARGIN", nullptr);
++    const auto def_cfg = llama_moe_cache_w4_config_from_env();
++    GGML_ASSERT(def_cfg.m5_adaptive_margin == false);
++
++    llama_moe_cache_m5_controller ctrl;
++    ctrl.configure(def_cfg.guard_enabled && def_cfg.m5_adaptive_margin, def_cfg.admit_margin);
++    for (int s = 0; s < 128; ++s) {
++        ctrl.observe_pcie_stall_us(500.0);
++        GGML_ASSERT(ctrl.on_step_end() == false);
++    }
++    GGML_ASSERT(std::fabs(ctrl.cur_margin - 1.0f) < 1e-6f);
++    GGML_ASSERT(ctrl.total_updates == 0u);
++
++    // 2. Opt-in env parsing + W4 kill-switch interaction
++    set_env_var("ORION_W4_M5_ADAPTIVE_MARGIN", "1");
++    const auto on_cfg = llama_moe_cache_w4_config_from_env();
++    GGML_ASSERT(on_cfg.m5_adaptive_margin == true);
++    set_env_var("ORION_DISABLE_W4_MOE_ADMISSION_GUARD", "1");
++    const auto kill_cfg = llama_moe_cache_w4_config_from_env();
++    GGML_ASSERT(kill_cfg.guard_enabled == false);
++
++    // 3. 32-step cadence + escalation under PCIe stall / async-hide drop + upper clamp 1.50f
++    ctrl.configure(true, 1.0f);
++    for (int s = 1; s < 32; ++s) {
++        ctrl.observe_pcie_stall_us(40.0);
++        ctrl.observe_dma_poll(false, 0.0, 0);
++        ctrl.observe_cpu_moe_split(1200.0, 4u);
++        GGML_ASSERT(ctrl.on_step_end() == false);
++    }
++    ctrl.observe_pcie_stall_us(40.0);
++    ctrl.observe_dma_poll(false, 0.0, 0);
++    GGML_ASSERT(ctrl.on_step_end() == true);
++    GGML_ASSERT(std::fabs(ctrl.cur_margin - 1.05f) < 1e-5f);
++
++    // Push past upper bound across 20 windows -> must clamp strictly at 1.50f
++    for (int w = 0; w < 20; ++w) {
++        for (int s = 0; s < 32; ++s) {
++            ctrl.observe_pcie_stall_us(120.0);
++            ctrl.observe_dma_poll(false, 0.0, 0);
++            ctrl.observe_layer_plan(10u, 2u, 0u, 4u, 1u, 0u);
++            ctrl.on_step_end();
++        }
++    }
++    GGML_ASSERT(std::fabs(ctrl.cur_margin - 1.50f) < 1e-5f);
++    GGML_ASSERT(ctrl.max_margin_seen <= 1.50001f);
++
++    // 4. Recovery & lower clamp 0.85f under healthy async DMA + high ghost hit rate
++    for (int w = 0; w < 40; ++w) {
++        for (int s = 0; s < 32; ++s) {
++            ctrl.observe_dma_poll(true, 180.0, 2u);
++            ctrl.observe_cpu_moe_split(1600.0, 4u);
++            ctrl.observe_layer_plan(10u, 0u, 2u, 4u, 3u, 3u);
++            ctrl.on_step_end();
++        }
++    }
++    GGML_ASSERT(std::fabs(ctrl.cur_margin - 0.85f) < 1e-5f);
++    GGML_ASSERT(ctrl.min_margin_seen >= 0.84999f);
++
++    // 5. Deadband stability at 1.0f under healthy async DMA & low ghost/reject rate
++    ctrl.configure(true, 1.0f);
++    for (int w = 0; w < 10; ++w) {
++        for (int s = 0; s < 32; ++s) {
++            ctrl.observe_dma_poll(true, 150.0, 2u);
++            ctrl.observe_cpu_moe_split(1600.0, 4u);
++            ctrl.observe_layer_plan(14u, 0u, 1u, 4u, 1u, 1u);
++            ctrl.on_step_end();
++        }
++    }
++    GGML_ASSERT(std::fabs(ctrl.cur_margin - 1.0f) < 1e-5f);
++    GGML_ASSERT(ctrl.step_up_count == 0u && ctrl.step_down_count == 0u);
++
++    std::printf("[PASS] test_m5_adaptive_admit_margin_controller (default-OFF + 32-step + [0.85,1.50] clamp + deadband ok)\n");
++}
++
 +} // namespace
 +
 +int main() {
@@ -2722,7 +2946,9 @@ index 0000000..3faca16
 +    test_w3_6a_loop_reuse_retention();
 +    test_w3_6a_skew_aware_layer_priority();
 +    test_w3_6a_phase_shift_and_metadata_budget();
-+    std::printf("ALL 9 W4 + W3-6A MOE CACHE UNIT TESTS PASSED.\n");
++    test_slice_o1_bug_a10_cur_weights_and_top_p();
++    test_m5_adaptive_admit_margin_controller();
++    std::printf("ALL 11 W4 + W3-6A + O1 + M5 MOE CACHE UNIT TESTS PASSED.\n");
 +    return 0;
 +}
 diff --git a/tests/test-spec-k-controller.cpp b/tests/test-spec-k-controller.cpp

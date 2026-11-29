@@ -1,0 +1,1300 @@
+"""Physics-Powered Model Fit Matrix (`orion-opt-lab fit`).
+
+Pure Python stdlib module combining llmfit-style catalog/directory scanning with
+Orion's Von-Neumann Layer-0/1 physics (`dag_solver.predict_hybrid_step`).
+
+Evaluates local GGUF models (via `optimize.read_gguf_model_geometry`, with a
+pure-stdlib GGUF v2/v3 fallback when optional dependencies are unavailable) or
+a built-in reference catalog of dense and sparse-MoE models (1.7B..70B+,
+Q4_0/Q4_K_M/Q8_0/BF16) against any `SiliconModel` or named target profile
+(P52 sm_61, RTX 3090 sm_86, AMD Strix Halo gfx1151 UMA, Apple Metal UMA,
+CPU-only).
+
+Outputs per-model placement mode (`FULL_GPU`, `FULL_UMA`, `HYBRID_MOE_CACHE`,
+`CPU_ONLY`, `OOM`), max safe context (`8K..256K`) respecting
+`graph_vram_floor_mib` / GTT cap, predicted `pp512` and `tg` t/s, `% of Silicon
+Ceiling`, pure-ASCII Glass-Box Fit Table (<= 78 cols), and strict JSON
+(`allow_nan=False`).
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import struct
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any, BinaryIO, Sequence
+
+from .dag_solver import SiliconModel, predict_hybrid_step
+
+MODEL_FIT_SCHEMA_VERSION = "1.0.0"
+
+CTX_LADDER: tuple[int, ...] = (8192, 16384, 32768, 65536, 131072, 262144)
+
+KV_BPE: dict[str, float] = {
+    "f16": 2.0,
+    "bf16": 2.0,
+    "q8_0": 34.0 / 32.0,
+    "q4_0": 18.0 / 32.0,
+}
+
+QUANT_BYTES_PER_WEIGHT: dict[str, float] = {
+    "F32": 4.0,
+    "F16": 2.0,
+    "BF16": 2.0,
+    "Q8_0": 34.0 / 32.0,
+    "Q6_K": 210.0 / 256.0,
+    "Q5_K": 176.0 / 256.0,
+    "Q4_K": 144.0 / 256.0,
+    "Q4_K_M": 144.0 / 256.0,
+    "Q4_K_S": 144.0 / 256.0,
+    "Q4_0": 18.0 / 32.0,
+    "IQ4_XS": 136.0 / 256.0,
+    "Q3_K": 110.0 / 256.0,
+    "Q2_K": 84.0 / 256.0,
+}
+
+# Pure-stdlib GGUF v2/v3 fallback tables (used only if optimize cannot be imported)
+_GGUF_MAGIC = b"GGUF"
+_SCALAR_FMT: dict[int, tuple[str, int]] = {
+    0: ("<B", 1),
+    1: ("<b", 1),
+    2: ("<H", 2),
+    3: ("<h", 2),
+    4: ("<I", 4),
+    5: ("<i", 4),
+    6: ("<f", 4),
+    7: ("<?", 1),
+    10: ("<Q", 8),
+    11: ("<q", 8),
+    12: ("<d", 8),
+}
+_GGML_TYPES: dict[int, tuple[str, int, int]] = {
+    0: ("F32", 1, 4),
+    1: ("F16", 1, 2),
+    2: ("Q4_0", 32, 18),
+    3: ("Q4_1", 32, 20),
+    6: ("Q5_0", 32, 22),
+    7: ("Q5_1", 32, 24),
+    8: ("Q8_0", 32, 34),
+    9: ("Q8_1", 32, 36),
+    10: ("Q2_K", 256, 84),
+    11: ("Q3_K", 256, 110),
+    12: ("Q4_K", 256, 144),
+    13: ("Q5_K", 256, 176),
+    14: ("Q6_K", 256, 210),
+    15: ("Q8_K", 256, 292),
+    23: ("IQ4_XS", 256, 136),
+    30: ("BF16", 1, 2),
+}
+
+
+@dataclass(frozen=True)
+class FitHardwareEnvelope:
+    """Target hardware envelope pairing Layer-0 SiliconModel with memory caps."""
+
+    name: str
+    topology: str  # discrete_cuda, uma_amd_apu, uma_apple_metal, cpu_only
+    silicon: SiliconModel
+    vram_usable_mib: float
+    host_ram_usable_mib: float
+    graph_vram_floor_mib: float = 144.0
+    runtime_overhead_mib: float = 340.0
+    description: str = ""
+
+
+@dataclass(frozen=True)
+class FitModelSpec:
+    """Compact model architecture + weight footprint descriptor for fit scoring."""
+
+    model_name: str
+    quant: str
+    params_b: float
+    total_weight_mib: float
+    shared_weight_mib: float
+    expert_weight_mib: float = 0.0
+    token_embd_mib: float = 0.0
+    architecture: str = "llama"
+    expert_count: int = 0
+    experts_active: int = 0
+    n_layers: int = 32
+    n_kv_layers: int = 32
+    n_swa_layers: int = 0
+    sliding_window: int = 0
+    kv_elems_per_layer_per_token: int = 1024
+    d_model: int = 4096
+    native_ctx: int = 131072
+    mrc_gamma: float = 0.31
+    source: str = "catalog"
+
+    @property
+    def is_sparse_moe(self) -> bool:
+        return self.expert_count > 1 and self.experts_active > 0 and self.expert_weight_mib > 0.0
+
+    @property
+    def active_expert_weight_mib(self) -> float:
+        if not self.is_sparse_moe:
+            return 0.0
+        frac = min(1.0, float(self.experts_active) / float(max(1, self.expert_count)))
+        return self.expert_weight_mib * frac
+
+    @property
+    def active_weight_mib(self) -> float:
+        return self.shared_weight_mib + self.active_expert_weight_mib
+
+    def estimate_kv_mib(self, ctx_len: int, kv_dtype: str = "q8_0") -> float:
+        if ctx_len <= 0 or self.n_kv_layers <= 0:
+            return 0.0
+        bpe = KV_BPE.get(kv_dtype.lower(), KV_BPE["q8_0"])
+        n_swa = max(0, min(self.n_kv_layers, self.n_swa_layers))
+        n_glob = max(0, self.n_kv_layers - n_swa)
+        swa_toks = min(ctx_len, self.sliding_window) if self.sliding_window > 0 else ctx_len
+        tot_elems = (n_swa * swa_toks + n_glob * ctx_len) * self.kv_elems_per_layer_per_token
+        return round((float(tot_elems) * bpe) / (1024.0 * 1024.0), 2)
+
+
+@dataclass
+class FitResult:
+    """Single model evaluation against a target FitHardwareEnvelope."""
+
+    model_name: str
+    quant: str
+    params_b: float
+    is_sparse_moe: bool
+    source: str
+    placement_mode: str  # FULL_GPU, FULL_UMA, HYBRID_MOE_CACHE, CPU_ONLY, OOM
+    kv_dtype: str
+    max_safe_ctx: int
+    total_weight_mib: float
+    active_weight_mib: float
+    est_primary_mem_mib: float
+    est_host_mem_mib: float
+    moe_cache_mib: float
+    moe_hit_rate_est: float
+    pred_pp512_tps: float
+    pred_tg_tps: float
+    silicon_ceiling_tg_tps: float
+    pct_silicon_ceiling: float
+    bottleneck: str
+    reason: str
+
+
+def _make_builtin_envelopes() -> dict[str, FitHardwareEnvelope]:
+    p52 = SiliconModel(
+        profile_id="sm_61",
+        bw_cpu_gbps=36.71,
+        bw_gpu_gbps=82.39,
+        alpha_us=8.2,
+        beta_h2d_gbps=12.95,
+        beta_d2h_gbps=13.03,
+        k_cpu_dma=0.702,
+        k_dma_cpu=0.865,
+        t_launch_us=9.4,
+        t_graph_node_us=0.68,
+        t_sync_us=1.9,
+        d2h_flag_us=7.6,
+        is_uma=False,
+        gpu_cc_major=6,
+        gpu_sm_count=4,
+        gpu_fp32_tflops=1.55,
+        gpu_quant_tops=6.22,
+        gpu_l2_bytes=1048576,
+        cpu_phys_cores=6,
+        omp_barrier_us=1.686,
+        small_op_floor_us=1.568,
+    )
+    rtx3090 = SiliconModel(
+        profile_id="sm_86",
+        bw_cpu_gbps=50.0,
+        bw_gpu_gbps=820.0,
+        alpha_us=4.5,
+        beta_h2d_gbps=24.0,
+        beta_d2h_gbps=24.0,
+        k_cpu_dma=0.85,
+        k_dma_cpu=0.90,
+        t_launch_us=4.0,
+        t_graph_node_us=0.40,
+        t_sync_us=1.2,
+        d2h_flag_us=3.5,
+        is_uma=False,
+        gpu_cc_major=8,
+        gpu_sm_count=82,
+        gpu_fp32_tflops=35.6,
+        gpu_quant_tops=142.0,
+        gpu_l2_bytes=6291456,
+        cpu_phys_cores=8,
+    )
+    strix_halo = SiliconModel(
+        profile_id="gfx1151",
+        bw_cpu_gbps=215.0,
+        bw_gpu_gbps=215.0,
+        alpha_us=0.0,
+        beta_h2d_gbps=215.0,
+        beta_d2h_gbps=215.0,
+        k_cpu_dma=1.0,
+        k_dma_cpu=1.0,
+        t_launch_us=5.0,
+        t_graph_node_us=0.50,
+        t_sync_us=1.2,
+        d2h_flag_us=0.0,
+        is_uma=True,
+        uma_pool_alpha=0.18,
+        gpu_cc_major=0,
+        gpu_sm_count=40,
+        gpu_fp32_tflops=23.0,
+        gpu_quant_tops=59.0,
+        gpu_l2_bytes=33554432,
+        cpu_phys_cores=16,
+    )
+    apple_metal = SiliconModel(
+        profile_id="apple_metal_uma",
+        bw_cpu_gbps=360.0,
+        bw_gpu_gbps=360.0,
+        alpha_us=0.0,
+        beta_h2d_gbps=360.0,
+        beta_d2h_gbps=360.0,
+        k_cpu_dma=1.0,
+        k_dma_cpu=1.0,
+        t_launch_us=3.5,
+        t_graph_node_us=0.35,
+        t_sync_us=1.0,
+        d2h_flag_us=0.0,
+        is_uma=True,
+        uma_pool_alpha=0.15,
+        gpu_cc_major=0,
+        gpu_sm_count=40,
+        gpu_fp32_tflops=14.2,
+        gpu_quant_tops=54.0,
+        gpu_l2_bytes=41943048,
+        cpu_phys_cores=14,
+    )
+    cpu_only = SiliconModel(
+        profile_id="cpu_only",
+        bw_cpu_gbps=75.0,
+        bw_gpu_gbps=0.5,
+        alpha_us=0.0,
+        beta_h2d_gbps=75.0,
+        beta_d2h_gbps=75.0,
+        k_cpu_dma=1.0,
+        k_dma_cpu=1.0,
+        t_launch_us=0.0,
+        t_graph_node_us=0.0,
+        t_sync_us=0.0,
+        d2h_flag_us=0.0,
+        is_uma=False,
+        gpu_cc_major=0,
+        gpu_sm_count=0,
+        gpu_fp32_tflops=0.0,
+        gpu_quant_tops=0.0,
+        gpu_l2_bytes=0,
+        cpu_phys_cores=16,
+    )
+    return {
+        "p52": FitHardwareEnvelope(
+            name="ThinkPad P52 (Quadro P1000 sm_61 4 GiB)",
+            topology="discrete_cuda",
+            silicon=p52,
+            vram_usable_mib=3900.0,
+            host_ram_usable_mib=27000.0,
+            graph_vram_floor_mib=72.0,
+            runtime_overhead_mib=340.0,
+            description="4 GiB GDDR5 (82.4 GB/s) + 32 GiB DDR4 (36.7 GB/s), PCIe 3.0 x16",
+        ),
+        "rtx3090": FitHardwareEnvelope(
+            name="NVIDIA RTX 3090 (sm_86 24 GiB)",
+            topology="discrete_cuda",
+            silicon=rtx3090,
+            vram_usable_mib=23000.0,
+            host_ram_usable_mib=57344.0,
+            graph_vram_floor_mib=144.0,
+            runtime_overhead_mib=650.0,
+            description="24 GiB GDDR6X (820 GB/s sustained) + 64 GiB DDR4/5, PCIe 4.0 x16",
+        ),
+        "strix-halo": FitHardwareEnvelope(
+            name="AMD Strix Halo (gfx1151 128 GiB UMA)",
+            topology="uma_amd_apu",
+            silicon=strix_halo,
+            vram_usable_mib=106000.0,
+            host_ram_usable_mib=114688.0,
+            graph_vram_floor_mib=0.0,
+            runtime_overhead_mib=800.0,
+            description="128 GiB LPDDR5X-8000 UMA (~215 GB/s sustained, ~106 GiB GTT pool)",
+        ),
+        "apple-metal": FitHardwareEnvelope(
+            name="Apple Silicon Metal (64 GiB UMA)",
+            topology="uma_apple_metal",
+            silicon=apple_metal,
+            vram_usable_mib=49152.0,
+            host_ram_usable_mib=57344.0,
+            graph_vram_floor_mib=0.0,
+            runtime_overhead_mib=650.0,
+            description="64 GiB Unified Memory (~360 GB/s sustained, 48 GiB wired GPU cap)",
+        ),
+        "cpu-only": FitHardwareEnvelope(
+            name="Workstation CPU-Only (16C 64 GiB DDR5)",
+            topology="cpu_only",
+            silicon=cpu_only,
+            vram_usable_mib=0.0,
+            host_ram_usable_mib=57344.0,
+            graph_vram_floor_mib=0.0,
+            runtime_overhead_mib=512.0,
+            description="16-core AVX2/AVX-512 host, 64 GiB DDR5 (~75 GB/s sustained)",
+        ),
+    }
+
+
+FIT_HARDWARE_PROFILES: dict[str, FitHardwareEnvelope] = _make_builtin_envelopes()
+
+_PROFILE_ALIASES: dict[str, str] = {
+    "p52": "p52",
+    "orion-p52": "p52",
+    "orion-p52-p1000": "p52",
+    "sm_61": "p52",
+    "rtx3090": "rtx3090",
+    "rtx-3090": "rtx3090",
+    "rtx-3090-discrete": "rtx3090",
+    "sm_86": "rtx3090",
+    "strix-halo": "strix-halo",
+    "strix-halo-128g": "strix-halo",
+    "amd-strix-halo-apu": "strix-halo",
+    "gfx1151": "strix-halo",
+    "apple": "apple-metal",
+    "apple-metal": "apple-metal",
+    "apple-silicon": "apple-metal",
+    "apple-silicon-uma": "apple-metal",
+    "apple_metal_uma": "apple-metal",
+    "metal": "apple-metal",
+    "cpu": "cpu-only",
+    "cpu-only": "cpu-only",
+    "cpu_only": "cpu-only",
+    "epyc-cpu-only": "cpu-only",
+}
+
+
+REFERENCE_FIT_CATALOG: tuple[FitModelSpec, ...] = (
+    FitModelSpec(
+        model_name="LFM3-1.7B",
+        quant="Q8_0",
+        params_b=1.7,
+        total_weight_mib=1761.0,
+        shared_weight_mib=1761.0,
+        architecture="lfm2",
+        n_layers=24,
+        n_kv_layers=6,
+        kv_elems_per_layer_per_token=1024,
+        d_model=2048,
+        native_ctx=131072,
+    ),
+    FitModelSpec(
+        model_name="Gemma-4-E2B",
+        quant="Q4_K_M",
+        params_b=2.6,
+        total_weight_mib=2498.6,
+        shared_weight_mib=1850.0,
+        token_embd_mib=648.6,
+        architecture="gemma4",
+        n_layers=35,
+        n_kv_layers=20,
+        n_swa_layers=16,
+        sliding_window=1024,
+        kv_elems_per_layer_per_token=1024,
+        d_model=1536,
+        native_ctx=131072,
+    ),
+    FitModelSpec(
+        model_name="Qwen3-4B",
+        quant="Q4_K_M",
+        params_b=4.0,
+        total_weight_mib=2620.0,
+        shared_weight_mib=2420.0,
+        token_embd_mib=200.0,
+        architecture="qwen3",
+        n_layers=36,
+        n_kv_layers=36,
+        kv_elems_per_layer_per_token=1024,
+        d_model=2560,
+        native_ctx=131072,
+    ),
+    FitModelSpec(
+        model_name="Chandra-OCR-2-5B",
+        quant="BF16",
+        params_b=5.3,
+        total_weight_mib=10600.0,
+        shared_weight_mib=9600.0,
+        token_embd_mib=1000.0,
+        architecture="qwen35",
+        n_layers=32,
+        n_kv_layers=8,
+        kv_elems_per_layer_per_token=1024,
+        d_model=2560,
+        native_ctx=65536,
+    ),
+    FitModelSpec(
+        model_name="Llama-3.1-8B",
+        quant="Q4_K_M",
+        params_b=8.0,
+        total_weight_mib=4920.0,
+        shared_weight_mib=4520.0,
+        token_embd_mib=400.0,
+        architecture="llama",
+        n_layers=32,
+        n_kv_layers=32,
+        kv_elems_per_layer_per_token=2048,
+        d_model=4096,
+        native_ctx=131072,
+    ),
+    FitModelSpec(
+        model_name="Llama-3.1-8B",
+        quant="Q8_0",
+        params_b=8.0,
+        total_weight_mib=8540.0,
+        shared_weight_mib=7940.0,
+        token_embd_mib=600.0,
+        architecture="llama",
+        n_layers=32,
+        n_kv_layers=32,
+        kv_elems_per_layer_per_token=2048,
+        d_model=4096,
+        native_ctx=131072,
+    ),
+    FitModelSpec(
+        model_name="Qwen3-14B",
+        quant="Q4_K_M",
+        params_b=14.8,
+        total_weight_mib=8950.0,
+        shared_weight_mib=8450.0,
+        token_embd_mib=500.0,
+        architecture="qwen3",
+        n_layers=40,
+        n_kv_layers=40,
+        kv_elems_per_layer_per_token=2048,
+        d_model=5120,
+        native_ctx=131072,
+    ),
+    FitModelSpec(
+        model_name="LFM2.5-24B-A2B",
+        quant="Q4_0",
+        params_b=24.0,
+        total_weight_mib=12953.6,
+        shared_weight_mib=1100.0,
+        expert_weight_mib=11553.6,
+        token_embd_mib=300.0,
+        architecture="lfm2moe",
+        expert_count=64,
+        experts_active=4,
+        n_layers=40,
+        n_kv_layers=10,
+        kv_elems_per_layer_per_token=1024,
+        d_model=2048,
+        native_ctx=131072,
+        mrc_gamma=0.402,
+    ),
+    FitModelSpec(
+        model_name="Gemma-4-26B-A4B",
+        quant="Q4_K_M",
+        params_b=26.0,
+        total_weight_mib=13588.5,
+        shared_weight_mib=1900.0,
+        expert_weight_mib=11288.5,
+        token_embd_mib=400.0,
+        architecture="gemma4moe",
+        expert_count=128,
+        experts_active=8,
+        n_layers=30,
+        n_kv_layers=30,
+        n_swa_layers=25,
+        sliding_window=1024,
+        kv_elems_per_layer_per_token=1024,
+        d_model=2816,
+        native_ctx=131072,
+        mrc_gamma=0.319,
+    ),
+    FitModelSpec(
+        model_name="Qwen3-32B",
+        quant="Q4_K_M",
+        params_b=32.8,
+        total_weight_mib=19800.0,
+        shared_weight_mib=19100.0,
+        token_embd_mib=700.0,
+        architecture="qwen3",
+        n_layers=64,
+        n_kv_layers=64,
+        kv_elems_per_layer_per_token=2048,
+        d_model=5120,
+        native_ctx=131072,
+    ),
+    FitModelSpec(
+        model_name="Qwen3.6-35B-A3B",
+        quant="Q4_K_M",
+        params_b=35.0,
+        total_weight_mib=19927.0,
+        shared_weight_mib=1700.0,
+        expert_weight_mib=17877.0,
+        token_embd_mib=350.0,
+        architecture="qwen35moe",
+        expert_count=256,
+        experts_active=8,
+        n_layers=40,
+        n_kv_layers=10,
+        kv_elems_per_layer_per_token=1024,
+        d_model=2048,
+        native_ctx=262144,
+        mrc_gamma=0.246,
+    ),
+    FitModelSpec(
+        model_name="Llama-3.3-70B",
+        quant="Q4_K_M",
+        params_b=70.6,
+        total_weight_mib=42500.0,
+        shared_weight_mib=41500.0,
+        token_embd_mib=1000.0,
+        architecture="llama",
+        n_layers=80,
+        n_kv_layers=80,
+        kv_elems_per_layer_per_token=2048,
+        d_model=8192,
+        native_ctx=131072,
+    ),
+    FitModelSpec(
+        model_name="Qwen3-80B-A6B",
+        quant="Q4_K_M",
+        params_b=80.0,
+        total_weight_mib=46000.0,
+        shared_weight_mib=3200.0,
+        expert_weight_mib=42000.0,
+        token_embd_mib=800.0,
+        architecture="qwen3moe",
+        expert_count=128,
+        experts_active=8,
+        n_layers=48,
+        n_kv_layers=48,
+        kv_elems_per_layer_per_token=1024,
+        d_model=4096,
+        native_ctx=131072,
+        mrc_gamma=0.28,
+    ),
+    FitModelSpec(
+        model_name="Llama-3.3-70B",
+        quant="BF16",
+        params_b=70.6,
+        total_weight_mib=136000.0,
+        shared_weight_mib=134500.0,
+        token_embd_mib=1500.0,
+        architecture="llama",
+        n_layers=80,
+        n_kv_layers=80,
+        kv_elems_per_layer_per_token=2048,
+        d_model=8192,
+        native_ctx=131072,
+    ),
+)
+
+
+def resolve_fit_hardware(
+    target: FitHardwareEnvelope | SiliconModel | str | Path = "p52",
+    *,
+    vram_usable_mib: float | None = None,
+    host_ram_usable_mib: float | None = None,
+    graph_vram_floor_mib: float | None = None,
+    runtime_overhead_mib: float | None = None,
+) -> FitHardwareEnvelope:
+    """Resolve a profile name, silicon JSON path, SiliconModel, or FitHardwareEnvelope."""
+    if isinstance(target, FitHardwareEnvelope):
+        env = target
+    elif isinstance(target, SiliconModel):
+        pid = target.profile_id.lower()
+        if pid in _PROFILE_ALIASES:
+            base = FIT_HARDWARE_PROFILES[_PROFILE_ALIASES[pid]]
+        elif target.is_uma:
+            base = FIT_HARDWARE_PROFILES["apple-metal" if "apple" in pid or "metal" in pid else "strix-halo"]
+        elif target.gpu_cc_major > 0 or target.gpu_sm_count > 0:
+            base = FIT_HARDWARE_PROFILES["p52" if target.gpu_cc_major == 6 else "rtx3090"]
+        else:
+            base = FIT_HARDWARE_PROFILES["cpu-only"]
+        env = FitHardwareEnvelope(
+            name=f"SiliconModel ({target.profile_id})",
+            topology=base.topology,
+            silicon=target,
+            vram_usable_mib=base.vram_usable_mib,
+            host_ram_usable_mib=base.host_ram_usable_mib,
+            graph_vram_floor_mib=0.0 if target.is_uma or base.topology == "cpu_only" else base.graph_vram_floor_mib,
+            runtime_overhead_mib=base.runtime_overhead_mib,
+            description=base.description,
+        )
+    elif isinstance(target, (str, Path)):
+        s = str(target).strip()
+        key = _PROFILE_ALIASES.get(s.lower())
+        if key is not None:
+            env = FIT_HARDWARE_PROFILES[key]
+        else:
+            p = Path(s)
+            if not p.is_file():
+                raise ValueError(
+                    f"Unknown hardware profile or missing silicon JSON: {target!r}. "
+                    f"Built-ins: {sorted(FIT_HARDWARE_PROFILES)}"
+                )
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            sil = SiliconModel.from_silicon_json(raw)
+            gdev = raw.get("gpu_device") or {}
+            hmem = raw.get("host_memory") or raw.get("memory") or {}
+            total_vram_b = float(gdev.get("total_vram_bytes") or gdev.get("total_global_mem_bytes") or 0.0)
+            total_vram_mib = float(gdev.get("vram_mib") or (total_vram_b / (1024.0 * 1024.0)) or 0.0)
+            host_mib = float(hmem.get("total_mib") or (float(hmem.get("total_bytes") or 0.0) / (1024.0 * 1024.0)) or 31836.0)
+            inferred = resolve_fit_hardware(sil)
+            vram_cap = max(0.0, total_vram_mib * 0.94) if total_vram_mib > 0.0 else inferred.vram_usable_mib
+            host_cap = max(1024.0, host_mib * 0.86) if host_mib > 0.0 else inferred.host_ram_usable_mib
+            env = FitHardwareEnvelope(
+                name=str(gdev.get("name") or f"JSON ({sil.profile_id})"),
+                topology=inferred.topology,
+                silicon=sil,
+                vram_usable_mib=round(vram_cap, 1),
+                host_ram_usable_mib=round(host_cap, 1),
+                graph_vram_floor_mib=inferred.graph_vram_floor_mib,
+                runtime_overhead_mib=inferred.runtime_overhead_mib,
+                description=f"Loaded from {p.name}",
+            )
+    else:
+        raise TypeError(f"Unsupported hardware target type: {type(target).__name__}")
+
+    return FitHardwareEnvelope(
+        name=env.name,
+        topology=env.topology,
+        silicon=env.silicon,
+        vram_usable_mib=float(env.vram_usable_mib if vram_usable_mib is None else max(0.0, vram_usable_mib)),
+        host_ram_usable_mib=float(env.host_ram_usable_mib if host_ram_usable_mib is None else max(0.0, host_ram_usable_mib)),
+        graph_vram_floor_mib=float(env.graph_vram_floor_mib if graph_vram_floor_mib is None else max(0.0, graph_vram_floor_mib)),
+        runtime_overhead_mib=float(env.runtime_overhead_mib if runtime_overhead_mib is None else max(0.0, runtime_overhead_mib)),
+        description=env.description,
+    )
+
+
+def _read_exact(f: BinaryIO, n: int) -> bytes:
+    buf = f.read(n)
+    if len(buf) != n:
+        raise EOFError(f"Truncated GGUF stream (expected {n}B, got {len(buf)}B)")
+    return buf
+
+
+def _read_str(f: BinaryIO) -> str:
+    (slen,) = struct.unpack("<Q", _read_exact(f, 8))
+    return _read_exact(f, slen).decode("utf-8", errors="replace")
+
+
+def _read_kv_val(f: BinaryIO, vtype: int) -> Any:
+    if vtype in _SCALAR_FMT:
+        fmt, sz = _SCALAR_FMT[vtype]
+        return struct.unpack(fmt, _read_exact(f, sz))[0]
+    if vtype == 8:
+        return _read_str(f)
+    if vtype == 9:
+        et, cnt = struct.unpack("<IQ", _read_exact(f, 12))
+        if et in _SCALAR_FMT:
+            fmt, sz = _SCALAR_FMT[et]
+            if cnt <= 256:
+                return list(struct.unpack("<" + fmt[1] * cnt, _read_exact(f, cnt * sz)))
+            f.seek(cnt * sz, os.SEEK_CUR)
+            return None
+        if et == 8:
+            for _ in range(cnt):
+                (slen,) = struct.unpack("<Q", _read_exact(f, 8))
+                f.seek(slen, os.SEEK_CUR)
+            return None
+        for _ in range(cnt):
+            _read_kv_val(f, et)
+        return None
+    raise ValueError(f"Unsupported GGUF value type: {vtype}")
+
+
+def _read_gguf_stdlib_fallback(path: Path) -> FitModelSpec:
+    """Pure-stdlib GGUF v2/v3 header + tensor table parser (0 MiB VRAM, zero numpy)."""
+    with path.open("rb") as f:
+        if _read_exact(f, 4) != _GGUF_MAGIC:
+            raise ValueError(f"Not a valid GGUF file: {path.name}")
+        version, tensor_count, kv_count = struct.unpack("<IQQ", _read_exact(f, 20))
+        if version not in (2, 3):
+            raise ValueError(f"Unsupported GGUF version: {version}")
+        meta: dict[str, Any] = {}
+        for _ in range(kv_count):
+            k = _read_str(f)
+            (vt,) = struct.unpack("<I", _read_exact(f, 4))
+            val = _read_kv_val(f, vt)
+            if not k.startswith(("clip.", "vision.", "mmproj.", "audio.")):
+                meta[k] = val
+
+        arch = str(meta.get("general.architecture") or "unknown")
+        model_name = str(meta.get("general.name") or path.stem)
+
+        def _arch_int(suffix: str, default: int = 0) -> int:
+            v = meta.get(f"{arch}.{suffix}")
+            if isinstance(v, list) and v:
+                return int(max(int(x) for x in v if x is not None))
+            return int(v) if v is not None else default
+
+        n_layers = max(1, _arch_int("block_count", 32))
+        n_exp = _arch_int("expert_count", 0)
+        k_act = _arch_int("expert_used_count", 0)
+        h_kv = max(1, _arch_int("attention.head_count_kv", 4))
+        dkq = max(32, _arch_int("attention.key_length", 128))
+        swa = _arch_int("attention.sliding_window", 0)
+        d_model = max(256, _arch_int("embedding_length", 2048))
+        native_ctx = max(8192, _arch_int("context_length", 32768) or 32768)
+
+        dtype_bytes: dict[str, int] = {}
+        total_b = emb_b = exp_b = total_params = 0
+        for _ in range(tensor_count):
+            tname = _read_str(f)
+            (ndims,) = struct.unpack("<I", _read_exact(f, 4))
+            dims = struct.unpack("<" + "Q" * ndims, _read_exact(f, 8 * ndims))
+            tid, _offset = struct.unpack("<IQ", _read_exact(f, 12))
+            t_label, blk_sz, t_sz = _GGML_TYPES.get(tid, (f"UNKNOWN_{tid}", 1, 0))
+            n_el = 1
+            for d in dims:
+                n_el *= int(d)
+            total_params += n_el
+            nb = ((n_el + blk_sz - 1) // blk_sz) * t_sz if t_sz > 0 else 0
+            total_b += nb
+            dtype_bytes[t_label] = dtype_bytes.get(t_label, 0) + nb
+            if "token_embd" in tname:
+                emb_b += nb
+            elif "_exps" in tname:
+                exp_b += nb
+
+    mib = 1024.0 * 1024.0
+    total_mib = max(1.0, total_b / mib) if total_b > 0 else max(1.0, path.stat().st_size / mib)
+    emb_mib = emb_b / mib
+    exp_mib = exp_b / mib
+    shared_mib = max(1.0, total_mib - emb_mib - exp_mib)
+    dom_quant = max(dtype_bytes.items(), key=lambda kv: kv[1])[0] if dtype_bytes else "Q4_K"
+    is_q35 = "qwen35" in arch.lower() or "lfm2" in arch.lower()
+    n_kv = max(1, n_layers - int(round(n_layers * 0.75))) if is_q35 else n_layers
+    n_swa = int(round(n_kv * (5.0 / 6.0))) if (swa > 0 and n_kv >= 6) else 0
+    params_b = round(total_params / 1e9, 2) if total_params > 0 else round(total_mib / 600.0, 2)
+
+    return FitModelSpec(
+        model_name=model_name,
+        quant=dom_quant,
+        params_b=max(0.1, params_b),
+        total_weight_mib=round(total_mib, 2),
+        shared_weight_mib=round(shared_mib, 2),
+        expert_weight_mib=round(exp_mib, 2),
+        token_embd_mib=round(emb_mib, 2),
+        architecture=arch,
+        expert_count=n_exp,
+        experts_active=k_act,
+        n_layers=n_layers,
+        n_kv_layers=n_kv,
+        n_swa_layers=n_swa,
+        sliding_window=swa,
+        kv_elems_per_layer_per_token=max(128, 2 * h_kv * dkq),
+        d_model=d_model,
+        native_ctx=native_ctx,
+        source=path.name,
+    )
+
+
+def load_gguf_fit_spec(path: str | Path) -> FitModelSpec:
+    """Read a GGUF file into a FitModelSpec via optimize.read_gguf_model_geometry (stdlib fallback)."""
+    p = Path(path)
+    try:
+        from .optimize import EMPIRICAL_STAGE2A_MRC_GAMMA, read_gguf_model_geometry
+
+        geom = read_gguf_model_geometry(p)
+        wl = geom.workload
+        bpw = QUANT_BYTES_PER_WEIGHT.get(wl.weight_dtype.upper(), 0.62)
+        est_params_b = round(((wl.total_weight_mib * 1024.0 * 1024.0) / max(0.25, bpw)) / 1e9, 2)
+        gamma = float(
+            EMPIRICAL_STAGE2A_MRC_GAMMA.get(
+                (geom.preset_key or wl.architecture or "").lower(),
+                0.31,
+            )
+        )
+        return FitModelSpec(
+            model_name=wl.model_name,
+            quant=wl.weight_dtype,
+            params_b=max(0.1, est_params_b),
+            total_weight_mib=round(wl.total_weight_mib, 2),
+            shared_weight_mib=round(wl.shared_weight_mib, 2),
+            expert_weight_mib=round(wl.expert_weight_mib, 2),
+            token_embd_mib=round(wl.token_embd_mib, 2),
+            architecture=wl.architecture,
+            expert_count=wl.expert_count,
+            experts_active=wl.experts_active,
+            n_layers=wl.n_layers,
+            n_kv_layers=wl.n_kv_layers,
+            n_swa_layers=wl.n_swa_layers,
+            sliding_window=wl.sliding_window,
+            kv_elems_per_layer_per_token=wl.kv_elems_per_layer_per_token,
+            d_model=wl.d_model,
+            native_ctx=max(8192, int(wl.ctx_size)),
+            mrc_gamma=gamma,
+            source=p.name,
+        )
+    except Exception:
+        return _read_gguf_stdlib_fallback(p)
+
+
+def scan_models_dir(models_dir: str | Path, *, recursive: bool = True) -> list[FitModelSpec]:
+    """Scan a local directory of GGUF files (skipping mmproj/imatrix sidecars)."""
+    root = Path(models_dir)
+    if not root.is_dir():
+        raise FileNotFoundError(f"Models directory does not exist: {models_dir}")
+    pattern_iter = root.rglob("*.gguf") if recursive else root.glob("*.gguf")
+    specs: list[FitModelSpec] = []
+    for fp in sorted(pattern_iter):
+        low = fp.name.lower()
+        if any(skip in low for skip in ("mmproj", "imatrix", "-00002-of-", "-00003-of-", "-00004-of-")):
+            continue
+        try:
+            specs.append(load_gguf_fit_spec(fp))
+        except Exception:
+            continue
+    return specs
+
+
+def _normalize_quant_for_roofline(quant: str) -> str:
+    q = quant.upper().strip()
+    if q.startswith("Q4_K"):
+        return "Q4_K"
+    if q.startswith("Q6_K"):
+        return "Q6_K"
+    if q.startswith("Q8"):
+        return "Q8_0"
+    if q.startswith("Q4_0"):
+        return "Q4_0"
+    if q in ("F32", "FP32", "F16", "BF16"):
+        return "FP32"
+    return "Q4_K"
+
+
+def _max_safe_ctx_for_budget(model: FitModelSpec, free_for_kv_mib: float, kv_dtype: str) -> int:
+    best = 0
+    for ctx in CTX_LADDER:
+        if ctx > model.native_ctx and best > 0:
+            break
+        if model.estimate_kv_mib(ctx, kv_dtype) <= free_for_kv_mib:
+            best = ctx
+    return best
+
+
+def evaluate_model_fit(
+    model: FitModelSpec,
+    hardware: FitHardwareEnvelope,
+    *,
+    kv_dtype: str = "q8_0",
+) -> FitResult:
+    """Classify placement, max safe context, pp512/tg speed, and % of silicon ceiling."""
+    sil = hardware.silicon
+    is_cpu_only = hardware.topology == "cpu_only" or hardware.vram_usable_mib <= 0.0
+    is_uma = bool(sil.is_uma or hardware.topology in ("uma_amd_apu", "uma_apple_metal"))
+    floor_mib = 0.0 if (is_uma or is_cpu_only) else hardware.graph_vram_floor_mib
+    overhead = hardware.runtime_overhead_mib
+    primary_cap = max(0.0, hardware.vram_usable_mib - floor_mib)
+    host_cap = max(0.0, hardware.host_ram_usable_mib)
+
+    min_kv_mib = model.estimate_kv_mib(CTX_LADDER[0], kv_dtype)
+    q_bpw = QUANT_BYTES_PER_WEIGHT.get(model.quant.upper(), 0.62)
+    q_norm = _normalize_quant_for_roofline(model.quant)
+    mib_to_b = 1024.0 * 1024.0
+
+    # 1. Placement classification & max safe context
+    placement = "OOM"
+    max_ctx = 0
+    moe_cache_mib = 0.0
+    hit_rate = 0.0
+    est_primary_mib = 0.0
+    est_host_mib = 0.0
+    reason = ""
+
+    full_req_base = model.total_weight_mib + overhead
+    if not is_cpu_only and (full_req_base + min_kv_mib) <= primary_cap:
+        placement = "FULL_UMA" if is_uma else "FULL_GPU"
+        max_ctx = _max_safe_ctx_for_budget(model, primary_cap - full_req_base, kv_dtype)
+        kv_at_ctx = model.estimate_kv_mib(max_ctx, kv_dtype)
+        est_primary_mib = round(full_req_base + kv_at_ctx, 1)
+        est_host_mib = est_primary_mib if is_uma else round(overhead * 0.5, 1)
+        reason = f"Full weights + {max_ctx // 1024}K {kv_dtype} KV resident in {'UMA/GTT' if is_uma else 'VRAM'}."
+    elif (
+        not is_cpu_only
+        and not is_uma
+        and model.is_sparse_moe
+        and (model.total_weight_mib + min_kv_mib + overhead) <= host_cap
+        and (model.shared_weight_mib + overhead + min_kv_mib + 128.0) <= primary_cap
+    ):
+        placement = "HYBRID_MOE_CACHE"
+        # Reserve at least 256 MiB (or 15% of primary_cap) for MoE expert cache when picking safe ctx
+        min_cache_reserve = min(max(128.0, 0.15 * primary_cap), model.expert_weight_mib)
+        free_for_kv = primary_cap - (model.shared_weight_mib + overhead + min_cache_reserve)
+        max_ctx = _max_safe_ctx_for_budget(model, max(min_kv_mib, free_for_kv), kv_dtype)
+        if max_ctx == 0:
+            max_ctx = CTX_LADDER[0]
+        kv_at_ctx = model.estimate_kv_mib(max_ctx, kv_dtype)
+        avail_cache = max(0.0, primary_cap - (model.shared_weight_mib + overhead + kv_at_ctx))
+        moe_cache_mib = round(min(model.expert_weight_mib, avail_cache), 1)
+        cache_frac = max(0.0, min(1.0, moe_cache_mib / max(1.0, model.expert_weight_mib)))
+        hit_rate = round(cache_frac ** max(0.15, min(0.85, model.mrc_gamma)), 4)
+        est_primary_mib = round(model.shared_weight_mib + kv_at_ctx + moe_cache_mib + overhead, 1)
+        est_host_mib = round(model.total_weight_mib + overhead, 1)
+        reason = f"Shared+KV on GPU, {moe_cache_mib:.0f} MiB MoE cache (~{hit_rate * 100.0:.0f}% hit), cold experts on CPU."
+    elif (model.total_weight_mib + min_kv_mib + overhead) <= host_cap:
+        placement = "CPU_ONLY"
+        max_ctx = _max_safe_ctx_for_budget(model, host_cap - (model.total_weight_mib + overhead), kv_dtype)
+        kv_at_ctx = model.estimate_kv_mib(max_ctx, kv_dtype)
+        est_primary_mib = 0.0
+        est_host_mib = round(model.total_weight_mib + kv_at_ctx + overhead, 1)
+        reason = f"Exceeds primary VRAM/GTT; fits host RAM up to {max_ctx // 1024}K {kv_dtype} KV."
+    else:
+        placement = "OOM"
+        max_ctx = 0
+        est_primary_mib = round(model.total_weight_mib + min_kv_mib + overhead, 1)
+        est_host_mib = est_primary_mib
+        reason = f"Needs {est_host_mib:.0f} MiB (> {host_cap:.0f} MiB usable RAM & {primary_cap:.0f} MiB primary cap)."
+        return FitResult(
+            model_name=model.model_name,
+            quant=model.quant,
+            params_b=model.params_b,
+            is_sparse_moe=model.is_sparse_moe,
+            source=model.source,
+            placement_mode=placement,
+            kv_dtype=kv_dtype,
+            max_safe_ctx=0,
+            total_weight_mib=round(model.total_weight_mib, 1),
+            active_weight_mib=round(model.active_weight_mib, 1),
+            est_primary_mem_mib=est_primary_mib,
+            est_host_mem_mib=est_host_mib,
+            moe_cache_mib=0.0,
+            moe_hit_rate_est=0.0,
+            pred_pp512_tps=0.0,
+            pred_tg_tps=0.0,
+            silicon_ceiling_tg_tps=0.0,
+            pct_silicon_ceiling=0.0,
+            bottleneck="MEMORY_CAPACITY",
+            reason=reason,
+        )
+
+    # 2. Von-Neumann Layer-0/1 step prediction for tg (B=1) and pp512 (B=512)
+    active_shared_b = model.shared_weight_mib * mib_to_b
+    active_exp_b = model.active_expert_weight_mib * mib_to_b
+    kv_eval_b = model.estimate_kv_mib(min(max_ctx, 2048), kv_dtype) * mib_to_b
+    free_vram_after = max(0.0, hardware.vram_usable_mib - est_primary_mib) if not is_cpu_only else None
+
+    if placement in ("FULL_GPU", "FULL_UMA"):
+        gpu_b_tg = active_shared_b + active_exp_b + kv_eval_b
+        cpu_b_tg = 0.0
+        n_launches = max(16, model.n_layers * 14)
+        n_splits = 0
+        n_pcie = 0
+        pcie_act_b = 0.0
+        ceiling_bw = max(0.5, sil.bw_gpu_gbps)
+        ceiling_tg = ceiling_bw / max(1e-6, (active_shared_b + active_exp_b) / 1e9)
+    elif placement == "HYBRID_MOE_CACHE":
+        gpu_b_tg = active_shared_b + active_exp_b * hit_rate + kv_eval_b
+        cpu_b_tg = active_exp_b * (1.0 - hit_rate)
+        n_launches = max(16, model.n_layers * 16)
+        n_splits = max(2, model.n_layers)
+        n_pcie = max(2, model.n_layers)
+        pcie_act_b = float(model.n_layers) * float(model.d_model) * 4.0
+        t_ideal_gpu = (gpu_b_tg / 1e9) / max(0.5, sil.bw_gpu_gbps)
+        t_ideal_cpu = (cpu_b_tg / 1e9) / max(0.5, sil.bw_cpu_gbps)
+        ceiling_tg = 1.0 / max(1e-6, max(t_ideal_gpu, t_ideal_cpu))
+    else:  # CPU_ONLY
+        gpu_b_tg = 0.0
+        cpu_b_tg = active_shared_b + active_exp_b + kv_eval_b
+        n_launches = 0
+        n_splits = max(2, model.n_layers)
+        n_pcie = 0
+        pcie_act_b = 0.0
+        ceiling_bw = max(0.5, sil.bw_cpu_gbps)
+        ceiling_tg = ceiling_bw / max(1e-6, (active_shared_b + active_exp_b) / 1e9)
+
+    tg_pred = predict_hybrid_step(
+        sil,
+        gpu_bytes=gpu_b_tg,
+        cpu_bytes=cpu_b_tg,
+        pcie_act_bytes=pcie_act_b,
+        n_pcie_xfers=n_pcie,
+        n_gpu_launches=n_launches,
+        use_cuda_graph=(placement in ("FULL_GPU", "HYBRID_MOE_CACHE")),
+        overlap_gpu_cpu=(placement == "HYBRID_MOE_CACHE"),
+        batch_size=1,
+        gpu_weight_bytes=max(0.0, gpu_b_tg - kv_eval_b),
+        bytes_per_weight=q_bpw,
+        n_cpu_splits=n_splits,
+        quant_type=q_norm,
+        use_instruction_roofline=(placement in ("FULL_GPU", "FULL_UMA", "HYBRID_MOE_CACHE")),
+        free_vram_mib=free_vram_after,
+        graph_vram_floor_mib=floor_mib,
+    )
+    tg_us = max(1.0, float(tg_pred["overlapped_us"]))
+    pred_tg_tps = round(1e6 / tg_us, 2)
+
+    # pp512: batch=512; for sparse MoE, multiple experts activate across 512 tokens
+    pp_batch = 512
+    if model.is_sparse_moe:
+        u_512_frac = 1.0 - ((1.0 - float(model.experts_active) / float(max(1, model.expert_count))) ** min(64, pp_batch))
+        pp_exp_weight_b = model.expert_weight_mib * mib_to_b * max(
+            u_512_frac, float(model.experts_active) / float(max(1, model.expert_count))
+        )
+    else:
+        pp_exp_weight_b = 0.0
+
+    if placement in ("FULL_GPU", "FULL_UMA"):
+        gpu_w_pp = active_shared_b + pp_exp_weight_b
+        cpu_b_pp = 0.0
+        cpu_comp_b_pp = 0.0
+        n_splits_pp = 0
+    elif placement == "HYBRID_MOE_CACHE":
+        gpu_w_pp = active_shared_b + pp_exp_weight_b * hit_rate
+        cpu_b_pp = pp_exp_weight_b * (1.0 - hit_rate)
+        cpu_comp_b_pp = float(pp_batch) * active_exp_b * (1.0 - hit_rate)
+        n_splits_pp = max(2, model.n_layers)
+    else:
+        gpu_w_pp = 0.0
+        cpu_b_pp = active_shared_b + pp_exp_weight_b
+        cpu_comp_b_pp = float(pp_batch) * (active_shared_b + active_exp_b)
+        n_splits_pp = max(2, model.n_layers)
+
+    pp_pred = predict_hybrid_step(
+        sil,
+        gpu_bytes=gpu_w_pp,
+        cpu_bytes=cpu_b_pp,
+        pcie_act_bytes=pcie_act_b * float(pp_batch) * 0.25 if placement == "HYBRID_MOE_CACHE" else 0.0,
+        n_pcie_xfers=n_pcie,
+        n_gpu_launches=n_launches,
+        use_cuda_graph=False,
+        overlap_gpu_cpu=(placement == "HYBRID_MOE_CACHE"),
+        batch_size=pp_batch,
+        gpu_weight_bytes=gpu_w_pp,
+        b_eff_compute=float(pp_batch),
+        bytes_per_weight=q_bpw,
+        n_cpu_splits=n_splits_pp,
+        cpu_compute_bytes=cpu_comp_b_pp,
+        quant_type=q_norm,
+        use_instruction_roofline=(placement in ("FULL_GPU", "FULL_UMA", "HYBRID_MOE_CACHE")),
+    )
+    pp_us = max(1.0, float(pp_pred["overlapped_us"]))
+    pred_pp512_tps = round((float(pp_batch) * 1e6) / pp_us, 1)
+
+    # For CPU-only without GPU compute, ensure pp512 reflects realistic AVX2/AVX-512 FLOPs ceiling
+    if placement == "CPU_ONLY":
+        phys_c = sil.cpu_phys_cores if sil.cpu_phys_cores > 0 else 8
+        flops_512 = 2.0 * float(pp_batch) * ((active_shared_b + active_exp_b) / max(0.25, q_bpw))
+        cpu_tops = max(0.15, float(phys_c) * 0.048)
+        t_comp_us = (flops_512 / 1e12) / cpu_tops * 1e6
+        pred_pp512_tps = round((float(pp_batch) * 1e6) / max(pp_us, t_comp_us), 1)
+
+    pct_ceil = round(max(0.0, min(100.0, 100.0 * pred_tg_tps / max(1e-6, ceiling_tg))), 1)
+
+    if bool(tg_pred.get("graph_cliff_active")):
+        bottleneck = "GRAPH_CLIFF"
+    elif placement == "HYBRID_MOE_CACHE" and float(tg_pred["t_cpu_eff_us"]) >= float(tg_pred["t_gpu_us"]):
+        bottleneck = "CPU_DDR_MOE"
+    elif placement == "CPU_ONLY":
+        bottleneck = "HOST_DDR_BW"
+    elif float(tg_pred["t_gpu_small_us"]) + float(tg_pred["t_ctrl_us"]) > 0.35 * tg_us:
+        bottleneck = "DISPATCH_FLOOR"
+    else:
+        bottleneck = "UMA_BW" if is_uma else "VRAM_BW"
+
+    return FitResult(
+        model_name=model.model_name,
+        quant=model.quant,
+        params_b=model.params_b,
+        is_sparse_moe=model.is_sparse_moe,
+        source=model.source,
+        placement_mode=placement,
+        kv_dtype=kv_dtype,
+        max_safe_ctx=int(max_ctx),
+        total_weight_mib=round(model.total_weight_mib, 1),
+        active_weight_mib=round(model.active_weight_mib, 1),
+        est_primary_mem_mib=est_primary_mib,
+        est_host_mem_mib=est_host_mib,
+        moe_cache_mib=moe_cache_mib,
+        moe_hit_rate_est=hit_rate,
+        pred_pp512_tps=pred_pp512_tps,
+        pred_tg_tps=pred_tg_tps,
+        silicon_ceiling_tg_tps=round(ceiling_tg, 2),
+        pct_silicon_ceiling=pct_ceil,
+        bottleneck=bottleneck,
+        reason=reason,
+    )
+
+
+def run_fit_matrix(
+    hardware: FitHardwareEnvelope | SiliconModel | str | Path = "p52",
+    *,
+    models_dir: str | Path | None = None,
+    catalog: Sequence[FitModelSpec] | None = None,
+    kv_dtype: str = "q8_0",
+    vram_usable_mib: float | None = None,
+    host_ram_usable_mib: float | None = None,
+    graph_vram_floor_mib: float | None = None,
+    runtime_overhead_mib: float | None = None,
+    recursive: bool = True,
+) -> dict[str, Any]:
+    """Evaluate local GGUF models or reference catalog against target hardware."""
+    env = resolve_fit_hardware(
+        hardware,
+        vram_usable_mib=vram_usable_mib,
+        host_ram_usable_mib=host_ram_usable_mib,
+        graph_vram_floor_mib=graph_vram_floor_mib,
+        runtime_overhead_mib=runtime_overhead_mib,
+    )
+    if catalog is not None:
+        models = list(catalog)
+        source_kind = "custom_catalog"
+    elif models_dir is not None:
+        models = scan_models_dir(models_dir, recursive=recursive)
+        source_kind = "models_dir"
+    else:
+        models = list(REFERENCE_FIT_CATALOG)
+        source_kind = "reference_catalog"
+
+    results = [evaluate_model_fit(m, env, kv_dtype=kv_dtype) for m in models]
+
+    counts: dict[str, int] = {
+        "FULL_GPU": 0,
+        "FULL_UMA": 0,
+        "HYBRID_MOE_CACHE": 0,
+        "CPU_ONLY": 0,
+        "OOM": 0,
+    }
+    for r in results:
+        counts[r.placement_mode] = counts.get(r.placement_mode, 0) + 1
+
+    runnable = [r for r in results if r.placement_mode != "OOM"]
+    best_speed = max(runnable, key=lambda r: r.pred_tg_tps) if runnable else None
+    best_large = max(runnable, key=lambda r: (r.params_b, r.pred_tg_tps)) if runnable else None
+
+    return {
+        "schema_version": MODEL_FIT_SCHEMA_VERSION,
+        "source_kind": source_kind,
+        "kv_dtype": kv_dtype,
+        "hardware": {
+            "name": env.name,
+            "topology": env.topology,
+            "profile_id": env.silicon.profile_id,
+            "is_uma": env.silicon.is_uma,
+            "bw_gpu_gbps": env.silicon.bw_gpu_gbps,
+            "bw_cpu_gbps": env.silicon.bw_cpu_gbps,
+            "vram_usable_mib": env.vram_usable_mib,
+            "host_ram_usable_mib": env.host_ram_usable_mib,
+            "graph_vram_floor_mib": env.graph_vram_floor_mib,
+            "runtime_overhead_mib": env.runtime_overhead_mib,
+        },
+        "counts": counts,
+        "recommendations": {
+            "fastest_runnable": best_speed.model_name if best_speed else None,
+            "largest_runnable": best_large.model_name if best_large else None,
+        },
+        "models": [asdict(r) for r in results],
+    }
+
+
+def _fmt_ctx(ctx: int) -> str:
+    if ctx <= 0:
+        return "-"
+    if ctx >= 1024 and ctx % 1024 == 0:
+        return f"{ctx // 1024}K"
+    return str(ctx)
+
+
+def _short_mode(mode: str) -> str:
+    return {
+        "FULL_GPU": "FULL_GPU",
+        "FULL_UMA": "FULL_UMA",
+        "HYBRID_MOE_CACHE": "HYB_MOE",
+        "CPU_ONLY": "CPU_ONLY",
+        "OOM": "OOM",
+    }.get(mode, mode[:8])
+
+
+def _clean_ascii(text: str) -> str:
+    s = text.replace("\u2014", "-").replace("\u2013", "-").replace("\t", " ")
+    return s.encode("ascii", errors="replace").decode("ascii")
+
+
+def render_fit_table(report: dict[str, Any], *, max_width: int = 78) -> str:
+    """Render a crisp pure-ASCII Glass-Box Model Fit Table (strictly <= max_width cols)."""
+    w = max(68, min(78, int(max_width)))
+    inner = w - 4
+    bar = "+" + "-" * (w - 2) + "+"
+
+    def _box_row(text: str) -> str:
+        c = _clean_ascii(text)
+        if len(c) > inner:
+            c = c[: inner - 3] + "..."
+        return f"| {c:<{inner}} |"
+
+    hw = report["hardware"]
+    counts = report["counts"]
+    lines: list[str] = [
+        bar,
+        _box_row(f"ORION MODEL FIT MATRIX | {hw['name']}"),
+        _box_row(
+            f"Topo={hw['topology']} | Pri={hw['vram_usable_mib']:.0f}MiB "
+            f"RAM={hw['host_ram_usable_mib']:.0f}MiB Floor={hw['graph_vram_floor_mib']:.0f}MiB"
+        ),
+        _box_row(
+            f"BW: GPU={hw['bw_gpu_gbps']:.1f} GB/s  CPU={hw['bw_cpu_gbps']:.1f} GB/s  "
+            f"KV={report['kv_dtype']}"
+        ),
+        bar,
+        _box_row(f"{'Model':<19} {'Quant':<6} {'Mode':<8} {'MaxCtx':>6} {'pp512':>7} {'tg':>7} {'%Ceil':>6}"),
+        bar,
+    ]
+
+    for m in report["models"]:
+        mname = _clean_ascii(str(m["model_name"]))
+        if len(mname) > 19:
+            mname = mname[:16] + "..."
+        q = _clean_ascii(str(m["quant"]))[:6]
+        mode = _short_mode(str(m["placement_mode"]))
+        ctx_s = _fmt_ctx(int(m["max_safe_ctx"]))
+        if m["placement_mode"] == "OOM":
+            pp_s = "-"
+            tg_s = "-"
+            ceil_s = "-"
+        else:
+            pp_s = f"{float(m['pred_pp512_tps']):.0f}"
+            tg_s = f"{float(m['pred_tg_tps']):.1f}"
+            ceil_s = f"{float(m['pct_silicon_ceiling']):.0f}%"
+        lines.append(
+            _box_row(f"{mname:<19} {q:<6} {mode:<8} {ctx_s:>6} {pp_s:>7} {tg_s:>7} {ceil_s:>6}")
+        )
+
+    lines.append(bar)
+    lines.append(
+        _box_row(
+            f"Summary: GPU={counts.get('FULL_GPU', 0)} UMA={counts.get('FULL_UMA', 0)} "
+            f"HYB={counts.get('HYBRID_MOE_CACHE', 0)} CPU={counts.get('CPU_ONLY', 0)} OOM={counts.get('OOM', 0)}"
+        )
+    )
+    recs = report.get("recommendations") or {}
+    lines.append(
+        _box_row(
+            f"Top Speed: {recs.get('fastest_runnable') or 'none'} | "
+            f"Largest Fit: {recs.get('largest_runnable') or 'none'}"
+        )
+    )
+    lines.append(bar)
+    return "\n".join(lines) + "\n"
+
+
+def _assert_finite(obj: Any) -> None:
+    if isinstance(obj, float):
+        if not math.isfinite(obj):
+            raise ValueError(f"Non-finite float in model_fit output: {obj}")
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            _assert_finite(v)
+    elif isinstance(obj, list):
+        for v in obj:
+            _assert_finite(v)
+
+
+def fit_matrix_to_json(report: dict[str, Any]) -> str:
+    """Serialize fit matrix report to strict finite JSON (allow_nan=False)."""
+    _assert_finite(report)
+    return json.dumps(report, indent=2, allow_nan=False) + "\n"

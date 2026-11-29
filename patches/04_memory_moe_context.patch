@@ -4096,7 +4096,7 @@ index eae5c68..1e4a445 100644
  
      struct impl;
 diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
-index ba35af0..568c7a2 100644
+index ba35af0..1404fa3 100644
 --- a/src/llama-moe-cache.cpp
 +++ b/src/llama-moe-cache.cpp
 @@ -1,4 +1,5 @@
@@ -4482,30 +4482,7 @@ index ba35af0..568c7a2 100644
 +    std::vector<int32_t> active_ids;
 +    std::vector<float>   wts_fallback;
 +    bool                 top_p_enabled = false;
-+
-+    static float parse_env_float_ascii(const char * s, float fallback) {
-+        if (!s || !s[0]) {
-+            return fallback;
-+        }
-+        double val = 0.0, frac = 0.1;
-+        bool seen_dot = false, any = false;
-+        for (const char * p = s; *p; ++p) {
-+            if (*p >= '0' && *p <= '9') {
-+                any = true;
-+                if (!seen_dot) {
-+                    val = val * 10.0 + (*p - '0');
-+                } else {
-+                    val += (*p - '0') * frac;
-+                    frac *= 0.1;
-+                }
-+            } else if ((*p == '.' || *p == ',') && !seen_dot) {
-+                seen_dot = true;
-+            } else {
-+                break;
-+            }
-+        }
-+        return any ? (float) val : fallback;
-+    }
++    int32_t              top_p_min_k   = 4;
 +
 +    void restore_masked(layer & l_phys, int32_t pil, group & g) {
 +        if (l_phys.masked_slots.empty()) {
@@ -4568,6 +4545,14 @@ index ba35af0..568c7a2 100644
 +    std::unordered_map<const ggml_tensor *, bool> scale_nonneg_finite;
 +    llama_moe_cache_w4_config   w4_cfg;
 +
++    // Slice M5: opt-in closed-loop admission margin controller (0 extra CUDA syncs, 0 overhead when OFF)
++    llama_moe_cache_m5_controller m5;
++    int64_t                     m5_dma_fire_us          = 0;
++    size_t                      m5_dma_fire_exps        = 0;
++    int64_t                     m5_cpu_split_t0         = 0;
++    size_t                      m5_pending_cpu_exps     = 0;
++    bool                        m5_eval_saw_decode_copy = false;
++
 +    // Slice W4-B: optional JSON v1 domain heatmap profile preload & trace dump
 +    std::string                 profile_path;
 +    std::string                 trace_dump_path;
@@ -4626,6 +4611,10 @@ index ba35af0..568c7a2 100644
 +            dev_ptr->fn_upload_async(backend, op.bank, stg_base + op.staging_off, op.bank_off, op.bytes);
 +        }
 +        dev_ptr->fn_upload_record(backend);
++        if (m5.enabled) {
++            m5_dma_fire_us   = ggml_time_us();
++            m5_dma_fire_exps = armed_dma_items.size();
++        }
 +        inflight_dma     = std::move(armed_dma_items);
 +        inflight_backend = backend;
 +        armed_dma_ops.clear();
@@ -4636,11 +4625,17 @@ index ba35af0..568c7a2 100644
 +
 +    void flush_pending() {
 +        if (!inflight_dma.empty() && inflight_backend != nullptr) {
++            const int64_t t_st0 = m5.enabled ? ggml_time_us() : 0;
 +            for (const auto & d : devices) {
 +                if (d.backend == inflight_backend && d.fn_upload_sync != nullptr) {
 +                    d.fn_upload_sync(d.backend);
 +                    break;
 +                }
++            }
++            if (m5.enabled) {
++                m5.observe_pcie_stall_us((double) (ggml_time_us() - t_st0));
++                m5_dma_fire_us   = 0;
++                m5_dma_fire_exps = 0;
 +            }
 +            commit_inflight();
 +        }
@@ -4696,9 +4691,14 @@ index ba35af0..568c7a2 100644
 +            intra_overlap_enabled = !(e_ovl != nullptr && e_ovl[0] != '\0' && e_ovl[0] != '0');
 +            const char * e_det = getenv("ORION_MOE_DETERMINISTIC_COMMIT");
 +            deterministic_commit = (e_det != nullptr && e_det[0] != '\0' && e_det[0] != '0');
-+            const float tp = parse_env_float_ascii(getenv("ORION_MOE_TOP_P"), 1.0f);
++            const float tp = llama_moe_cache_parse_env_float_ascii(getenv("ORION_MOE_TOP_P"), 1.0f);
 +            top_p_enabled = (tp > 0.0f && tp < 1.0f);
++            if (const char * e_mk = getenv("ORION_MOE_MIN_K"); e_mk != nullptr && e_mk[0] != '\0') {
++                const int mk = std::atoi(e_mk);
++                top_p_min_k = mk >= 1 ? mk : 1;
++            }
 +            w4_cfg = llama_moe_cache_w4_config_from_env();
++            m5.configure(w4_cfg.guard_enabled && w4_cfg.m5_adaptive_margin, w4_cfg.admit_margin);
 +            if (profile_path.empty()) {
 +                if (const char * p_prof = getenv("ORION_MOE_CACHE_PROFILE"); p_prof != nullptr && *p_prof != '\0') {
 +                    profile_path = p_prof;
@@ -5174,7 +5174,7 @@ index ba35af0..568c7a2 100644
          for (size_t id = 0; id < devices.size(); ++id) {
              const device & d = devices[id];
              if (d.host_bytes == 0) {
-@@ -633,11 +946,281 @@ struct llama_moe_cache::impl {
+@@ -633,11 +946,313 @@ struct llama_moe_cache::impl {
                          (double) g.n_slots/(g.layers.size()*n_expert_used));
                  }
              }
@@ -5199,9 +5199,10 @@ index ba35af0..568c7a2 100644
 +                }
 +            }
 +            const bool w3_lp_on = w4_cfg.guard_enabled && w4_cfg.loop_policy_enabled;
-+            LLAMA_LOG_INFO("%s: W4 admission guard = %s (admit_margin=%.2f, ghost_margin=%.2f, reset_mult=%u, host_meta=%.1f KiB, delta_vram=0 B) | W3-6A loop_policy = %s (loop_pow=%.2f, skew=%.2f, layer_meta=%.1f KiB) [active_groups=%zu/%zu, group_roi=%s]\n",
++            LLAMA_LOG_INFO("%s: W4 admission guard = %s (admit_margin=%.2f, ghost_margin=%.2f, reset_mult=%u, m5_adaptive=%s, host_meta=%.1f KiB, delta_vram=0 B) | W3-6A loop_policy = %s (loop_pow=%.2f, skew=%.2f, layer_meta=%.1f KiB) [active_groups=%zu/%zu, group_roi=%s]\n",
 +                __func__, w4_cfg.guard_enabled ? "enabled" : "disabled",
-+                (double) w4_cfg.admit_margin, (double) w4_cfg.ghost_margin, w4_cfg.reset_mult,
++                (double) m5.cur_margin, (double) w4_cfg.ghost_margin, w4_cfg.reset_mult,
++                m5.enabled ? "enabled" : "disabled",
 +                w4_meta_bytes / 1024.0,
 +                w3_lp_on ? "enabled" : "disabled",
 +                (double) w4_cfg.loop_power, (double) w4_cfg.skew_strength,
@@ -5227,7 +5228,7 @@ index ba35af0..568c7a2 100644
 +        if (sched == nullptr) {
 +            return;
 +        }
-+        if (intra_overlap_enabled || deterministic_commit) {
++        if (intra_overlap_enabled || deterministic_commit || m5.enabled) {
 +            ggml_backend_sched_set_post_split_callback(sched, sched_on_post_split, this);
 +        }
 +        if (intra_overlap_enabled) {
@@ -5236,6 +5237,17 @@ index ba35af0..568c7a2 100644
 +    }
 +
 +    void on_post_split(ggml_backend_t split_backend, bool is_cpu_split) {
++        if (m5.enabled && split_backend != nullptr) {
++            if (!is_cpu_split && m5_pending_cpu_exps > 0 && m5_cpu_split_t0 == 0) {
++                m5_cpu_split_t0 = ggml_time_us();
++            } else if (is_cpu_split && m5_pending_cpu_exps > 0) {
++                if (m5_cpu_split_t0 > 0) {
++                    m5.observe_cpu_moe_split((double) (ggml_time_us() - m5_cpu_split_t0), m5_pending_cpu_exps);
++                }
++                m5_cpu_split_t0     = 0;
++                m5_pending_cpu_exps = 0;
++            }
++        }
 +        const bool pcie_busy = is_pcie_quiet();
 +        if (!armed_dma_ops.empty()) {
 +            if (split_backend == nullptr) {
@@ -5253,14 +5265,34 @@ index ba35af0..568c7a2 100644
 +        if (split_backend == nullptr) {
 +            last_cpu_split_empty = false;
 +            last_cpu_map_tensor  = nullptr;
++            if (m5.enabled) {
++                m5_cpu_split_t0     = 0;
++                m5_pending_cpu_exps = 0;
++            }
 +            if (deterministic_commit && !inflight_dma.empty() && inflight_backend != nullptr) {
++                const int64_t t_st0 = m5.enabled ? ggml_time_us() : 0;
 +                for (const auto & d : devices) {
 +                    if (d.backend == inflight_backend && d.fn_upload_sync != nullptr) {
 +                        d.fn_upload_sync(d.backend);
 +                        break;
 +                    }
 +                }
++                if (m5.enabled) {
++                    m5.observe_pcie_stall_us((double) (ggml_time_us() - t_st0));
++                    m5_dma_fire_us   = 0;
++                    m5_dma_fire_exps = 0;
++                }
 +                commit_inflight();
++            }
++            if (m5.enabled && m5_eval_saw_decode_copy) {
++                m5_eval_saw_decode_copy = false;
++                if (m5.on_step_end()) {
++                    for (group & g : groups) {
++                        if (g.n_slots > 0) {
++                            g.lru.w4_admit_margin = m5.cur_margin;
++                        }
++                    }
++                }
 +            }
 +        }
 +    }
@@ -5456,14 +5488,14 @@ index ba35af0..568c7a2 100644
          return devices[groups[layers[il].ig].id].backend;
      }
  
-@@ -679,7 +1262,153 @@ struct llama_moe_cache::impl {
+@@ -679,7 +1294,153 @@ struct llama_moe_cache::impl {
          fwrite(ids.data(), sizeof(int32_t), ids.size(), trace);
      }
  
 +    void load_profile_preload(const char * path) {
 +        std::vector<llama_moe_cache_profile_entry> entries;
 +        if (!llama_moe_cache_parse_profile_json(path, entries)) {
-+            LLAMA_LOG_WARN("%s: failed to load or parse MoE cache profile '%s', falling back to cold start\n", __func__, path);
++            LLAMA_LOG_WARN("%s: failed to load or parse MoE cache profile '%s', falling back to cold start\n", __func__, path ? path : "");
 +            return;
 +        }
 +        const int64_t t0 = ggml_time_us();
@@ -5610,7 +5642,7 @@ index ba35af0..568c7a2 100644
          log_stats();
          if (trace != nullptr) {
              fclose(trace);
-@@ -695,7 +1424,12 @@ struct llama_moe_cache::impl {
+@@ -695,7 +1456,12 @@ struct llama_moe_cache::impl {
          const layer & l = layers[il];
  
          // large batches use most experts of a layer, so they gain little from the cache and would evict the experts used in generation
@@ -5624,7 +5656,7 @@ index ba35af0..568c7a2 100644
              return nullptr;
          }
          GGML_ASSERT(!cpu_part || l.slot_map_cpu != nullptr);
-@@ -709,13 +1443,15 @@ struct llama_moe_cache::impl {
+@@ -709,13 +1475,15 @@ struct llama_moe_cache::impl {
              return nullptr;
          }
          // the scheduler would run the CPU part on a device that offloads such batches from host weights
@@ -5646,7 +5678,7 @@ index ba35af0..568c7a2 100644
          for (const device & d : devices) {
              if (ggml_backend_offload_op(d.backend, &probe)) {
                  return nullptr;
-@@ -729,24 +1465,33 @@ struct llama_moe_cache::impl {
+@@ -729,24 +1497,33 @@ struct llama_moe_cache::impl {
          return it != bindings.end() ? it->second.cached : nullptr;
      }
  
@@ -5683,7 +5715,7 @@ index ba35af0..568c7a2 100644
              n++;
          }
  
-@@ -771,8 +1516,10 @@ struct llama_moe_cache::impl {
+@@ -771,8 +1548,10 @@ struct llama_moe_cache::impl {
          }
          const int32_t il      = it->second.first;
          const bool    has_cpu = it->second.second;
@@ -5696,7 +5728,7 @@ index ba35af0..568c7a2 100644
  
          GGML_ASSERT(backend == devices[g.id].backend);
  
-@@ -800,26 +1547,247 @@ struct llama_moe_cache::impl {
+@@ -800,26 +1579,283 @@ struct llama_moe_cache::impl {
          GGML_ASSERT(sel->op == GGML_OP_RESHAPE); // of the [n_expert_used, n_tokens] ids, see build_lookup
  
          const int32_t n_used = (int32_t) sel->src[0]->ne[0];
@@ -5711,19 +5743,43 @@ index ba35af0..568c7a2 100644
 +            ids_ptr = ids.data();
 +        }
 +        ggml_tensor * cur_weights = nullptr;
-+        if (top_p_enabled) {
-+            const auto it_w = weights_of_lookup.find(lookup);
-+            if (it_w != weights_of_lookup.end() && it_w->second.sel == sel) {
-+                cur_weights = it_w->second.weights;
++        if (top_p_enabled && n_tok <= 8 && n_used > top_p_min_k) {
++            // Bug A10 fix: resolve cur_weights directly from the executing graph first so graph reuse
++            // (can_reuse / reserve / prefill) or map clears can never dereference a stale/foreign tensor.
++            cur_weights = llama_moe_cache_resolve_weights_in_graph(graph, sel, n_sel);
++            if (cur_weights == nullptr) {
++                const auto it_w = weights_of_lookup.find(lookup);
++                if (it_w != weights_of_lookup.end() && it_w->second.sel == sel) {
++                    ggml_tensor * cand = it_w->second.weights;
++                    if (cand != nullptr &&
++                        !llama_moe_cache_tensor_in_graph(graph, cand) &&
++                        llama_moe_cache_weights_matches_sel(cand, sel)) {
++                        cur_weights = cand;
++                    }
++                }
 +            }
 +        }
-+        const bool use_top_p = top_p_enabled && n_tok <= 8 &&
++        ggml_backend_buffer_t cur_weights_buf = nullptr;
++        if (cur_weights != nullptr) {
++            const ggml_tensor * w_base = cur_weights;
++            int w_depth = 0;
++            while (w_base->view_src != nullptr && w_depth < 16) {
++                w_base = w_base->view_src;
++                w_depth++;
++            }
++            cur_weights_buf = cur_weights->buffer != nullptr ? cur_weights->buffer : w_base->buffer;
++        }
++        const bool cur_weights_is_host    = cur_weights_buf != nullptr && ggml_backend_buffer_is_host(cur_weights_buf);
++        const bool cur_weights_on_backend = cur_weights_buf != nullptr && !cur_weights_is_host &&
++                                            ggml_backend_supports_buft(backend, ggml_backend_buffer_get_type(cur_weights_buf));
++        const bool use_top_p = top_p_enabled && n_tok <= 8 && n_used > top_p_min_k &&
 +                               cur_weights != nullptr && cur_weights->data != nullptr &&
 +                               cur_weights->type == GGML_TYPE_F32 &&
 +                               ggml_is_contiguous(cur_weights) &&
-+                               (size_t) ggml_nelements(cur_weights) == n_sel;
++                               (size_t) ggml_nelements(cur_weights) == n_sel &&
++                               (cur_weights_is_host || cur_weights_on_backend);
 +        float * wts_ptr = nullptr;
-+        if (use_top_p) {
++        if (use_top_p && cur_weights_on_backend) {
 +            if (sel_wts_pinned != nullptr && n_sel <= (size_t) ggml_nelements(sel_wts_pinned)) {
 +                wts_ptr = (float *) sel_wts_pinned->data;
 +            } else {
@@ -5769,9 +5825,9 @@ index ba35af0..568c7a2 100644
 +                               dev.fn_upload_async != nullptr && dev.fn_upload_record != nullptr &&
 +                               dev.fn_upload_ready != nullptr && dev.fn_upload_sync != nullptr;
 +
-+        // Queue D2H read of router ids (and weights when top-p pruning is active) first so GPU starts transferring immediately
++        // Queue D2H read of router ids (and device weights when top-p pruning is active) first so GPU starts transferring immediately
 +        ggml_backend_tensor_get_async(backend, sel, ids_ptr, 0, ggml_nbytes(sel));
-+        if (use_top_p) {
++        if (use_top_p && cur_weights_on_backend) {
 +            ggml_backend_tensor_get_async(backend, cur_weights, wts_ptr, 0, ggml_nbytes(cur_weights));
 +        }
 +
@@ -5789,10 +5845,24 @@ index ba35af0..568c7a2 100644
 +        if (can_defer) {
 +            if (!inflight_dma.empty() && inflight_backend == backend) {
 +                if (deterministic_commit) {
++                    const int64_t t_st0 = m5.enabled ? ggml_time_us() : 0;
 +                    dev.fn_upload_sync(backend);
++                    if (m5.enabled) {
++                        m5.observe_pcie_stall_us((double) (ggml_time_us() - t_st0));
++                        m5_dma_fire_us   = 0;
++                        m5_dma_fire_exps = 0;
++                    }
 +                    commit_inflight();
 +                } else if (dev.fn_upload_ready(backend)) {
++                    if (m5.enabled) {
++                        const double elapsed = m5_dma_fire_us > 0 ? (double) (ggml_time_us() - m5_dma_fire_us) : 0.0;
++                        m5.observe_dma_poll(true, elapsed, m5_dma_fire_exps);
++                        m5_dma_fire_us   = 0;
++                        m5_dma_fire_exps = 0;
++                    }
 +                    commit_inflight();
++                } else if (m5.enabled) {
++                    m5.observe_dma_poll(false, 0.0, 0);
 +                }
 +            }
 +            if (!pcie_busy && inflight_dma.empty() && armed_dma_ops.empty() && !staged_to_copy.empty()) {
@@ -5859,6 +5929,10 @@ index ba35af0..568c7a2 100644
 +                    dev.fn_upload_async(backend, op.bank, stg_base + op.staging_off, op.bank_off, op.bytes);
 +                }
 +                dev.fn_upload_record(backend);
++                if (m5.enabled) {
++                    m5_dma_fire_us   = ggml_time_us();
++                    m5_dma_fire_exps = dma_items.size();
++                }
 +                inflight_dma = std::move(dma_items);
 +                inflight_backend = backend;
 +            }
@@ -5890,19 +5964,13 @@ index ba35af0..568c7a2 100644
 +            return !pending_keys.empty() && pending_keys.count(make_pkey(l_phys.ig, g.lru.make_key(p_il, e))) > 0;
 +        };
 +
-+        // Slice O1: filter out tail experts zeroed by dynamic top-p in topk_moe_cuda
++        // Slice O1: filter out tail experts zeroed by dynamic top-p in topk_moe_cuda (with finite/non-degenerate guard)
 +        const int32_t * plan_ids = ids_ptr;
 +        size_t n_pruned_here = 0;
 +        if (use_top_p) {
++            const float * wts_read = cur_weights_is_host ? (const float *) cur_weights->data : wts_ptr;
 +            active_ids.resize(n_sel);
-+            for (size_t i = 0; i < n_sel; ++i) {
-+                if (wts_ptr[i] == 0.0f) {
-+                    active_ids[i] = -1;
-+                    n_pruned_here++;
-+                } else {
-+                    active_ids[i] = ids_ptr[i];
-+                }
-+            }
++            n_pruned_here = llama_moe_cache_filter_top_p_ids(ids_ptr, wts_read, n_tok, n_used, active_ids.data());
 +            plan_ids = active_ids.data();
 +        }
 +
@@ -5950,21 +6018,30 @@ index ba35af0..568c7a2 100644
          if (has_cpu) {
              int32_t * cpu_map = (int32_t *) l.cpu_map->data;
              for (int32_t e : l.cpu_experts) {
-@@ -830,12 +1798,19 @@ struct llama_moe_cache::impl {
+@@ -830,12 +1866,28 @@ struct llama_moe_cache::impl {
                  cpu_map[f.expert] = f.expert;
                  l.cpu_experts.push_back(f.expert);
              }
 +            last_cpu_split_empty = intra_overlap_enabled && l.cpu_experts.empty();
 +            last_cpu_map_tensor  = l.cpu_map;
++            if (m5.enabled) {
++                m5_pending_cpu_exps = l.cpu_experts.size();
++                m5_cpu_split_t0     = 0;
++            }
 +        } else {
 +            last_cpu_split_empty = false;
 +            last_cpu_map_tensor  = nullptr;
++            if (m5.enabled) {
++                m5_pending_cpu_exps = 0;
++                m5_cpu_split_t0     = 0;
++            }
          }
  
 -        // upload the missing experts, consecutive experts going to consecutive slots are uploaded together
 +        const int64_t mt2 = moe_prof ? ggml_time_us() : 0;
 +
 +        // upload any synchronous missing experts (cold warmup or non-deferred path)
++        const int64_t m5_sync_t0 = (m5.enabled && is_steady && !fills.empty()) ? ggml_time_us() : 0;
          size_t bytes = 0;
 -        for (size_t ip = 0; ip < l.experts.size(); ++ip) {
 -            const ggml_tensor * w    = l.experts[ip];
@@ -5973,9 +6050,17 @@ index ba35af0..568c7a2 100644
              ggml_tensor       * bank = g.banks[ip];
              const size_t expert_size = w->nb[2];
              for (size_t i = 0; i < fills.size();) {
-@@ -849,37 +1824,105 @@ struct llama_moe_cache::impl {
+@@ -848,38 +1900,123 @@ struct llama_moe_cache::impl {
+                 i += n;
              }
          }
++        if (m5.enabled && n_tok <= 8) {
++            if (m5_sync_t0 > 0) {
++                m5.observe_pcie_stall_us((double) (ggml_time_us() - m5_sync_t0));
++            }
++            m5_eval_saw_decode_copy = true;
++            m5.observe_layer_plan(n_hit, is_steady ? fills.size() : 0u, n_def_here, cpu.size(), n_admit_rejected, g.lru.last_plan_ghost_hits);
++        }
  
 -        stats & st = ids.size() <= (size_t) 8*n_expert_used ? stats_small : stats_large;
 -        st.hits   += n_hit;
@@ -5995,7 +6080,7 @@ index ba35af0..568c7a2 100644
 +        if (use_top_p && use_neg_skip && n_pruned_here > 0) {
 +            int32_t * slots = g.lru.slot_map[pil];
 +            for (size_t i = 0; i < n_sel; ++i) {
-+                if (wts_ptr[i] == 0.0f) {
++                if (active_ids[i] < 0) {
 +                    const int32_t e = ids_ptr[i];
 +                    if (e >= 0 && e < g.lru.n_expert && g.lru.seen[e] != g.lru.seen_gen && slots[e] >= 0) {
 +                        l_phys.masked_slots.push_back({ e, slots[e] });
@@ -6083,6 +6168,16 @@ index ba35af0..568c7a2 100644
 +        }
 +        if (!emitted_any && stats_stderr_mode > 0) {
 +            log("ubatch <= 8", stats_small, true);
++        }
++        if (m5.enabled && m5.total_steps > 0) {
++            char buf[512];
++            snprintf(buf, sizeof(buf),
++                "[ORION_W4] M5 adaptive_margin: steps=%llu updates=%llu admit_margin=%.3f (min=%.3f, max=%.3f, up=%llu, down=%llu) async_hide=%.3f cpu_exp_us=%.1f dma_exp_us=%.1f stall_us=%.1f\n",
++                (unsigned long long) m5.total_steps, (unsigned long long) m5.total_updates,
++                (double) m5.cur_margin, (double) m5.min_margin_seen, (double) m5.max_margin_seen,
++                (unsigned long long) m5.step_up_count, (unsigned long long) m5.step_down_count,
++                m5.ewma_async_hide, m5.ewma_cpu_per_exp_us, m5.ewma_dma_per_exp_us, m5.ewma_pcie_stall_us);
++            emit_line(buf);
          }
      }
  };
@@ -6094,7 +6189,7 @@ index ba35af0..568c7a2 100644
  }
  
  llama_moe_cache::~llama_moe_cache() = default;
-@@ -888,6 +1931,10 @@ ggml_tensor * llama_moe_cache::get_experts(const ggml_tensor * w) const {
+@@ -888,6 +2025,10 @@ ggml_tensor * llama_moe_cache::get_experts(const ggml_tensor * w) const {
      return pimpl->get_experts(w);
  }
  
@@ -6105,7 +6200,7 @@ index ba35af0..568c7a2 100644
  llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * selected_experts) const {
      const int32_t il = layer.il;
      ggml_context * ctx0 = g.ctx0;
-@@ -930,6 +1977,12 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
+@@ -930,6 +2071,12 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
      if (!ggml_backend_supports_op(pimpl->backend(il), slots)) {
          return {};
      }
@@ -6118,7 +6213,7 @@ index ba35af0..568c7a2 100644
      ggml_backend_sched_set_tensor_backend(g.sched, slots, pimpl->backend(il));
      g.cb(slots, "ffn_moe_slots", il);
  
-@@ -970,6 +2023,22 @@ int64_t llama_moe_cache::copy_experts(ggml_backend_t backend, const ggml_tensor
+@@ -970,6 +2117,22 @@ int64_t llama_moe_cache::copy_experts(ggml_backend_t backend, const ggml_tensor
      return pimpl->copy_experts(backend, w, dst, e, last);
  }
  
@@ -7364,10 +7459,10 @@ index fabf0a0..aecfba8 100644
  
 diff --git a/src/llama-moe-cache-policy.h b/src/llama-moe-cache-policy.h
 new file mode 100644
-index 0000000..ff5befd
+index 0000000..f04cbfe
 --- /dev/null
 +++ b/src/llama-moe-cache-policy.h
-@@ -0,0 +1,1027 @@
+@@ -0,0 +1,1381 @@
 +#pragma once
 +
 +#include "ggml.h"
@@ -7395,6 +7490,7 @@ index 0000000..ff5befd
 +    bool     loop_policy_enabled = true;  // ORION_DISABLE_W3_LOOP_MOE_POLICY=1 disables (auto-scoped to looped / wide-quant models)
 +    float    skew_strength       = 0.0f;  // ORION_W3_MOE_SKEW_STRENGTH in [0.0, 2.0] (opt-in default 0.0)
 +    float    loop_power          = 0.30f; // ORION_W3_MOE_LOOP_POWER in [0.0, 1.5]
++    bool     m5_adaptive_margin  = false; // ORION_W4_M5_ADAPTIVE_MARGIN=1 enables closed-loop admit_margin(t) (opt-in default OFF)
 +};
 +
 +static inline float llama_moe_cache_parse_env_float_ascii(const char * s, float fallback) {
@@ -7441,8 +7537,355 @@ index 0000000..ff5befd
 +    cfg.loop_power = std::clamp(
 +        llama_moe_cache_parse_env_float_ascii(std::getenv("ORION_W3_MOE_LOOP_POWER"), 0.30f),
 +        0.0f, 1.5f);
++    const char * e_m5 = std::getenv("ORION_W4_M5_ADAPTIVE_MARGIN");
++    cfg.m5_adaptive_margin = (e_m5 != nullptr && e_m5[0] != '\0' && e_m5[0] != '0');
 +    return cfg;
 +}
++
++// Slice O1 (Bug A10 fix): Graph-structural verification and safe top-p filtering helpers.
++// Prevents stale/aliased per-layer cur_weights pointers across graph reuse (can_reuse / reserve / prefill)
++// and guards against reading weights computed in the same split or degenerate/non-finite weight rows.
++static inline bool llama_moe_cache_tensor_in_graph(const struct ggml_cgraph * graph, const struct ggml_tensor * t) {
++    if (graph == nullptr || t == nullptr) {
++        return false;
++    }
++    const struct ggml_tensor * base = t;
++    int depth = 0;
++    while (base->view_src != nullptr && depth < 16) {
++        base = base->view_src;
++        depth++;
++    }
++    const int n_nodes = ggml_graph_n_nodes(const_cast<struct ggml_cgraph *>(graph));
++    for (int i = 0; i < n_nodes; ++i) {
++        const struct ggml_tensor * nd = ggml_graph_node(const_cast<struct ggml_cgraph *>(graph), i);
++        if (nd == t || nd == base) {
++            return true;
++        }
++    }
++    return false;
++}
++
++static inline bool llama_moe_cache_weights_matches_sel(const struct ggml_tensor * weights, const struct ggml_tensor * sel) {
++    if (weights == nullptr || sel == nullptr || sel->op != GGML_OP_RESHAPE || sel->src[0] == nullptr) {
++        return false;
++    }
++    const struct ggml_tensor * sel_2d  = sel->src[0];
++    const struct ggml_tensor * raw_sel = (sel_2d->op == GGML_OP_CONT && sel_2d->src[0] != nullptr) ? sel_2d->src[0] : sel_2d;
++    const struct ggml_tensor * cur     = weights;
++    for (int depth = 0; depth < 12 && cur != nullptr; ++depth) {
++        if (cur->op == GGML_OP_GET_ROWS) {
++            return cur->src[1] == raw_sel || cur->src[1] == sel_2d;
++        }
++        if (cur->op == GGML_OP_RESHAPE || cur->op == GGML_OP_SCALE || cur->op == GGML_OP_DIV ||
++            cur->op == GGML_OP_SOFT_MAX || cur->op == GGML_OP_CONT || cur->op == GGML_OP_VIEW) {
++            cur = cur->src[0];
++        } else {
++            return false;
++        }
++    }
++    return false;
++}
++
++static inline struct ggml_tensor * llama_moe_cache_resolve_weights_in_graph(
++        const struct ggml_cgraph * graph, const struct ggml_tensor * sel, size_t n_sel) {
++    if (graph == nullptr || sel == nullptr || n_sel == 0) {
++        return nullptr;
++    }
++    const int n_nodes = ggml_graph_n_nodes(const_cast<struct ggml_cgraph *>(graph));
++    for (int i = 0; i < n_nodes; ++i) {
++        const struct ggml_tensor * nd = ggml_graph_node(const_cast<struct ggml_cgraph *>(graph), i);
++        if (nd == nullptr || nd->op != GGML_OP_MUL) {
++            continue;
++        }
++        for (int s = 0; s < 2; ++s) {
++            struct ggml_tensor * cand = nd->src[s];
++            if (cand == nullptr || cand->type != GGML_TYPE_F32 || !ggml_is_contiguous(cand) ||
++                (size_t) ggml_nelements(cand) != n_sel) {
++                continue;
++            }
++            if (!llama_moe_cache_tensor_in_graph(graph, cand) &&
++                llama_moe_cache_weights_matches_sel(cand, sel)) {
++                return cand;
++            }
++        }
++    }
++    return nullptr;
++}
++
++static inline size_t llama_moe_cache_filter_top_p_ids(
++        const int32_t * ids_in, const float * wts_in, int64_t n_tok, int32_t n_used, int32_t * ids_out) {
++    if (ids_in == nullptr || wts_in == nullptr || ids_out == nullptr || n_tok <= 0 || n_used <= 0) {
++        return 0u;
++    }
++    size_t n_pruned = 0u;
++    for (int64_t t = 0; t < n_tok; ++t) {
++        const size_t base = (size_t) t * (size_t) n_used;
++        bool all_finite = true;
++        int32_t n_nonzero = 0;
++        for (int32_t k = 0; k < n_used; ++k) {
++            const float w = wts_in[base + (size_t) k];
++            if (!std::isfinite(w)) {
++                all_finite = false;
++                break;
++            }
++            if (w != 0.0f) {
++                n_nonzero++;
++            }
++        }
++        // Safety guard: never prune a token whose weight row is degenerate (all-zero) or non-finite
++        if (!all_finite || n_nonzero == 0) {
++            for (int32_t k = 0; k < n_used; ++k) {
++                ids_out[base + (size_t) k] = ids_in[base + (size_t) k];
++            }
++            continue;
++        }
++        for (int32_t k = 0; k < n_used; ++k) {
++            if (wts_in[base + (size_t) k] == 0.0f) {
++                ids_out[base + (size_t) k] = -1;
++                n_pruned++;
++            } else {
++                ids_out[base + (size_t) k] = ids_in[base + (size_t) k];
++            }
++        }
++    }
++    return n_pruned;
++}
++
++// Exact CPU reference of topk_moe_cuda dynamic cumulative-weight top-p pruning + renormalization (Slice O1)
++static inline size_t llama_moe_cache_top_p_prune_and_renorm(
++        const float * raw_weights, float * out_weights, int32_t n_used,
++        float top_p, int32_t min_k, bool with_norm, float clamp_val = 6.103515625e-5f) {
++    if (raw_weights == nullptr || out_weights == nullptr || n_used <= 0) {
++        return 0u;
++    }
++    const int32_t eff_min_k = std::max<int32_t>(1, min_k);
++    float total_w = 0.0f;
++    for (int32_t i = 0; i < n_used; ++i) {
++        out_weights[i] = raw_weights[i];
++        total_w += raw_weights[i];
++    }
++    size_t n_pruned = 0u;
++    if (top_p > 0.0f && top_p < 1.0f && n_used > eff_min_k) {
++        for (int32_t i = 0; i < n_used; ++i) {
++            const float my_w = raw_weights[i];
++            float cum_before = 0.0f;
++            int32_t rank_w = 0;
++            for (int32_t j = 0; j < n_used; ++j) {
++                const float wj = raw_weights[j];
++                if (wj > my_w || (wj == my_w && j < i)) {
++                    rank_w++;
++                    cum_before += wj;
++                }
++            }
++            const bool keep = (rank_w < eff_min_k) || (cum_before < top_p * total_w);
++            if (!keep) {
++                out_weights[i] = 0.0f;
++                n_pruned++;
++            }
++        }
++    }
++    if (with_norm) {
++        float wt_sum = 0.0f;
++        for (int32_t i = 0; i < n_used; ++i) {
++            wt_sum += out_weights[i];
++        }
++        wt_sum = std::max(wt_sum, clamp_val);
++        const float inv_sum = 1.0f / wt_sum;
++        for (int32_t i = 0; i < n_used; ++i) {
++            out_weights[i] *= inv_sum;
++        }
++    }
++    return n_pruned;
++}
++
++// Slice M5: Closed-loop W4 admission margin controller (opt-in ORION_W4_M5_ADAPTIVE_MARGIN=1, default OFF).
++// Updates w4_admit_margin every 32 decode steps from host-side PCIe stall / async-hide telemetry vs CPU MoE cost
++// with zero extra CUDA synchronization, smoothly clamping margin in [0.85f, 1.50f].
++struct llama_moe_cache_m5_controller {
++    static constexpr uint32_t kWindowSteps = 32u;
++    static constexpr float    kMinMargin   = 0.85f;
++    static constexpr float    kMaxMargin   = 1.50f;
++    static constexpr float    kStepUp      = 0.05f;
++    static constexpr float    kStepDown    = 0.03f;
++    static constexpr double   kEwmaAlpha   = 0.25;
++
++    bool     enabled             = false;
++    float    base_margin         = 1.0f;
++    float    cur_margin          = 1.0f;
++    float    min_margin_seen     = 1.0f;
++    float    max_margin_seen     = 1.0f;
++    uint32_t window_steps        = 0u;
++    uint64_t total_steps         = 0u;
++    uint64_t total_updates       = 0u;
++    uint64_t step_up_count       = 0u;
++    uint64_t step_down_count     = 0u;
++
++    // 32-step window accumulators
++    double   win_pcie_stall_us   = 0.0;
++    double   win_cpu_moe_us      = 0.0;
++    uint64_t win_cpu_exps        = 0u;
++    uint64_t win_dma_ready       = 0u;
++    uint64_t win_dma_busy        = 0u;
++    uint64_t win_sync_fills      = 0u;
++    uint64_t win_def_fills       = 0u;
++    uint64_t win_admit_rejected  = 0u;
++    uint64_t win_ghost_hits      = 0u;
++    uint64_t win_total_lookups   = 0u;
++
++    // Smoothed EWMA telemetry
++    double   ewma_pcie_stall_us  = 0.0;
++    double   ewma_cpu_per_exp_us = 0.0;
++    double   ewma_dma_per_exp_us = 0.0;
++    double   ewma_async_hide     = 1.0;
++    bool     has_cpu_ewma        = false;
++    bool     has_dma_ewma        = false;
++
++    void configure(bool enable, float initial_margin) {
++        enabled         = enable;
++        base_margin     = enable ? std::clamp(initial_margin, kMinMargin, kMaxMargin) : initial_margin;
++        cur_margin      = base_margin;
++        min_margin_seen = cur_margin;
++        max_margin_seen = cur_margin;
++        window_steps    = 0u;
++        total_steps     = 0u;
++        total_updates   = 0u;
++        step_up_count   = 0u;
++        step_down_count = 0u;
++        reset_window();
++        ewma_pcie_stall_us  = 0.0;
++        ewma_cpu_per_exp_us = 0.0;
++        ewma_dma_per_exp_us = 0.0;
++        ewma_async_hide     = 1.0;
++        has_cpu_ewma        = false;
++        has_dma_ewma        = false;
++    }
++
++    void reset_window() {
++        win_pcie_stall_us  = 0.0;
++        win_cpu_moe_us     = 0.0;
++        win_cpu_exps       = 0u;
++        win_dma_ready      = 0u;
++        win_dma_busy       = 0u;
++        win_sync_fills     = 0u;
++        win_def_fills      = 0u;
++        win_admit_rejected = 0u;
++        win_ghost_hits     = 0u;
++        win_total_lookups  = 0u;
++        window_steps       = 0u;
++    }
++
++    void observe_pcie_stall_us(double us) {
++        if (enabled && std::isfinite(us) && us > 0.0) {
++            win_pcie_stall_us += us;
++        }
++    }
++
++    void observe_cpu_moe_split(double us, size_t n_exps) {
++        if (enabled && n_exps > 0u && std::isfinite(us) && us > 0.0) {
++            win_cpu_moe_us += us;
++            win_cpu_exps   += (uint64_t) n_exps;
++        }
++    }
++
++    void observe_dma_poll(bool ready, double elapsed_us, size_t n_exps) {
++        if (!enabled) {
++            return;
++        }
++        if (ready) {
++            win_dma_ready++;
++            if (n_exps > 0u && std::isfinite(elapsed_us) && elapsed_us > 0.0) {
++                const double per_exp = elapsed_us / (double) n_exps;
++                ewma_dma_per_exp_us = has_dma_ewma
++                    ? ((1.0 - kEwmaAlpha) * ewma_dma_per_exp_us + kEwmaAlpha * per_exp)
++                    : per_exp;
++                has_dma_ewma = true;
++            }
++        } else {
++            win_dma_busy++;
++        }
++    }
++
++    void observe_layer_plan(
++            size_t n_hits, size_t n_sync_fills, size_t n_def_fills,
++            size_t n_cpu, size_t n_rejected, size_t n_ghost_hits) {
++        if (!enabled) {
++            return;
++        }
++        win_sync_fills     += (uint64_t) n_sync_fills;
++        win_def_fills      += (uint64_t) n_def_fills;
++        win_admit_rejected += (uint64_t) n_rejected;
++        win_ghost_hits     += (uint64_t) n_ghost_hits;
++        win_total_lookups  += (uint64_t) (n_hits + n_sync_fills + n_cpu);
++    }
++
++    bool on_step_end() {
++        if (!enabled) {
++            return false;
++        }
++        window_steps++;
++        total_steps++;
++        if (window_steps < kWindowSteps) {
++            return false;
++        }
++
++        const double stall_per_step = win_pcie_stall_us / (double) window_steps;
++        ewma_pcie_stall_us = (total_updates == 0u)
++            ? stall_per_step
++            : ((1.0 - kEwmaAlpha) * ewma_pcie_stall_us + kEwmaAlpha * stall_per_step);
++
++        const uint64_t dma_polls   = win_dma_ready + win_dma_busy;
++        const uint64_t total_fills = win_sync_fills + win_def_fills;
++        if (dma_polls > 0u || total_fills > 0u) {
++            const double poll_hide = dma_polls > 0u ? ((double) win_dma_ready / (double) dma_polls) : 1.0;
++            const double fill_hide = total_fills > 0u ? ((double) win_def_fills / (double) total_fills) : 1.0;
++            const double obs_hide  = std::clamp(poll_hide * fill_hide, 0.0, 1.0);
++            ewma_async_hide = (1.0 - kEwmaAlpha) * ewma_async_hide + kEwmaAlpha * obs_hide;
++        }
++
++        if (win_cpu_exps > 0u && win_cpu_moe_us > 0.0) {
++            const double obs_cpu = win_cpu_moe_us / (double) win_cpu_exps;
++            ewma_cpu_per_exp_us = has_cpu_ewma
++                ? ((1.0 - kEwmaAlpha) * ewma_cpu_per_exp_us + kEwmaAlpha * obs_cpu)
++                : obs_cpu;
++            has_cpu_ewma = true;
++        }
++
++        const double exposed_dma_us   = (1.0 - ewma_async_hide) * (has_dma_ewma ? ewma_dma_per_exp_us : 0.0);
++        const double sync_per_fill_us = win_sync_fills > 0u ? (win_pcie_stall_us / (double) win_sync_fills) : 0.0;
++        const double c_fill_exp_us    = std::max(exposed_dma_us, sync_per_fill_us);
++
++        const bool pcie_pressure =
++            (win_pcie_stall_us > 50.0) ||
++            (ewma_async_hide < 0.75) ||
++            (has_cpu_ewma && c_fill_exp_us > ewma_cpu_per_exp_us);
++
++        const double ghost_rate = win_total_lookups > 0u
++            ? ((double) (win_ghost_hits > 0u ? win_ghost_hits : win_admit_rejected) / (double) win_total_lookups)
++            : 0.0;
++
++        const bool can_relax =
++            (win_pcie_stall_us <= 1.0) &&
++            (ewma_async_hide >= 0.90) &&
++            (!has_cpu_ewma || c_fill_exp_us < 0.5 * ewma_cpu_per_exp_us);
++
++        if (pcie_pressure) {
++            cur_margin = std::clamp(cur_margin + kStepUp, kMinMargin, kMaxMargin);
++            step_up_count++;
++        } else if (can_relax && ghost_rate > 0.12) {
++            cur_margin = std::clamp(cur_margin - kStepDown, kMinMargin, kMaxMargin);
++            step_down_count++;
++        } else if (can_relax && cur_margin > base_margin + 1e-4f) {
++            cur_margin = std::clamp(std::max(base_margin, cur_margin - kStepDown), kMinMargin, kMaxMargin);
++            step_down_count++;
++        }
++
++        min_margin_seen = std::min(min_margin_seen, cur_margin);
++        max_margin_seen = std::max(max_margin_seen, cur_margin);
++        total_updates++;
++        reset_window();
++        return true;
++    }
++};
 +
 +// Slice W3-6A: Lagrange Zipf-MRC (gamma ~ 0.26) value-per-MiB weight for multi-group VRAM splitting.
 +// Optimal group budget scales as P_g * (R_bar / B_rel)^(gamma/(1-gamma)) with gamma/(1-gamma) = 0.35,
@@ -7686,6 +8129,7 @@ index 0000000..ff5befd
 +    std::vector<int32_t> ghost_ring;       // [ghost_cap] circular ring of keys, -1 if unused
 +    int32_t              ghost_head        = 0;
 +    int32_t              ghost_size        = 0;
++    size_t               last_plan_ghost_hits = 0;
 +
 +    // Slice W3-6A: online per-layer loop multiplicity & power-law skew tracking (host RAM only, 0 B VRAM)
 +    bool                  w3_loop_policy_enabled = true;
@@ -8332,10 +8776,14 @@ index 0000000..ff5befd
 +        // so consecutive experts often get consecutive slots and one upload
 +        std::sort(misses.begin(), misses.end());
 +        const bool use_w3 = w3_loop_policy_active();
++        size_t n_ghost_hits = 0;
 +        for (int32_t e : misses) {
 +            const int32_t key = make_key(il, e);
 +            const bool guard_active = w4_guard_enabled && n_filled == n_slots && use_neg_skip && has_cpu;
 +            const bool is_ghost     = guard_active && in_ghost[key] == 1;
++            if (is_ghost) {
++                n_ghost_hits++;
++            }
 +
 +            // W3-6A cold-start 2-hit filter: avoid polluting empty GPU slots with 1-hit tail noise
 +            // (strictly gated by use_neg_skip && has_cpu so no-CPU-fallback paths never drop experts)
@@ -8389,6 +8837,7 @@ index 0000000..ff5befd
 +            fills.push_back({ e, s });
 +        }
 +        clock[il] += n_tokens;
++        last_plan_ghost_hits = n_ghost_hits;
 +        if (n_admit_rejected_out != nullptr) {
 +            *n_admit_rejected_out = n_admit_rejected;
 +        }
