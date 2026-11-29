@@ -1,0 +1,134 @@
+# Lossless Speculative Drafter & 9-Pillar BF16 imatrix Training Kits
+
+Reproducible training, calibration, and statistical gating scripts extracted from **rooflab** (`orion-opt-lab`) Wave 5. All scripts run offline CPU self-tests (`--self-test`) with zero GPU or network access, enforce `RLIMIT_CORE=0` and `allow_nan=False` strict JSON, and gate every export on held-out out-of-distribution (OOD) acceptance length (`E[tau]`) or held-out KL-Divergence (`KLD`).
+
+For already-trained weights and ready-to-run `vLLM` / `SGLang` / `llama-server` deployment commands, see **[docs/DRAFTERS.md](../../docs/DRAFTERS.md)** and **[kits/chandra2_rtx3090/](../chandra2_rtx3090/)**.
+
+---
+
+## Contents
+
+| Script | Purpose | Key Reproduced Artifact / Output |
+| :--- | :--- | :--- |
+| **[train_chandra2_mmflash_dpace_a100.py](train_chandra2_mmflash_dpace_a100.py)** | Multimodal Block-Diffusion (`DFlash`) drafter training with Visual-Grounding Forward-KL + AngelSpec D-PACE (`rho=0.5`) | [`Scientist42/chandra-ocr-2-mmflash-dpace`](https://huggingface.co/Scientist42/chandra-ocr-2-mmflash-dpace) (`5`-domain mean `E[tau]`: `1.6090 -> 5.0041`) |
+| **[train_gemma4_qat_mtp_dpace_a100.py](train_gemma4_qat_mtp_dpace_a100.py)** | QAT-only Gemma-4 Multi-Token Prediction (MTP) LoRA distillation with on-policy GKD + D-PACE (`rho=0.5`), SHA-256 provenance guard, and offline `--apply-lora-npz` GGUF merger | [`Scientist42/gemma-4-26B-A4B-it-mtp-dpace-Q4_0-GGUF`](https://huggingface.co/Scientist42/gemma-4-26B-A4B-it-mtp-dpace-Q4_0-GGUF) (`5`-domain mean `E[tau]`: `2.5191 -> 2.8455`) |
+| **[job_w5_universal_bf16_imatrix.py](job_w5_universal_bf16_imatrix.py)** | Universal BF16/F16 (or `Q8_0 > 85 GiB`) 9-pillar importance matrix builder & two-stage reference-logit `llama-perplexity --kl-divergence` `SHIP_PASS` gate | Portable `< 40 MiB` `.imatrix.gguf` + `imatrix_kld_report.json` + `corpus_manifest.json` |
+
+All three scripts auto-detect Colab (`/content`) vs. local Linux/workstation (`./`), and respect `ORION_WORK_ROOT` to override the root working directory.
+
+---
+
+## 0. Fast Offline Verification (CPU-Only, 0 GPU)
+
+Run the built-in self-tests before spending any GPU compute:
+
+```bash
+python3 -W error kits/training/train_chandra2_mmflash_dpace_a100.py --self-test
+python3 -W error kits/training/train_gemma4_qat_mtp_dpace_a100.py --self-test
+python3 -W error kits/training/job_w5_universal_bf16_imatrix.py --self-test
+```
+
+Expected checks: `7/7`, `8/8`, and `10/10` PASS respectively (`np` required; PyTorch tensor parity checks activate automatically when `torch` is installed).
+
+---
+
+## 1. `train_chandra2_mmflash_dpace_a100.py` (Chandra-OCR-2 MMFlash D-PACE)
+
+Distills a vision-free block-diffusion drafter warm-started from `FSCCS/Qwen3.5-4B-MMFlash` (`DFlashDraftModel`, `block_size=16`, `target_layer_ids=[1, 8, 15, 22, 29]`, ~537M params) against a 100% frozen `datalab-to/chandra-ocr-2` BF16 teacher (`0.00%` target drift), weighting tokens by visual-grounding KL (`p_img` vs. `p_noimg`) combined with D-PACE prefix weights (`rho=0.5`) over tiled `V=248,320` logsumexp.
+
+Exports drop-in Hugging Face Safetensors plus `sglang_launch_rtx3090.sh` / `vllm_launch_rtx3090.sh` ONLY when all 5 unseen OOD OCR domains (`de_docs`, `math_latex`, `tables_html`, `handwriting_forms`, `en_papers`) pass `PASS_EXPORT_APPROVED`.
+
+### GPU Profiles & Commands
+
+`probe_gpu_profile` automatically adapts batch size, gradient accumulation, gradient checkpointing, and vocab tile size to your GPU VRAM:
+
+- **Colab A100-80GB / 40GB:** `batch_size=4, grad_accum=4` (`80 GB`) or `batch_size=2, grad_accum=8` (`40 GB`), `vocab_chunk=8192`.
+- **Colab L4-24GB or Local RTX 3090 (24 GiB `sm_86`):** `grad_ckpt=True, batch_size=1, grad_accum=16, vocab_chunk=4096`. Ensure BF16/Flash deps fit cleanly in 24 GiB; reduce `--max-seq-len` or `--max-image-pixels` if sharing VRAM with a display server.
+
+```bash
+# Dependencies
+pip install -U torch transformers huggingface_hub safetensors datasets pillow
+
+# Local RTX 3090 or Colab A100/L4 run (set HF_TOKEN if pulling gated assets)
+python3 kits/training/train_chandra2_mmflash_dpace_a100.py \
+  --out-dir ./out_chandra2_mmflash \
+  --out-tar ./out_w5_chandra2_mmflash.tar.gz \
+  --epochs 3 \
+  --max-seq-len 2048 \
+  --max-image-pixels 262144
+```
+
+Key environment/CLI knobs: `--teacher-repo` / `ORION_CHANDRA2_TEACHER`, `--mmflash-repo` / `ORION_CHANDRA2_MMFLASH`, `--n-per-domain` (`40`), `--blocks-per-doc` (`6`), `--dpace-rho` (`0.5`), `--vis-beta` (`1.5`), `--max-wall-min` (`45.0`), `--cu-cap` (`25.0`).
+
+---
+
+## 2. `train_gemma4_qat_mtp_dpace_a100.py` (Gemma-4 QAT-MTP GKD + D-PACE)
+
+Trains a lightweight FP32 LoRA adapter (`r=16, alpha=32` by default) on Quantization-Aware-Trained (QAT) `Q4_0` Gemma-4 MTP checkpoints (`gemma4-26b` or `gemma4-e2b`), enforcing strict mmap F32 norm/bias provenance (`check_drafter_provenance`, `cos >= 0.995`, `rel_l2 <= 0.05`) so QAT `Q4_0` and non-QAT `Q8_0`/`BF16` weights are never mixed, and preserving frozen `token_embd.weight` bytes verbatim.
+
+After Stage-1 training and hard unseen-domain autoregressive rollout gating (`de_prose`, `code_refactor`, `json_agent`, plus `stem_science` & `long_ctx_rag` when `>= 10` shards are present), the script exports a compact SHA-256-bound `.npz` LoRA delta (`< 40 MiB`) and provides an offline CPU merger (`--apply-lora-npz`) to write a zero-overhead `Q4_0` GGUF v3 for `llama.cpp`.
+
+### Hardware Requirements & Commands
+
+- **Colab A100-80GB / H100:** Loads `unsloth/gemma-4-26B-A4B-it` teacher directly in BF16 (`bf16_vram_min_mib = 70000`), `batch_size=8, grad_accum=2, logit_chunk=512`.
+- **Colab A100-40GB:** Auto-enables 4-bit NF4 `bitsandbytes` teacher loading for `gemma4-26b`, `batch_size=4, grad_accum=4, logit_chunk=256`.
+- **Colab L4-24GB or Local RTX 3090 (24 GiB `sm_86`):** Auto-enables 4-bit NF4 `bitsandbytes` teacher loading for `gemma4-26b` (BF16 for `gemma4-e2b`), `batch_size=2, grad_accum=8, logit_chunk=128`. Install `bitsandbytes` when running `gemma4-26b` under `70 GB` VRAM.
+
+```bash
+# Dependencies (include bitsandbytes on 24-40 GB GPUs for gemma4-26b)
+pip install -U torch transformers huggingface_hub safetensors datasets bitsandbytes
+
+# Step 1: Train QAT-MTP LoRA delta on Colab L4/A100 or RTX 3090
+ORION_WORK_ROOT=./w5_gemma4_mtp \
+ORION_W5_MTP_TARGET=gemma4-26b \
+ORION_W5_MTP_EXTRA_SEQS=4000 \
+  python3 kits/training/train_gemma4_qat_mtp_dpace_a100.py
+
+# Step 2: Merge verified F32 LoRA .npz into base QAT GGUF on CPU (zero GPU required)
+python3 kits/training/train_gemma4_qat_mtp_dpace_a100.py --apply-lora-npz \
+  --base-gguf ./w5_gemma4_mtp/w5_qat_mtp_models/mtp-gemma-4-26B-A4B-it.gguf \
+  --lora-npz ./w5_gemma4_mtp/w5_qat_mtp_out/gemma4-26b/mtp-gemma-4-26B-A4B-it-qat-dpace.lora.npz \
+  --out-gguf ./mtp-gemma-4-26B-A4B-it-w5-dpace-Q4_0.gguf
+```
+
+Key environment knobs: `ORION_W5_MTP_TARGET` (`gemma4-26b` | `gemma4-e2b`), `ORION_W5_MTP_BASE_GGUF`, `ORION_W5_MTP_TEACHER_HF`, `ORION_W5_MTP_EXTRA_SEQS` (`4000`), `ORION_W5_MTP_GKD_FRAC` (`0.20`), `ORION_W5_MTP_RANK` (`16`), `ORION_W5_MTP_DPACE_RHO` (`0.5`), `ORION_OUT_TAR`.
+
+> **Scientific Honesty Note:** `gemma4-26b` (`W5_A_GEMMA4_26B_DPACE`) shipped as [`Scientist42/gemma-4-26B-A4B-it-mtp-dpace-Q4_0-GGUF`](https://huggingface.co/Scientist42/gemma-4-26B-A4B-it-mtp-dpace-Q4_0-GGUF). The `gemma4-e2b` candidate (`W5_F_GEMMA4_E2B_DPACE`, ledger `#85`) passed offline Colab OOD gates but was **DISPROVEN** on live bare-metal ThinkPad P52 end-to-end A/B (`-3.67%` vs. stock `Q4_0` MTP), so its weights are intentionally not distributed.
+
+---
+
+## 3. `job_w5_universal_bf16_imatrix.py` (9-Pillar BF16 imatrix & KLD Gate)
+
+Computes hardware-independent GGUF v3 importance matrices (`.imatrix.gguf`) across the locked 9-pillar 100% calibration mix (`cs_code 17%`, `de_prose 14%`, `de_legal_fin 8%`, `physics_math 12%`, `biology_life 11%`, `chem_eng 10%`, `long_ctx_rag 9%`, `json_agent 10%`, `en_science 9%`), enforces zero 8-word shingle overlap against all benchmark eval prompts, and verifies that the resulting quant beats baseline on `llama-perplexity --kl-divergence` before packaging `< 40 MiB` `.tar.gz` artifacts.
+
+Supported `ORION_IMATRIX_MODEL` presets: `lfm3` (`~3.4 GiB` BF16), `gemma4-e2b` (`~9.2 GiB` BF16), `gemma4-26b` (`~52.0 GiB` BF16), `inkling2` (`~62.0 GiB` BF16, `requires_orion_patches=True`), and `qwen36-35b` (`~70.0 GiB` BF16).
+
+### Hardware Precision Selection & Commands
+
+`select_reference_precision` automatically uses `BF16` when `est_bf16_gib <= 85.0` and `vram_gib >= est_bf16_gib + 4.0`, and automatically falls back to `Q8_0` when GPU VRAM is smaller (or override with `ORION_IMATRIX_REF_PATH`):
+
+- **24 GiB GPU (Colab L4 or Local RTX 3090):** Direct `BF16` for `lfm3` and `gemma4-e2b`; automatic `Q8_0` fallback (or CPU/hybrid offload via `llama.cpp` if providing a local GGUF) for `26B-35B` models.
+- **80 GB Colab A100 / H100 or 96 GB Blackwell:** Direct `BF16` across all 5 presets (`lfm3`, `gemma4-e2b`, `gemma4-26b`, `inkling2`, `qwen36-35b`).
+
+```bash
+# Built-in native CUDA binary discovery/build from llama.cpp @ e300919 (+ optional ORION_PATCH_TAR)
+ORION_WORK_ROOT=./w5_imatrix \
+ORION_IMATRIX_MODEL=gemma4-e2b \
+ORION_IMATRIX_QUANTS=Q4_K_M,Q4_0 \
+ORION_IMATRIX_CALIB_CHUNKS=120 \
+ORION_IMATRIX_KLD_CHUNKS=12 \
+ORION_OUT_TAR=./out_w5_imatrix_gemma4-e2b.tar.gz \
+  python3 kits/training/job_w5_universal_bf16_imatrix.py
+```
+
+Key environment knobs: `ORION_IMATRIX_MODEL`, `ORION_IMATRIX_QUANTS`, `ORION_IMATRIX_CALIB_CHUNKS`, `ORION_IMATRIX_KLD_CHUNKS`, `ORION_IMATRIX_CTX` (`512`), `ORION_IMATRIX_REF_PATH`, `ORION_IMATRIX_BASELINE_IMATRIX`, `ORION_BIN_CACHE_TAR`, `ORION_PATCH_TAR`, `ORION_OUT_TAR`, `HF_TOKEN`.
+
+---
+
+## Upstream Licenses & Attribution
+
+Code in this directory is part of `rooflab` (MIT License, see [LICENSE](../../LICENSE)), whereas upstream teacher models, warm-start drafters, and public datasets referenced by these scripts remain governed by their own upstream licenses:
+
+- **Chandra-OCR-2 (`datalab-to/chandra-ocr-2`):** Datalab's **AI Pubs Open RAIL-M (Modified)** license (see [docs/DRAFTERS.md](../../docs/DRAFTERS.md#license--attribution)).
+- **Qwen3.5-4B-MMFlash (`FSCCS/Qwen3.5-4B-MMFlash`):** **Apache 2.0**.
+- **Gemma-4 (`google/gemma-4-E2B-it`, `google/gemma-4-26B-A4B-it` & derived Unsloth/ggml-org checkpoints), Qwen3.6 (`Qwen/Qwen3.6-35B-A3B`), LiquidAI (`LiquidAI/LFM3-1.7B`), Inkling-2 (`unsloth/Inkling-2-Mini`), and Hugging Face calibration datasets (`cord-v2`, `LaTeX_OCR`, `DocumentVQA`, `Magicoder-Evol-Instruct-110K`, `CodeFeedback-Filtered-Instruction`, `alpaca-gpt4-deutsch`, `oasst_de`, `germanrag`, `sciq`, `MetaMathQA`, `PubMedQA`, `squad_v2`, `ultrachat_200k`, `SlimOrca-Dedup`, etc.):** Review and comply with each repository's Hugging Face model/dataset license card (including Google Gemma Terms of Use / redistribution clauses and dataset licenses) prior to running or redistributing derived artifacts.

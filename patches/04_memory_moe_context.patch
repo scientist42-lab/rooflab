@@ -371,7 +371,7 @@ index ca3e308..eb314d2 100644
      clear();
  }
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 7490cf3..4f203df 100644
+index 7490cf3..31fcb67 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -1,12 +1,16 @@
@@ -524,7 +524,7 @@ index 7490cf3..4f203df 100644
      auto * gf  = res->get_gf();
  
      // the new graph parameters
-@@ -1871,7 +1924,22 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+@@ -1871,7 +1924,26 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
          //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
      }
  
@@ -544,11 +544,15 @@ index 7490cf3..4f203df 100644
 +        const char * e = getenv("ORION_DISABLE_R5_TB_THRESH");
 +        return e != nullptr && e[0] != '\0' && e[0] != '0';
 +    }();
++    static const bool orion_lp_on = ggml_orion_layer_prof_enabled();
++    if (orion_lp_on) {
++        ggml_backend_sched_set_eval_n_tokens(sched.get(), ubatch.n_tokens);
++    }
 +    const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > (disable_r5_tb_thresh ? 1u : 8u));
      if (status != GGML_STATUS_SUCCESS) {
          LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
          ret = status;
-@@ -1884,6 +1952,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+@@ -1884,6 +1956,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
  }
  
  int llama_context::encode(const llama_batch_ext & batch_inp) {
@@ -557,7 +561,7 @@ index 7490cf3..4f203df 100644
      if (batch_inp.tokens.empty()) {
          LLAMA_LOG_ERROR("%s: n_tokens == 0\n", __func__);
          return -1;
-@@ -2304,6 +2374,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -2304,6 +2378,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
          llama_sampler_backend_begin(entry.second);
      }
  
@@ -569,7 +573,7 @@ index 7490cf3..4f203df 100644
      int64_t n_outputs_prev = 0;
      int64_t n_tokens_prev  = 0;
  
-@@ -2313,14 +2388,23 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -2313,14 +2392,23 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
      if (inject_src) {
          inject_backend = inject_src->ev_layer_inp_written ? backend_from_dev(inject_src->layer_inp_dev_dev) : nullptr;
          if (inject_backend) {
@@ -597,7 +601,7 @@ index 7490cf3..4f203df 100644
          // do not overwrite rows the reader has not consumed yet
          ggml_backend_event_wait(layer_inp_backend, ev_layer_inp_read.get());
      }
-@@ -2341,9 +2425,36 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -2341,9 +2429,36 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
          ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
      }
  
@@ -634,7 +638,7 @@ index 7490cf3..4f203df 100644
          // count the outputs in this ubatch
          {
              int32_t n_outputs_new = 0;
-@@ -2528,7 +2639,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -2528,7 +2643,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
          n_tokens_prev  += ubatch.n_tokens;
      } while (mctx->next());
  
@@ -643,7 +647,7 @@ index 7490cf3..4f203df 100644
          ggml_backend_event_record(ev_layer_inp_written.get(), layer_inp_backend);
      }
      if (write_h_nextn) {
-@@ -2546,7 +2657,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -2546,7 +2661,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
      if (inject_src) {
          if (inject_backend) {
              ggml_backend_event_record(inject_src->ev_layer_inp_read.get(), inject_backend);
@@ -652,7 +656,7 @@ index 7490cf3..4f203df 100644
          } else {
              synchronize();
          }
-@@ -2697,9 +2808,10 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
+@@ -2697,9 +2812,10 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
          if (output_dev_host_buft) {
              buft = output_dev_host_buft;
          }
@@ -665,7 +669,7 @@ index 7490cf3..4f203df 100644
              return 0;
          }
          ggml_backend_buffer_clear(buf_output.get(), 0);
-@@ -2923,8 +3035,18 @@ llm_graph_result * llama_context::get_gf_res_reserve() const {
+@@ -2923,8 +3039,18 @@ llm_graph_result * llama_context::get_gf_res_reserve() const {
      return static_cast<llm_graph_result *>(gf_res_reserve.get());
  }
  
@@ -686,7 +690,7 @@ index 7490cf3..4f203df 100644
  }
  
  // pack sampler outputs into as few sequences as possible before using sequences without samplers
-@@ -3781,7 +3903,7 @@ private:
+@@ -3781,7 +3907,7 @@ private:
  size_t llama_context::state_get_size() {
      llama_io_write_dummy io(false);
      try {
@@ -695,7 +699,7 @@ index 7490cf3..4f203df 100644
      } catch (const std::exception & err) {
          LLAMA_LOG_ERROR("%s: error getting state size: %s\n", __func__, err.what());
          return 0;
-@@ -3817,7 +3939,7 @@ size_t llama_context::state_seq_get_size(llama_seq_id seq_id, llama_state_seq_fl
+@@ -3817,7 +3943,7 @@ size_t llama_context::state_seq_get_size(llama_seq_id seq_id, llama_state_seq_fl
          io.write(&io_magic, sizeof(io_magic));
          io.write(&seq_id, sizeof(seq_id));
  
@@ -704,7 +708,7 @@ index 7490cf3..4f203df 100644
      } catch (const std::exception & err) {
          LLAMA_LOG_ERROR("%s: error getting state size: %s\n", __func__, err.what());
          return 0;
-@@ -4017,9 +4139,127 @@ size_t llama_context::state_seq_save_file(llama_seq_id seq_id, const char * file
+@@ -4017,9 +4143,127 @@ size_t llama_context::state_seq_save_file(llama_seq_id seq_id, const char * file
      return res;
  }
  
@@ -833,7 +837,7 @@ index 7490cf3..4f203df 100644
      // write model info
      {
          LLAMA_LOG_DEBUG("%s: - writing model info\n", __func__);
-@@ -4063,7 +4303,11 @@ size_t llama_context::state_read_data(llama_io_read_i & io) {
+@@ -4063,7 +4307,11 @@ size_t llama_context::state_read_data(llama_io_read_i & io) {
      return io.n_bytes();
  }
  
@@ -846,7 +850,7 @@ index 7490cf3..4f203df 100644
      if (memory) {
          memory->state_write(io, seq_id, flags);
      }
-@@ -4284,7 +4528,8 @@ void llama_context::opt_epoch_iter(
+@@ -4284,7 +4532,8 @@ void llama_context::opt_epoch_iter(
                  break;
              }
  
@@ -856,7 +860,7 @@ index 7490cf3..4f203df 100644
  
              const auto gparams = graph_params(res, ubatch, mctx.get(), ctx_type_to_graph_type(cparams.ctx_type));
  
-@@ -4415,6 +4660,7 @@ llama_context_params llama_context_default_params() {
+@@ -4415,6 +4664,7 @@ llama_context_params llama_context_default_params() {
          /*.abort_callback_data         =*/ nullptr,
          /*.embeddings                  =*/ false,
          /*.offload_kqv                 =*/ true,
@@ -864,7 +868,7 @@ index 7490cf3..4f203df 100644
          /*.no_perf                     =*/ true,
          /*.op_offload                  =*/ true,
          /*.swa_full                    =*/ true,
-@@ -4422,6 +4668,7 @@ llama_context_params llama_context_default_params() {
+@@ -4422,6 +4672,7 @@ llama_context_params llama_context_default_params() {
          /*.sampler                     =*/ nullptr,
          /*.n_sampler                   =*/ 0,
          /*.ctx_other                   =*/ nullptr,
@@ -872,7 +876,7 @@ index 7490cf3..4f203df 100644
      };
  
      return result;
-@@ -4714,6 +4961,16 @@ void llama_set_embeddings_layer_inp_dev(llama_context * ctx, bool value) {
+@@ -4714,6 +4965,16 @@ void llama_set_embeddings_layer_inp_dev(llama_context * ctx, bool value) {
      ctx->set_embeddings_layer_inp_dev(value);
  }
  
@@ -889,7 +893,7 @@ index 7490cf3..4f203df 100644
  bool llama_supports_embd_row(const llama_context * ctx) {
      return ctx->supports_embd_row();
  }
-@@ -5153,3 +5410,129 @@ llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * c
+@@ -5153,3 +5414,129 @@ llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * c
  llama_context * llama_get_ctx_other(struct llama_context * ctx) {
      return ctx->get_cparams().ctx_other;
  }
@@ -4096,7 +4100,7 @@ index eae5c68..1e4a445 100644
  
      struct impl;
 diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
-index ba35af0..1404fa3 100644
+index ba35af0..a51e5d6 100644
 --- a/src/llama-moe-cache.cpp
 +++ b/src/llama-moe-cache.cpp
 @@ -1,4 +1,5 @@
@@ -6050,7 +6054,7 @@ index ba35af0..1404fa3 100644
              ggml_tensor       * bank = g.banks[ip];
              const size_t expert_size = w->nb[2];
              for (size_t i = 0; i < fills.size();) {
-@@ -848,38 +1900,123 @@ struct llama_moe_cache::impl {
+@@ -848,38 +1900,127 @@ struct llama_moe_cache::impl {
                  i += n;
              }
          }
@@ -6075,6 +6079,10 @@ index ba35af0..1404fa3 100644
 +        st.cpu            += cpu.size();
 +        st.admit_rejected += n_admit_rejected;
 +        st.bytes          += bytes + def_bytes;
++        static const bool orion_lp_on = ggml_orion_layer_prof_enabled();
++        if (orion_lp_on && n_tok <= 8) {
++            ggml_orion_layer_prof_record_moe(pil, n_hit, n_hit + fills.size() + cpu.size());
++        }
 +
 +        // Temporarily mask GPU slot_map entries of pruned experts to -1 so Pascal MMVQ skips them with 0 GDDR5 reads
 +        if (use_top_p && use_neg_skip && n_pruned_here > 0) {
@@ -6189,7 +6197,7 @@ index ba35af0..1404fa3 100644
  }
  
  llama_moe_cache::~llama_moe_cache() = default;
-@@ -888,6 +2025,10 @@ ggml_tensor * llama_moe_cache::get_experts(const ggml_tensor * w) const {
+@@ -888,6 +2029,10 @@ ggml_tensor * llama_moe_cache::get_experts(const ggml_tensor * w) const {
      return pimpl->get_experts(w);
  }
  
@@ -6200,7 +6208,7 @@ index ba35af0..1404fa3 100644
  llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * selected_experts) const {
      const int32_t il = layer.il;
      ggml_context * ctx0 = g.ctx0;
-@@ -930,6 +2071,12 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
+@@ -930,6 +2075,12 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
      if (!ggml_backend_supports_op(pimpl->backend(il), slots)) {
          return {};
      }
@@ -6213,7 +6221,7 @@ index ba35af0..1404fa3 100644
      ggml_backend_sched_set_tensor_backend(g.sched, slots, pimpl->backend(il));
      g.cb(slots, "ffn_moe_slots", il);
  
-@@ -970,6 +2117,22 @@ int64_t llama_moe_cache::copy_experts(ggml_backend_t backend, const ggml_tensor
+@@ -970,6 +2121,22 @@ int64_t llama_moe_cache::copy_experts(ggml_backend_t backend, const ggml_tensor
      return pimpl->copy_experts(backend, w, dst, e, last);
  }
  
@@ -7374,10 +7382,18 @@ index ccae245..a303537 100644
      // Currently, this is not compatible with TextGen WebUI, Koboldcpp and SillyTavern format
      // Ref: https://github.com/oobabooga/text-generation-webui/blob/d1af7a41ade7bd3c3a463bfa640725edb818ebaf/extensions/openai/typing.py#L39
 diff --git a/tools/server/server-task.cpp b/tools/server/server-task.cpp
-index 595e57f..6991297 100644
+index 595e57f..9d27b56 100644
 --- a/tools/server/server-task.cpp
 +++ b/tools/server/server-task.cpp
-@@ -38,6 +38,10 @@ json task_params::to_json(bool only_metrics) const {
+@@ -6,6 +6,7 @@
+ #include "common.h"
+ #include "json-schema-to-grammar.h"
+ #include "llama.h"
++#include "ggml-backend.h"
+ #include "sampling.h"
+ #include "speculative.h"
+ #include "server-common.h"
+@@ -38,6 +39,10 @@ json task_params::to_json(bool only_metrics) const {
      for (auto & it : this->lora) {
          lora.push_back({{"id", it.first}, {"scale", it.second}});
      }
@@ -7388,7 +7404,7 @@ index 595e57f..6991297 100644
  
      if (only_metrics) {
          return json {
-@@ -83,6 +87,7 @@ json task_params::to_json(bool only_metrics) const {
+@@ -83,6 +88,7 @@ json task_params::to_json(bool only_metrics) const {
              {"post_sampling_probs",       post_sampling_probs},
              {"backend_sampling",          sampling.backend_sampling},
              {"lora",                      lora},
@@ -7396,12 +7412,90 @@ index 595e57f..6991297 100644
          };
      }
  
-@@ -142,6 +147,7 @@ json task_params::to_json(bool only_metrics) const {
+@@ -142,6 +148,7 @@ json task_params::to_json(bool only_metrics) const {
          {"post_sampling_probs",       post_sampling_probs},
          {"backend_sampling",          sampling.backend_sampling},
          {"lora",                      lora},
 +        {"lora_draft",                lora_draft},
      };
+ }
+ 
+@@ -1664,6 +1671,77 @@ std::string server_task_result_metrics::to_metrics() {
+         }
+     }
+ 
++    // Slice M8: opt-in per-op layer telemetry (ORION_LAYER_PROFILE=1)
++    if (!ggml_orion_layer_prof_enabled()) {
++        prometheus << "# HELP orion_layer_profile_enabled Whether ORION_LAYER_PROFILE per-op telemetry is active (0 or 1)\n"
++                   << "# TYPE orion_layer_profile_enabled gauge\n"
++                   << "orion_layer_profile_enabled 0\n";
++    } else {
++        struct ggml_orion_layer_prof_snapshot snap = {};
++        ggml_orion_layer_prof_snapshot(&snap);
++        double toks_per_step = 1.0;
++        if (metrics.n_draft_verif_steps > 0) {
++            toks_per_step = 1.0 + (double) metrics.n_draft_accepted / (double) metrics.n_draft_verif_steps;
++            if (!std::isfinite(toks_per_step) || toks_per_step < 1.0) toks_per_step = 1.0;
++            if (toks_per_step > 8.0) toks_per_step = 8.0;
++        }
++        auto safe_div = [toks_per_step](double v) -> double {
++            return (std::isfinite(v) && v > 0.0) ? (v / toks_per_step) : 0.0;
++        };
++        static const char * k_op_names[GGML_ORION_LP_COUNT] = {
++            "attn_kv", "ssm", "dense_gpu", "moe_cpu", "moe_gpu",
++            "pcie_copy", "topk", "other", "gpu_idle", "draft_verify"
++        };
++        char num[64];
++        prometheus << "# HELP orion_layer_profile_enabled Whether ORION_LAYER_PROFILE per-op telemetry is active (0 or 1)\n"
++                   << "# TYPE orion_layer_profile_enabled gauge\n"
++                   << "orion_layer_profile_enabled 1\n"
++                   << "# HELP orion_layer_profile_samples_total Decode eval samples folded into rolling EWMA\n"
++                   << "# TYPE orion_layer_profile_samples_total counter\n"
++                   << "orion_layer_profile_samples_total " << snap.samples << "\n"
++                   << "# HELP orion_layer_op_ms Rolling EWMA per-token execution latency by physical op bucket in milliseconds\n"
++                   << "# TYPE orion_layer_op_ms gauge\n";
++        for (int b = 0; b < GGML_ORION_LP_COUNT; ++b) {
++            const double v = safe_div(snap.op_ms[b]);
++            if (b == GGML_ORION_LP_DRAFT_VERIFY && v <= 0.0) {
++                continue;
++            }
++            snprintf(num, sizeof(num), "%.4f", v);
++            prometheus << "orion_layer_op_ms{op=\"" << k_op_names[b] << "\"} " << num << "\n";
++        }
++        snprintf(num, sizeof(num), "%.0f", safe_div(snap.pcie_h2d_bytes));
++        prometheus << "# HELP orion_pcie_h2d_bytes_per_tok Rolling EWMA PCIe host-to-device bytes transferred per token\n"
++                   << "# TYPE orion_pcie_h2d_bytes_per_tok gauge\n"
++                   << "orion_pcie_h2d_bytes_per_tok " << num << "\n";
++        snprintf(num, sizeof(num), "%.0f", safe_div(snap.pcie_d2h_bytes));
++        prometheus << "# HELP orion_pcie_d2h_bytes_per_tok Rolling EWMA PCIe device-to-host bytes transferred per token\n"
++                   << "# TYPE orion_pcie_d2h_bytes_per_tok gauge\n"
++                   << "orion_pcie_d2h_bytes_per_tok " << num << "\n";
++        snprintf(num, sizeof(num), "%.2f", safe_div(snap.pcie_transfers));
++        prometheus << "# HELP orion_pcie_transfers_per_tok Rolling EWMA PCIe copy operations per token\n"
++                   << "# TYPE orion_pcie_transfers_per_tok gauge\n"
++                   << "orion_pcie_transfers_per_tok " << num << "\n";
++        if (snap.moe_samples > 0) {
++            auto safe_val = [](double v) -> double { return (std::isfinite(v) && v >= 0.0) ? v : 0.0; };
++            snprintf(num, sizeof(num), "%.4f", safe_val(snap.moe_hit_ratio));
++            prometheus << "# HELP orion_moe_cache_hit_ratio Rolling EWMA global MoE GPU cache hit ratio during decode\n"
++                       << "# TYPE orion_moe_cache_hit_ratio gauge\n"
++                       << "orion_moe_cache_hit_ratio " << num << "\n";
++            snprintf(num, sizeof(num), "%.4f", safe_val(snap.moe_hit_min));
++            prometheus << "# HELP orion_moe_cache_hit_ratio_min Worst physical layer rolling MoE cache hit ratio\n"
++                       << "# TYPE orion_moe_cache_hit_ratio_min gauge\n"
++                       << "orion_moe_cache_hit_ratio_min " << num << "\n";
++            snprintf(num, sizeof(num), "%.4f", safe_val(snap.moe_hit_max));
++            prometheus << "# HELP orion_moe_cache_hit_ratio_max Best physical layer rolling MoE cache hit ratio\n"
++                       << "# TYPE orion_moe_cache_hit_ratio_max gauge\n"
++                       << "orion_moe_cache_hit_ratio_max " << num << "\n";
++            snprintf(num, sizeof(num), "%.3f", safe_val(snap.moe_e_unique));
++            prometheus << "# HELP orion_moe_unique_experts_per_step Rolling EWMA unique active experts per MoE layer per decode step\n"
++                       << "# TYPE orion_moe_unique_experts_per_step gauge\n"
++                       << "orion_moe_unique_experts_per_step " << num << "\n";
++        }
++    }
++
+     return prometheus.str();
  }
  
 diff --git a/tools/server/server-task.h b/tools/server/server-task.h

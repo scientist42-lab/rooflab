@@ -95,7 +95,7 @@ jobs:
       - name: Verify SHA-256 Hash-Chained Experiment Ledger (Dynamic HEAD)
         run: |
           EXPECT_HEAD="$(tr -d ' \t\r\n' < ledger/HEAD)"
-          python -B -m rooflab ledger verify ledger/orion_runs.chained.jsonl --min-entries 87 --expect-head "$EXPECT_HEAD"
+          python -B -m rooflab ledger verify ledger/orion_runs.chained.jsonl --min-entries 92 --expect-head "$EXPECT_HEAD"
 
       - name: Smoke-Test Silicon Profiles & Roofline CLI
         run: |

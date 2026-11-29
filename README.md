@@ -101,10 +101,10 @@ Before generalizing across Strix Halo `128 GiB`, RTX 3090 `24 GiB`, and Apple Me
 
 ![Figure 1: Running 35B AI Models on a 2018 4 GiB Laptop](assets/figures/fig1_orion_architecture_and_throughput.png)
 
-- **1.36x to 2.74x Faster Live Decode (`1.12x to 7.95x` Prefill):** `Qwen3.6-35B-A3B` climbs `11.1 -> 26.7 t/s` (`2.40x` greedy / `30.4 t/s` `2.74x` code-rich) + `+35.23%` at `32K` (`W5-11v2`); `Gemma-4-E2B` climbs `35.0 -> 62.2 t/s` (`2.04x` 7-prompt peak) and **`70.12 t/s` 5-domain (`+7.26%`, `code_refactor +13.34%`)** in Slice `M6`; `LFM2.5-24B` hits `28.9 t/s` (`1.47x` + `+3.50%` Slice `M6`); `Gemma-4-26B` hits `25.4..29.9 t/s` (`1.36x..1.60x` + `+2.63%` Slice `M6`); `LFM3-1.7B` hits `48.1..52.1 t/s` (`1.87x..2.02x`); `Inkling-2-Mini` hits `12.1 t/s` solo (`+10.90%` at `64K`).
-- **Audited Honest Science:** **`87` hash-chained ledger entries (`#0..#86`, head `26c737cd8f`)** (`55 KEPT / 20 REVERTED / 12 DISPROVEN` across Waves `0..6B`, plus `KEPT` Slice `M6`), `5` deterministic `300 DPI` publication figures, and `6` sanitized `llama.cpp` patch buckets verified clean against upstream `e300919`.
+- **1.36x to 2.74x Faster Live Decode (`1.12x to 7.95x` Prefill):** `Qwen3.6-35B-A3B` climbs `11.1 -> 26.7 t/s` (`2.40x` greedy / `30.4 t/s` `2.74x` code-rich) + `+35.23%` at `32K` (`W5-11v2`); `Gemma-4-E2B` climbs `35.0 -> 62.2 t/s` (`2.04x` 7-prompt peak) and **`70.12 t/s` 5-domain (`+7.26%`, `code_refactor +13.34%`)** in Slice `M6`; `LFM2.5-24B` hits `28.9 t/s` (`1.47x` + `+3.50%` Slice `M6`); `Gemma-4-26B` hits `25.4..29.9 t/s` (`+2.63%` Slice `M6` + **`+4.18%` `6/6` Slice `M7 v2`**); `LFM3-1.7B` jumps **`55.49 -> 59.30 t/s` (`+6.87%` `6/6` Slice `M6b`, `stem_science +10.43%`)**; `Inkling-2-Mini` hits `12.7 t/s` solo (`+0.98%` `-8 MiB` Slice `M7 v2`, `+10.90%` at `64K`).
+- **Audited Honest Science:** **`92` hash-chained ledger entries (`#0..#91`, head `ab38987970`)** (`60 KEPT / 20 REVERTED / 12 DISPROVEN` across Waves `0..6B` + Slices `M6`, `M7 v2`, `M6b`, `M8` + Colab `Session D`), `6` `300 DPI` publication figures (`0..4` + Post-Wave-6B `Figure 9` gap analysis), and `6` sanitized `llama.cpp` patch buckets verified clean against upstream `e300919`.
 
-Read the full narrative, all 5 publication figures, terminal scorecards, and Wave `0..6B` + Slice `M6` tables in **[docs/ORION_P52_CASE_STUDY.md](docs/ORION_P52_CASE_STUDY.md)**.
+Read the full narrative, all `6` publication figures, terminal scorecards, and Wave `0..6B` + Slice `M6` tables in **[docs/ORION_P52_CASE_STUDY.md](docs/ORION_P52_CASE_STUDY.md)**.
 
 ---
 
@@ -116,11 +116,12 @@ Read the full narrative, all 5 publication figures, terminal scorecards, and Wav
 | **[docs/LAYER_MODEL.md](docs/LAYER_MODEL.md)** | 6-Stage Physical System Stack (`Stage 1/6 -> Stage 6/6`), `MB/tok` & Ideal-vs-Real kernel tax, `KV` crossover, `ORION_LAYER_PROFILE=1` residual attribution, and P52 kernel case studies |
 | **[docs/HARDWARE_GUIDES.md](docs/HARDWARE_GUIDES.md)** | Copy-paste field playbooks for **AMD Strix Halo (`gfx1151`)**, **NVIDIA RTX 3090 (`sm_86`)**, **Apple Silicon (`M1..M4`)**, and **4-8 GiB hybrid laptops** |
 | **[docs/CLI_REFERENCE.md](docs/CLI_REFERENCE.md)** | Complete command and flag reference (`fit`, `doctor`, `probe`, `autopilot`, `bench-api`, `compare`, `card`, `live`, `explain`, `xray`, `diagnose`, `optimize`, `inspect`, `stats`, `ledger`, `hw-probe`, `vn-plan`, `export-patches`) |
-| **[docs/ORION_P52_CASE_STUDY.md](docs/ORION_P52_CASE_STUDY.md)** | Complete ThinkPad P52 Wave `0..6B` + Slice `M6` evidence, all 5 publication figures, terminal scorecards, and ledger highlights |
+| **[docs/ORION_P52_CASE_STUDY.md](docs/ORION_P52_CASE_STUDY.md)** | Complete ThinkPad P52 Wave `0..6B` + Slice `M6` evidence, `6` publication figures (`0..4` + Post-Wave-6B `Figure 9` gap analysis), terminal scorecards, and ledger highlights |
 | **[configs/rtx-3090/](configs/rtx-3090/) & [configs/strix-halo-128g/](configs/strix-halo-128g/)** | Ready-to-run build scripts and `models.ini` templates for RTX 3090 and AMD Strix Halo |
 | **[docs/DRAFTERS.md](docs/DRAFTERS.md)** & **[kits/chandra2_rtx3090/](kits/chandra2_rtx3090/)** | Lossless speculative drafters on Hugging Face ([`Scientist42/chandra-ocr-2-mmflash-dpace`](https://huggingface.co/Scientist42/chandra-ocr-2-mmflash-dpace), `E[tau]=5.00`) + RTX 3090 `vLLM`/`SGLang` launch scripts |
+| **[kits/training/](kits/training/)** | Reproducible Colab L4/A100/RTX 3090 scripts for `Chandra-OCR-2` MMFlash D-PACE, `Gemma-4` QAT-MTP GKD+D-PACE (`--apply-lora-npz`), and 9-pillar BF16 `imatrix` + KLD gating |
 | **[patches/MANIFEST.md](patches/MANIFEST.md)** | Standalone sanitized `llama.cpp` patch buckets (`01..06` + upstream PRs) with SHA-256 digests and `ORION_*` kill-switches |
-| **[ledger/LEDGER.md](ledger/LEDGER.md)** | Tamper-evident SHA-256 hash-chained experiment ledger (`#0..#86`, pinned [ledger/HEAD](ledger/HEAD)) |
+| **[ledger/LEDGER.md](ledger/LEDGER.md)** | Tamper-evident SHA-256 hash-chained experiment ledger (`#0..#91`, pinned [ledger/HEAD](ledger/HEAD)) |
 
 <details>
 <summary>Deep Research Reports & Formal Specifications (<code>docs/</code>)</summary>
@@ -143,7 +144,7 @@ Read the full narrative, all 5 publication figures, terminal scorecards, and Wav
 python3 -B -m unittest discover -s tests -q     # 264+ unit & Prove-It tests (0 GPU required)
 python3 -B scripts/repo_integrity_check.py .    # AST, relative links/figures, JSON/JSONL, patches
 python3 -B scripts/privacy_audit.py .           # PII, secrets, local paths, PNG metadata, dashes
-python3 -B -m rooflab ledger verify ledger/orion_runs.chained.jsonl --min-entries 87 --expect-head 26c737cd8f
+python3 -B -m rooflab ledger verify ledger/orion_runs.chained.jsonl --min-entries 92 --expect-head ab38987970
 ```
 
 ## License
