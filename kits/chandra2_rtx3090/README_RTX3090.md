@@ -26,12 +26,9 @@ Two verified, zero-target-drift (`0.00%` backbone drift on frozen `datalab-to/ch
 | `tables_html` | 2.3338 | 4.0854 | 2.1339 | **8.0410** | **`+5.9071`** |
 | **Mean (5/5 PASS)** | - | - | `1.6090` | **`5.0041`** | **`+3.3952` (`3.11x`)** |
 
-- **Weights Placement (`model.safetensors`, excluded from Git):** Because `chandra2-mmflash-dpace/model.safetensors` (`1,025.07 MiB`, `1,074,860,616 B`) exceeds GitHub's 100 MiB file limit, copy or download it into `./chandra2-mmflash-dpace/model.safetensors` on your RTX 3090 host before launching Option 1:
+- **Weights Placement (`model.safetensors`, hosted on Hugging Face Hub):** Download directly from [`Scientist42/chandra-ocr-2-mmflash-dpace`](https://huggingface.co/Scientist42/chandra-ocr-2-mmflash-dpace) (`1,025.07 MiB`, `1,074,860,616 B`) or pass the Hugging Face repo ID directly to `vllm`/`sglang`:
   ```bash
-  # Example via rsync/scp from your training archive or HuggingFace Hub:
-  rsync -avP <source_host>:<path_to_weights>/model.safetensors ./chandra2-mmflash-dpace/model.safetensors
-  # Or from a private/public HuggingFace repo:
-  # hf download <hf_user>/<repo_id> model.safetensors --local-dir ./chandra2-mmflash-dpace
+  hf download Scientist42/chandra-ocr-2-mmflash-dpace model.safetensors --local-dir ./chandra2-mmflash-dpace
   echo "7397f7f8f497912e9ea8aaefbd99958097e853ad51c1c72f49aeb9a079440953  chandra2-mmflash-dpace/model.safetensors" | sha256sum -c -
   ```
   *(Option 2 `chandra2-native-mtp-stock/` requires zero extra weight files and launches directly against `datalab-to/chandra-ocr-2` on HuggingFace.)*

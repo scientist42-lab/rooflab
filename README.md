@@ -113,12 +113,12 @@ Read the full narrative, all 5 publication figures, terminal scorecards, and Wav
 | Document | Description |
 | :--- | :--- |
 | **[docs/HOW_IT_WORKS.md](docs/HOW_IT_WORKS.md)** | 2-minute explanation of the Logistics + Timing + Workbench physics model and end-to-end `rooflab` pipeline |
-| **[docs/LAYER_MODEL.md](docs/LAYER_MODEL.md)** | 5-Layer Physical System Model & X-Ray (`L1 -> L5`), `KV` crossover, `ORION_LAYER_PROFILE=1` residual attribution, and real P52 kernel case studies |
+| **[docs/LAYER_MODEL.md](docs/LAYER_MODEL.md)** | 6-Stage Physical System Stack (`Stage 1/6 -> Stage 6/6`), `MB/tok` & Ideal-vs-Real kernel tax, `KV` crossover, `ORION_LAYER_PROFILE=1` residual attribution, and P52 kernel case studies |
 | **[docs/HARDWARE_GUIDES.md](docs/HARDWARE_GUIDES.md)** | Copy-paste field playbooks for **AMD Strix Halo (`gfx1151`)**, **NVIDIA RTX 3090 (`sm_86`)**, **Apple Silicon (`M1..M4`)**, and **4-8 GiB hybrid laptops** |
 | **[docs/CLI_REFERENCE.md](docs/CLI_REFERENCE.md)** | Complete command and flag reference (`fit`, `doctor`, `probe`, `autopilot`, `bench-api`, `compare`, `card`, `live`, `explain`, `xray`, `diagnose`, `optimize`, `inspect`, `stats`, `ledger`, `hw-probe`, `vn-plan`, `export-patches`) |
 | **[docs/ORION_P52_CASE_STUDY.md](docs/ORION_P52_CASE_STUDY.md)** | Complete ThinkPad P52 Wave `0..6B` + Slice `M6` evidence, all 5 publication figures, terminal scorecards, and ledger highlights |
 | **[configs/rtx-3090/](configs/rtx-3090/) & [configs/strix-halo-128g/](configs/strix-halo-128g/)** | Ready-to-run build scripts and `models.ini` templates for RTX 3090 and AMD Strix Halo |
-| **[kits/chandra2_rtx3090/](kits/chandra2_rtx3090/)** | RTX 3090 `Chandra-OCR-2` speculative bundle (`MMFlash E[tau]=5.00` + stock native `MTP`) and 1-click benchmark |
+| **[docs/DRAFTERS.md](docs/DRAFTERS.md)** & **[kits/chandra2_rtx3090/](kits/chandra2_rtx3090/)** | Lossless speculative drafters on Hugging Face ([`Scientist42/chandra-ocr-2-mmflash-dpace`](https://huggingface.co/Scientist42/chandra-ocr-2-mmflash-dpace), `E[tau]=5.00`) + RTX 3090 `vLLM`/`SGLang` launch scripts |
 | **[patches/MANIFEST.md](patches/MANIFEST.md)** | Standalone sanitized `llama.cpp` patch buckets (`01..06` + upstream PRs) with SHA-256 digests and `ORION_*` kill-switches |
 | **[ledger/LEDGER.md](ledger/LEDGER.md)** | Tamper-evident SHA-256 hash-chained experiment ledger (`#0..#86`, pinned [ledger/HEAD](ledger/HEAD)) |
 

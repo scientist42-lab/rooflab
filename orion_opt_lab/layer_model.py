@@ -1,38 +1,30 @@
-"""5-Layer Physical System Model & X-Ray Engine for rooflab v0.4.
+"""6-Stage Physical System Model & X-Ray Engine for rooflab v0.4.
 
-Models local LLM inference latency, memory placement, prefill 2D-roofline,
-cache hierarchy penalties, DAG overlap critical paths, multi-slot concurrency,
-and speculative expert union from first principles using pure Python >= 3.10
-standard library (zero numpy, zero third-party deps):
+Strict terminology separation (zero collision between hardware caches, neural
+network blocks, and analytical model stages):
+  - Hardware caches: `L1/L2/L3 Cache`
+  - Neural network layers: `Block 0..N-1` (Transformer/SSM blocks)
+  - Physical System Model: `Stage 1..6`
 
-  L1. Silicon & Bus Roofs (`SiliconRoofs`, `load_silicon_roofs`):
-      VRAM BW, system RAM BW, PCIe H2D/D2H BW, launch floor, compute FLOPS roofs
-      (`gpu_tflops_fp16`, `cpu_gflops_avx2`), L2/L3 cache hierarchy (`gpu_l2_mib`,
-      `cpu_l3_mib`), capacities, and UMA topology flag.
-  L2. Placement & Memory Map (`LayerPlacement`, `MemoryMap`, `compute_memory_map`):
-      Exact per-layer placement (L0..L_{N-1}) across GPU VRAM / UMA / CPU RAM,
-      MoE hot-cache hit rate via empirical Zipf/MRC curve (or measured override),
-      KV-cache footprint across `n_slots` (GQA/MQA, hybrid SSM/DeltaNet,
-      sliding-window SWA, DeepSeek MLA), and swap/OOM risk.
-  L3. Per-Layer Cost Breakdown (`LayerCost`, `TokenLatencyBreakdown`):
-      Splits decode latency (ms/tok) into physical components: `attn_kv_gpu_ms`,
-      `ssm_state_ms`, `dense_ffn_gpu_ms`, `moe_gpu_ms`, `moe_cpu_read_ms`,
-      `pcie_staging_ms` (strictly 0 on UMA), `embed_lm_head_ms`,
-      `launch_overhead_ms`, `spec_overhead_ms`, plus DAG `serial_sum_ms`,
-      `overlap_saved_ms`, and `critical_path_ms`.
-      Also models 2D-Roofline prefill TTFT (`compute_prefill_breakdown`) with
-      compute ridge point and O(L^2) non-SSM attention vs O(L) SSM scaling.
-  L4. Kernel Efficiency (`KernelEfficiency`):
-      Realized BW / hard roof BW (`eta`) per op class (`gpu_dense_eta`,
-      `gpu_kv_eta`, `cpu_moe_eta`, `pcie_eta`, `quant_alu_eta`) and cache
-      thrashing penalties exposing exact lost bandwidth.
-  L5. Speculation & Diagnostics (`compute_context_sweep`, `diagnose_residual`):
-      Speculative draft + batch verify `B = n_slots * (1 + k)` vs `1 + E[a]`,
-      Zipf-aware unique expert union `E_unique(B)`, context-length KV-crossover
-      sweep, measured-vs-modeled residual attribution (E2E tok/s, real
-      `ORION_LAYER_PROFILE=1` / `/metrics` per-op dicts, and direct hardware
-      sensor telemetry), ranked next-win recommendations, terminal box renderer,
-      and offline dark-mode HTML+SVG X-Ray renderer.
+Stages (pure Python >= 3.10 standard library, zero numpy, zero third-party deps):
+  Stage 1: Hardware Roofs (`SiliconRoofs`, `load_silicon_roofs`)
+      "What is the hard speed of light?" (VRAM/RAM/PCIe GB/s, TFLOPS, L2/L3 Cache, Launch Floor).
+  Stage 2: Memory Layout (`LayerPlacement`, `MemoryMap`, `compute_memory_map`)
+      "Where does every byte live?" (Block 0..N-1 GPU/UMA/CPU placement, MoE MRC Hit%,
+      GQA/MLA/SWA/SSM KV cache across n_slots, VmSwap risk).
+  Stage 3: Block Workload (`TokenLatencyBreakdown`, `PrefillBreakdown`)
+      "How much traffic does 1 token move?" (MB/tok per bus, 100% bus Ideal Roofline ms,
+      plus 2D-Roofline Prefill AI vs Ridge with O(L^2) attn vs O(L) SSM).
+  Stage 4: Kernel Reality (`KernelEfficiency`, `compute_token_latency`)
+      "How much roof does our code waste?" (Realized eta, quant_alu_eta, L2/L3 Cache
+      thrash penalty, launch floor, Kernel Tax = Real - Ideal ms, DAG overlap).
+  Stage 5: Spec & Batching (`compute_expected_unique_experts`, L5 spec verify)
+      "How many tokens per bus pass?" (Draft + batch verify B=n_slots*(1+k), 1+E[a],
+      Zipf/XShare E_unique(B), net speedup multiplier, multi-slot concurrency).
+  Stage 6: Measured Reality (`diagnose_residual`, `StageSummary`)
+      "Where does real silicon diverge from theory?" (Measured vs Predicted ms & tok/s,
+      Residual Delta, Explained %, ORION_LAYER_PROFILE=1 per-op deltas, [IMC]/[RAPL]/
+      [NVML]/[CUDA-EV]/[ITL] sensors, and ranked actionable levers by Stage).
 """
 
 from __future__ import annotations
@@ -63,6 +55,7 @@ __all__ = [
     "OpDelta",
     "Recommendation",
     "ResidualDiagnostic",
+    "StageSummary",
     "LayerXRayReport",
     "load_silicon_roofs",
     "normalize_model_spec",
@@ -164,7 +157,6 @@ QUANT_ALU_ETA_DEFAULTS: dict[str, float] = {
     "TQ1_0": 0.66,
 }
 
-# Base coalesced memory-controller BW efficiency (before quant_alu_eta).
 _BASE_MEM_COALESCE_ETA: dict[str, float] = {
     "F32": 0.935,
     "F16": 0.880,
@@ -268,13 +260,13 @@ def _resolve_bytes_per_weight(quant_bpw: Any, quant_name: str | None) -> float:
 
 
 # ==============================================================================
-# L1: Silicon & Bus Roofs (Bandwidth + Compute FLOPS + L2/L3 Cache Hierarchy)
+# Stage 1: Hardware Roofs (Bandwidth + Compute FLOPS + L2/L3 Cache Hierarchy)
 # ==============================================================================
 
 
 @dataclass(frozen=True)
 class SiliconRoofs:
-    """L1 physical silicon ceilings, compute roofs, cache hierarchy, and bus capacities."""
+    """Stage 1 physical silicon ceilings, compute roofs, L2/L3 Cache sizes, and bus capacities."""
 
     vram_gbps: float
     ram_gbps: float
@@ -443,8 +435,9 @@ def _coerce_silicon_roofs_from_dict(
     fallback: SiliconRoofs,
 ) -> SiliconRoofs:
     """Safely parse flat, nested v4 (`facts`), or v2 (`derived`/`vn_profile`) silicon JSON."""
-    l1_sub = raw.get("l1") if isinstance(raw.get("l1"), Mapping) else {}
-    flat = {**raw, **l1_sub}
+    s1_sub = raw.get("stage1") or raw.get("l1")
+    s1_map = s1_sub if isinstance(s1_sub, Mapping) else {}
+    flat = {**raw, **s1_map}
 
     facts = raw.get("facts") if isinstance(raw.get("facts"), Mapping) else {}
     der = raw.get("derived") if isinstance(raw.get("derived"), Mapping) else {}
@@ -602,7 +595,6 @@ def _coerce_silicon_roofs_from_dict(
     if launch_floor_us is None or launch_floor_us <= 0.0:
         launch_floor_us = fallback.launch_floor_us
 
-    # Compute FLOPS roofs
     gpu_tflops_fp16 = _first_present([
         flat.get("gpu_tflops_fp16"),
         flat.get("gpu_quant_tops"),
@@ -612,7 +604,6 @@ def _coerce_silicon_roofs_from_dict(
     if gpu_avail is False or vram_gib <= 0.0:
         gpu_tflops_fp16 = 0.0
     elif gpu_tflops_fp16 is None:
-        # Infer sensible compute roof from BW / arch when missing
         if "sm_86" in arch.lower():
             gpu_tflops_fp16 = 142.0
         elif "sm_80" in arch.lower():
@@ -632,7 +623,6 @@ def _coerce_silicon_roofs_from_dict(
     if cpu_gflops_avx2 is None or cpu_gflops_avx2 <= 0.0:
         cpu_gflops_avx2 = fallback.cpu_gflops_avx2
 
-    # L2 / L3 cache hierarchy sizes (MiB)
     l2_bytes = _first_present([gdev.get("l2_cache_bytes")])
     gpu_l2_mib = _first_present([
         flat.get("gpu_l2_mib"),
@@ -730,7 +720,7 @@ def load_silicon_roofs(
     *,
     fallback_preset: str = "orion-p52",
 ) -> SiliconRoofs:
-    """Safely load L1 SiliconRoofs from silicon_profile_v4.json, v2 profile, dict, or fallback."""
+    """Safely load Stage 1 SiliconRoofs from silicon_profile_v4.json, v2 profile, dict, or fallback."""
     if isinstance(profile_path, SiliconRoofs):
         return profile_path
 
@@ -755,13 +745,13 @@ def load_silicon_roofs(
 
 
 # ==============================================================================
-# L2: Model Spec Normalization, Placement, Multi-Slot & Memory Map
+# Stage 2: Memory Layout (Block 0..N-1 Placement, MoE Cache & Swap Risk)
 # ==============================================================================
 
 
 @dataclass(frozen=True)
 class ModelSpec:
-    """Normalized model geometry & serving configuration for 5-layer analysis."""
+    """Normalized model geometry & serving configuration for 6-Stage analysis."""
 
     name: str
     n_layers: int
@@ -771,7 +761,7 @@ class ModelSpec:
     n_ff: int
     n_expert: int
     n_expert_used: int
-    quant_bpw: float  # bytes per weight parameter
+    quant_bpw: float
     is_moe: bool
     is_mla: bool
     kv_lora_rank: int
@@ -976,11 +966,7 @@ def compute_expected_unique_experts(
     zipf_alpha: float = 0.85,
     measured_e_unique: float | None = None,
 ) -> float:
-    """Expected unique active routed experts E_unique(B) bounded in [k, min(E, B*k)].
-
-    Uses Zipf-weighted XShare coupon-collector expectation sum_i [1 - (1 - p_i)^B],
-    or returns `measured_e_unique` clamped to physical bounds when directly observed.
-    """
+    """Expected unique active routed experts E_unique(B) bounded in [k, min(E, B*k)]."""
     e_tot = max(0, int(n_expert))
     k_act = max(0, min(e_tot, int(n_expert_used)))
     b = max(1, int(batch_size))
@@ -1002,10 +988,8 @@ def compute_expected_unique_experts(
     raw_w = [(float(i + 1)) ** (-alpha) for i in range(e_tot)]
     w_sum = sum(raw_w)
     probs = [min(1.0, float(k_act) * (w / w_sum)) for w in raw_w]
-    # Re-normalize softly if top rank saturated at 1.0
     s_p = sum(probs)
     if s_p > 0.0 and abs(s_p - float(k_act)) > 1e-4:
-        # Water-fill un-saturated tail
         sat = sum(1.0 for p in probs if p >= 0.999999)
         rem_k = max(0.0, float(k_act) - float(sat))
         rem_w = sum(p for p in probs if p < 0.999999)
@@ -1058,7 +1042,6 @@ def _layer_kv_mib(spec: ModelSpec, layer_kind: str, context_len: int, *, n_slots
 
 
 def _estimate_weight_components_mib(spec: ModelSpec) -> tuple[float, float, float, float]:
-    """Return (embed_lm_head_mib, per_layer_attn_or_ssm_mib, per_layer_dense_shared_mib, per_layer_routed_mib)."""
     bpw = spec.quant_bpw
     n_embd = float(spec.n_embd)
     n_layers = float(spec.n_layers)
@@ -1119,7 +1102,7 @@ def _estimate_weight_components_mib(spec: ModelSpec) -> tuple[float, float, floa
 
 @dataclass(frozen=True)
 class LayerPlacement:
-    """L2 memory placement of a single transformer/SSM layer."""
+    """Stage 2 memory placement of a single Transformer/SSM block (Block 0..N-1)."""
 
     layer_idx: int
     layer_name: str
@@ -1139,7 +1122,7 @@ class LayerPlacement:
 
 @dataclass(frozen=True)
 class MemoryMap:
-    """L2 complete model placement, MoE cache hit rate, KV cache, and swap risk."""
+    """Stage 2 complete model placement across Block 0..N-1, MoE cache hit rate, KV cache, and swap risk."""
 
     model_name: str
     context_len: int
@@ -1185,7 +1168,7 @@ def compute_memory_map(
     n_slots: int | None = None,
     measured_moe_hit_rate: float | None = None,
 ) -> MemoryMap:
-    """Compute exact L2 per-layer placement (L0..L_{N-1}), MoE MRC hit rate, KV MiB, and swap risk."""
+    """Compute Stage 2 per-block placement (Block 0..N-1), MoE MRC hit rate, KV MiB, and swap risk."""
     spec = normalize_model_spec(model_spec)
     rf = load_silicon_roofs(roofs)
     slots = max(1, int(n_slots if n_slots is not None else spec.n_slots))
@@ -1233,7 +1216,6 @@ def compute_memory_map(
             ngl_eff = min(spec.n_layers, int(avail // max(1.0, step_cost)))
             hybrid_moe = spec.is_moe and ngl_eff > 0
 
-    # MoE hot-cache budget, Zipf/MRC hit rate, and multi-slot working-set dilution
     if not spec.is_moe or total_routed_mib <= 0.0:
         moe_cache_mib = 0.0
         hit_rate = 0.0
@@ -1262,7 +1244,6 @@ def compute_memory_map(
             moe_cache_mib = min(total_routed_mib, headroom_for_cache)
         cache_frac = _clamp(moe_cache_mib / max(1.0, total_routed_mib), 0.0, 1.0)
         base_hit = (cache_frac ** spec.mrc_gamma) if cache_frac > 0.0 else 0.0
-        # Multi-slot concurrent requests dilute the per-slot working-set residency
         dilution = 1.0 / (1.0 + 0.18 * float(max(0, slots - 1)))
         hit_rate = _clamp(base_hit * dilution, 0.0, 1.0)
         hit_src = "MRC_ZIPF_DILUTED" if slots > 1 else "MRC_ZIPF"
@@ -1304,7 +1285,7 @@ def compute_memory_map(
         layers_out.append(
             LayerPlacement(
                 layer_idx=i,
-                layer_name=f"L{i}",
+                layer_name=f"Block {i}",
                 layer_kind=kinds[i],
                 is_moe=spec.is_moe,
                 placement=pl_str,
@@ -1411,13 +1392,13 @@ def compute_memory_map(
 
 
 # ==============================================================================
-# L4: Kernel Efficiency (Coalescing + Quant ALU Tax + L2/L3 Cache Hierarchy)
+# Stage 4: Kernel Reality (Coalescing + Quant ALU Tax + L2/L3 Cache Hierarchy)
 # ==============================================================================
 
 
 @dataclass(frozen=True)
 class KernelEfficiency:
-    """L4 realized bandwidth efficiency (eta) and dequant/cache factors per op class."""
+    """Stage 4 realized bandwidth efficiency (eta) and dequant/cache factors per op class."""
 
     gpu_dense_eta: float = 0.80
     gpu_kv_eta: float = 0.72
@@ -1440,8 +1421,7 @@ def _compute_cache_hierarchy_etas(
     spec: ModelSpec,
     batch_total: int,
 ) -> tuple[float, float]:
-    """Model L2 (GPU) and L3 (CPU) cache-spill thrashing penalty factors in (0.65, 1.0]."""
-    # Active GPU working set: FFN/attn intermediate tiles + active per-layer KV slice (MiB)
+    """Model GPU L2 Cache and CPU L3 Cache working-set spill penalties in (0.65, 1.0]."""
     kv_slice_b = (
         float(spec.context_len)
         * float(spec.kv_lora_rank + spec.qk_rope_head_dim if spec.is_mla else 2 * spec.n_head_kv * spec.head_dim)
@@ -1455,7 +1435,6 @@ def _compute_cache_hierarchy_etas(
     else:
         cache_l2_eta = 1.0
 
-    # Active CPU MoE working set: per-split activation + quantized src1 + gate/up/down buffers (MiB)
     cpu_ws_mib = (
         float(batch_total * max(1, spec.n_expert_used)) * float(spec.n_embd + 3 * spec.n_ff) * 4.0 * 4.0
     ) / _MIB
@@ -1475,7 +1454,7 @@ def default_kernel_efficiency(
     kernel_efficiency: KernelEfficiency | Mapping[str, float] | None = None,
     batch_size: int = 1,
 ) -> KernelEfficiency:
-    """Resolve L4 KernelEfficiency from Tier-B eta anchors, quant ALU tax, L2/L3 cache, and overrides."""
+    """Resolve Stage 4 KernelEfficiency from Tier-B eta anchors, quant ALU tax, L2/L3 Cache, and overrides."""
     if isinstance(kernel_efficiency, KernelEfficiency):
         return kernel_efficiency
 
@@ -1500,7 +1479,6 @@ def default_kernel_efficiency(
         arch_low = roofs.arch.lower()
         is_high_alu = any(tag in arch_low for tag in ("apple", "metal", "sm_86", "sm_80", "sm_89", "sm_120", "gfx"))
         if is_high_alu:
-            # High-compute GPUs only incur dequant ALU tax on ultra-low-bit IQ2/IQ3 quants
             alu_scale = 1.0 if quant_alu_eta >= 0.82 else (quant_alu_eta / 0.84)
             if "apple" in arch_low or "metal" in arch_low:
                 gpu_dense_eta = (0.86 if b <= 4 else 0.79) * alu_scale
@@ -1532,12 +1510,11 @@ def default_kernel_efficiency(
     cache_l2_eta, cache_l3_eta = _compute_cache_hierarchy_etas(roofs, spec, b)
 
     gpu_kv_eta = 0.74 if roofs.is_unified_memory else (0.72 if "sm_61" not in roofs.arch.lower() else 0.70)
-    # CPU dequant ALU tax on AVX2 affects IQ2/IQ3/Q4_K CPU MoE slightly too
     cpu_moe_eta = (0.76 if roofs.is_unified_memory else 0.74) * (0.92 + 0.08 * quant_alu_eta) * cache_l3_eta
     pcie_eta = 0.0 if roofs.is_unified_memory else 0.82
     gpu_moe_eta = (0.74 if b == 1 else max(0.58, 0.74 - 0.02 * (b - 1))) * quant_alu_eta
     ssm_eta = 0.80
-    notes = _KERNEL_REGIME_NOTES.get(regime, "L4 realized BW efficiency with dequant ALU and cache hierarchy factors")
+    notes = _KERNEL_REGIME_NOTES.get(regime, "Stage 4 realized BW efficiency with dequant ALU and L2/L3 Cache factors")
 
     if isinstance(kernel_efficiency, Mapping):
         if "quant_alu_eta" in kernel_efficiency:
@@ -1574,13 +1551,13 @@ def default_kernel_efficiency(
 
 
 # ==============================================================================
-# L3 + L5: Per-Layer Decode Breakdown, 2D-Roofline Prefill & DAG Overlap
+# Stage 3 + Stage 4 + Stage 5: Workload, Kernel Tax, DAG Overlap & 2D Prefill
 # ==============================================================================
 
 
 @dataclass(frozen=True)
 class LayerCost:
-    """L3 per-layer latency breakdown in ms (for one forward/verify step)."""
+    """Per-block latency breakdown in ms for one forward/verify step (Block 0..N-1)."""
 
     layer_idx: int
     layer_name: str
@@ -1603,7 +1580,7 @@ class LayerCost:
 
 @dataclass(frozen=True)
 class TokenLatencyBreakdown:
-    """L3 + L4 + L5 per-token latency breakdown with DAG overlap and multi-slot support."""
+    """Stages 3-5 per-token traffic (MB/tok), ideal vs real ms, kernel tax, DAG overlap, and speculation."""
 
     model_name: str
     context_len: int
@@ -1636,6 +1613,26 @@ class TokenLatencyBreakdown:
     per_slot_tok_s: float = 0.0
     draft_k: int = 0
     expected_accepted: float = 0.0
+    # Stage 3 traffic (decimal MB/tok so MB/tok / GB/s == ms/tok) and ideal bus roof
+    attn_kv_gpu_mb_per_tok: float = 0.0
+    ssm_state_mb_per_tok: float = 0.0
+    dense_ffn_gpu_mb_per_tok: float = 0.0
+    moe_gpu_mb_per_tok: float = 0.0
+    moe_cpu_mb_per_tok: float = 0.0
+    cpu_dense_mb_per_tok: float = 0.0
+    pcie_mb_per_tok: float = 0.0
+    embed_lm_head_mb_per_tok: float = 0.0
+    total_mb_per_tok: float = 0.0
+    ideal_roofline_ms: float = 0.0
+    kernel_tax_ms: float = 0.0
+    attn_kv_ideal_ms: float = 0.0
+    ssm_ideal_ms: float = 0.0
+    dense_ffn_ideal_ms: float = 0.0
+    moe_gpu_ideal_ms: float = 0.0
+    moe_cpu_ideal_ms: float = 0.0
+    cpu_dense_ideal_ms: float = 0.0
+    pcie_ideal_ms: float = 0.0
+    embed_lm_ideal_ms: float = 0.0
     layers: tuple[LayerCost, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
@@ -1656,7 +1653,7 @@ class PrefillBreakdown:
     total_flops_g: float
     arithmetic_intensity: float
     ridge_point_flop_per_byte: float
-    regime: str  # COMPUTE_BOUND | MEMORY_BW_BOUND
+    regime: str
     weight_scan_ms: float
     attn_quadratic_ms: float
     ssm_linear_ms: float
@@ -1699,7 +1696,7 @@ def compute_token_latency(
     measured_e_unique: float | None = None,
     use_cuda_graph: bool = True,
 ) -> TokenLatencyBreakdown:
-    """Compute L3 per-layer & per-token latency with L4 eta, cache penalty, DAG overlap, and L5 speculation."""
+    """Compute Stage 3-5 per-block and per-token traffic, ideal roof, kernel tax, DAG overlap, and speculation."""
     spec = normalize_model_spec(model_spec)
     rf = load_silicon_roofs(roofs)
     slots = max(1, int(n_slots if n_slots is not None else spec.n_slots))
@@ -1754,7 +1751,6 @@ def compute_token_latency(
     graph_active = use_cuda_graph and gpu_active and (not mmap.graph_cliff_active) and rf.topology != "cpu_only"
     eff_launch_us = (rf.launch_floor_us * 0.22) if graph_active else rf.launch_floor_us
 
-    # Resolve critical-path DAG overlap efficiency
     if overlap_efficiency is not None:
         ovl_eff = _clamp(float(overlap_efficiency), 0.0, 1.0)
     elif mmap.placement_mode == "HYBRID_MOE_CACHE":
@@ -1773,16 +1769,30 @@ def compute_token_latency(
         tot_pcie = 0.0
         tot_launch = 0.0
         tot_weight_read = 0.0
-        tot_ideal_bw_ms = 0.0
         tot_no_cache_spill_ms = 0.0
-        layer_costs: list[LayerCost] = []
 
-        # Within each slot, verify batch B = 1 + k tiles KV scan; across n_slots, KV reads scale 1x per slot!
+        # Ideal ms & exact bytes moved per component
+        ideal_attn_kv = 0.0
+        ideal_ssm = 0.0
+        ideal_dense_gpu = 0.0
+        ideal_moe_gpu = 0.0
+        ideal_moe_cpu = 0.0
+        ideal_cpu_dense = 0.0
+        ideal_pcie = 0.0
+
+        bytes_attn_kv_gpu = 0.0
+        bytes_ssm = 0.0
+        bytes_dense_gpu = 0.0
+        bytes_moe_gpu = 0.0
+        bytes_moe_cpu = 0.0
+        bytes_cpu_dense = 0.0
+        bytes_pcie = 0.0
+
+        layer_costs: list[LayerCost] = []
         kv_verify_factor = 1.0 + 0.03 * float(max(0, batch_per_slot - 1))
 
         for lp in mmap.layers:
             is_gpu_layer = lp.placement != "CPU" and gpu_active
-            # lp.kv_cache_mib already reflects n_slots * context_len!
             kv_bytes = lp.kv_cache_mib * _MIB * kv_verify_factor
             attn_bytes = attn_mib * _MIB
             shared_bytes = shared_ffn_mib * _MIB
@@ -1801,19 +1811,22 @@ def compute_token_latency(
                 if lp.layer_kind == "ssm":
                     ssm_state_bytes = float(spec.n_embd) * 64.0 * 4.0 * float(b_tot)
                     l_ssm = (((attn_bytes + ssm_state_bytes) / 1e9) / bw_gpu_ssm) * 1e3
-                    tot_ideal_bw_ms += (((attn_bytes + ssm_state_bytes) / 1e9) / bw_gpu_raw) * 1e3
+                    ideal_ssm += (((attn_bytes + ssm_state_bytes) / 1e9) / bw_gpu_raw) * 1e3
+                    bytes_ssm += attn_bytes + ssm_state_bytes
                     tot_no_cache_spill_ms += l_ssm
                     tot_weight_read += ((attn_bytes / 1e9) / bw_gpu_ssm) * 1e3
                 else:
                     l_attn_proj = ((attn_bytes / 1e9) / bw_gpu_dense) * 1e3
                     l_kv_read = ((kv_bytes / 1e9) / bw_gpu_kv) * 1e3
                     l_attn_kv_gpu = l_attn_proj + l_kv_read
-                    tot_ideal_bw_ms += ((attn_bytes / 1e9) / bw_gpu_raw) * 1e3 + ((kv_bytes / 1e9) / bw_gpu_raw) * 1e3
+                    ideal_attn_kv += ((attn_bytes + kv_bytes) / 1e9) / bw_gpu_raw * 1e3
+                    bytes_attn_kv_gpu += attn_bytes + kv_bytes
                     tot_no_cache_spill_ms += l_attn_kv_gpu * keff.cache_l2_eta
                     tot_weight_read += l_attn_proj
 
                 l_dense_gpu = ((shared_bytes / 1e9) / bw_gpu_dense) * 1e3
-                tot_ideal_bw_ms += ((shared_bytes / 1e9) / bw_gpu_raw) * 1e3
+                ideal_dense_gpu += ((shared_bytes / 1e9) / bw_gpu_raw) * 1e3
+                bytes_dense_gpu += shared_bytes
                 tot_no_cache_spill_ms += l_dense_gpu * keff.cache_l2_eta
                 tot_weight_read += l_dense_gpu
 
@@ -1823,7 +1836,10 @@ def compute_token_latency(
                         miss_b = active_routed_bytes * (1.0 - mmap.moe_cache_hit_rate)
                         l_moe_gpu = ((hit_b / 1e9) / bw_gpu_moe) * 1e3
                         l_moe_cpu = ((miss_b / 1e9) / bw_cpu_eff) * 1e3
-                        tot_ideal_bw_ms += ((hit_b / 1e9) / bw_gpu_raw) * 1e3 + ((miss_b / 1e9) / bw_cpu_raw) * 1e3
+                        ideal_moe_gpu += ((hit_b / 1e9) / bw_gpu_raw) * 1e3
+                        ideal_moe_cpu += ((miss_b / 1e9) / bw_cpu_raw) * 1e3
+                        bytes_moe_gpu += hit_b
+                        bytes_moe_cpu += miss_b
                         tot_no_cache_spill_ms += l_moe_gpu + l_moe_cpu * keff.cache_l3_eta
                         tot_weight_read += l_moe_gpu + l_moe_cpu
 
@@ -1834,11 +1850,13 @@ def compute_token_latency(
                             xfer_ms = ((act_bytes / 1e9) / pcie_d2h_eff + (act_bytes / 1e9) / pcie_h2d_eff) * 1e3
                             lat_ms = (2.0 * rf.pcie_alpha_us) / 1e3
                             l_pcie = xfer_ms + lat_ms
-                            tot_ideal_bw_ms += ((act_bytes / 1e9) / rf.pcie_d2h_gbps + (act_bytes / 1e9) / rf.pcie_h2d_gbps) * 1e3 + lat_ms
+                            ideal_pcie += ((act_bytes / 1e9) / rf.pcie_d2h_gbps + (act_bytes / 1e9) / rf.pcie_h2d_gbps) * 1e3 + lat_ms
+                            bytes_pcie += 2.0 * act_bytes
                             tot_no_cache_spill_ms += l_pcie
                     else:
                         l_moe_gpu = ((active_routed_bytes / 1e9) / bw_gpu_moe) * 1e3
-                        tot_ideal_bw_ms += ((active_routed_bytes / 1e9) / bw_gpu_raw) * 1e3
+                        ideal_moe_gpu += ((active_routed_bytes / 1e9) / bw_gpu_raw) * 1e3
+                        bytes_moe_gpu += active_routed_bytes
                         tot_no_cache_spill_ms += l_moe_gpu
                         tot_weight_read += l_moe_gpu
 
@@ -1847,12 +1865,14 @@ def compute_token_latency(
             else:
                 l_kv_read = ((kv_bytes / 1e9) / bw_cpu_eff) * 1e3
                 l_cpu_dense = (((attn_bytes + shared_bytes) / 1e9) / bw_cpu_eff) * 1e3 + l_kv_read
-                tot_ideal_bw_ms += (((attn_bytes + shared_bytes + kv_bytes) / 1e9) / bw_cpu_raw) * 1e3
+                ideal_cpu_dense += (((attn_bytes + shared_bytes + kv_bytes) / 1e9) / bw_cpu_raw) * 1e3
+                bytes_cpu_dense += attn_bytes + shared_bytes + kv_bytes
                 tot_no_cache_spill_ms += l_cpu_dense * keff.cache_l3_eta
                 tot_weight_read += (((attn_bytes + shared_bytes) / 1e9) / bw_cpu_eff) * 1e3
                 if spec.is_moe and active_routed_bytes > 0.0:
                     l_moe_cpu = ((active_routed_bytes / 1e9) / bw_cpu_eff) * 1e3
-                    tot_ideal_bw_ms += ((active_routed_bytes / 1e9) / bw_cpu_raw) * 1e3
+                    ideal_moe_cpu += ((active_routed_bytes / 1e9) / bw_cpu_raw) * 1e3
+                    bytes_moe_cpu += active_routed_bytes
                     tot_no_cache_spill_ms += l_moe_cpu * keff.cache_l3_eta
                     tot_weight_read += l_moe_cpu
                 l_launch = 0.045 if (spec.is_moe and active_routed_bytes > 0.0) else 0.020
@@ -1864,6 +1884,10 @@ def compute_token_latency(
                     l_pcie = (((act_bytes / 1e9) / pcie_d2h_eff) + ((act_bytes / 1e9) / pcie_h2d_eff)) * 1e3 + (
                         2.0 * rf.pcie_alpha_us / 1e3
                     )
+                    ideal_pcie += ((act_bytes / 1e9) / rf.pcie_d2h_gbps + (act_bytes / 1e9) / rf.pcie_h2d_gbps) * 1e3 + (
+                        2.0 * rf.pcie_alpha_us / 1e3
+                    )
+                    bytes_pcie += 2.0 * act_bytes
                     tot_no_cache_spill_ms += l_pcie
 
             l_tot = l_attn_kv_gpu + l_ssm + l_dense_gpu + l_moe_gpu + l_moe_cpu + l_cpu_dense + l_pcie + l_launch
@@ -1899,15 +1923,21 @@ def compute_token_latency(
         lm_head_bytes = (embed_lm_mib / (1.0 if spec.tied_embeddings else 2.0)) * _MIB
         if mmap.embed_lm_head_on_gpu and gpu_active:
             embed_lm_ms = ((lm_head_bytes / 1e9) / bw_gpu_dense) * 1e3
-            tot_ideal_bw_ms += ((lm_head_bytes / 1e9) / bw_gpu_raw) * 1e3
+            ideal_embed_lm = ((lm_head_bytes / 1e9) / bw_gpu_raw) * 1e3
             tot_no_cache_spill_ms += embed_lm_ms * keff.cache_l2_eta
         else:
             embed_lm_ms = ((lm_head_bytes / 1e9) / bw_cpu_eff) * 1e3
-            tot_ideal_bw_ms += ((lm_head_bytes / 1e9) / bw_cpu_raw) * 1e3
+            ideal_embed_lm = ((lm_head_bytes / 1e9) / bw_cpu_raw) * 1e3
             tot_no_cache_spill_ms += embed_lm_ms * keff.cache_l3_eta
         tot_weight_read += embed_lm_ms
 
         pcie_final = 0.0 if rf.is_unified_memory else tot_pcie
+        ideal_pcie_final = 0.0 if rf.is_unified_memory else ideal_pcie
+        bytes_pcie_final = 0.0 if rf.is_unified_memory else bytes_pcie
+
+        tot_ideal_bw_ms = (
+            ideal_attn_kv + ideal_ssm + ideal_dense_gpu + ideal_moe_gpu + ideal_moe_cpu + ideal_cpu_dense + ideal_pcie_final + ideal_embed_lm
+        )
         serial_ms = (
             tot_attn_kv_gpu
             + tot_ssm
@@ -1919,7 +1949,6 @@ def compute_token_latency(
             + embed_lm_ms
             + tot_launch
         )
-        # Critical-path DAG overlap between hard sync barriers (GPU shared/hit ops vs CPU MoE + async PCIe)
         gpu_ovl_pool = tot_dense_gpu + tot_moe_gpu
         cpu_ovl_pool = tot_moe_cpu + tot_cpu_dense
         overlap_saved = ovl_eff * min(gpu_ovl_pool + pcie_final, cpu_ovl_pool)
@@ -1944,6 +1973,23 @@ def compute_token_latency(
             "weight_read_ms": tot_weight_read,
             "bandwidth_lost_ms": bw_lost,
             "cache_thrash_penalty_ms": cache_penalty,
+            "ideal_bw_ms": tot_ideal_bw_ms,
+            "ideal_attn_kv": ideal_attn_kv,
+            "ideal_ssm": ideal_ssm,
+            "ideal_dense_gpu": ideal_dense_gpu,
+            "ideal_moe_gpu": ideal_moe_gpu,
+            "ideal_moe_cpu": ideal_moe_cpu,
+            "ideal_cpu_dense": ideal_cpu_dense,
+            "ideal_pcie": ideal_pcie_final,
+            "ideal_embed_lm": ideal_embed_lm,
+            "bytes_attn_kv_gpu": bytes_attn_kv_gpu,
+            "bytes_ssm": bytes_ssm,
+            "bytes_dense_gpu": bytes_dense_gpu,
+            "bytes_moe_gpu": bytes_moe_gpu,
+            "bytes_moe_cpu": bytes_moe_cpu,
+            "bytes_cpu_dense": bytes_cpu_dense,
+            "bytes_pcie": bytes_pcie_final,
+            "bytes_embed_lm": lm_head_bytes,
             "serial_ms": serial_ms,
             "overlap_saved_ms": overlap_saved,
             "critical_ms": crit_ms,
@@ -2002,17 +2048,27 @@ def compute_token_latency(
     weight_read_ms = step_verify["weight_read_ms"] / amort_div
     bw_lost_ms = step_verify["bandwidth_lost_ms"] / amort_div
     cache_pen_ms = step_verify["cache_thrash_penalty_ms"] / amort_div
+    ideal_ms = step_verify["ideal_bw_ms"] / amort_div
+    kernel_tax_ms = bw_lost_ms + launch_ms
+
+    # Decimal MB/tok (1e6 bytes) so MB/tok / GB/s == ms/tok directly
+    mb_div = 1e6 * amort_div
+    attn_kv_mb = step_verify["bytes_attn_kv_gpu"] / mb_div
+    ssm_mb = step_verify["bytes_ssm"] / mb_div
+    dense_ffn_mb = step_verify["bytes_dense_gpu"] / mb_div
+    moe_gpu_mb = step_verify["bytes_moe_gpu"] / mb_div
+    moe_cpu_mb = step_verify["bytes_moe_cpu"] / mb_div
+    cpu_dense_mb = step_verify["bytes_cpu_dense"] / mb_div
+    pcie_mb = step_verify["bytes_pcie"] / mb_div
+    embed_mb = step_verify["bytes_embed_lm"] / mb_div
+    tot_mb = attn_kv_mb + ssm_mb + dense_ffn_mb + moe_gpu_mb + moe_cpu_mb + cpu_dense_mb + pcie_mb + embed_mb
 
     serial_sum_ms = (step_verify["serial_ms"] + draft_step_ms) / amort_div
     overlap_saved_ms = step_verify["overlap_saved_ms"] / amort_div
     critical_path_ms = max(0.01, serial_sum_ms - overlap_saved_ms)
     step_total_ms = step_verify["critical_ms"] + draft_step_ms
 
-    if eff_k > 0:
-        spec_mult = step_b1_ms / max(1e-6, critical_path_ms)
-    else:
-        spec_mult = 1.0
-
+    spec_mult = (step_b1_ms / max(1e-6, critical_path_ms)) if eff_k > 0 else 1.0
     agg_tok_s = 1000.0 / max(1e-6, critical_path_ms)
     per_slot_tok_s = agg_tok_s / float(slots)
 
@@ -2048,6 +2104,25 @@ def compute_token_latency(
         per_slot_tok_s=round(per_slot_tok_s, 2),
         draft_k=eff_k,
         expected_accepted=round(exp_acc, 4),
+        attn_kv_gpu_mb_per_tok=round(attn_kv_mb, 2),
+        ssm_state_mb_per_tok=round(ssm_mb, 2),
+        dense_ffn_gpu_mb_per_tok=round(dense_ffn_mb, 2),
+        moe_gpu_mb_per_tok=round(moe_gpu_mb, 2),
+        moe_cpu_mb_per_tok=round(moe_cpu_mb, 2),
+        cpu_dense_mb_per_tok=round(cpu_dense_mb, 2),
+        pcie_mb_per_tok=round(pcie_mb, 2),
+        embed_lm_head_mb_per_tok=round(embed_mb, 2),
+        total_mb_per_tok=round(tot_mb, 2),
+        ideal_roofline_ms=round(ideal_ms, 4),
+        kernel_tax_ms=round(kernel_tax_ms, 4),
+        attn_kv_ideal_ms=round(step_verify["ideal_attn_kv"] / amort_div, 4),
+        ssm_ideal_ms=round(step_verify["ideal_ssm"] / amort_div, 4),
+        dense_ffn_ideal_ms=round(step_verify["ideal_dense_gpu"] / amort_div, 4),
+        moe_gpu_ideal_ms=round(step_verify["ideal_moe_gpu"] / amort_div, 4),
+        moe_cpu_ideal_ms=round(step_verify["ideal_moe_cpu"] / amort_div, 4),
+        cpu_dense_ideal_ms=round(step_verify["ideal_cpu_dense"] / amort_div, 4),
+        pcie_ideal_ms=round(step_verify["ideal_pcie"] / amort_div, 4),
+        embed_lm_ideal_ms=round(step_verify["ideal_embed_lm"] / amort_div, 4),
         layers=tuple(step_verify["layers"]),
     )
 
@@ -2075,7 +2150,6 @@ def compute_prefill_breakdown(
     n_swa = sum(1 for k in kinds if k == "swa_attn")
     n_ssm = sum(1 for k in kinds if k == "ssm")
 
-    # Distinct MoE experts touched across L*slots prefill tokens
     if ms.is_moe and ms.n_expert > 0 and ms.n_expert_used > 0:
         e_prefill = compute_expected_unique_experts(
             min(L * slots, 128),
@@ -2087,7 +2161,6 @@ def compute_prefill_breakdown(
     else:
         exp_read_frac = 0.0
 
-    # 1. Bytes moved: model weights read once + activations/KV writes proportional to L*slots
     gpu_weight_mib = (
         mmap.ngl_effective * (attn_mib + shared_ffn_mib)
         + (embed_lm_mib / (1.0 if ms.tied_embeddings else 2.0))
@@ -2107,32 +2180,26 @@ def compute_prefill_breakdown(
     total_bytes_mib = gpu_weight_mib + cpu_weight_mib + kv_write_mib
     total_bytes = total_bytes_mib * _MIB
 
-    # 2. FLOPs: Linear projections 2 * L * slots * active_params + O(L^2) attn vs O(L) SSM
     active_per_tok_mib = ms.n_layers * (attn_mib + shared_ffn_mib)
     if ms.is_moe and ms.n_expert > 0:
         active_per_tok_mib += ms.n_layers * routed_mib * (float(ms.n_expert_used) / float(ms.n_expert))
     active_params = (active_per_tok_mib * _MIB) / max(0.15, ms.quant_bpw)
     linear_flops = 2.0 * float(L * slots) * active_params
 
-    # Causal O(L^2) attention FLOPs: 2 * n_embd * L^2 per global attn layer (4 * d_model * L^2 / 2)
     attn_quad_flops_global = float(n_global) * 2.0 * float(ms.n_embd) * float(L) * float(L) * float(slots)
     eff_swa_w = min(L, ms.sliding_window) if ms.sliding_window > 0 else L
     attn_quad_flops_swa = float(n_swa) * 2.0 * float(ms.n_embd) * float(L) * float(eff_swa_w) * float(slots)
     attn_quad_flops = attn_quad_flops_global + attn_quad_flops_swa
 
-    # O(L) SSM/DeltaNet recurrence FLOPs: ~12 * d_model * 64 * L per SSM layer
     ssm_flops = float(n_ssm) * 12.0 * float(ms.n_embd) * 64.0 * float(L * slots)
-
     total_flops = linear_flops + attn_quad_flops + ssm_flops
     total_flops_g = total_flops / 1e9
 
-    # 3. 2D Roofline ceilings (effective compute FLOPS vs effective memory BW)
     gpu_active = mmap.ngl_effective > 0 and rf.vram_gbps > 0.0 and rf.gpu_tflops_fp16 > 0.0
     if gpu_active and mmap.placement_mode in ("FULL_GPU", "FULL_UMA"):
         eff_peak_bw_gbps = rf.vram_gbps * keff.gpu_dense_eta
         eff_peak_tflops = rf.gpu_tflops_fp16 * 0.72 * keff.quant_alu_eta
     elif gpu_active and mmap.placement_mode == "HYBRID_MOE_CACHE":
-        # Mixed GPU shared + CPU MoE prefill bottlenecked by slower active tier on routed experts
         gpu_frac = gpu_weight_mib / max(1e-6, gpu_weight_mib + cpu_weight_mib)
         eff_peak_bw_gbps = max(
             1.0,
@@ -2156,18 +2223,15 @@ def compute_prefill_breakdown(
     weight_scan_ms = ((gpu_weight_mib + cpu_weight_mib) * _MIB / eff_bw_bps) * 1e3
     memory_bound_ms = (total_bytes / eff_bw_bps) * 1e3
     compute_bound_ms = (total_flops / eff_flops_ps) * 1e3
-
     attn_quad_ms = (attn_quad_flops / eff_flops_ps) * 1e3
     ssm_linear_ms = (ssm_flops / eff_flops_ps) * 1e3
 
-    # PCIe activation / MoE staging + kernel launch floor
     launch_ms = (float(ms.n_layers * 10) * rf.launch_floor_us) / 1e3
     pcie_ms = 0.0
     if not rf.is_unified_memory and cpu_weight_mib > 0.0 and rf.pcie_h2d_gbps > 0.0:
         act_b = float(L * slots) * float(ms.n_embd) * 4.0 * float(mmap.ngl_effective)
         pcie_ms = ((act_b / 1e9) / max(0.5, rf.pcie_h2d_gbps * max(0.1, keff.pcie_eta))) * 1e3
 
-    # Smooth Minkowski blend (p=4) around the 2D-roofline corner
     roof_ms = ((memory_bound_ms ** 4.0) + (compute_bound_ms ** 4.0)) ** 0.25
     total_ttft_ms = roof_ms + launch_ms + pcie_ms
     prefill_tok_s = (float(L * slots) * 1000.0) / max(1e-6, total_ttft_ms)
@@ -2403,7 +2467,7 @@ def compute_context_sweep(
 
 
 # ==============================================================================
-# Measured vs Modeled Residual Diagnostics & Hardware Sensor Calibration
+# Stage 6: Measured Reality (Residual Diagnostics, Sensors & Actionable Levers)
 # ==============================================================================
 
 
@@ -2429,6 +2493,7 @@ class Recommendation:
     est_gain_tok_s: float
     est_gain_pct: float
     confidence: str = "HIGH"
+    target_stage: int = 4
 
     def to_dict(self) -> dict[str, Any]:
         return _sanitize_json_obj(self)
@@ -2436,7 +2501,7 @@ class Recommendation:
 
 @dataclass(frozen=True)
 class ResidualDiagnostic:
-    """Measured-vs-modeled residual attribution, hardware sensor calibration, and ranked wins."""
+    """Stage 6 measured-vs-modeled residual attribution, hardware sensors, and ranked levers."""
 
     predicted_ms: float
     measured_ms: float
@@ -2450,8 +2515,26 @@ class ResidualDiagnostic:
     op_deltas: tuple[OpDelta, ...] = ()
     recommendations: tuple[Recommendation, ...] = ()
     diagnosis_summary: str = ""
-    # Direct hardware sensor telemetry (optional real measurements from IMC/RAPL/NVML/metrics)
     sensor_telemetry: dict[str, float] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return _sanitize_json_obj(self)
+
+
+@dataclass(frozen=True)
+class StageSummary:
+    """Structured Stage 1..6 summary record for JSON, terminal, and HTML rendering."""
+
+    stage: int
+    name: str
+    question: str
+    summary: str
+    metrics: dict[str, Any]
+    provenance: str
+    ideal_ms: float
+    real_ms: float
+    waste_ms: float
+    lever: str
 
     def to_dict(self) -> dict[str, Any]:
         return _sanitize_json_obj(self)
@@ -2496,6 +2579,9 @@ def _coerce_breakdown(obj: TokenLatencyBreakdown | LayerXRayReport | Mapping[str
             per_slot_tok_s=_finite_float(src.get("per_slot_tok_s"), _finite_float(src.get("predicted_tok_s"), 100.0)),
             draft_k=int(_finite_float(src.get("draft_k"), 0)),
             expected_accepted=_finite_float(src.get("expected_accepted"), 0.0),
+            total_mb_per_tok=_finite_float(src.get("total_mb_per_tok"), 0.0),
+            ideal_roofline_ms=_finite_float(src.get("ideal_roofline_ms"), 0.0),
+            kernel_tax_ms=_finite_float(src.get("kernel_tax_ms"), 0.0),
         )
     raise TypeError(f"Unsupported breakdown type: {type(obj).__name__}")
 
@@ -2584,7 +2670,8 @@ def _build_recommendations(
     op_deltas: Sequence[OpDelta],
     sensor_telemetry: Mapping[str, float],
 ) -> tuple[Recommendation, ...]:
-    candidates: list[tuple[float, str, str, str, str]] = []
+    # (gain_tok_s, title, action, target_component, confidence, target_stage)
+    candidates: list[tuple[float, str, str, str, str, int]] = []
 
     def _gain_for_saved_ms(saved_ms: float) -> float:
         new_ms = max(0.2, base_ms - max(0.0, saved_ms))
@@ -2604,6 +2691,7 @@ def _build_recommendations(
                         "Switch narrow-batch matmuls to weight-reusing MMVQ (Slice M6/M6b) or Q4_0/Q8_0/Marlin layout.",
                         "dense_ffn_gpu_ms",
                         "HIGH",
+                        4,
                     )
                 )
 
@@ -2621,6 +2709,7 @@ def _build_recommendations(
                         "Increase --moe-cache-mib (with ORION_W3_GRAPH_MIN_FREE_MIB=72) and enable fused CPU MoE (M7a).",
                         "moe_cpu_read_ms",
                         "HIGH",
+                        2,
                     )
                 )
 
@@ -2634,6 +2723,7 @@ def _build_recommendations(
                 "Enable async CPU||GPU PipeSpec overlap and eliminate host router readback barriers (Slice M7).",
                 "overlap_saved_ms",
                 "HIGH",
+                4,
             )
         )
 
@@ -2645,10 +2735,11 @@ def _build_recommendations(
             candidates.append(
                 (
                     gain,
-                    f"Quantize KV cache to Q8_0 (KV read {bd.kv_read_ms:.1f} ms, {kv_share * 100:.0f}%)",
+                    f"Quantize KV Cache to Q8_0 (KV read {bd.kv_read_ms:.1f} ms, {kv_share * 100:.0f}%)",
                     "Pass -ctk q8_0 -ctv q8_0 -fa on (cuts KV traffic and footprint by ~47%).",
                     "attn_kv_gpu_ms",
                     "HIGH",
+                    3,
                 )
             )
         else:
@@ -2660,6 +2751,7 @@ def _build_recommendations(
                     "Use -fa on with multi-core Split-KV / parallel_blocks for long-context decode.",
                     "attn_kv_gpu_ms",
                     "MEDIUM",
+                    4,
                 )
             )
 
@@ -2673,6 +2765,7 @@ def _build_recommendations(
                 "Enable Slice M7b TopK router fusion (eliminates unfused scale/norm launches per eval).",
                 "launch_overhead_ms",
                 "HIGH",
+                4,
             )
         )
     elif bd.launch_overhead_ms > 1.5 or (memory_map is not None and memory_map.graph_cliff_active):
@@ -2685,6 +2778,7 @@ def _build_recommendations(
                     "Trim VRAM below graph floor (ORION_W3_GRAPH_MIN_FREE_MIB=72) to eliminate launch bubbles.",
                     "launch_overhead_ms",
                     "HIGH",
+                    4,
                 )
             )
 
@@ -2701,6 +2795,7 @@ def _build_recommendations(
                     "Check VmSwap==0, page-cache pin (--cache-ram), and CPU schedstat contention via `rooflab doctor`.",
                     "itl_tail_jitter",
                     "MEDIUM",
+                    6,
                 )
             )
 
@@ -2714,6 +2809,7 @@ def _build_recommendations(
                 "Lower --draft-max K or enable dynamic K*(H_sem) to avoid MoE coupon-collector verify overhead.",
                 "spec_overhead_ms",
                 "HIGH",
+                5,
             )
         )
     elif bd.draft_k == 0 and bd.moe_cpu_read_ms < 5.0:
@@ -2725,6 +2821,7 @@ def _build_recommendations(
                 "Attach a small Q4_0/Q8_0 drafter or --spec-type ngram-mod to amortize weight reads.",
                 "spec_overhead_ms",
                 "MEDIUM",
+                5,
             )
         )
 
@@ -2738,6 +2835,7 @@ def _build_recommendations(
                     "Use pinned staging buffers and fuse GPU/CPU boundary ops.",
                     "pcie_staging_ms",
                     "MEDIUM",
+                    3,
                 )
             )
 
@@ -2750,12 +2848,13 @@ def _build_recommendations(
                 "Run `rooflab doctor` (check P2 clock clamp, VmSwap > 0, thermal) and `ORION_LAYER_PROFILE=1`.",
                 "unexplained_overhead",
                 "MEDIUM",
+                6,
             )
         )
 
     candidates.sort(key=lambda item: item[0], reverse=True)
     recs: list[Recommendation] = []
-    for idx, (gain, title, action, target, conf) in enumerate(candidates[:5], start=1):
+    for idx, (gain, title, action, target, conf, t_stage) in enumerate(candidates[:5], start=1):
         pct = 100.0 * gain / max(1e-6, base_tok_s)
         recs.append(
             Recommendation(
@@ -2766,6 +2865,7 @@ def _build_recommendations(
                 est_gain_tok_s=round(gain, 2),
                 est_gain_pct=round(pct, 1),
                 confidence=conf,
+                target_stage=t_stage,
             )
         )
     return tuple(recs)
@@ -2790,7 +2890,7 @@ def diagnose_residual(
     model_spec: ModelSpec | Mapping[str, Any] | Any = None,
     kernel_efficiency: KernelEfficiency | None = None,
 ) -> ResidualDiagnostic:
-    """Compare modeled latency against measured tok/s, per-op telemetry, and hardware sensors."""
+    """Stage 6 diagnosis comparing modeled latency against measured tok/s, per-op telemetry, and sensors."""
     bd = _coerce_breakdown(breakdown)
     if isinstance(breakdown, LayerXRayReport):
         memory_map = memory_map or breakdown.memory_map
@@ -2899,7 +2999,6 @@ def diagnose_residual(
     launch_share = launch_eff / denom
     spec_share = spec_eff / denom
 
-    # Sensor confirmation boost for DDR4 or PCIe bounds
     ddr_sensor_sat = sensor_telemetry.get("ddr4_bw_utilization_pct", 0.0) >= 75.0
     pcie_sensor_sat = sensor_telemetry.get("pcie_bw_utilization_pct", 0.0) >= 70.0
 
@@ -2973,6 +3072,217 @@ def diagnose_residual(
     )
 
 
+def _build_stage_summaries(
+    rf: SiliconRoofs,
+    spec: ModelSpec,
+    mm: MemoryMap,
+    ke: KernelEfficiency,
+    bd: TokenLatencyBreakdown,
+    pf: PrefillBreakdown,
+    res: ResidualDiagnostic,
+) -> tuple[StageSummary, ...]:
+    """Build the sequential Stage 1..6 structured list."""
+    prov_s1 = "[MEAS]" if rf.measured else "[PRIOR]"
+    prov_s2 = "[MEAS]" if mm.moe_hit_rate_source == "MEASURED" else "[MODELED]"
+    sens = res.sensor_telemetry
+    s6_tags = ["[MEAS]"] if res.is_measured else ["[MODELED]"]
+    if "measured_ddr4_gbps" in sens:
+        s6_tags.append("[IMC]")
+    if "measured_joules_per_tok" in sens:
+        s6_tags.append("[RAPL]")
+    if "measured_pcie_gbps" in sens:
+        s6_tags.append("[NVML]")
+    if "measured_gpu_idle_ms" in sens:
+        s6_tags.append("[CUDA-EV]")
+    if "measured_itl_p50_ms" in sens:
+        s6_tags.append("[ITL]")
+
+    top_lever = (
+        f"Stage {res.recommendations[0].target_stage} (+{res.recommendations[0].est_gain_tok_s:.1f} t/s): {res.recommendations[0].title}"
+        if res.recommendations
+        else "Operating near modeled physical ceiling."
+    )
+
+    s1 = StageSummary(
+        stage=1,
+        name="Hardware Roofs",
+        question="What is the hard speed of light?",
+        summary=(
+            f"{rf.gpu_name} | VRAM {rf.vram_gbps:.1f} GB/s, DDR {rf.ram_gbps:.1f} GB/s, "
+            f"PCIe {rf.pcie_h2d_gbps:.1f}/{rf.pcie_d2h_gbps:.1f} GB/s, FP16 {rf.gpu_tflops_fp16:.1f} TF, "
+            f"L2/L3 Cache {rf.gpu_l2_mib:.0f}/{rf.cpu_l3_mib:.0f} MiB"
+        ),
+        metrics={
+            "vram_gbps": rf.vram_gbps,
+            "ram_gbps": rf.ram_gbps,
+            "pcie_h2d_gbps": rf.pcie_h2d_gbps,
+            "pcie_d2h_gbps": rf.pcie_d2h_gbps,
+            "gpu_tflops_fp16": rf.gpu_tflops_fp16,
+            "cpu_gflops_avx2": rf.cpu_gflops_avx2,
+            "gpu_l2_cache_mib": rf.gpu_l2_mib,
+            "cpu_l3_cache_mib": rf.cpu_l3_mib,
+            "launch_floor_us": rf.launch_floor_us,
+            "is_unified_memory": rf.is_unified_memory,
+        },
+        provenance=prov_s1,
+        ideal_ms=0.0,
+        real_ms=0.0,
+        waste_ms=0.0,
+        lever="Run `rooflab probe --engine` for Tier-B measured roofs." if not rf.measured else "Measured physical roofs locked.",
+    )
+
+    s2 = StageSummary(
+        stage=2,
+        name="Memory Layout",
+        question="Where does every byte live?",
+        summary=(
+            f"{mm.placement_mode} | ngl={mm.ngl_effective}/{mm.n_layers} Blocks | "
+            f"VRAM {mm.total_vram_used_mib:.0f}/{mm.vram_budget_mib:.0f} MiB ({mm.vram_utilization_pct:.0f}%), "
+            f"KV {mm.kv_cache_total_mib:.1f} MiB, MoE Cache {mm.moe_cache_mib:.0f} MiB ({mm.moe_cache_hit_rate * 100:.1f}%), Swap={mm.swap_risk}"
+        ),
+        metrics={
+            "placement_mode": mm.placement_mode,
+            "ngl_effective": mm.ngl_effective,
+            "n_blocks": mm.n_layers,
+            "n_slots": mm.n_slots,
+            "context_len": mm.context_len,
+            "vram_used_mib": mm.total_vram_used_mib,
+            "vram_budget_mib": mm.vram_budget_mib,
+            "ram_used_mib": mm.total_ram_used_mib,
+            "kv_cache_mib": mm.kv_cache_total_mib,
+            "moe_cache_mib": mm.moe_cache_mib,
+            "moe_hit_rate_pct": round(mm.moe_cache_hit_rate * 100.0, 2),
+            "swap_risk": mm.swap_risk,
+        },
+        provenance=prov_s2,
+        ideal_ms=0.0,
+        real_ms=0.0,
+        waste_ms=0.0,
+        lever="Increase --moe-cache-mib safely below graph floor" if mm.placement_mode == "HYBRID_MOE_CACHE" else "Keep VmSwap=0 and free VRAM >= graph floor",
+    )
+
+    s3 = StageSummary(
+        stage=3,
+        name="Block Workload",
+        question="How much traffic does 1 token move?",
+        summary=(
+            f"{bd.total_mb_per_tok:.1f} MB/tok moved (DDR4 MoE {bd.moe_cpu_mb_per_tok:.1f}, "
+            f"Attn+KV {bd.attn_kv_gpu_mb_per_tok:.1f}, Dense/Sh {bd.dense_ffn_gpu_mb_per_tok:.1f}, "
+            f"PCIe {bd.pcie_mb_per_tok:.1f}) -> 100% Roof Ideal {bd.ideal_roofline_ms:.2f} ms"
+        ),
+        metrics={
+            "total_mb_per_tok": bd.total_mb_per_tok,
+            "attn_kv_gpu_mb_per_tok": bd.attn_kv_gpu_mb_per_tok,
+            "ssm_state_mb_per_tok": bd.ssm_state_mb_per_tok,
+            "dense_ffn_gpu_mb_per_tok": bd.dense_ffn_gpu_mb_per_tok,
+            "moe_gpu_mb_per_tok": bd.moe_gpu_mb_per_tok,
+            "moe_cpu_mb_per_tok": bd.moe_cpu_mb_per_tok,
+            "cpu_dense_mb_per_tok": bd.cpu_dense_mb_per_tok,
+            "pcie_mb_per_tok": bd.pcie_mb_per_tok,
+            "embed_lm_head_mb_per_tok": bd.embed_lm_head_mb_per_tok,
+            "ideal_roofline_ms": bd.ideal_roofline_ms,
+            "prefill_ttft_ms": pf.total_ttft_ms,
+            "prefill_regime": pf.regime,
+        },
+        provenance="[MODELED]",
+        ideal_ms=round(bd.ideal_roofline_ms, 4),
+        real_ms=round(bd.ideal_roofline_ms, 4),
+        waste_ms=0.0,
+        lever="Quantize KV (-ctk q8_0) or shift hot experts into VRAM cache to cut MB/tok",
+    )
+
+    s4_real_ms = max(0.0, bd.ideal_roofline_ms + bd.kernel_tax_ms - bd.overlap_saved_ms)
+    s4 = StageSummary(
+        stage=4,
+        name="Kernel Reality",
+        question="How much roof does our code waste?",
+        summary=(
+            f"Regime {ke.kernel_regime}: gpu={ke.gpu_dense_eta * 100:.0f}%, alu={ke.quant_alu_eta * 100:.0f}%, "
+            f"cpu={ke.cpu_moe_eta * 100:.0f}%, L2/L3 Cache={ke.cache_l2_eta * 100:.0f}%/{ke.cache_l3_eta * 100:.0f}% | "
+            f"Kernel Tax +{bd.kernel_tax_ms:.2f} ms, DAG overlap -{bd.overlap_saved_ms:.2f} ms"
+        ),
+        metrics={
+            "kernel_regime": ke.kernel_regime,
+            "gpu_dense_eta": ke.gpu_dense_eta,
+            "gpu_kv_eta": ke.gpu_kv_eta,
+            "cpu_moe_eta": ke.cpu_moe_eta,
+            "pcie_eta": ke.pcie_eta,
+            "quant_alu_eta": ke.quant_alu_eta,
+            "cache_l2_eta": ke.cache_l2_eta,
+            "cache_l3_eta": ke.cache_l3_eta,
+            "bandwidth_lost_ms": bd.bandwidth_lost_ms,
+            "launch_overhead_ms": bd.launch_overhead_ms,
+            "cache_thrash_penalty_ms": bd.cache_thrash_penalty_ms,
+            "kernel_tax_ms": bd.kernel_tax_ms,
+            "overlap_saved_ms": bd.overlap_saved_ms,
+            "serial_sum_ms": bd.serial_sum_ms,
+            "critical_path_ms": bd.critical_path_ms,
+        },
+        provenance="[MODELED+CUDA-EV]" if "measured_gpu_idle_ms" in sens else "[MODELED]",
+        ideal_ms=round(bd.ideal_roofline_ms, 4),
+        real_ms=round(s4_real_ms, 4),
+        waste_ms=round(bd.kernel_tax_ms, 4),
+        lever="Use weight-reusing MMVQ / TopK router fusion (Slice M6/M7) and async CPU||GPU overlap",
+    )
+
+    s5 = StageSummary(
+        stage=5,
+        name="Spec & Batching",
+        question="How many tokens per bus pass?",
+        summary=(
+            f"N={bd.n_slots} slot(s) | K={bd.draft_k} draft (B={bd.batch_size}) | "
+            f"1+E[a]={bd.tokens_per_step:.2f} tok/step | E_unique={bd.e_unique_experts:.1f} | "
+            f"Draft tax {bd.spec_overhead_ms:.2f} ms -> Net {bd.spec_effective_multiplier:.2f}x"
+        ),
+        metrics={
+            "n_slots": bd.n_slots,
+            "draft_k": bd.draft_k,
+            "batch_size": bd.batch_size,
+            "expected_accepted": bd.expected_accepted,
+            "tokens_per_step": bd.tokens_per_step,
+            "e_unique_experts": bd.e_unique_experts,
+            "spec_overhead_ms": bd.spec_overhead_ms,
+            "spec_effective_multiplier": bd.spec_effective_multiplier,
+            "per_slot_tok_s": bd.per_slot_tok_s,
+            "aggregate_tok_s": bd.predicted_tok_s,
+        },
+        provenance="[MEAS]" if "measured_e_unique" in sens else "[MODELED]",
+        ideal_ms=0.0,
+        real_ms=round(bd.spec_overhead_ms, 4),
+        waste_ms=round(bd.spec_overhead_ms, 4),
+        lever="Adjust --draft-max K or dynamic K*(H_sem) to stay ahead of verify MoE cliff" if bd.draft_k > 0 else "Enable MTP/DFlash/ngram speculation for +1.4x..2.4x decode",
+    )
+
+    s6 = StageSummary(
+        stage=6,
+        name="Measured Reality",
+        question="Where does real silicon diverge from theory?",
+        summary=(
+            f"Pred {res.predicted_ms:.2f} ms ({res.predicted_tok_s:.1f} t/s) vs "
+            f"Meas {res.measured_ms:.2f} ms ({res.measured_tok_s:.1f} t/s) | "
+            f"Residual {res.residual_ms:+.2f} ms ({res.explained_pct:.1f}% explained) | {res.bottleneck_class}"
+        ),
+        metrics={
+            "predicted_ms": res.predicted_ms,
+            "measured_ms": res.measured_ms,
+            "predicted_tok_s": res.predicted_tok_s,
+            "measured_tok_s": res.measured_tok_s,
+            "residual_ms": res.residual_ms,
+            "explained_pct": res.explained_pct,
+            "bottleneck_class": res.bottleneck_class,
+            "sensor_telemetry": dict(sens),
+            "op_deltas_count": len(res.op_deltas),
+        },
+        provenance="".join(s6_tags),
+        ideal_ms=round(bd.ideal_roofline_ms, 4),
+        real_ms=round(res.measured_ms, 4),
+        waste_ms=round(max(0.0, res.residual_ms), 4),
+        lever=top_lever,
+    )
+
+    return (s1, s2, s3, s4, s5, s6)
+
+
 # ==============================================================================
 # Full Report Container, Presets & Orchestrator
 # ==============================================================================
@@ -2980,7 +3290,7 @@ def diagnose_residual(
 
 @dataclass(frozen=True)
 class LayerXRayReport:
-    """Complete 5-layer hardware/model X-Ray report (L1..L5 + prefill + sweep + residual)."""
+    """Complete 6-Stage hardware/model X-Ray report (Stage 1..6 + prefill + sweep + residual)."""
 
     schema_version: str
     preset_id: str
@@ -2992,6 +3302,7 @@ class LayerXRayReport:
     prefill: PrefillBreakdown
     context_sweep: ContextSweepResult
     residual: ResidualDiagnostic
+    stages: tuple[StageSummary, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return _sanitize_json_obj(self)
@@ -3002,7 +3313,7 @@ class LayerXRayReport:
 
 BUILTIN_PRESETS: dict[str, dict[str, Any]] = {
     "gemma4-26b-mtp": {
-        "description": "ThinkPad P52 hybrid MoE (Gemma-4-26B-A4B Q4_K_M + 768 MiB VRAM MoE cache + MTP)",
+        "description": "ThinkPad P52 hybrid MoE (Gemma-4-26B-A4B Q4_K_M + 912 MiB VRAM MoE cache + MTP)",
         "silicon": {
             "vram_gbps": 82.41,
             "ram_gbps": 34.50,
@@ -3283,7 +3594,7 @@ def analyze_layer_xray(
     contexts: Sequence[int] = DEFAULT_SWEEP_CONTEXTS,
     use_cuda_graph: bool = True,
 ) -> LayerXRayReport:
-    """Run the complete 5-Layer Physical Model (decode + prefill + sweep + sensor residual)."""
+    """Run the complete 6-Stage Physical Model (decode + prefill + sweep + sensor residual)."""
     rf = load_silicon_roofs(roofs_or_path)
     spec = normalize_model_spec(model_spec)
     slots = max(1, int(n_slots if n_slots is not None else spec.n_slots))
@@ -3341,6 +3652,7 @@ def analyze_layer_xray(
         model_spec=spec,
         kernel_efficiency=keff,
     )
+    stages = _build_stage_summaries(rf, spec, mmap, keff, bd, prefill, residual)
     return LayerXRayReport(
         schema_version=LAYER_MODEL_SCHEMA_VERSION,
         preset_id=_ascii_safe(preset_id),
@@ -3352,6 +3664,7 @@ def analyze_layer_xray(
         prefill=prefill,
         context_sweep=sweep,
         residual=residual,
+        stages=stages,
     )
 
 
@@ -3363,7 +3676,7 @@ def explain_preset(
     context_len: int | None = None,
     n_slots: int | None = None,
 ) -> LayerXRayReport:
-    """Generate a full 5-Layer X-Ray report for one of the built-in presets."""
+    """Generate a full 6-Stage X-Ray report for one of the built-in presets."""
     key = preset_name.strip().lower()
     if key not in BUILTIN_PRESETS:
         avail = ", ".join(sorted(BUILTIN_PRESETS))
@@ -3384,11 +3697,11 @@ def explain_preset(
 
 
 # ==============================================================================
-# Terminal Box Renderer (`width=74`)
+# Terminal Box Renderer (`width=74`) - Collision-Free Stage 1..6 Layout
 # ==============================================================================
 
 
-def _bar_blocks(frac: float, width: int = 18) -> str:
+def _bar_blocks(frac: float, width: int = 12) -> str:
     f = _clamp(frac, 0.0, 1.0)
     filled = int(round(f * float(width)))
     return "#" * filled + "." * max(0, width - filled)
@@ -3409,7 +3722,7 @@ def _unpack_report(report: LayerXRayReport | Mapping[str, Any]) -> dict[str, Any
 
 
 def render_xray_terminal(report: LayerXRayReport | Mapping[str, Any], width: int = 74) -> str:
-    """Render a crisp width-bounded ASCII box summary covering L1..L5, prefill, residual, sweep, and wins."""
+    """Render a crisp width-bounded ASCII box layout across sequential Stage 1..6."""
     w = max(56, min(120, int(width)))
     inner = w - 4
     rule = "+" + "-" * (w - 2) + "+"
@@ -3435,107 +3748,116 @@ def render_xray_terminal(report: LayerXRayReport | Mapping[str, Any], width: int
 
     lines = [
         rule,
-        _row(f"ROOFLAB 5-LAYER X-RAY | {ms.get('name', 'model')} ({ms.get('quant_name', '?')})"),
+        _row(f"ROOFLAB 6-STAGE PHYSICAL X-RAY | {ms.get('name', 'model')} ({ms.get('quant_name', '?')})"),
+        rule,
+        _row(f"[Stage 1/6] HARDWARE ROOFS [{prov_tag}/{topo_tag}] (Speed of Light)"),
         _row(
-            f"L1 [{prov_tag}/{topo_tag}] {rf.get('gpu_name', '?')} | "
-            f"VRAM {rf.get('vram_gbps', 0):.1f} RAM {rf.get('ram_gbps', 0):.1f} GB/s"
+            f"  {rf.get('gpu_name', '?')} | VRAM {rf.get('vram_gbps', 0):.1f} | DDR {rf.get('ram_gbps', 0):.1f} GB/s"
         ),
         _row(
-            f"   PCIe {rf.get('pcie_h2d_gbps', 0):.1f}/{rf.get('pcie_d2h_gbps', 0):.1f} GB/s | "
-            f"FP16 {rf.get('gpu_tflops_fp16', 0):.1f} TF | L2/L3 {rf.get('gpu_l2_mib', 0):.0f}/{rf.get('cpu_l3_mib', 0):.0f} MiB"
+            f"  PCIe {rf.get('pcie_h2d_gbps', 0):.1f}/{rf.get('pcie_d2h_gbps', 0):.1f} GB/s | "
+            f"FP16 {rf.get('gpu_tflops_fp16', 0):.1f} TF | GPU L2 {rf.get('gpu_l2_mib', 0):.0f}M / CPU L3 {rf.get('cpu_l3_mib', 0):.0f}M"
         ),
         rule,
         _row(
-            f"L2 PLACEMENT: {mm.get('placement_mode', '?')} | "
-            f"ngl={mm.get('ngl_effective', 0)}/{mm.get('n_layers', 0)} | slots={mm.get('n_slots', 1)} | ctx={mm.get('context_len', 0)}"
+            f"[Stage 2/6] MEMORY LAYOUT [MODELED] | {mm.get('placement_mode', '?')} | "
+            f"{mm.get('ngl_effective', 0)}/{mm.get('n_layers', 0)} Blks"
         ),
         _row(
-            f"   VRAM {mm.get('total_vram_used_mib', 0):.0f}/{mm.get('vram_budget_mib', 0):.0f} MiB "
-            f"({mm.get('vram_utilization_pct', 0):.0f}%) | "
-            f"RAM {mm.get('total_ram_used_mib', 0):.0f} MiB | Swap={mm.get('swap_risk', '?')}"
+            f"  VRAM {mm.get('total_vram_used_mib', 0):.0f}/{mm.get('vram_budget_mib', 0):.0f} MiB "
+            f"({mm.get('vram_utilization_pct', 0):.0f}%) | RAM {mm.get('total_ram_used_mib', 0):.0f} MiB | Swap={mm.get('swap_risk', '?')}"
         ),
         _row(
-            f"   KV {mm.get('kv_cache_total_mib', 0):.1f} MiB | "
-            f"MoE Cache {mm.get('moe_cache_mib', 0):.0f} MiB "
-            f"(hit {float(mm.get('moe_cache_hit_rate', 0)) * 100:.1f}% [{mm.get('moe_hit_rate_source', 'N/A')}])"
+            f"  KV {mm.get('kv_cache_total_mib', 0):.1f} MiB (ctx={mm.get('context_len', 0)}) | "
+            f"MoE Cache {mm.get('moe_cache_mib', 0):.0f} MiB ({float(mm.get('moe_cache_hit_rate', 0)) * 100:.1f}%)"
         ),
         rule,
         _row(
-            f"L3/L4/L5 LATENCY ({bd.get('critical_path_ms', bd.get('total_ms', 0)):.2f} ms/tok -> "
-            f"{bd.get('predicted_tok_s', 0):.2f} t/s)"
+            f"[Stage 3/6] BLOCK WORKLOAD [MODELED] | {bd.get('total_mb_per_tok', 0):.1f} MB/tok -> "
+            f"Ideal {bd.get('ideal_roofline_ms', 0):.2f} ms"
         ),
     ]
 
     tot_ms = max(1e-6, float(bd.get("serial_sum_ms") or bd.get("total_ms") or 1.0))
-    components = [
-        ("Attn+KV GPU", float(bd.get("attn_kv_gpu_ms") or 0.0)),
-        ("SSM State", float(bd.get("ssm_state_ms") or 0.0)),
-        ("Dense/Sh FFN", float(bd.get("dense_ffn_gpu_ms") or 0.0)),
-        ("MoE GPU Hit", float(bd.get("moe_gpu_ms") or 0.0)),
-        ("MoE CPU DDR", float(bd.get("moe_cpu_read_ms") or 0.0)),
-        ("CPU Dense", float(bd.get("cpu_dense_ms") or 0.0)),
-        ("PCIe Stage", float(bd.get("pcie_staging_ms") or 0.0)),
-        ("Embed/LMHead", float(bd.get("embed_lm_head_ms") or 0.0)),
-        ("Launch Floor", float(bd.get("launch_overhead_ms") or 0.0)),
-        ("Spec Draft", float(bd.get("spec_overhead_ms") or 0.0)),
+    bus_rows = [
+        ("Attn+KV GPU", float(bd.get("attn_kv_gpu_mb_per_tok") or 0.0), float(bd.get("attn_kv_ideal_ms") or 0.0), float(bd.get("attn_kv_gpu_ms") or 0.0)),
+        ("SSM State", float(bd.get("ssm_state_mb_per_tok") or 0.0), float(bd.get("ssm_ideal_ms") or 0.0), float(bd.get("ssm_state_ms") or 0.0)),
+        ("Dense/Sh FFN", float(bd.get("dense_ffn_gpu_mb_per_tok") or 0.0), float(bd.get("dense_ffn_ideal_ms") or 0.0), float(bd.get("dense_ffn_gpu_ms") or 0.0)),
+        ("MoE GPU Hit", float(bd.get("moe_gpu_mb_per_tok") or 0.0), float(bd.get("moe_gpu_ideal_ms") or 0.0), float(bd.get("moe_gpu_ms") or 0.0)),
+        ("MoE CPU DDR", float(bd.get("moe_cpu_mb_per_tok") or 0.0), float(bd.get("moe_cpu_ideal_ms") or 0.0), float(bd.get("moe_cpu_read_ms") or 0.0)),
+        ("CPU Dense", float(bd.get("cpu_dense_mb_per_tok") or 0.0), float(bd.get("cpu_dense_ideal_ms") or 0.0), float(bd.get("cpu_dense_ms") or 0.0)),
+        ("PCIe Stage", float(bd.get("pcie_mb_per_tok") or 0.0), float(bd.get("pcie_ideal_ms") or 0.0), float(bd.get("pcie_staging_ms") or 0.0)),
+        ("Embed/LMHead", float(bd.get("embed_lm_head_mb_per_tok") or 0.0), float(bd.get("embed_lm_ideal_ms") or 0.0), float(bd.get("embed_lm_head_ms") or 0.0)),
     ]
-    bar_w = max(10, min(20, inner - 36))
-    for label, val in components:
-        if val <= 0.005 and label in ("SSM State", "MoE GPU Hit", "MoE CPU DDR", "CPU Dense", "PCIe Stage", "Spec Draft"):
+    for label, mb_t, id_ms, rl_ms in bus_rows:
+        if rl_ms <= 0.005 and mb_t <= 0.05:
             continue
-        pct = 100.0 * val / tot_ms
-        bar = _bar_blocks(val / tot_ms, width=bar_w)
-        lines.append(_row(f"  {label:<12} {val:6.2f} ms ({pct:4.1f}%) [{bar}]"))
+        tax = max(0.0, rl_ms - id_ms)
+        bar = _bar_blocks(rl_ms / tot_ms, width=8)
+        lines.append(_row(f"  {label:<12} {mb_t:6.1f}MB/t | Id {id_ms:5.2f}->Rl {rl_ms:5.2f} (+{tax:4.2f}) [{bar}]"))
 
-    if float(bd.get("overlap_saved_ms") or 0.0) > 0.005:
-        lines.append(
-            _row(
-                f"  DAG Overlap: serial={bd.get('serial_sum_ms', 0):.2f} - ovl={bd.get('overlap_saved_ms', 0):.2f} "
-                f"= crit {bd.get('critical_path_ms', 0):.2f} ms (eff={float(bd.get('overlap_efficiency', 0)) * 100:.0f}%)"
-            )
-        )
-
-    lines.append(
-        _row(
-            f"L4 ETA ({ke.get('kernel_regime', '?')}): gpu={ke.get('gpu_dense_eta', 0):.2f} "
-            f"alu={ke.get('quant_alu_eta', 1):.2f} l2/l3={ke.get('cache_l2_eta', 1):.2f}/{ke.get('cache_l3_eta', 1):.2f}"
-        )
-    )
-    if int(bd.get("draft_k") or 0) > 0 or float(bd.get("e_unique_experts") or 0.0) > 0.0:
-        lines.append(
-            _row(
-                f"L5 SPEC/MOE: K={bd.get('draft_k', 0)} | 1+E[a]={bd.get('tokens_per_step', 1):.2f} | "
-                f"mult={bd.get('spec_effective_multiplier', 1):.2f}x | E_uniq={bd.get('e_unique_experts', 0):.1f}"
-            )
-        )
     if pf:
         lines.append(
             _row(
-                f"2D PREFILL (L={pf.get('prompt_len', 512)}): {pf.get('total_ttft_ms', 0):.1f} ms "
-                f"({pf.get('prefill_tok_s', 0):.0f} t/s) | AI={pf.get('arithmetic_intensity', 0):.1f} "
-                f"vs Ridge={pf.get('ridge_point_flop_per_byte', 0):.1f} [{pf.get('regime', '?')}]"
+                f"  2D Prefill(L={pf.get('prompt_len', 512)}): {pf.get('total_ttft_ms', 0):.1f}ms "
+                f"({pf.get('prefill_tok_s', 0):.0f}t/s) | AI {pf.get('arithmetic_intensity', 0):.1f} vs Ridge {pf.get('ridge_point_flop_per_byte', 0):.1f}"
             )
         )
 
     lines.append(rule)
+    lines.append(
+        _row(
+            f"[Stage 4/6] KERNEL REALITY [MODELED] | {ke.get('kernel_regime', '?')} | "
+            f"Tax +{bd.get('kernel_tax_ms', 0):.2f} ms"
+        )
+    )
+    lines.append(
+        _row(
+            f"  eta: gpu={float(ke.get('gpu_dense_eta', 0)) * 100:.0f}% alu={float(ke.get('quant_alu_eta', 1)) * 100:.0f}% "
+            f"cpu={float(ke.get('cpu_moe_eta', 0)) * 100:.0f}% | L2/L3 Cache={float(ke.get('cache_l2_eta', 1)) * 100:.0f}%/{float(ke.get('cache_l3_eta', 1)) * 100:.0f}%"
+        )
+    )
+    lines.append(
+        _row(
+            f"  BW Waste +{bd.get('bandwidth_lost_ms', 0):.2f}ms | Launch +{bd.get('launch_overhead_ms', 0):.2f}ms | "
+            f"DAG Ovl -{bd.get('overlap_saved_ms', 0):.2f}ms (eff={float(bd.get('overlap_efficiency', 0)) * 100:.0f}%)"
+        )
+    )
+
+    lines.append(rule)
+    lines.append(
+        _row(
+            f"[Stage 5/6] SPEC & BATCHING [MODELED] | N={bd.get('n_slots', 1)} slot | "
+            f"K={bd.get('draft_k', 0)} (B={bd.get('batch_size', 1)})"
+        )
+    )
+    lines.append(
+        _row(
+            f"  1+E[a]={bd.get('tokens_per_step', 1):.2f} | E_uniq={bd.get('e_unique_experts', 0):.1f} | "
+            f"Draft {bd.get('spec_overhead_ms', 0):.2f}ms | Net {bd.get('spec_effective_multiplier', 1):.2f}x -> {bd.get('predicted_tok_s', 0):.1f} t/s"
+        )
+    )
+
+    lines.append(rule)
+    s6_prov = "[MEAS]" if res.get("is_measured") else "[MODELED]"
+    lines.append(_row(f"[Stage 6/6] MEASURED REALITY {s6_prov} | {res.get('bottleneck_class', '?')}"))
     if res.get("is_measured"):
         lines.append(
             _row(
-                f"RESIDUAL: Pred {res.get('predicted_ms', 0):.2f} ms ({res.get('predicted_tok_s', 0):.1f} t/s) | "
-                f"Meas {res.get('measured_ms', 0):.2f} ms ({res.get('measured_tok_s', 0):.1f} t/s)"
+                f"  Pred {res.get('predicted_ms', 0):.2f}ms ({res.get('predicted_tok_s', 0):.1f} t/s) vs "
+                f"Meas {res.get('measured_ms', 0):.2f}ms ({res.get('measured_tok_s', 0):.1f} t/s)"
             )
         )
         lines.append(
             _row(
-                f"   Delta {float(res.get('residual_ms', 0)):+.2f} ms ({float(res.get('residual_pct', 0)):+.1f}%) | "
-                f"Explained {res.get('explained_pct', 0):.1f}% | {res.get('bottleneck_class', '?')}"
+                f"  Residual {float(res.get('residual_ms', 0)):+.2f} ms ({float(res.get('residual_pct', 0)):+.1f}%) | "
+                f"Explained {res.get('explained_pct', 0):.1f}%"
             )
         )
     else:
         lines.append(
             _row(
-                f"DIAGNOSTIC (Modeled): {res.get('predicted_tok_s', 0):.2f} t/s | "
-                f"Bottleneck={res.get('bottleneck_class', '?')}"
+                f"  Critical Path {res.get('predicted_ms', 0):.2f} ms -> {res.get('predicted_tok_s', 0):.2f} t/s (no live sample)"
             )
         )
 
@@ -3543,21 +3865,21 @@ def render_xray_terminal(report: LayerXRayReport | Mapping[str, Any], width: int
     if sens:
         parts = []
         if "measured_ddr4_gbps" in sens:
-            parts.append(f"DDR4={sens['measured_ddr4_gbps']:.1f}GB/s({sens.get('ddr4_bw_utilization_pct', 0):.0f}%)")
+            parts.append(f"[IMC]DDR4={sens['measured_ddr4_gbps']:.1f}GB/s")
         if "measured_pcie_gbps" in sens:
-            parts.append(f"PCIe={sens['measured_pcie_gbps']:.1f}GB/s")
+            parts.append(f"[NVML]PCIe={sens['measured_pcie_gbps']:.1f}GB/s")
         if "measured_gpu_idle_ms" in sens:
-            parts.append(f"GPUidle={sens['measured_gpu_idle_ms']:.1f}ms")
+            parts.append(f"[CUDA-EV]Idle={sens['measured_gpu_idle_ms']:.1f}ms")
         if "measured_joules_per_tok" in sens:
-            parts.append(f"{sens['measured_joules_per_tok']:.2f}J/tok")
+            parts.append(f"[RAPL]{sens['measured_joules_per_tok']:.2f}J/t")
         if "measured_itl_p50_ms" in sens and "measured_itl_p99_ms" in sens:
-            parts.append(f"ITL={sens['measured_itl_p50_ms']:.1f}/{sens['measured_itl_p99_ms']:.1f}ms")
+            parts.append(f"[ITL]{sens['measured_itl_p50_ms']:.1f}/{sens['measured_itl_p99_ms']:.1f}ms")
         if parts:
-            lines.append(_row("   SENSORS: " + " | ".join(parts)))
+            lines.append(_row("  SENSORS: " + " | ".join(parts)))
 
     op_deltas = res.get("op_deltas") or []
     if op_deltas:
-        lines.append(_row("   Per-Op Telemetry vs Modeled:"))
+        lines.append(_row("  Per-Op Telemetry vs Modeled:"))
         for od in op_deltas[:4]:
             lines.append(
                 _row(
@@ -3582,11 +3904,11 @@ def render_xray_terminal(report: LayerXRayReport | Mapping[str, Any], width: int
     recs = res.get("recommendations") or []
     if recs:
         lines.append(rule)
-        lines.append(_row("TOP 3 NEXT WINS:"))
+        lines.append(_row("ACTIONABLE LEVERS (Top 3 Next Wins):"))
         for rc in recs[:3]:
             lines.append(
                 _row(
-                    f"  {rc.get('rank')}. [+{rc.get('est_gain_tok_s', 0):.1f} t/s | +{rc.get('est_gain_pct', 0):.0f}%] "
+                    f"  {rc.get('rank')}. [Stage {rc.get('target_stage', 4)} | +{rc.get('est_gain_tok_s', 0):.1f} t/s] "
                     f"{rc.get('title', '')}"
                 )
             )
@@ -3597,7 +3919,7 @@ def render_xray_terminal(report: LayerXRayReport | Mapping[str, Any], width: int
 
 
 # ==============================================================================
-# Standalone Dark-Mode Offline HTML + SVG X-Ray Renderer
+# Standalone Dark-Mode Offline HTML + SVG X-Ray Renderer (Stage 1..6)
 # ==============================================================================
 
 
@@ -3606,16 +3928,16 @@ def _esc(val: Any) -> str:
 
 
 def render_xray_html(report: LayerXRayReport | Mapping[str, Any]) -> str:
-    """Render a standalone, offline, XSS-escaped dark-mode HTML+SVG 5-Layer X-Ray report."""
+    """Render a standalone, offline, XSS-escaped dark-mode HTML+SVG 6-Stage X-Ray report."""
     d = _unpack_report(report)
     rf = d.get("roofs") or {}
     ms = d.get("model_spec") or {}
     mm = d.get("memory_map") or {}
-    ke = d.get("kernel_efficiency") or {}
     bd = d.get("breakdown") or {}
     pf = d.get("prefill") or {}
     sw = d.get("context_sweep") or {}
     res = d.get("residual") or {}
+    stages = d.get("stages") or []
 
     model_name = _esc(ms.get("name", "Model"))
     quant_name = _esc(ms.get("quant_name", "?"))
@@ -3625,60 +3947,70 @@ def render_xray_html(report: LayerXRayReport | Mapping[str, Any]) -> str:
         "CPU Only" if rf.get("topology") == "cpu_only" else "Discrete PCIe"
     )
 
+    # Ideal vs Real stacked waterfall bars
     comp_items = [
-        ("Attn + KV GPU", float(bd.get("attn_kv_gpu_ms") or 0.0), "#38bdf8"),
-        ("SSM State", float(bd.get("ssm_state_ms") or 0.0), "#818cf8"),
-        ("Dense / Shared FFN", float(bd.get("dense_ffn_gpu_ms") or 0.0), "#0ea5e9"),
-        ("MoE GPU Hit", float(bd.get("moe_gpu_ms") or 0.0), "#10b981"),
-        ("MoE CPU DDR4", float(bd.get("moe_cpu_read_ms") or 0.0), "#f59e0b"),
-        ("CPU Dense", float(bd.get("cpu_dense_ms") or 0.0), "#d97706"),
-        ("PCIe Staging", float(bd.get("pcie_staging_ms") or 0.0), "#f43f5e"),
-        ("Embed / LM Head", float(bd.get("embed_lm_head_ms") or 0.0), "#a855f7"),
-        ("Launch Floor", float(bd.get("launch_overhead_ms") or 0.0), "#ec4899"),
-        ("Spec Draft Tax", float(bd.get("spec_overhead_ms") or 0.0), "#14b8a6"),
+        ("Attn + KV GPU", float(bd.get("attn_kv_gpu_mb_per_tok") or 0.0), float(bd.get("attn_kv_ideal_ms") or 0.0), float(bd.get("attn_kv_gpu_ms") or 0.0), "#38bdf8"),
+        ("SSM State", float(bd.get("ssm_state_mb_per_tok") or 0.0), float(bd.get("ssm_ideal_ms") or 0.0), float(bd.get("ssm_state_ms") or 0.0), "#818cf8"),
+        ("Dense / Shared FFN", float(bd.get("dense_ffn_gpu_mb_per_tok") or 0.0), float(bd.get("dense_ffn_ideal_ms") or 0.0), float(bd.get("dense_ffn_gpu_ms") or 0.0), "#0ea5e9"),
+        ("MoE GPU Hit", float(bd.get("moe_gpu_mb_per_tok") or 0.0), float(bd.get("moe_gpu_ideal_ms") or 0.0), float(bd.get("moe_gpu_ms") or 0.0), "#10b981"),
+        ("MoE CPU DDR4", float(bd.get("moe_cpu_mb_per_tok") or 0.0), float(bd.get("moe_cpu_ideal_ms") or 0.0), float(bd.get("moe_cpu_read_ms") or 0.0), "#f59e0b"),
+        ("CPU Dense", float(bd.get("cpu_dense_mb_per_tok") or 0.0), float(bd.get("cpu_dense_ideal_ms") or 0.0), float(bd.get("cpu_dense_ms") or 0.0), "#d97706"),
+        ("PCIe Staging", float(bd.get("pcie_mb_per_tok") or 0.0), float(bd.get("pcie_ideal_ms") or 0.0), float(bd.get("pcie_staging_ms") or 0.0), "#f43f5e"),
+        ("Embed / LM Head", float(bd.get("embed_lm_head_mb_per_tok") or 0.0), float(bd.get("embed_lm_ideal_ms") or 0.0), float(bd.get("embed_lm_head_ms") or 0.0), "#a855f7"),
+        ("Launch Floor", 0.0, 0.0, float(bd.get("launch_overhead_ms") or 0.0), "#ec4899"),
+        ("Spec Draft Tax", 0.0, 0.0, float(bd.get("spec_overhead_ms") or 0.0), "#14b8a6"),
     ]
-    active_items = [(lbl, val, col) for lbl, val, col in comp_items if val > 0.001]
+    active_items = [(lbl, mbt, id_m, rl_m, col) for lbl, mbt, id_m, rl_m, col in comp_items if rl_m > 0.001]
     if not active_items:
-        active_items = [("Total Modeled", float(bd.get("total_ms") or 1.0), "#38bdf8")]
+        active_items = [("Total Modeled", float(bd.get("total_mb_per_tok") or 0.0), float(bd.get("ideal_roofline_ms") or 0.0), float(bd.get("total_ms") or 1.0), "#38bdf8")]
 
     extra_rows = 1 if res.get("is_measured") else 0
-    wf_w, wf_h = 760, 44 + 24 * (len(active_items) + extra_rows) + 24
+    wf_w, wf_h = 760, 66 + 24 * (len(active_items) + extra_rows) + 20
     max_bar_ms = max(
         float(bd.get("serial_sum_ms") or bd.get("total_ms") or 1.0),
         float(res.get("measured_ms") or 0.0),
-        max((v for _, v, _ in active_items), default=1.0),
+        max((rl_m for _, _, _, rl_m, _ in active_items), default=1.0),
         1e-4,
     )
     bar_left = 175
-    bar_max_w = 430
+    bar_max_w = 370
+    ideal_tot = float(bd.get("ideal_roofline_ms") or 0.0)
+    crit_tot = float(bd.get("critical_path_ms") or bd.get("total_ms") or 1.0)
+    ideal_w = max(2.0, (ideal_tot / max_bar_ms) * bar_max_w)
     wf_rows: list[str] = [
-        f'<text x="12" y="24" fill="#94a3b8" font-size="11" font-weight="600">CRITICAL PATH ({float(bd.get("total_ms") or 0):.2f} ms)</text>'
+        f'<text x="12" y="22" fill="#94a3b8" font-size="11" font-weight="600">STAGE 3 IDEAL ({ideal_tot:.2f} ms)</text>',
+        f'<rect x="{bar_left}" y="10" width="{bar_max_w}" height="14" fill="#1e293b" rx="2"/>',
+        f'<rect x="{bar_left}" y="10" width="{ideal_w:.1f}" height="14" fill="#22c55e" rx="2"/>',
+        f'<text x="{bar_left + bar_max_w + 12}" y="22" fill="#86efac" font-size="11">{float(bd.get("total_mb_per_tok") or 0):.1f} MB/tok @ 100% roof</text>',
+        f'<text x="12" y="44" fill="#94a3b8" font-size="11" font-weight="600">STAGE 4-5 REAL ({crit_tot:.2f} ms)</text>',
     ]
     cur_x = float(bar_left)
-    tot_serial = max(1e-6, float(bd.get("serial_sum_ms") or bd.get("total_ms") or 1.0))
-    for lbl, val, col in active_items:
-        seg_w = (val / max_bar_ms) * bar_max_w
+    for lbl, mbt, id_m, rl_m, col in active_items:
+        seg_w = (rl_m / max_bar_ms) * bar_max_w
         if seg_w >= 0.8:
             wf_rows.append(
-                f'<rect x="{cur_x:.1f}" y="12" width="{seg_w:.1f}" height="16" fill="{col}" rx="2">'
-                f'<title>{_esc(lbl)}: {val:.2f} ms ({100.0 * val / tot_serial:.1f}%)</title></rect>'
+                f'<rect x="{cur_x:.1f}" y="32" width="{seg_w:.1f}" height="15" fill="{col}" rx="2">'
+                f'<title>{_esc(lbl)}: {mbt:.1f} MB/t | Ideal {id_m:.2f} ms -> Real {rl_m:.2f} ms</title></rect>'
             )
             cur_x += seg_w
     wf_rows.append(
-        f'<text x="{bar_left + bar_max_w + 12}" y="24" fill="#f8fafc" font-size="11" font-weight="600">'
-        f'{float(bd.get("predicted_tok_s") or 0):.2f} t/s</text>'
+        f'<text x="{bar_left + bar_max_w + 12}" y="44" fill="#f8fafc" font-size="11" font-weight="600">'
+        f'{float(bd.get("predicted_tok_s") or 0):.2f} t/s (+{float(bd.get("kernel_tax_ms") or 0):.2f}ms tax)</text>'
     )
 
-    y_pos = 44
-    for lbl, val, col in active_items:
-        w_px = max(2.0, (val / max_bar_ms) * bar_max_w)
-        pct = 100.0 * val / tot_serial
+    y_pos = 64
+    for lbl, mbt, id_m, rl_m, col in active_items:
+        w_id = max(1.0, (id_m / max_bar_ms) * bar_max_w) if id_m > 0 else 0.0
+        w_rl = max(2.0, (rl_m / max_bar_ms) * bar_max_w)
+        tax = max(0.0, rl_m - id_m)
+        mb_str = f"{mbt:.1f} MB/t | " if mbt > 0.0 else ""
         wf_rows.append(
             f'<text x="12" y="{y_pos + 13}" fill="#cbd5e1" font-size="11">{_esc(lbl)}</text>'
             f'<rect x="{bar_left}" y="{y_pos + 2}" width="{bar_max_w}" height="14" fill="#1e293b" rx="3" />'
-            f'<rect x="{bar_left}" y="{y_pos + 2}" width="{w_px:.1f}" height="14" fill="{col}" rx="3" />'
+            f'<rect x="{bar_left}" y="{y_pos + 2}" width="{w_rl:.1f}" height="14" fill="{col}" fill-opacity="0.45" rx="3" />'
+            f'<rect x="{bar_left}" y="{y_pos + 2}" width="{w_id:.1f}" height="14" fill="{col}" rx="3" />'
             f'<text x="{bar_left + bar_max_w + 12}" y="{y_pos + 13}" fill="#e2e8f0" font-size="11">'
-            f'{val:.2f} ms ({pct:.1f}%)</text>'
+            f'{_esc(mb_str)}{id_m:.2f}->{rl_m:.2f} ms (+{tax:.2f})</text>'
         )
         y_pos += 24
 
@@ -3687,7 +4019,7 @@ def render_xray_html(report: LayerXRayReport | Mapping[str, Any]) -> str:
         meas_w = max(2.0, (meas_ms / max_bar_ms) * bar_max_w)
         res_col = "#10b981" if abs(float(res.get("residual_pct") or 0.0)) <= 10.0 else "#f97316"
         wf_rows.append(
-            f'<text x="12" y="{y_pos + 15}" fill="#f8fafc" font-size="11" font-weight="700">Measured E2E</text>'
+            f'<text x="12" y="{y_pos + 15}" fill="#f8fafc" font-size="11" font-weight="700">Stage 6 Measured</text>'
             f'<rect x="{bar_left}" y="{y_pos + 4}" width="{bar_max_w}" height="15" fill="#1e293b" rx="3" />'
             f'<rect x="{bar_left}" y="{y_pos + 4}" width="{meas_w:.1f}" height="15" fill="{res_col}" rx="3" />'
             f'<text x="{bar_left + bar_max_w + 12}" y="{y_pos + 15}" fill="#f8fafc" font-size="11" font-weight="700">'
@@ -3695,7 +4027,7 @@ def render_xray_html(report: LayerXRayReport | Mapping[str, Any]) -> str:
         )
 
     waterfall_svg = (
-        f'<svg viewBox="0 0 {wf_w} {wf_h}" width="100%" height="{wf_h}" role="img" aria-label="5-Layer Latency Waterfall">'
+        f'<svg viewBox="0 0 {wf_w} {wf_h}" width="100%" height="{wf_h}" role="img" aria-label="Stage 3-6 Ideal vs Real Waterfall">'
         + "".join(wf_rows)
         + "</svg>"
     )
@@ -3722,7 +4054,7 @@ def render_xray_html(report: LayerXRayReport | Mapping[str, Any]) -> str:
         x_p = pad_x + idx * step_x
         stroke = "#a5b4fc" if kind == "ssm" else "#0f172a"
         tip = _esc(
-            f"{lp.get('layer_name')} ({kind}): {pl} | GPU={lp.get('gpu_mib', 0):.1f} MiB, "
+            f"Block {idx} ({kind}): {pl} | GPU={lp.get('gpu_mib', 0):.1f} MiB, "
             f"CPU={lp.get('cpu_mib', 0):.1f} MiB, KV={lp.get('kv_cache_mib', 0):.1f} MiB"
         )
         strip_elems.append(
@@ -3734,7 +4066,7 @@ def render_xray_html(report: LayerXRayReport | Mapping[str, Any]) -> str:
                 f'<text x="{x_p + cell_w / 2:.1f}" y="58" fill="#94a3b8" font-size="9" text-anchor="middle">{idx}</text>'
             )
     layer_strip_svg = (
-        f'<svg viewBox="0 0 {strip_w} {strip_h}" width="100%" height="{strip_h}" role="img" aria-label="Per-Layer Placement Map">'
+        f'<svg viewBox="0 0 {strip_w} {strip_h}" width="100%" height="{strip_h}" role="img" aria-label="Per-Block Placement Map">'
         + "".join(strip_elems)
         + "</svg>"
     )
@@ -3782,20 +4114,42 @@ def render_xray_html(report: LayerXRayReport | Mapping[str, Any]) -> str:
         + "</svg>"
     )
 
+    stage_cards_html = ""
+    if stages:
+        sc_items = []
+        for st in stages:
+            st_num = int(st.get("stage", 0))
+            st_waste = float(st.get("waste_ms") or 0.0)
+            waste_badge = (
+                f'<span class="badge warn">+{st_waste:.2f} ms waste</span>'
+                if st_waste > 0.05
+                else '<span class="badge good">0.00 ms waste</span>'
+            )
+            sc_items.append(
+                "<div class=\"card\">"
+                f"<div class=\"kpi-lbl\">Stage {st_num}/6: {_esc(st.get('name'))} "
+                f"<span class=\"badge\">{_esc(st.get('provenance'))}</span> {waste_badge}</div>"
+                f"<div style=\"font-size:13px;font-weight:600;color:#f8fafc;margin:4px 0\">{_esc(st.get('question'))}</div>"
+                f"<div class=\"muted\">{_esc(st.get('summary'))}</div>"
+                f"<div class=\"muted\" style=\"margin-top:4px;color:#7dd3fc\">Lever: {_esc(st.get('lever'))}</div>"
+                "</div>"
+            )
+        stage_cards_html = f"<div class=\"grid-2\">{''.join(sc_items)}</div>"
+
     sens_html = ""
     sens = res.get("sensor_telemetry") or {}
     if sens:
         s_cells = []
         labels = [
-            ("measured_ddr4_gbps", "DDR4 IMC BW", "GB/s"),
-            ("measured_pcie_gbps", "NVML PCIe BW", "GB/s"),
-            ("measured_gpu_idle_ms", "GPU Idle Bubble", "ms/tok"),
+            ("measured_ddr4_gbps", "[IMC] DDR4 BW", "GB/s"),
+            ("measured_pcie_gbps", "[NVML] PCIe BW", "GB/s"),
+            ("measured_gpu_idle_ms", "[CUDA-EV] GPU Idle", "ms/tok"),
             ("measured_moe_hit_rate", "Observed MoE Hit", "ratio"),
             ("measured_e_unique", "Observed E_unique", "experts"),
-            ("measured_joules_per_tok", "Energy / Token", "J/tok"),
-            ("measured_itl_p50_ms", "ITL p50", "ms"),
-            ("measured_itl_p95_ms", "ITL p95", "ms"),
-            ("measured_itl_p99_ms", "ITL p99", "ms"),
+            ("measured_joules_per_tok", "[RAPL] Energy / Tok", "J/tok"),
+            ("measured_itl_p50_ms", "[ITL] p50", "ms"),
+            ("measured_itl_p95_ms", "[ITL] p95", "ms"),
+            ("measured_itl_p99_ms", "[ITL] p99", "ms"),
         ]
         for key, lbl, unit in labels:
             if key in sens:
@@ -3804,7 +4158,7 @@ def render_xray_html(report: LayerXRayReport | Mapping[str, Any]) -> str:
                 )
         if s_cells:
             sens_html = (
-                "<div class=\"card\"><h3>Hardware Sensor Calibration ([IMC] / [RAPL] / [NVML] / [ITL])</h3>"
+                "<div class=\"card\"><h3>Stage 6 Hardware Sensor Calibration ([IMC] / [RAPL] / [NVML] / [CUDA-EV])</h3>"
                 f"<div class=\"grid\">{''.join(s_cells)}</div></div>"
             )
 
@@ -3826,7 +4180,7 @@ def render_xray_html(report: LayerXRayReport | Mapping[str, Any]) -> str:
             )
         op_rows_html = (
             "<div class=\"card\">"
-            "<h3>Measured Per-Op Telemetry vs. Modeled L3</h3>"
+            "<h3>Stage 6 Per-Op Telemetry vs. Modeled Stages 3-5</h3>"
             "<table><thead><tr><th>Op Bucket</th><th>Modeled</th><th>Measured</th><th>Delta</th><th>Status</th></tr></thead>"
             f"<tbody>{''.join(trs)}</tbody></table></div>"
         )
@@ -3840,12 +4194,13 @@ def render_xray_html(report: LayerXRayReport | Mapping[str, Any]) -> str:
                 "<div class=\"rec-item\">"
                 f"<div class=\"rec-head\"><span class=\"badge good\">+{float(rc.get('est_gain_tok_s') or 0):.1f} t/s "
                 f"(+{float(rc.get('est_gain_pct') or 0):.0f}%)</span> "
+                f"<span class=\"badge\">Fixes Stage {int(rc.get('target_stage', 4))}</span> "
                 f"<strong>#{int(rc.get('rank', 0))} {_esc(rc.get('title'))}</strong></div>"
                 f"<div class=\"muted\">{_esc(rc.get('action'))} "
                 f"[target: <code>{_esc(rc.get('target_component'))}</code>, confidence: {_esc(rc.get('confidence'))}]</div>"
                 "</div>"
             )
-        recs_html = f"<div class=\"card\"><h3>Ranked Next Wins</h3>{''.join(items)}</div>"
+        recs_html = f"<div class=\"card\"><h3>Ranked Actionable Levers</h3>{''.join(items)}</div>"
 
     cross_ctx = sw.get("kv_crossover_ctx")
     cross_str = f"{int(cross_ctx):,} tokens" if cross_ctx is not None else "None (SSM / SWA capped)"
@@ -3854,7 +4209,7 @@ def render_xray_html(report: LayerXRayReport | Mapping[str, Any]) -> str:
     if pf:
         prefill_html = (
             "<div class=\"card\">"
-            f"<h3>2D-Roofline Prefill TTFT (prompt_len={int(pf.get('prompt_len') or 0)}, n_slots={int(pf.get('n_slots') or 1)})</h3>"
+            f"<h3>Stage 3 2D-Roofline Prefill TTFT (prompt_len={int(pf.get('prompt_len') or 0)}, n_slots={int(pf.get('n_slots') or 1)})</h3>"
             f"<div class=\"muted\">TTFT: <strong>{float(pf.get('total_ttft_ms') or 0):.2f} ms</strong> "
             f"(<strong>{float(pf.get('prefill_tok_s') or 0):.1f} tok/s</strong>) | "
             f"Arithmetic Intensity: <strong>{float(pf.get('arithmetic_intensity') or 0):.1f} FLOP/B</strong> vs "
@@ -3870,17 +4225,18 @@ def render_xray_html(report: LayerXRayReport | Mapping[str, Any]) -> str:
         "<head>\n"
         "<meta charset=\"utf-8\">\n"
         "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n"
-        f"<title>rooflab 5-Layer X-Ray - {model_name}</title>\n"
+        f"<title>rooflab 6-Stage Physical X-Ray - {model_name}</title>\n"
         "<style>\n"
         ":root { color-scheme: dark; }\n"
         "body { margin: 0; padding: 24px; background: #0b1120; color: #e2e8f0; "
         "font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif; line-height: 1.45; }\n"
-        ".wrap { max-width: 960px; margin: 0 auto; }\n"
+        ".wrap { max-width: 980px; margin: 0 auto; }\n"
         ".header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; "
         "gap: 12px; margin-bottom: 18px; border-bottom: 1px solid #1e293b; padding-bottom: 14px; }\n"
         ".title { font-size: 20px; font-weight: 700; color: #f8fafc; }\n"
         ".sub { font-size: 13px; color: #94a3b8; }\n"
         ".grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; margin-bottom: 16px; }\n"
+        ".grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); gap: 12px; margin-bottom: 16px; }\n"
         ".card { background: #111827; border: 1px solid #1f2937; border-radius: 10px; padding: 14px 16px; margin-bottom: 16px; }\n"
         ".kpi-lbl { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: #94a3b8; }\n"
         ".kpi-val { font-size: 22px; font-weight: 700; color: #f8fafc; margin-top: 4px; }\n"
@@ -3903,7 +4259,7 @@ def render_xray_html(report: LayerXRayReport | Mapping[str, Any]) -> str:
         "<div class=\"wrap\">\n"
         "  <div class=\"header\">\n"
         "    <div>\n"
-        f"      <div class=\"title\">rooflab 5-Layer Physical X-Ray: {model_name} <span class=\"badge\">{quant_name}</span></div>\n"
+        f"      <div class=\"title\">rooflab 6-Stage Physical X-Ray: {model_name} <span class=\"badge\">{quant_name}</span></div>\n"
         f"      <div class=\"sub\">{gpu_name} | {_esc(topo_badge)} | Provenance: <strong>{_esc(prov_badge)}</strong> | Slots: {int(mm.get('n_slots', 1))}</div>\n"
         "    </div>\n"
         f"    <div><span class=\"badge warn\">{_esc(res.get('bottleneck_class', '?'))}</span></div>\n"
@@ -3911,43 +4267,32 @@ def render_xray_html(report: LayerXRayReport | Mapping[str, Any]) -> str:
         "  <div class=\"grid\">\n"
         f"    <div class=\"card\"><div class=\"kpi-lbl\">Predicted Speed</div>"
         f"<div class=\"kpi-val\">{float(bd.get('predicted_tok_s') or 0):.2f} t/s</div>"
-        f"<div class=\"muted\">{float(bd.get('critical_path_ms') or bd.get('total_ms') or 0):.2f} ms/tok (L5 {float(bd.get('spec_effective_multiplier') or 1):.2f}x)</div></div>\n"
+        f"<div class=\"muted\">{float(bd.get('critical_path_ms') or bd.get('total_ms') or 0):.2f} ms/tok (Stage 5 {float(bd.get('spec_effective_multiplier') or 1):.2f}x)</div></div>\n"
         f"    <div class=\"card\"><div class=\"kpi-lbl\">Measured vs Modeled</div>"
         f"<div class=\"kpi-val\">{float(res.get('measured_tok_s') or 0):.2f} t/s</div>"
         f"<div class=\"muted\">Explained {float(res.get('explained_pct') or 0):.1f}% (delta {float(res.get('residual_ms') or 0):+.2f} ms)</div></div>\n"
-        f"    <div class=\"card\"><div class=\"kpi-lbl\">L2 Placement &amp; Swap Risk</div>"
+        f"    <div class=\"card\"><div class=\"kpi-lbl\">Stage 2 Layout &amp; Swap</div>"
         f"<div class=\"kpi-val\">{_esc(mm.get('placement_mode', '?'))}</div>"
         f"<div class=\"muted\">VRAM {float(mm.get('total_vram_used_mib') or 0):.0f}/{float(mm.get('vram_budget_mib') or 0):.0f} MiB | Swap={_esc(mm.get('swap_risk', '?'))}</div></div>\n"
         f"    <div class=\"card\"><div class=\"kpi-lbl\">KV Crossover Context</div>"
         f"<div class=\"kpi-val\">{_esc(cross_str)}</div>"
         f"<div class=\"muted\">KV @ ctx={int(ms.get('context_len') or 0)}: {float(mm.get('kv_cache_total_mib') or 0):.1f} MiB</div></div>\n"
         "  </div>\n"
+        f"  {stage_cards_html}\n"
         "  <div class=\"card\">\n"
-        "    <h3>L1 Silicon Roofs, Cache Hierarchy &amp; L4 Kernel Efficiency</h3>\n"
-        f"    <div class=\"muted\">VRAM Roof: <strong>{float(rf.get('vram_gbps') or 0):.1f} GB/s</strong> | "
-        f"RAM Roof: <strong>{float(rf.get('ram_gbps') or 0):.1f} GB/s</strong> | "
-        f"PCIe H2D/D2H: <strong>{float(rf.get('pcie_h2d_gbps') or 0):.1f}/{float(rf.get('pcie_d2h_gbps') or 0):.1f} GB/s</strong> | "
-        f"FP16 Roof: <strong>{float(rf.get('gpu_tflops_fp16') or 0):.1f} TFLOPS</strong> | "
-        f"L2/L3: <strong>{float(rf.get('gpu_l2_mib') or 0):.0f}/{float(rf.get('cpu_l3_mib') or 0):.0f} MiB</strong></div>\n"
-        f"    <div class=\"muted\" style=\"margin-top:4px\">Kernel Regime <code>{_esc(ke.get('kernel_regime', '?'))}</code>: "
-        f"gpu_dense_eta={float(ke.get('gpu_dense_eta') or 0):.3f}, quant_alu_eta={float(ke.get('quant_alu_eta') or 1):.3f}, "
-        f"cpu_moe_eta={float(ke.get('cpu_moe_eta') or 0):.3f}, pcie_eta={float(ke.get('pcie_eta') or 0):.3f} | "
-        f"DAG overlap={float(bd.get('overlap_saved_ms') or 0):.2f} ms saved</div>\n"
-        "  </div>\n"
-        "  <div class=\"card\">\n"
-        "    <h3>L3-L5 Per-Token Latency Waterfall</h3>\n"
+        "    <h3>Stage 3 Ideal vs. Stage 4-6 Real Latency Waterfall (MB/tok &amp; Kernel Tax)</h3>\n"
         f"    {waterfall_svg}\n"
         "  </div>\n"
         f"  {prefill_html}\n"
         "  <div class=\"card\">\n"
-        f"    <h3>L2 Per-Layer Placement Strip (L0..L{max(0, n_l - 1)})</h3>\n"
+        f"    <h3>Stage 2 Per-Block Placement Strip (Block 0..Block {max(0, n_l - 1)})</h3>\n"
         f"    {layer_strip_svg}\n"
         "    <div class=\"legend\">"
         "<span><i class=\"dot\" style=\"background:#0ea5e9\"></i>GPU VRAM</span>"
         "<span><i class=\"dot\" style=\"background:#10b981\"></i>Unified Memory (UMA)</span>"
         "<span><i class=\"dot\" style=\"background:#f59e0b\"></i>Hybrid GPU Shared + CPU MoE</span>"
         "<span><i class=\"dot\" style=\"background:#ef4444\"></i>CPU RAM</span>"
-        "<span><i class=\"dot\" style=\"background:#0f172a;border:1px solid #a5b4fc\"></i>SSM Layer Border</span>"
+        "<span><i class=\"dot\" style=\"background:#0f172a;border:1px solid #a5b4fc\"></i>SSM Block Border</span>"
         "</div>\n"
         "  </div>\n"
         "  <div class=\"card\">\n"

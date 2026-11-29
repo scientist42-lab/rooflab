@@ -103,14 +103,14 @@ class TestZeroNumpyAndIntegrity(unittest.TestCase):
             rep = lm.explain_preset("gemma4-e2b-mtp")
             self.assertGreater(rep.breakdown.predicted_tok_s, 0.0)
             txt = lm.render_xray_terminal(rep)
-            self.assertIn("ROOFLAB 5-LAYER X-RAY", txt)
+            self.assertIn("ROOFLAB 6-STAGE PHYSICAL X-RAY", txt)
 
         code = (
             "import sys; sys.modules['numpy'] = None; "
             "from orion_opt_lab.layer_model import explain_preset, render_xray_html; "
             "r = explain_preset('rtx3090-llama3-8b'); "
             "h = render_xray_html(r); "
-            "assert r.breakdown.predicted_tok_s > 50 and '<svg' in h"
+            "assert r.breakdown.predicted_tok_s > 50 and '<svg' in h and 'Stage 6/6' in h"
         )
         proc = subprocess.run(
             [sys.executable, "-B", "-c", code],
@@ -227,8 +227,8 @@ class TestL2PlacementAndArchitectures(unittest.TestCase):
         mmap = compute_memory_map(s_bytes, rtx)
         self.assertEqual(mmap.placement_mode, "FULL_GPU")
         self.assertEqual(len(mmap.layers), 32)
-        self.assertEqual(mmap.layers[0].layer_name, "L0")
-        self.assertEqual(mmap.layers[-1].layer_name, "L31")
+        self.assertEqual(mmap.layers[0].layer_name, "Block 0")
+        self.assertEqual(mmap.layers[-1].layer_name, "Block 31")
         self.assertTrue(all(lp.placement == "GPU" for lp in mmap.layers))
         self.assertEqual(mmap.swap_risk, "NONE")
 
@@ -437,7 +437,7 @@ class TestContextSweepAndDiagnostics(unittest.TestCase):
 
 
 class TestPresetsAndRenderers(unittest.TestCase):
-    def test_all_builtin_presets_terminal_and_json(self) -> None:
+    def test_all_builtin_presets_stage1_to_6_terminal_and_json(self) -> None:
         expected_names = {
             "gemma4-26b-mtp",
             "gemma4-e2b-mtp",
@@ -445,19 +445,52 @@ class TestPresetsAndRenderers(unittest.TestCase):
             "rtx3090-llama3-8b",
             "m4max-qwen-32b",
         }
+        forbidden_stage_labels = (
+            "L1 [",
+            "L2 PLACEMENT",
+            "L3/L4/L5",
+            "L4 ETA",
+            "L5 SPEC",
+            "L3 MoE",
+            "Modeled L3",
+            "5-Layer",
+        )
         self.assertTrue(expected_names.issubset(set(BUILTIN_PRESETS.keys())))
         for name in expected_names:
             rep = explain_preset(name)
             self.assertIsInstance(rep, LayerXRayReport)
+            self.assertEqual(len(rep.stages), 6)
+            self.assertEqual([s.stage for s in rep.stages], [1, 2, 3, 4, 5, 6])
+            self.assertGreater(rep.breakdown.total_mb_per_tok, 0.0)
+            self.assertGreater(rep.breakdown.ideal_roofline_ms, 0.0)
+            self.assertAlmostEqual(
+                rep.breakdown.serial_sum_ms,
+                rep.breakdown.ideal_roofline_ms + rep.breakdown.kernel_tax_ms + rep.breakdown.spec_overhead_ms,
+                places=2,
+            )
+
             term = render_xray_terminal(rep, width=74)
             self.assertNotIn("\u2014", term)
             self.assertNotIn("\u2013", term)
+            for s_idx in range(1, 7):
+                self.assertIn(f"[Stage {s_idx}/6]", term)
+            self.assertIn("MB/tok", term)
+            self.assertIn("Ideal", term)
+            self.assertIn("Tax +", term)
+            for bad in forbidden_stage_labels:
+                self.assertNotIn(bad, term, f"Collision label {bad!r} leaked in terminal {name}")
             for line in term.splitlines():
                 self.assertLessEqual(len(line), 74, f"Line > 74 cols in {name}: {line!r}")
+
             parsed = json.loads(xray_to_json(rep))
             self.assertEqual(parsed["preset_id"], name)
+            self.assertEqual(len(parsed["stages"]), 6)
+            self.assertEqual([s["stage"] for s in parsed["stages"]], [1, 2, 3, 4, 5, 6])
+            for st in parsed["stages"]:
+                for req_k in ("stage", "name", "question", "summary", "metrics", "provenance", "ideal_ms", "real_ms", "waste_ms", "lever"):
+                    self.assertIn(req_k, st)
 
-    def test_html_renderer_svg_and_xss_escaping(self) -> None:
+    def test_html_renderer_stage1_to_6_svg_and_xss_escaping(self) -> None:
         xss_model = _dense_llama_dict(name='<script>alert("xss")</script>')
         xss_roofs = {
             **BUILTIN_PRESETS["rtx3090-llama3-8b"]["silicon"],
@@ -474,8 +507,15 @@ class TestPresetsAndRenderers(unittest.TestCase):
         html_out = render_xray_html(rep)
         self.assertIn("<!DOCTYPE html>", html_out)
         self.assertIn("<svg", html_out)
+        for s_idx in range(1, 7):
+            self.assertIn(f"Stage {s_idx}/6", html_out)
+        self.assertIn("MB/tok", html_out)
+        self.assertIn("Block 0..Block", html_out)
         self.assertIn("Context-Length Scaling Sweep", html_out)
         self.assertIn("Hardware Sensor Calibration", html_out)
+        self.assertNotIn("L1 Silicon", html_out)
+        self.assertNotIn("L3-L5", html_out)
+        self.assertNotIn("L2 Per-Layer", html_out)
         self.assertNotIn("<script>alert", html_out)
         self.assertNotIn('onerror="alert(1)"', html_out)
         self.assertIn("&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;", html_out)

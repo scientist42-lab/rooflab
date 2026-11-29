@@ -53,6 +53,7 @@ MAX_HISTORY_POINTS: int = 60
 
 # Reference Orion P52 silicon limits used for live % normalization when profile is unknown.
 DEFAULT_HOST_DDR4_ROOF_GBPS: float = 36.71
+DEFAULT_GPU_VRAM_ROOF_GBPS: float = 82.39
 DEFAULT_PCIE_GEN3_X16_GBPS: float = 13.03
 
 SPARKLINE_CHARS: str = "▁▂▃▄▅▆▇█"
@@ -306,12 +307,19 @@ class BusLimits:
 
 @dataclass
 class LatencyComponent:
-    """Single bucket in the 5-layer decode latency decomposition."""
+    """Single bucket in the collision-free Stage 3..6 decode latency decomposition."""
 
     label: str
     ms: float
     pct: float
     layer: str
+    stage_num: int = 3
+    mb_per_tok: float | None = None
+    bus_roof_gbps: float | None = None
+    ideal_ms: float | None = None
+    eta_pct: float | None = None
+    tax_ms: float | None = None
+    provenance: str = "EST"
 
     def to_dict(self) -> dict[str, Any]:
         return _sanitize_json_obj(asdict(self))
@@ -319,12 +327,15 @@ class LatencyComponent:
 
 @dataclass
 class LatencyBreakdown:
-    """5-layer latency attribution covering L3 MoE CPU through Residual."""
+    """Stage 3..6 latency attribution covering MoE CPU, Attn+KV, Kernel/Idle, Spec, Residual."""
 
     total_ms: float = 0.0
     source: str = "estimated"
     components: list[dict[str, Any]] = field(default_factory=list)
     explained_pct: float = 0.0
+    ideal_total_ms: float = 0.0
+    kernel_tax_ms: float = 0.0
+    total_mb_per_tok: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return _sanitize_json_obj(asdict(self))
@@ -360,7 +371,9 @@ class LiveFrame:
     gpu_idle_ms: float | None = None
     moe_cache_hit_pct: float | None = None
     moe_unique_experts_per_step: float | None = None
+    spec_speedup_x: float | None = None
     sensor_badges: dict[str, str] = field(default_factory=dict)
+    stages: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
@@ -1780,10 +1793,19 @@ def build_latency_breakdown(
     ram_bw_pct: float = 0.0,
     vram_bw_pct: float = 0.0,
     pcie_bw_pct: float = 0.0,
+    measured_ddr4_gbps: float | None = None,
+    measured_pcie_gbps: float | None = None,
+    pcie_bytes_per_tok: float | None = None,
+    ddr4_roof_gbps: float = DEFAULT_HOST_DDR4_ROOF_GBPS,
+    vram_roof_gbps: float = DEFAULT_GPU_VRAM_ROOF_GBPS,
+    pcie_roof_gbps: float = DEFAULT_PCIE_GEN3_X16_GBPS,
 ) -> LatencyBreakdown:
-    """Construct the 5-layer decode latency breakdown (measured ops or modeled/estimated)."""
+    """Construct the collision-free Stage 3..6 decode latency breakdown with MB/tok and Ideal vs Real."""
     op_map = {str(k).lower(): max(0.0, _finite(v, 0.0)) for k, v in (orion_layer_op_ms or {}).items()}
     step_ms = (1000.0 / tok_s_decode) if tok_s_decode > 0.05 else 0.0
+    ddr4_roof = max(1.0, _finite(ddr4_roof_gbps, DEFAULT_HOST_DDR4_ROOF_GBPS))
+    vram_roof = max(1.0, _finite(vram_roof_gbps, DEFAULT_GPU_VRAM_ROOF_GBPS))
+    pcie_roof = max(1.0, _finite(pcie_roof_gbps, DEFAULT_PCIE_GEN3_X16_GBPS))
 
     if op_map and sum(op_map.values()) > 0.0:
         moe_cpu = op_map.get("moe_cpu", 0.0)
@@ -1822,15 +1844,57 @@ def build_latency_breakdown(
         moe_cpu = attn_kv = launch = spec = residual = 0.0
         source = "estimated"
 
+    ddr4_real_gbps = (
+        max(0.0, _finite(measured_ddr4_gbps, 0.0))
+        if measured_ddr4_gbps is not None
+        else ddr4_roof * _clamp(ram_bw_pct / 100.0, 0.0, 1.0)
+    )
+    vram_real_gbps = vram_roof * _clamp(vram_bw_pct / 100.0, 0.0, 1.0)
+    pcie_real_gbps = (
+        max(0.0, _finite(measured_pcie_gbps, 0.0))
+        if measured_pcie_gbps is not None
+        else pcie_roof * _clamp(pcie_bw_pct / 100.0, 0.0, 1.0)
+    )
+
+    moe_mb = round(moe_cpu * ddr4_real_gbps, 1) if (moe_cpu > 0.0 and ddr4_real_gbps > 0.0) else 0.0
+    moe_ideal = round(moe_mb / ddr4_roof, 3) if moe_mb > 0.0 else (round(moe_cpu * 0.85, 3) if moe_cpu > 0.0 else 0.0)
+    moe_eta = round(_clamp(100.0 * moe_ideal / moe_cpu, 0.0, 100.0), 1) if moe_cpu > 0.0 else 0.0
+    moe_tax = round(max(0.0, moe_cpu - moe_ideal), 3)
+
+    attn_mb = round(attn_kv * vram_real_gbps, 1) if (attn_kv > 0.0 and vram_real_gbps > 0.0) else 0.0
+    attn_ideal = round(attn_mb / vram_roof, 3) if attn_mb > 0.0 else (round(attn_kv * 0.75, 3) if attn_kv > 0.0 else 0.0)
+    attn_eta = round(_clamp(100.0 * attn_ideal / attn_kv, 0.0, 100.0), 1) if attn_kv > 0.0 else 0.0
+    attn_tax = round(max(0.0, attn_kv - attn_ideal), 3)
+
+    if pcie_bytes_per_tok is not None and pcie_bytes_per_tok > 0.0:
+        pcie_mb = round(float(pcie_bytes_per_tok) / 1e6, 2)
+    elif launch > 0.0 and pcie_real_gbps > 0.0:
+        pcie_mb = round(launch * pcie_real_gbps, 2)
+    else:
+        pcie_mb = 0.0
+    launch_ideal = round(pcie_mb / pcie_roof, 3) if pcie_mb > 0.0 else 0.0
+    launch_eta = round(_clamp(100.0 * launch_ideal / launch, 0.0, 100.0), 1) if (launch > 0.0 and launch_ideal > 0.0) else 0.0
+    launch_tax = round(max(0.0, launch - launch_ideal), 3)
+
+    spec_ideal = round(spec * 0.75, 3) if spec > 0.0 else 0.0
+    spec_eta = round(_clamp(100.0 * spec_ideal / spec, 0.0, 100.0), 1) if spec > 0.0 else 0.0
+    spec_tax = round(max(0.0, spec - spec_ideal), 3)
+
+    moe_prov = "IMC" if measured_ddr4_gbps is not None else ("OP-HOOK" if source == "measured_ops" else "EST")
+    attn_prov = "OP-HOOK" if source == "measured_ops" else ("NVML" if vram_bw_pct > 0.0 else "EST")
+    launch_prov = "CUDA-EV" if "gpu_idle" in op_map else ("NVML" if measured_pcie_gbps is not None else ("OP-HOOK" if source == "measured_ops" else "EST"))
+    spec_prov = "OP-HOOK" if "draft_verify" in op_map else "EST"
+    res_prov = "OP-HOOK" if source == "measured_ops" else "EST"
+
     raw_rows = (
-        ("L3 MoE CPU", moe_cpu, "L3"),
-        ("L3 Attn+KV", attn_kv, "L3"),
-        ("L4 Kernel/Launch", launch, "L4"),
-        ("L5 Spec", spec, "L5"),
-        ("Residual", residual, "Residual"),
+        ("Stage 3a: MoE CPU", moe_cpu, "Stage 3", 3, moe_mb, ddr4_roof, moe_ideal, moe_eta, moe_tax, moe_prov),
+        ("Stage 3b: Attn+KV", attn_kv, "Stage 3", 3, attn_mb, vram_roof, attn_ideal, attn_eta, attn_tax, attn_prov),
+        ("Stage 4: Kernel/Idle", launch, "Stage 4", 4, pcie_mb, pcie_roof, launch_ideal, launch_eta, launch_tax, launch_prov),
+        ("Stage 5: Spec/Batch", spec, "Stage 5", 5, None, None, spec_ideal, spec_eta, spec_tax, spec_prov),
+        ("Stage 6: Residual", residual, "Stage 6", 6, None, None, 0.0, 0.0, round(residual, 3), res_prov),
     )
     components: list[dict[str, Any]] = []
-    for label, ms_val, layer in raw_rows:
+    for label, ms_val, layer, stage_num, mb_tok, roof_gbs, idl_ms, eta, tax, prov in raw_rows:
         pct = round(100.0 * ms_val / total_ms, 1) if total_ms > 0.0 else 0.0
         components.append(
             LatencyComponent(
@@ -1838,16 +1902,242 @@ def build_latency_breakdown(
                 ms=round(ms_val, 3),
                 pct=pct,
                 layer=layer,
+                stage_num=stage_num,
+                mb_per_tok=mb_tok,
+                bus_roof_gbps=roof_gbs,
+                ideal_ms=idl_ms,
+                eta_pct=eta,
+                tax_ms=tax,
+                provenance=prov,
             ).to_dict()
         )
     explained_ms = moe_cpu + attn_kv + launch + spec
     explained_pct = round(_clamp(100.0 * explained_ms / total_ms, 0.0, 100.0), 1) if total_ms > 0.0 else 0.0
+    ideal_tot = round(moe_ideal + attn_ideal + launch_ideal + spec_ideal, 3)
+    tax_tot = round(max(0.0, total_ms - ideal_tot), 3)
+    tot_mb = round(moe_mb + attn_mb + pcie_mb, 1)
     return LatencyBreakdown(
         total_ms=round(total_ms, 3),
         source=source,
         components=components,
         explained_pct=explained_pct,
+        ideal_total_ms=ideal_tot,
+        kernel_tax_ms=tax_tot,
+        total_mb_per_tok=tot_mb,
     )
+
+
+def build_stages_summary(
+    *,
+    bus_limits: BusLimits,
+    latency_breakdown: LatencyBreakdown,
+    kv_cache_pct: float,
+    requests_running: int,
+    tok_s_decode: float,
+    tok_s_prompt: float,
+    roof_tok_s: float,
+    roof_pct: float,
+    bottleneck_code: str,
+    bottleneck_summary: str,
+    next_win_hint: str,
+    sensor_badges: Mapping[str, str],
+    moe_cache_hit_pct: float | None = None,
+    moe_unique_experts_per_step: float | None = None,
+    gpu_idle_ms: float | None = None,
+    itl_p50_ms: float | None = None,
+    itl_p95_ms: float | None = None,
+    itl_p99_ms: float | None = None,
+    joules_per_tok: float | None = None,
+    tok_s_per_watt: float | None = None,
+    spec_speedup_x: float | None = None,
+    ddr4_roof_gbps: float = DEFAULT_HOST_DDR4_ROOF_GBPS,
+    vram_roof_gbps: float = DEFAULT_GPU_VRAM_ROOF_GBPS,
+    pcie_roof_gbps: float = DEFAULT_PCIE_GEN3_X16_GBPS,
+) -> list[dict[str, Any]]:
+    """Build the sequential collision-free Stage 1..6 telemetry summary stack."""
+    comps = list(latency_breakdown.components or [])
+    by_lbl = {str(c.get("label") or ""): c for c in comps}
+    c3a = by_lbl.get("Stage 3a: MoE CPU", {})
+    c3b = by_lbl.get("Stage 3b: Attn+KV", {})
+    c4 = by_lbl.get("Stage 4: Kernel/Idle", {})
+    c5 = by_lbl.get("Stage 5: Spec/Batch", {})
+    c6 = by_lbl.get("Stage 6: Residual", {})
+
+    ddr4_gbps = bus_limits.measured_ddr4_gbps
+    pcie_gbps = bus_limits.measured_pcie_gbps
+    rapl_w = (
+        round((bus_limits.cpu_pkg_w or 0.0) + (bus_limits.dram_w or 0.0), 2)
+        if (bus_limits.cpu_pkg_w is not None or bus_limits.dram_w is not None)
+        else bus_limits.power_w
+    )
+    s1_metrics = {
+        "vram_bw_pct": bus_limits.vram_bw_pct,
+        "vram_roof_gbps": vram_roof_gbps,
+        "ram_bw_pct": bus_limits.ram_bw_pct,
+        "ddr4_gbps": ddr4_gbps,
+        "ddr4_roof_gbps": ddr4_roof_gbps,
+        "pcie_bw_pct": bus_limits.pcie_bw_pct,
+        "pcie_gbps": pcie_gbps,
+        "pcie_roof_gbps": pcie_roof_gbps,
+        "temp_c": bus_limits.temp_c,
+        "power_w": rapl_w,
+        "thermal_throttled": bus_limits.thermal_throttled,
+    }
+    s1_prov = f"{sensor_badges.get('ddr4', 'EST')}/{sensor_badges.get('power', 'N/A')}/{sensor_badges.get('pcie', 'EST')}"
+
+    vram_cap_pct = (
+        round(100.0 * bus_limits.vram_used_mib / bus_limits.vram_total_mib, 1)
+        if bus_limits.vram_total_mib > 0.0
+        else 0.0
+    )
+    s2_metrics = {
+        "vram_used_mib": bus_limits.vram_used_mib,
+        "vram_total_mib": bus_limits.vram_total_mib,
+        "vram_pct": vram_cap_pct,
+        "kv_cache_pct": kv_cache_pct,
+        "moe_cache_hit_pct": moe_cache_hit_pct,
+        "swap_used_kb": bus_limits.swap_used_kb,
+    }
+
+    s3_real = round(_finite(c3a.get("ms"), 0.0) + _finite(c3b.get("ms"), 0.0), 3)
+    s3_ideal = round(_finite(c3a.get("ideal_ms"), 0.0) + _finite(c3b.get("ideal_ms"), 0.0), 3)
+    s3_mb = round(_finite(c3a.get("mb_per_tok"), 0.0) + _finite(c3b.get("mb_per_tok"), 0.0), 1)
+    s3_eta = round(_clamp(100.0 * s3_ideal / s3_real, 0.0, 100.0), 1) if s3_real > 0.0 else 0.0
+    s3_metrics = {
+        "moe_cpu_mb_tok": _finite(c3a.get("mb_per_tok"), 0.0),
+        "moe_cpu_ideal_ms": _finite(c3a.get("ideal_ms"), 0.0),
+        "moe_cpu_real_ms": _finite(c3a.get("ms"), 0.0),
+        "attn_kv_mb_tok": _finite(c3b.get("mb_per_tok"), 0.0),
+        "attn_kv_ideal_ms": _finite(c3b.get("ideal_ms"), 0.0),
+        "attn_kv_real_ms": _finite(c3b.get("ms"), 0.0),
+        "total_mb_tok": s3_mb,
+        "eta_pct": s3_eta,
+    }
+
+    s4_real = round(_finite(c4.get("ms"), 0.0), 3)
+    s4_ideal = round(_finite(c4.get("ideal_ms"), 0.0), 3)
+    s4_tax = round(max(0.0, latency_breakdown.kernel_tax_ms), 3)
+    overall_eta = (
+        round(_clamp(100.0 * latency_breakdown.ideal_total_ms / latency_breakdown.total_ms, 0.0, 100.0), 1)
+        if latency_breakdown.total_ms > 0.0
+        else 0.0
+    )
+    s4_metrics = {
+        "overall_eta_pct": overall_eta,
+        "kernel_tax_ms": s4_tax,
+        "launch_idle_ms": s4_real,
+        "gpu_idle_ms": gpu_idle_ms,
+        "cpu_sched_wait_pct": bus_limits.cpu_sched_wait_pct,
+        "pcie_mb_tok": _finite(c4.get("mb_per_tok"), 0.0),
+    }
+
+    s5_real = round(_finite(c5.get("ms"), 0.0), 3)
+    s5_ideal = round(_finite(c5.get("ideal_ms"), 0.0), 3)
+    s5_metrics = {
+        "requests_running": requests_running,
+        "moe_unique_experts_per_step": moe_unique_experts_per_step,
+        "draft_verify_ms": s5_real,
+        "spec_speedup_x": spec_speedup_x if spec_speedup_x is not None else 1.0,
+    }
+
+    s6_delta = round(_finite(c6.get("ms"), 0.0), 3)
+    s6_metrics = {
+        "tok_s_decode": tok_s_decode,
+        "tok_s_prompt": tok_s_prompt,
+        "roof_tok_s": roof_tok_s,
+        "roof_pct": roof_pct,
+        "total_ms": latency_breakdown.total_ms,
+        "explained_pct": latency_breakdown.explained_pct,
+        "residual_delta_ms": s6_delta,
+        "itl_p50_ms": itl_p50_ms,
+        "itl_p95_ms": itl_p95_ms,
+        "itl_p99_ms": itl_p99_ms,
+        "joules_per_tok": joules_per_tok,
+        "tok_s_per_watt": tok_s_per_watt,
+        "bottleneck_code": bottleneck_code,
+    }
+
+    return [
+        {
+            "stage": 1,
+            "name": "Hardware Roofs",
+            "question": "What is the hard speed of light?",
+            "summary": (
+                f"VRAM {bus_limits.vram_bw_pct:.0f}%/{vram_roof_gbps:.0f}G | "
+                f"DDR4 {bus_limits.ram_bw_pct:.0f}%/{ddr4_roof_gbps:.1f}G | "
+                f"PCIe {bus_limits.pcie_bw_pct:.0f}%/{pcie_roof_gbps:.1f}G"
+            ),
+            "metrics": s1_metrics,
+            "provenance": s1_prov,
+            "ideal_ms": 0.0,
+            "real_ms": 0.0,
+            "waste_ms": 0.0,
+            "lever": "Keep clocks unthrottled and NVML/IMC/RAPL sensors active.",
+        },
+        {
+            "stage": 2,
+            "name": "Memory Layout",
+            "question": "Where does every byte live?",
+            "summary": (
+                f"VRAM {bus_limits.vram_used_mib:.0f}/{bus_limits.vram_total_mib:.0f}M ({vram_cap_pct:.0f}%) | "
+                f"KV {kv_cache_pct:.0f}% | Swap {bus_limits.swap_used_kb}kB"
+            ),
+            "metrics": s2_metrics,
+            "provenance": "PROC/NVML",
+            "ideal_ms": 0.0,
+            "real_ms": 0.0,
+            "waste_ms": 0.0,
+            "lever": "Hold >=160 MiB VRAM headroom and VmSwap == 0 kB.",
+        },
+        {
+            "stage": 3,
+            "name": "Block Workload",
+            "question": "How much traffic does 1 token move?",
+            "summary": f"{s3_mb:.0f} MB/tok moved (Ideal {s3_ideal:.1f}ms -> Real {s3_real:.1f}ms, eta {s3_eta:.0f}%)",
+            "metrics": s3_metrics,
+            "provenance": f"{c3a.get('provenance', 'EST')}/{c3b.get('provenance', 'EST')}",
+            "ideal_ms": s3_ideal,
+            "real_ms": s3_real,
+            "waste_ms": round(max(0.0, s3_real - s3_ideal), 3),
+            "lever": "Cut DDR4 bytes/tok via VRAM MoE cache or Q4_0/IQ4_XS expert quant.",
+        },
+        {
+            "stage": 4,
+            "name": "Kernel Reality",
+            "question": "How much roof does our code waste?",
+            "summary": f"Overall eta {overall_eta:.0f}% | Kernel/Idle tax +{s4_tax:.2f}ms",
+            "metrics": s4_metrics,
+            "provenance": str(c4.get("provenance") or sensor_badges.get("ops") or "EST"),
+            "ideal_ms": s4_ideal,
+            "real_ms": s4_real,
+            "waste_ms": s4_tax,
+            "lever": "Use CUDA Graphs (ORION_W3_GRAPH=1) and fused kernels to cut launch/idle tax.",
+        },
+        {
+            "stage": 5,
+            "name": "Spec & Batching",
+            "question": "How many tokens per bus pass?",
+            "summary": f"N={requests_running} reqs | E_uniq={moe_unique_experts_per_step or 'N/A'} | Draft/Verify {s5_real:.2f}ms",
+            "metrics": s5_metrics,
+            "provenance": str(c5.get("provenance") or "EST"),
+            "ideal_ms": s5_ideal,
+            "real_ms": s5_real,
+            "waste_ms": round(max(0.0, s5_real - s5_ideal), 3),
+            "lever": "Tune adaptive spec depth k / batch union to maximize tokens per bus pass.",
+        },
+        {
+            "stage": 6,
+            "name": "Measured Reality",
+            "question": "How fast is it and what do we fix next?",
+            "summary": f"{tok_s_decode:.1f}/{roof_tok_s:.1f} t/s ({roof_pct:.1f}%) | Fit {latency_breakdown.explained_pct:.1f}% | {bottleneck_code}",
+            "metrics": s6_metrics,
+            "provenance": str(sensor_badges.get("ops") or latency_breakdown.source).upper(),
+            "ideal_ms": latency_breakdown.ideal_total_ms,
+            "real_ms": latency_breakdown.total_ms,
+            "waste_ms": s6_delta,
+            "lever": f"[{bottleneck_code}] {next_win_hint} ({bottleneck_summary})",
+        },
+    ]
 
 
 def classify_bottleneck(
@@ -1865,14 +2155,14 @@ def classify_bottleneck(
         return (
             "SWAP_THRASH_ALARM",
             f"VmSwap is {bus_limits.swap_used_kb} kB (> 0 kB safety ceiling); paging stall active",
-            "Lower context (-c), enable KV quantization (-ctk q8_0), or offload fewer layers to keep VmSwap == 0 kB.",
+            "[Fixes Stage 2] Lower context (-c), quantize KV (-ctk q8_0), or offload fewer layers for VmSwap == 0 kB.",
         )
 
     if bus_limits.thermal_throttled:
         return (
             "THERMAL_THROTTLE",
             f"GPU thermal/HW throttling at {bus_limits.temp_c:.0f}C ({bus_limits.throttle_reasons})",
-            "Improve cooling airflow, set performance fan mode, or reduce sustained power/batch load.",
+            "[Fixes Stage 1] Improve cooling airflow, set performance fan mode, or reduce sustained power/batch load.",
         )
 
     if bus_limits.vram_total_mib > 0.0:
@@ -1883,21 +2173,21 @@ def classify_bottleneck(
                 "VRAM_PRESSURE",
                 f"VRAM pressure critical: {bus_limits.vram_used_mib:.0f}/{bus_limits.vram_total_mib:.0f} MiB "
                 f"({vram_pct:.1f}%, {max(0.0, vram_free):.0f} MiB free)",
-                "Keep >= 160 MiB VRAM headroom for CUDA Graph capture by lowering GPU MoE cache or -ngl.",
+                "[Fixes Stage 2] Keep >= 160 MiB VRAM headroom for CUDA Graph capture by lowering GPU MoE cache or -ngl.",
             )
 
     if kv_cache_pct >= 85.0:
         return (
             "KV_CACHE_PRESSURE",
             f"KV cache saturation at {kv_cache_pct:.1f}% (slot eviction / context stall risk)",
-            "Quantize KV cache (-ctk q8_0 -ctv q8_0), enable unified KV, or raise context budget.",
+            "[Fixes Stage 2] Quantize KV cache (-ctk q8_0 -ctv q8_0), enable unified KV, or raise context budget.",
         )
 
     if requests_running == 0 and tok_s_decode < 0.2:
         return (
             "IDLE",
             "Engine idle (0 active decode requests)",
-            "Send a chat prompt or run `rooflab bench-api` to measure live physical roof attainment.",
+            "[Fixes Stage 6] Send a chat prompt or run `rooflab bench-api` to measure live physical roof attainment.",
         )
 
     if (
@@ -1909,7 +2199,7 @@ def classify_bottleneck(
             "DDR4_MOE_LIMIT",
             f"Host DDR4 bandwidth near limit ({bus_limits.ram_bw_pct:.1f}% util, "
             f"{tok_s_decode:.1f}/{roof_tok_s:.1f} t/s)",
-            "Expand VRAM MoE admission cache (ORION_W4=1) or quantize CPU-routed experts to Q4_0.",
+            "[Fixes Stage 2/3] Expand VRAM MoE admission cache (ORION_W4=1) or quantize CPU-routed experts to Q4_0.",
         )
 
     if bus_limits.vram_bw_pct >= 75.0 and bus_limits.vram_bw_pct >= bus_limits.ram_bw_pct:
@@ -1917,19 +2207,19 @@ def classify_bottleneck(
             "VRAM_BW_LIMIT",
             f"GPU VRAM memory bandwidth bound ({bus_limits.vram_bw_pct:.1f}% util, "
             f"{roof_pct:.1f}% of roof)",
-            "Enable speculative decoding (MTP / n-gram suffix) or tighter weight/KV quantization.",
+            "[Fixes Stage 3/5] Enable speculative decoding (MTP / n-gram suffix) or tighter weight/KV quantization.",
         )
 
     if bus_limits.pcie_bw_pct >= 65.0:
         return (
             "PCIE_LIMIT",
             f"PCIe H2D/D2H interconnect saturated ({bus_limits.pcie_bw_pct:.1f}% util)",
-            "Pin frequent MoE experts in VRAM and increase W4 admission margin to stop PCIe thrash.",
+            "[Fixes Stage 2/4] Pin frequent MoE experts in VRAM and raise W4 admission margin to stop PCIe thrash.",
         )
 
     launch_pct = 0.0
     for comp in latency_breakdown.components:
-        if comp.get("label") == "L4 Kernel/Launch":
+        if int(_finite(comp.get("stage_num"), 0.0)) == 4 or "Kernel" in str(comp.get("label") or ""):
             launch_pct = _finite(comp.get("pct"), 0.0)
             break
     if launch_pct >= 25.0 or (
@@ -1941,14 +2231,14 @@ def classify_bottleneck(
     ):
         return (
             "LAUNCH_OVERHEAD",
-            f"Host-gap / kernel launch overhead limiting throughput (L4={launch_pct:.1f}%)",
-            "Enable CUDA Graph replay (ORION_W3_GRAPH=1) and fused attention/MoE kernels.",
+            f"Host-gap / kernel launch overhead limiting throughput (Stage 4={launch_pct:.1f}%)",
+            "[Fixes Stage 4] Enable CUDA Graph replay (ORION_W3_GRAPH=1) and fused attention/MoE kernels.",
         )
 
     return (
         "BALANCED",
         f"Balanced execution at {roof_pct:.1f}% of {roof_tok_s:.1f} t/s physical roof",
-        "Hardware headroom healthy; run `rooflab autopilot` to probe higher speculative k.",
+        "[Fixes Stage 5] Hardware headroom healthy; run `rooflab autopilot` to probe higher speculative k.",
     )
 
 
@@ -2032,27 +2322,52 @@ class DemoTelemetrySimulator:
         )
 
         total_ms = round(1000.0 / decode_tps, 3)
-        shares = (
-            ("L3 MoE CPU", 0.58, "L3"),
-            ("L3 Attn+KV", 0.21, "L3"),
-            ("L4 Kernel/Launch", 0.09, "L4"),
-            ("L5 Spec", 0.07, "L5"),
-            ("Residual", 0.05, "Residual"),
+        vram_real_gbps = DEFAULT_GPU_VRAM_ROOF_GBPS * (vram_bw_pct / 100.0)
+        moe_ms = round(total_ms * 0.58, 3)
+        moe_mb = round(moe_ms * measured_ddr4_gbps, 1)
+        moe_idl = round(moe_mb / DEFAULT_HOST_DDR4_ROOF_GBPS, 3)
+        attn_ms = round(total_ms * 0.21, 3)
+        attn_mb = round(attn_ms * vram_real_gbps, 1)
+        attn_idl = round(attn_mb / DEFAULT_GPU_VRAM_ROOF_GBPS, 3)
+        kern_ms = round(total_ms * 0.09, 3)
+        kern_mb = round(kern_ms * measured_pcie_gbps, 1)
+        kern_idl = round(kern_mb / DEFAULT_PCIE_GEN3_X16_GBPS, 3)
+        spec_ms = round(total_ms * 0.07, 3)
+        spec_idl = round(spec_ms * 0.75, 3)
+        res_ms = round(max(0.0, total_ms - (moe_ms + attn_ms + kern_ms + spec_ms)), 3)
+
+        rows = (
+            ("Stage 3a: MoE CPU", moe_ms, 58.0, "Stage 3", 3, moe_mb, DEFAULT_HOST_DDR4_ROOF_GBPS, moe_idl, ram_bw_pct, round(max(0.0, moe_ms - moe_idl), 3), "MODELED"),
+            ("Stage 3b: Attn+KV", attn_ms, 21.0, "Stage 3", 3, attn_mb, DEFAULT_GPU_VRAM_ROOF_GBPS, attn_idl, vram_bw_pct, round(max(0.0, attn_ms - attn_idl), 3), "MODELED"),
+            ("Stage 4: Kernel/Idle", kern_ms, 9.0, "Stage 4", 4, kern_mb, DEFAULT_PCIE_GEN3_X16_GBPS, kern_idl, pcie_bw_pct, round(max(0.0, kern_ms - kern_idl), 3), "MODELED"),
+            ("Stage 5: Spec/Batch", spec_ms, 7.0, "Stage 5", 5, None, None, spec_idl, 75.0, round(max(0.0, spec_ms - spec_idl), 3), "MODELED"),
+            ("Stage 6: Residual", res_ms, 5.0, "Stage 6", 6, None, None, 0.0, 0.0, res_ms, "MODELED"),
         )
         components = [
             LatencyComponent(
                 label=label,
-                ms=round(total_ms * frac, 3),
-                pct=round(frac * 100.0, 1),
+                ms=ms_v,
+                pct=pct_v,
                 layer=layer,
+                stage_num=snum,
+                mb_per_tok=mb_t,
+                bus_roof_gbps=roof_gbs,
+                ideal_ms=idl_v,
+                eta_pct=eta_v,
+                tax_ms=tax_v,
+                provenance=prov,
             ).to_dict()
-            for label, frac, layer in shares
+            for label, ms_v, pct_v, layer, snum, mb_t, roof_gbs, idl_v, eta_v, tax_v, prov in rows
         ]
+        ideal_tot = round(moe_idl + attn_idl + kern_idl + spec_idl, 3)
         breakdown = LatencyBreakdown(
             total_ms=total_ms,
             source="modeled",
             components=components,
             explained_pct=95.0,
+            ideal_total_ms=ideal_tot,
+            kernel_tax_ms=round(max(0.0, total_ms - ideal_tot), 3),
+            total_mb_per_tok=round(moe_mb + attn_mb + kern_mb, 1),
         )
 
         b_code, b_summary, next_hint = classify_bottleneck(
@@ -2066,13 +2381,48 @@ class DemoTelemetrySimulator:
         )
         if b_code == "DDR4_MOE_LIMIT":
             next_hint = (
-                "Tune W4 MoE admission margin or quantize CPU-routed experts (Q4_0) "
+                "[Fixes Stage 2/3] Tune W4 MoE cache or quantize CPU-routed experts (Q4_0) "
                 "to bridge 28.8 -> 33.4 t/s physical roof."
             )
 
         itl_p50 = _percentile(self._itl_history, 50.0) or step_ms
         itl_p95 = round(max(itl_p50 * 1.07, _percentile(self._itl_history, 95.0) or step_ms), 2)
         itl_p99 = round(max(itl_p95 * 1.04, _percentile(self._itl_history, 99.0) or step_ms), 2)
+        gpu_idle_ms = round(total_ms * 0.04, 2)
+        moe_hit = round(_clamp(84.5 + 2.5 * math.cos(t * 0.3), 50.0, 99.0), 1)
+        moe_e = round(4.6 + 0.3 * math.sin(t * 0.4), 2)
+        j_tok = round(total_w / decode_tps, 3)
+        ts_w = round(decode_tps / total_w, 3)
+        spec_x = 1.35
+        badges = {
+            "ddr4": "IMC",
+            "power": "RAPL",
+            "pcie": "NVML",
+            "ops": "MODELED",
+        }
+        stages = build_stages_summary(
+            bus_limits=bus,
+            latency_breakdown=breakdown,
+            kv_cache_pct=kv_cache_pct,
+            requests_running=1,
+            tok_s_decode=decode_tps,
+            tok_s_prompt=prompt_tps,
+            roof_tok_s=roof_tok_s,
+            roof_pct=roof_pct,
+            bottleneck_code=b_code,
+            bottleneck_summary=b_summary,
+            next_win_hint=next_hint,
+            sensor_badges=badges,
+            moe_cache_hit_pct=moe_hit,
+            moe_unique_experts_per_step=moe_e,
+            gpu_idle_ms=gpu_idle_ms,
+            itl_p50_ms=itl_p50,
+            itl_p95_ms=itl_p95,
+            itl_p99_ms=itl_p99,
+            joules_per_tok=j_tok,
+            tok_s_per_watt=ts_w,
+            spec_speedup_x=spec_x,
+        )
 
         return LiveFrame(
             timestamp=round(self._base_ts + elapsed_s, 3),
@@ -2096,17 +2446,14 @@ class DemoTelemetrySimulator:
             itl_p50_ms=itl_p50,
             itl_p95_ms=itl_p95,
             itl_p99_ms=itl_p99,
-            joules_per_tok=round(total_w / decode_tps, 3),
-            tok_s_per_watt=round(decode_tps / total_w, 3),
-            gpu_idle_ms=round(total_ms * 0.04, 2),
-            moe_cache_hit_pct=round(_clamp(84.5 + 2.5 * math.cos(t * 0.3), 50.0, 99.0), 1),
-            moe_unique_experts_per_step=round(4.6 + 0.3 * math.sin(t * 0.4), 2),
-            sensor_badges={
-                "ddr4": "IMC",
-                "power": "RAPL",
-                "pcie": "NVML",
-                "ops": "MODELED",
-            },
+            joules_per_tok=j_tok,
+            tok_s_per_watt=ts_w,
+            gpu_idle_ms=gpu_idle_ms,
+            moe_cache_hit_pct=moe_hit,
+            moe_unique_experts_per_step=moe_e,
+            spec_speedup_x=spec_x,
+            sensor_badges=badges,
+            stages=stages,
         )
 
 
@@ -2411,14 +2758,30 @@ class LiveTelemetryCollector:
         )
         roof_pct = round(100.0 * tok_s_decode / roof_tok_s, 1) if roof_tok_s > 0.0 else 0.0
 
+        pcie_bytes_tok: float | None = None
+        if prom.get("pcie_h2d_bytes_per_tok") is not None or prom.get("pcie_d2h_bytes_per_tok") is not None:
+            pcie_bytes_tok = max(0.0, _finite(prom.get("pcie_h2d_bytes_per_tok"), 0.0)) + max(
+                0.0, _finite(prom.get("pcie_d2h_bytes_per_tok"), 0.0)
+            )
+
         breakdown = build_latency_breakdown(
             tok_s_decode=tok_s_decode,
             orion_layer_op_ms=op_ms,
             ram_bw_pct=bus.ram_bw_pct,
             vram_bw_pct=bus.vram_bw_pct,
             pcie_bw_pct=bus.pcie_bw_pct,
+            measured_ddr4_gbps=measured_ddr4_gbps,
+            measured_pcie_gbps=measured_pcie_gbps,
+            pcie_bytes_per_tok=pcie_bytes_tok,
+            ddr4_roof_gbps=self.ddr4_roof_gbps,
         )
         ops_badge = "CUDA-EV" if "gpu_idle" in op_ms else ("OP-HOOK" if breakdown.source == "measured_ops" else "EST")
+        badges = {
+            "ddr4": ddr4_badge,
+            "power": power_badge,
+            "pcie": pcie_badge,
+            "ops": ops_badge,
+        }
 
         b_code, b_summary, next_hint = classify_bottleneck(
             bus_limits=bus,
@@ -2428,6 +2791,35 @@ class LiveTelemetryCollector:
             tok_s_decode=tok_s_decode,
             roof_tok_s=roof_tok_s,
             roof_pct=roof_pct,
+        )
+
+        gpu_idle_ms = _opt_finite(op_ms.get("gpu_idle"))
+        moe_hit = _opt_finite(prom.get("moe_cache_hit_pct"))
+        moe_e = _opt_finite(prom.get("moe_unique_experts_per_step"))
+        spec_x = round(1.0 + max(0.0, (op_ms.get("draft_verify", 0.0) > 0.0) * 0.25), 2)
+        stages = build_stages_summary(
+            bus_limits=bus,
+            latency_breakdown=breakdown,
+            kv_cache_pct=kv_cache_pct,
+            requests_running=reqs,
+            tok_s_decode=tok_s_decode,
+            tok_s_prompt=tok_s_prompt,
+            roof_tok_s=roof_tok_s,
+            roof_pct=roof_pct,
+            bottleneck_code=b_code,
+            bottleneck_summary=b_summary,
+            next_win_hint=next_hint,
+            sensor_badges=badges,
+            moe_cache_hit_pct=moe_hit,
+            moe_unique_experts_per_step=moe_e,
+            gpu_idle_ms=gpu_idle_ms,
+            itl_p50_ms=itl_p50,
+            itl_p95_ms=itl_p95,
+            itl_p99_ms=itl_p99,
+            joules_per_tok=joules_per_tok,
+            tok_s_per_watt=tok_s_per_watt,
+            spec_speedup_x=spec_x,
+            ddr4_roof_gbps=self.ddr4_roof_gbps,
         )
 
         return LiveFrame(
@@ -2454,15 +2846,12 @@ class LiveTelemetryCollector:
             itl_p99_ms=itl_p99,
             joules_per_tok=joules_per_tok,
             tok_s_per_watt=tok_s_per_watt,
-            gpu_idle_ms=_opt_finite(op_ms.get("gpu_idle")),
-            moe_cache_hit_pct=_opt_finite(prom.get("moe_cache_hit_pct")),
-            moe_unique_experts_per_step=_opt_finite(prom.get("moe_unique_experts_per_step")),
-            sensor_badges={
-                "ddr4": ddr4_badge,
-                "power": power_badge,
-                "pcie": pcie_badge,
-                "ops": ops_badge,
-            },
+            gpu_idle_ms=gpu_idle_ms,
+            moe_cache_hit_pct=moe_hit,
+            moe_unique_experts_per_step=moe_e,
+            spec_speedup_x=spec_x,
+            sensor_badges=badges,
+            stages=stages,
         )
 
 
@@ -2591,7 +2980,7 @@ def render_tui_frame(
     elif b_code not in ("BALANCED", "IDLE"):
         b_color = "33;1"
 
-    spark = _render_sparkline(hist, max_points=min(22, max(10, inner - 42)), roof=roof_tps)
+    spark = _render_sparkline(hist, max_points=min(16, max(8, inner - 48)), roof=roof_tps)
     hist_max = max(hist) if hist else 0.0
 
     vram_bw = _finite(bus.get("vram_bw_pct"), 0.0)
@@ -2599,8 +2988,7 @@ def render_tui_frame(
     pcie_bw = _finite(bus.get("pcie_bw_pct"), 0.0)
     vram_u = _finite(bus.get("vram_used_mib"), 0.0)
     vram_t = _finite(bus.get("vram_total_mib"), 0.0)
-    ram_u_gib = _finite(bus.get("ram_used_mib"), 0.0) / 1024.0
-    ram_t_gib = _finite(bus.get("ram_total_mib"), 0.0) / 1024.0
+    vram_cap_pct = (100.0 * vram_u / vram_t) if vram_t > 0.0 else 0.0
     swap_kb = int(_finite(bus.get("swap_used_kb"), 0.0))
     gpu_u = _finite(bus.get("gpu_util_pct"), 0.0)
     cpu_u = _finite(bus.get("cpu_util_pct"), 0.0)
@@ -2618,14 +3006,13 @@ def render_tui_frame(
     pcie_tag = f"[{badges.get('pcie', 'EST')}]"
     pwr_tag = f"[{badges.get('power', 'N/A')}]"
 
-    ddr4_detail = f"{ddr4_gbps:.1f}GB/s" if ddr4_gbps is not None else f"{ram_u_gib:.1f}/{ram_t_gib:.1f}G"
-    pcie_detail = f"{pcie_gbps:.2f}GB/s" if pcie_gbps is not None else f"Swap:{swap_kb}kB"
+    ddr4_gb_str = f"{ddr4_gbps:.1f}/{DEFAULT_HOST_DDR4_ROOF_GBPS:.1f}G" if ddr4_gbps is not None else "est"
+    pcie_gb_str = f"{pcie_gbps:.2f}G" if pcie_gbps is not None else "est"
     swap_tag = f"{swap_kb}kB ALARM!" if swap_kb > 0 else "0kB OK"
     therm_tag = "THROTTLED" if throttled else "OK"
 
     if cpu_pkg_w is not None or dram_w is not None:
-        rapl_tot = (cpu_pkg_w or 0.0) + (dram_w or 0.0)
-        pwr_str = f"{rapl_tot:.1f}W"
+        pwr_str = f"{((cpu_pkg_w or 0.0) + (dram_w or 0.0)):.1f}W"
     elif gpu_pw is not None:
         pwr_str = f"{gpu_pw:.0f}W"
     else:
@@ -2635,76 +3022,96 @@ def render_tui_frame(
     itl95 = _opt_finite(data.get("itl_p95_ms"))
     itl99 = _opt_finite(data.get("itl_p99_ms"))
     j_tok = _opt_finite(data.get("joules_per_tok"))
-    ts_w = _opt_finite(data.get("tok_s_per_watt"))
     moe_hit = _opt_finite(data.get("moe_cache_hit_pct"))
     moe_e = _opt_finite(data.get("moe_unique_experts_per_step"))
+    gpu_idle = _opt_finite(data.get("gpu_idle_ms"))
+    spec_x = _opt_finite(data.get("spec_speedup_x"))
 
     itl_str = (
-        f"ITL p50/95/99:{itl50:.1f}/{itl95:.1f}/{itl99:.1f}ms"
+        f"ITL {itl50:.1f}/{itl95:.1f}/{itl99:.1f}ms"
         if (itl50 is not None and itl95 is not None and itl99 is not None)
-        else "ITL: --"
+        else "ITL --"
     )
-    energy_str = (
-        f"{j_tok:.2f}J/tok {ts_w:.2f}t/s/W"
-        if (j_tok is not None and ts_w is not None)
-        else "Energy: N/A"
-    )
+    energy_str = f"{j_tok:.2f}J/t" if j_tok is not None else "Energy N/A"
 
-    lat_src = str(lat.get("source") or "estimated").upper()
+    comps = list(lat.get("components") or [])
+    by_lbl = {str(c.get("label") or ""): c for c in comps}
+    c3a = by_lbl.get("Stage 3a: MoE CPU", comps[0] if len(comps) > 0 else {})
+    c3b = by_lbl.get("Stage 3b: Attn+KV", comps[1] if len(comps) > 1 else {})
+    c4 = by_lbl.get("Stage 4: Kernel/Idle", comps[2] if len(comps) > 2 else {})
+    c5 = by_lbl.get("Stage 5: Spec/Batch", comps[3] if len(comps) > 3 else {})
+    c6 = by_lbl.get("Stage 6: Residual", comps[4] if len(comps) > 4 else {})
+
+    def _stage3_row(tag: str, comp: Mapping[str, Any]) -> str:
+        ms_v = _finite(comp.get("ms"), 0.0)
+        pct_v = _finite(comp.get("pct"), 0.0)
+        idl_v = _opt_finite(comp.get("ideal_ms"))
+        mb_v = _opt_finite(comp.get("mb_per_tok"))
+        prov_v = str(comp.get("provenance") or "EST")
+        mb_s = f"{mb_v:5.0f}MB/t" if (mb_v is not None and mb_v > 0.0) else "   --MB/t"
+        idl_s = f"{idl_v:4.1f}->{ms_v:4.1f}ms" if idl_v is not None else f"  {ms_v:6.2f}ms"
+        return f" {tag:<10} [{_render_bar(pct_v, 7)}] {mb_s} | {idl_s} ({pct_v:2.0f}%) [{prov_v}]"
+
     lat_ms = _finite(lat.get("total_ms"), 0.0)
     fit_pct = _finite(lat.get("explained_pct"), 0.0)
+    ideal_tot = _finite(lat.get("ideal_total_ms"), 0.0)
+    tax_tot = _finite(lat.get("kernel_tax_ms"), 0.0)
+    overall_eta = round(_clamp(100.0 * ideal_tot / lat_ms, 0.0, 100.0), 0) if lat_ms > 0.0 else 0.0
+
+    moe_hit_s = f"{moe_hit:.1f}%" if moe_hit is not None else "N/A"
+    moe_e_s = f"{moe_e:.2f}" if moe_e is not None else "N/A"
+    idle_s = f"{gpu_idle:.1f}ms" if gpu_idle is not None else "--"
+    wait_s = f"{sched_wait:.1f}%" if sched_wait is not None else "--"
+    c4_prov = str(c4.get("provenance") or badges.get("ops") or "EST")
+    c5_ms = _finite(c5.get("ms"), 0.0)
+    c5_pct = _finite(c5.get("pct"), 0.0)
+    c6_ms = _finite(c6.get("ms"), 0.0)
+    c6_pct = _finite(c6.get("pct"), 0.0)
+    spec_s = f"{spec_x:.2f}x" if spec_x is not None else "1.00x"
 
     lines: list[str] = [
         _sep("╭", "╮"),
         _box_line(f"ROOFLAB LIVE [{src_mode}] | {engine} | {model} | t={elapsed_s:.0f}s", "36;1"),
+        _sep(),
+        _box_line(f"[Stage 1] Hardware Roofs | {temp_c:.0f}C {pwr_str} {pwr_tag} [{therm_tag}]", "36"),
         _box_line(
-            f"Decode: {decode_tps:.1f} t/s | Roof: {roof_tps:.1f} t/s ({roof_pct:.1f}%) "
-            f"| PP: {prompt_tps:.0f} t/s",
+            f" VRAM [{_render_bar(vram_bw, 8)}] {vram_bw:4.0f}% | "
+            f"PCIe [{_render_bar(pcie_bw, 8)}] {pcie_bw:4.0f}% {pcie_gb_str} {pcie_tag}"
+        ),
+        _box_line(
+            f" DDR4 [{_render_bar(ram_bw, 8)}] {ram_bw:4.0f}% {ddr4_tag} {ddr4_gb_str} | "
+            f"GPU:{gpu_u:3.0f}% CPU:{cpu_u:3.0f}%"
+        ),
+        _box_line("[Stage 2] Memory Layout", "36"),
+        _box_line(
+            f" VRAM {vram_u:.0f}/{vram_t:.0f}M ({vram_cap_pct:.0f}%) | KV {kv_pct:.0f}% | "
+            f"MoE Hit {moe_hit_s} | Swap: {swap_tag}",
+            "31;1" if swap_kb > 0 else "",
+        ),
+        _box_line("[Stage 3] Block Workload (MB/tok & Ideal -> Real ms)", "36"),
+        _box_line(_stage3_row("3a MoE CPU", c3a)),
+        _box_line(_stage3_row("3b Attn+KV", c3b)),
+        _box_line("[Stage 4] Kernel Reality (Efficiency & Launch/Idle Tax)", "36"),
+        _box_line(
+            f" eta {overall_eta:.0f}% | Tax +{tax_tot:.1f}ms | Idle {idle_s} | "
+            f"Wait {wait_s} [{c4_prov}]"
+        ),
+        _box_line("[Stage 5] Spec & Batching", "36"),
+        _box_line(
+            f" Reqs N={reqs} | E_uniq {moe_e_s} | Draft/Vfy {c5_ms:.2f}ms ({c5_pct:.0f}%) | "
+            f"Spec {spec_s}"
+        ),
+        _box_line("[Stage 6] Measured Reality & Residual", "36"),
+        _box_line(
+            f" {decode_tps:.1f}/{roof_tps:.1f} t/s ({roof_pct:.1f}%) | PP {prompt_tps:.0f} | "
+            f"{itl_str} | {energy_str}",
             "1",
         ),
-        _box_line(f"Reqs:{reqs} KV:{kv_pct:.0f}% | Curve:{spark} (pk {hist_max:.1f})"),
-        _box_line(f"{itl_str} | {energy_str}"),
+        _box_line(
+            f" Curve:{spark} (pk {hist_max:.1f}) | Fit {fit_pct:.1f}% | Delta {c6_ms:.2f}ms ({c6_pct:.0f}%)"
+        ),
         _sep(),
-        _box_line(
-            f"VRAM BW [{_render_bar(vram_bw, 10)}] {vram_bw:5.1f}% | "
-            f"VRAM {vram_u:.0f}/{vram_t:.0f}M"
-        ),
-        _box_line(
-            f"DDR4 BW [{_render_bar(ram_bw, 10)}] {ram_bw:5.1f}% {ddr4_tag:<5} {ddr4_detail}"
-        ),
-        _box_line(
-            f"PCIe BW [{_render_bar(pcie_bw, 10)}] {pcie_bw:5.1f}% {pcie_tag:<6} {pcie_detail}"
-        ),
-        _box_line(
-            f"Swap: {swap_tag} | GPU:{gpu_u:3.0f}% CPU:{cpu_u:3.0f}% "
-            + (f"Wait:{sched_wait:.1f}% " if sched_wait is not None else "")
-            + f"| {temp_c:.0f}C {pwr_tag} {pwr_str} [{therm_tag}]",
-            "31;1" if (swap_kb > 0 or throttled) else "",
-        ),
     ]
-
-    if moe_hit is not None or moe_e is not None:
-        hit_s = f"{moe_hit:.1f}%" if moe_hit is not None else "N/A"
-        e_s = f"{moe_e:.2f}" if moe_e is not None else "N/A"
-        lines.append(_box_line(f"MoE Cache Hit: {hit_s} | Active Unique Experts/Step: {e_s}"))
-
-    ops_badge_raw = str(badges.get("ops", "EST"))
-    ops_extra = f" [{ops_badge_raw}]" if ops_badge_raw in ("CUDA-EV", "OP-HOOK") else ""
-
-    lines.extend(
-        [
-            _sep(),
-            _box_line(f"5-Layer Latency: {lat_ms:.2f}ms [{lat_src}]{ops_extra} | Fit:{fit_pct:.1f}%", "36"),
-        ]
-    )
-
-    for comp in list(lat.get("components") or [])[:5]:
-        lbl = str(comp.get("label") or "")
-        cms = _finite(comp.get("ms"), 0.0)
-        cpct = _finite(comp.get("pct"), 0.0)
-        lines.append(_box_line(f"  {lbl:<16} [{_render_bar(cpct, 12)}] {cms:6.2f} ms ({cpct:4.1f}%)"))
-
-    lines.append(_sep())
     lines.extend(_wrapped_box_lines(f"BOTTLENECK [{b_code}]: ", b_summary, b_color))
     lines.extend(_wrapped_box_lines("Next Win: ", next_win, "33"))
     lines.append(_sep("╰", "╯"))
@@ -2797,7 +3204,7 @@ def build_web_dashboard_html(title: str = "rooflab live - Physical Limits Visual
     font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
     line-height: 1.4;
   }}
-  .wrap {{ max-width: 1240px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }}
+  .wrap {{ max-width: 1260px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }}
   .topbar {{
     display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
     gap: 12px; padding: 12px 16px; background: var(--panel);
@@ -2845,39 +3252,48 @@ def build_web_dashboard_html(title: str = "rooflab live - Physical Limits Visual
   .badge-amber {{ background: rgba(230, 159, 0, 0.18); color: #ffc145; border: 1px solid var(--amber); }}
   .badge-red {{ background: rgba(248, 81, 73, 0.2); color: #ff7b72; border: 1px solid var(--red); }}
   .main-grid {{ display: grid; grid-template-columns: 1.55fr 1fr; gap: 14px; }}
+  .stage-grid {{ display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }}
+  @media (max-width: 1080px) {{ .stage-grid {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }} }}
   @media (max-width: 960px) {{ .main-grid {{ grid-template-columns: 1fr; }} }}
+  @media (max-width: 640px) {{ .stage-grid {{ grid-template-columns: 1fr; }} }}
   .section-head {{
     display: flex; align-items: center; justify-content: space-between;
-    margin-bottom: 10px; gap: 8px; flex-wrap: wrap;
+    margin-bottom: 8px; gap: 8px; flex-wrap: wrap;
   }}
   .section-title {{ font-size: 14px; font-weight: 700; margin: 0; }}
-  canvas {{ width: 100%; height: 220px; display: block; border-radius: 8px; background: #0d151e; }}
-  .gauges {{ display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }}
-  @media (max-width: 640px) {{ .gauges {{ grid-template-columns: 1fr; }} }}
+  .stage-q {{ font-size: 11px; color: var(--muted); font-style: italic; margin: 0 0 10px 0; }}
+  canvas {{ width: 100%; height: 215px; display: block; border-radius: 8px; background: #0d151e; }}
+  .gauges {{ display: flex; flex-direction: column; gap: 9px; }}
   .gauge {{
     background: var(--panel-alt); border: 1px solid var(--border);
-    border-radius: 8px; padding: 10px;
+    border-radius: 8px; padding: 9px 10px;
   }}
-  .gauge-top {{ display: flex; justify-content: space-between; font-size: 12px; margin-bottom: 6px; gap: 6px; }}
+  .gauge-top {{ display: flex; justify-content: space-between; font-size: 12px; margin-bottom: 5px; gap: 6px; }}
   .gauge-name {{ font-weight: 600; display: flex; align-items: center; gap: 6px; }}
   .gauge-val {{ color: var(--muted); font-variant-numeric: tabular-nums; }}
-  .track {{ height: 9px; border-radius: 999px; background: #0a1016; overflow: hidden; }}
+  .track {{ height: 8px; border-radius: 999px; background: #0a1016; overflow: hidden; }}
   .fill {{
     height: 100%; width: 0%; border-radius: 999px; background: var(--blue);
     transition: width 240ms ease, background-color 240ms ease;
   }}
+  .stat-row {{
+    display: flex; justify-content: space-between; align-items: center;
+    padding: 6px 0; border-bottom: 1px solid rgba(36, 52, 71, 0.55);
+    font-size: 12px; font-variant-numeric: tabular-nums;
+  }}
+  .stat-row:last-child {{ border-bottom: none; }}
   .stacked-bar {{
-    height: 24px; border-radius: 7px; overflow: hidden; display: flex;
+    height: 22px; border-radius: 7px; overflow: hidden; display: flex;
     background: #0a1016; border: 1px solid var(--border); margin: 10px 0 12px 0;
   }}
   .seg {{ height: 100%; transition: width 240ms ease; }}
   .lat-list {{ display: flex; flex-direction: column; gap: 6px; }}
   .lat-row {{
-    display: flex; justify-content: space-between; align-items: center;
+    display: flex; justify-content: space-between; align-items: center; gap: 8px;
     font-size: 12px; font-variant-numeric: tabular-nums;
   }}
-  .lat-left {{ display: flex; align-items: center; gap: 8px; }}
-  .swatch {{ width: 10px; height: 10px; border-radius: 2px; display: inline-block; }}
+  .lat-left {{ display: flex; align-items: center; gap: 7px; }}
+  .swatch {{ width: 10px; height: 10px; border-radius: 2px; display: inline-block; flex-shrink: 0; }}
   .advisor {{
     display: flex; flex-direction: column; gap: 8px; height: 100%; justify-content: space-between;
   }}
@@ -2942,28 +3358,29 @@ def build_web_dashboard_html(title: str = "rooflab live - Physical Limits Visual
         <h2 class="section-title">Live Decode tok/s vs Physical Roof</h2>
         <span id="chartPeakLabel" class="kpi-sub">Roof: 0.0 t/s</span>
       </div>
-      <canvas id="tpsChart" width="680" height="220"></canvas>
+      <canvas id="tpsChart" width="680" height="215"></canvas>
     </div>
 
     <div class="card advisor">
       <div>
         <div class="section-head">
-          <h2 class="section-title">Next-Win Advisor</h2>
+          <h2 class="section-title">Stage 6 Next-Win Lever</h2>
           <span id="advisorCode" class="pill">BALANCED</span>
         </div>
         <p id="advisorSummary" class="advisor-summary">Waiting for telemetry stream...</p>
-        <p id="advisorMoe" class="kpi-sub" style="margin-top:8px;">MoE Cache: N/A | Sched Wait: N/A</p>
+        <p id="advisorMoe" class="kpi-sub" style="margin-top:8px;">MoE Hit: N/A | E_uniq: N/A | OS Wait: N/A</p>
       </div>
-      <p id="advisorHint" class="advisor-hint">Hint will appear once live frames arrive.</p>
+      <p id="advisorHint" class="advisor-hint">Actionable stage lever will appear once live frames arrive.</p>
     </div>
   </div>
 
-  <div class="main-grid">
-    <div class="card">
+  <div class="stage-grid">
+    <div class="card" title="Stage 1 measures bus speed-of-light limits via IMC, NVML, and RAPL">
       <div class="section-head">
-        <h2 class="section-title">Live Bus Limit Gauges</h2>
-        <span class="kpi-sub">Direct hardware counters + /proc</span>
+        <h2 class="section-title">[Stage 1] Hardware Roofs</h2>
+        <span id="s1Prov" class="pill sensor-est">EST</span>
       </div>
+      <p class="stage-q">What is the hard speed of light?</p>
       <div class="gauges">
         <div class="gauge">
           <div class="gauge-top"><span class="gauge-name">GDDR5 / VRAM BW</span><span id="gVramBwVal" class="gauge-val">0.0%</span></div>
@@ -2978,6 +3395,20 @@ def build_web_dashboard_html(title: str = "rooflab live - Physical Limits Visual
           <div class="track"><div id="gPcieBwBar" class="fill"></div></div>
         </div>
         <div class="gauge">
+          <div class="gauge-top"><span class="gauge-name">Power / Thermal <span id="bPower" class="pill sensor-est">N/A</span></span><span id="gThermVal" class="gauge-val">0C | N/A</span></div>
+          <div class="track"><div id="gThermBar" class="fill"></div></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card" title="Stage 2 tracks VRAM vs host RAM residency, KV cache occupancy, MoE cache hit %, and VmSwap">
+      <div class="section-head">
+        <h2 class="section-title">[Stage 2] Memory Layout</h2>
+        <span class="pill">PROC/NVML</span>
+      </div>
+      <p class="stage-q">Where does every byte live?</p>
+      <div class="gauges">
+        <div class="gauge">
           <div class="gauge-top"><span class="gauge-name">VRAM Capacity</span><span id="gVramCapVal" class="gauge-val">0 / 0 MiB</span></div>
           <div class="track"><div id="gVramCapBar" class="fill"></div></div>
         </div>
@@ -2985,22 +3416,58 @@ def build_web_dashboard_html(title: str = "rooflab live - Physical Limits Visual
           <div class="gauge-top"><span class="gauge-name">Host Swap (VmSwap)</span><span id="gSwapVal" class="gauge-val">0 kB</span></div>
           <div class="track"><div id="gSwapBar" class="fill"></div></div>
         </div>
-        <div class="gauge">
-          <div class="gauge-top"><span class="gauge-name">Power / Thermal <span id="bPower" class="pill sensor-est">N/A</span></span><span id="gThermVal" class="gauge-val">0C | N/A</span></div>
-          <div class="track"><div id="gThermBar" class="fill"></div></div>
-        </div>
+        <div class="stat-row"><span>KV Cache Occupancy</span><span id="s2KvVal">0.0%</span></div>
+        <div class="stat-row"><span>MoE Cache Hit Ratio</span><span id="s2MoeHit">N/A</span></div>
+        <div class="stat-row"><span>Host RAM Used</span><span id="s2RamUsed">0 / 0 MiB</span></div>
       </div>
     </div>
 
-    <div class="card">
+    <div class="card" title="Stage 3 computes MB moved per token on each bus and speed-of-light ideal ms">
       <div class="section-head">
-        <h2 class="section-title">5-Layer Latency Breakdown</h2>
+        <h2 class="section-title">[Stage 3] Block Workload</h2>
+        <span id="s3Prov" class="pill sensor-est">EST</span>
+      </div>
+      <p class="stage-q">How much traffic does 1 token move?</p>
+      <div class="stat-row"><span>3a MoE CPU (DDR4)</span><span id="s3MoeTxt">0 MB/tok | 0.0 ms</span></div>
+      <div class="stat-row"><span>3b Attn+KV (VRAM)</span><span id="s3AttnTxt">0 MB/tok | 0.0 ms</span></div>
+      <div class="stat-row"><span>Total Bus Traffic</span><span id="s3TotMb">0.0 MB/tok</span></div>
+      <div class="stat-row"><span>Ideal Roofline Time</span><span id="s3IdealMs">0.00 ms</span></div>
+    </div>
+
+    <div class="card" title="Stage 4 quantifies realized bus efficiency eta %, kernel launch tax, GPU-idle bubble, and OS wait">
+      <div class="section-head">
+        <h2 class="section-title">[Stage 4] Kernel Reality</h2>
+        <span id="s4Prov" class="pill sensor-est">EST</span>
+      </div>
+      <p class="stage-q">How much roof does our code waste?</p>
+      <div class="stat-row"><span>Realized Efficiency (eta)</span><span id="s4Eta">0.0%</span></div>
+      <div class="stat-row"><span>Kernel / Launch Tax</span><span id="s4Tax">+0.00 ms</span></div>
+      <div class="stat-row"><span>GPU Idle Bubble</span><span id="s4Idle">N/A</span></div>
+      <div class="stat-row"><span>OS Sched Wait Queue</span><span id="s4Wait">N/A</span></div>
+    </div>
+
+    <div class="card" title="Stage 5 models speculative drafting/verification and multi-slot batching">
+      <div class="section-head">
+        <h2 class="section-title">[Stage 5] Spec &amp; Batching</h2>
+        <span id="s5Prov" class="pill sensor-est">EST</span>
+      </div>
+      <p class="stage-q">How many tokens per bus pass?</p>
+      <div class="stat-row"><span>Concurrent Requests (N)</span><span id="s5Reqs">0</span></div>
+      <div class="stat-row"><span>Active Unique Experts</span><span id="s5Euniq">N/A</span></div>
+      <div class="stat-row"><span>Draft / Verify Cost</span><span id="s5Cost">0.00 ms</span></div>
+      <div class="stat-row"><span>Spec Speedup Multiplier</span><span id="s5Speedup">1.00x</span></div>
+    </div>
+
+    <div class="card" title="Stage 6 reconciles Stage 3..5 predictions against measured reality and residual Delta">
+      <div class="section-head">
+        <h2 class="section-title">[Stage 6] Measured Reality</h2>
         <div>
           <span id="latSourceBadge" class="pill">MODELED</span>
           <span id="latOpsSensorBadge" class="pill sensor-est">EST</span>
           <span id="latFitBadge" class="pill">Model Fit: 0.0%</span>
         </div>
       </div>
+      <p class="stage-q">How fast is it and what do we fix next?</p>
       <div id="latSummaryMs" class="kpi-sub">Total: 0.00 ms/tok</div>
       <div id="latStackedBar" class="stacked-bar"></div>
       <div id="latLegend" class="lat-list"></div>
@@ -3032,7 +3499,8 @@ def build_web_dashboard_html(title: str = "rooflab live - Physical Limits Visual
     if (!el) return;
     const lbl = tag || "EST";
     el.textContent = lbl;
-    el.className = "pill " + (REAL_BADGES.has(lbl) ? "sensor-real" : "sensor-est");
+    const hasReal = lbl.split("/").some((tok) => REAL_BADGES.has(tok));
+    el.className = "pill " + (hasReal ? "sensor-real" : "sensor-est");
   }}
 
   function barColor(pct, forceRed) {{
@@ -3054,7 +3522,7 @@ def build_web_dashboard_html(title: str = "rooflab live - Physical Limits Visual
     if (!canvas) return;
     const dpr = window.devicePixelRatio || 1;
     const cssW = canvas.clientWidth || 680;
-    const cssH = canvas.clientHeight || 220;
+    const cssH = canvas.clientHeight || 215;
     if (canvas.width !== Math.round(cssW * dpr) || canvas.height !== Math.round(cssH * dpr)) {{
       canvas.width = Math.round(cssW * dpr);
       canvas.height = Math.round(cssH * dpr);
@@ -3129,6 +3597,9 @@ def build_web_dashboard_html(title: str = "rooflab live - Physical Limits Visual
     const bus = frame.bus_limits || {{}};
     const lat = frame.latency_breakdown || {{}};
     const badges = frame.sensor_badges || {{}};
+    const stages = Array.isArray(frame.stages) ? frame.stages : [];
+    const byStage = {{}};
+    stages.forEach((s) => {{ if (s && s.stage != null) byStage[s.stage] = s; }});
 
     const isDemo = frame.source_mode === "demo";
     const modeBadge = $("modeBadge");
@@ -3187,6 +3658,10 @@ def build_web_dashboard_html(title: str = "rooflab live - Physical Limits Visual
     setSensorBadge("bPcie", badges.pcie || "EST");
     setSensorBadge("bPower", badges.power || "N/A");
     setSensorBadge("latOpsSensorBadge", badges.ops || "EST");
+    setSensorBadge("s1Prov", (byStage[1] && byStage[1].provenance) || "EST");
+    setSensorBadge("s3Prov", (byStage[3] && byStage[3].provenance) || "EST");
+    setSensorBadge("s4Prov", (byStage[4] && byStage[4].provenance) || badges.ops || "EST");
+    setSensorBadge("s5Prov", (byStage[5] && byStage[5].provenance) || "EST");
 
     const vramU = Number(bus.vram_used_mib) || 0;
     const vramT = Number(bus.vram_total_mib) || 0;
@@ -3209,6 +3684,32 @@ def build_web_dashboard_html(title: str = "rooflab live - Physical Limits Visual
     setGauge("gSwapBar", "gSwapVal", swapKb > 0 ? 100 : 0, swapKb + " kB", swapKb > 0);
     setGauge("gThermBar", "gThermVal", thermPct, tempC.toFixed(0) + "C | " + pwrLabel, Boolean(bus.thermal_throttled));
 
+    $("s2KvVal").textContent = (Number(frame.kv_cache_pct) || 0).toFixed(1) + "%";
+    $("s2MoeHit").textContent = moeTxt;
+    $("s2RamUsed").textContent = (Number(bus.ram_used_mib) || 0).toFixed(0) + " / " + (Number(bus.ram_total_mib) || 0).toFixed(0) + " MiB";
+
+    const s3m = (byStage[3] && byStage[3].metrics) || {{}};
+    $("s3MoeTxt").textContent =
+      (Number(s3m.moe_cpu_mb_tok) || 0).toFixed(0) + " MB/t | Idl " +
+      (Number(s3m.moe_cpu_ideal_ms) || 0).toFixed(1) + " -> " + (Number(s3m.moe_cpu_real_ms) || 0).toFixed(1) + " ms";
+    $("s3AttnTxt").textContent =
+      (Number(s3m.attn_kv_mb_tok) || 0).toFixed(0) + " MB/t | Idl " +
+      (Number(s3m.attn_kv_ideal_ms) || 0).toFixed(1) + " -> " + (Number(s3m.attn_kv_real_ms) || 0).toFixed(1) + " ms";
+    $("s3TotMb").textContent = (Number(lat.total_mb_per_tok || s3m.total_mb_tok) || 0).toFixed(1) + " MB/tok";
+    $("s3IdealMs").textContent = (Number(lat.ideal_total_ms) || 0).toFixed(2) + " ms";
+
+    const s4m = (byStage[4] && byStage[4].metrics) || {{}};
+    $("s4Eta").textContent = (Number(s4m.overall_eta_pct) || 0).toFixed(1) + "%";
+    $("s4Tax").textContent = "+" + (Number(lat.kernel_tax_ms || s4m.kernel_tax_ms) || 0).toFixed(2) + " ms";
+    $("s4Idle").textContent = frame.gpu_idle_ms != null ? (Number(frame.gpu_idle_ms).toFixed(2) + " ms") : "N/A";
+    $("s4Wait").textContent = waitTxt;
+
+    const s5m = (byStage[5] && byStage[5].metrics) || {{}};
+    $("s5Reqs").textContent = String(frame.requests_running || 0);
+    $("s5Euniq").textContent = eTxt;
+    $("s5Cost").textContent = (Number(s5m.draft_verify_ms) || 0).toFixed(2) + " ms";
+    $("s5Speedup").textContent = (Number(frame.spec_speedup_x || s5m.spec_speedup_x) || 1.0).toFixed(2) + "x";
+
     const srcMap = {{ measured_ops: "MEASURED PER-OP", modeled: "MODELED", estimated: "ESTIMATED" }};
     $("latSourceBadge").textContent = srcMap[lat.source] || String(lat.source || "MODELED").toUpperCase();
     $("latFitBadge").textContent = "Model Fit: " + (Number(lat.explained_pct) || 0).toFixed(1) + "%";
@@ -3224,12 +3725,14 @@ def build_web_dashboard_html(title: str = "rooflab live - Physical Limits Visual
       const cColor = LAYER_COLORS[idx % LAYER_COLORS.length];
       const pct = Math.max(0, Number(comp.pct) || 0);
       const ms = Math.max(0, Number(comp.ms) || 0);
+      const idl = comp.ideal_ms != null ? Number(comp.ideal_ms) : null;
+      const mbTok = comp.mb_per_tok != null && Number(comp.mb_per_tok) > 0 ? (Number(comp.mb_per_tok).toFixed(0) + "MB/t ") : "";
 
       const seg = document.createElement("div");
       seg.className = "seg";
       seg.style.width = pct.toFixed(1) + "%";
       seg.style.backgroundColor = cColor;
-      seg.title = (comp.label || "") + ": " + ms.toFixed(2) + " ms (" + pct.toFixed(1) + "%)";
+      seg.title = (comp.label || "") + ": " + mbTok + ms.toFixed(2) + " ms (" + pct.toFixed(1) + "%) [" + (comp.provenance || "EST") + "]";
       barEl.appendChild(seg);
 
       const row = document.createElement("div");
@@ -3245,7 +3748,8 @@ def build_web_dashboard_html(title: str = "rooflab live - Physical Limits Visual
       left.appendChild(lbl);
 
       const right = document.createElement("span");
-      right.textContent = ms.toFixed(2) + " ms (" + pct.toFixed(1) + "%)";
+      const idlPart = idl != null && idl > 0 ? (idl.toFixed(1) + "->") : "";
+      right.textContent = mbTok + idlPart + ms.toFixed(2) + "ms (" + pct.toFixed(0) + "%) [" + (comp.provenance || "EST") + "]";
       row.appendChild(left);
       row.appendChild(right);
       legEl.appendChild(row);

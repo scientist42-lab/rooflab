@@ -155,20 +155,38 @@ orion_itl_p99_ms 41.5
         bd = build_latency_breakdown(
             tok_s_decode=parsed["tok_s_decode"],
             orion_layer_op_ms=parsed["orion_layer_op_ms"],
+            measured_ddr4_gbps=30.0,
+            vram_bw_pct=60.0,
+            pcie_bytes_per_tok=105_381_888.0,
         )
         self.assertEqual(bd.source, "measured_ops")
         labels = [c["label"] for c in bd.components]
         self.assertEqual(
             labels,
-            ["L3 MoE CPU", "L3 Attn+KV", "L4 Kernel/Launch", "L5 Spec", "Residual"],
+            [
+                "Stage 3a: MoE CPU",
+                "Stage 3b: Attn+KV",
+                "Stage 4: Kernel/Idle",
+                "Stage 5: Spec/Batch",
+                "Stage 6: Residual",
+            ],
         )
         by_lbl = {c["label"]: c for c in bd.components}
-        self.assertAlmostEqual(by_lbl["L3 MoE CPU"]["ms"], 18.40, places=2)
-        self.assertAlmostEqual(by_lbl["L3 Attn+KV"]["ms"], 7.20, places=2)
+        self.assertAlmostEqual(by_lbl["Stage 3a: MoE CPU"]["ms"], 18.40, places=2)
+        self.assertGreater(by_lbl["Stage 3a: MoE CPU"]["mb_per_tok"], 500.0)
+        self.assertGreater(by_lbl["Stage 3a: MoE CPU"]["ideal_ms"], 10.0)
+        self.assertEqual(by_lbl["Stage 3a: MoE CPU"]["provenance"], "IMC")
+        self.assertAlmostEqual(by_lbl["Stage 3b: Attn+KV"]["ms"], 7.20, places=2)
         # pcie_copy (1.50) + topk (0.45) + gpu_idle (1.30) = 3.25 ms
-        self.assertAlmostEqual(by_lbl["L4 Kernel/Launch"]["ms"], 3.25, places=2)
-        self.assertAlmostEqual(by_lbl["L5 Spec"]["ms"], 2.15, places=2)
+        self.assertAlmostEqual(by_lbl["Stage 4: Kernel/Idle"]["ms"], 3.25, places=2)
+        self.assertEqual(by_lbl["Stage 4: Kernel/Idle"]["provenance"], "CUDA-EV")
+        self.assertAlmostEqual(by_lbl["Stage 5: Spec/Batch"]["ms"], 2.15, places=2)
         self.assertGreater(bd.explained_pct, 85.0)
+        self.assertGreater(bd.total_mb_per_tok, 500.0)
+        for comp in bd.components:
+            self.assertNotIn("L3", comp["layer"])
+            self.assertNotIn("L4", comp["layer"])
+            self.assertNotIn("L5", comp["layer"])
 
     def test_parse_llamacpp_rate_fallback_vllm_and_sglang(self) -> None:
         p0 = parse_prometheus_metrics("llamacpp:tokens_predicted_total 1000\n")
@@ -591,6 +609,7 @@ class TestBottleneckAndLiveIntegration(unittest.TestCase):
         self.assertAlmostEqual(frame.gpu_idle_ms, 4.0, places=2)
         self.assertAlmostEqual(frame.moe_cache_hit_pct, 88.0, places=1)
         self.assertAlmostEqual(frame.moe_unique_experts_per_step, 4.2, places=2)
+        self.assertEqual([s["stage"] for s in frame.stages], [1, 2, 3, 4, 5, 6])
         collector.close()
 
 
@@ -607,6 +626,9 @@ class TestDemoSimulatorTuiAndWebServer(unittest.TestCase):
         self.assertEqual(f0.bus_limits.swap_used_kb, 0)
         self.assertAlmostEqual(f0.latency_breakdown.explained_pct, 95.0, places=1)
         self.assertEqual(f0.bottleneck_code, "DDR4_MOE_LIMIT")
+        self.assertEqual([s["stage"] for s in f0.stages], [1, 2, 3, 4, 5, 6])
+        self.assertGreater(f0.latency_breakdown.total_mb_per_tok, 900.0)
+        self.assertGreater(f0.latency_breakdown.ideal_total_ms, 20.0)
 
         f1 = sim.next_frame()
         self.assertEqual(len(f1.history_tok_s), 2)
@@ -617,6 +639,12 @@ class TestDemoSimulatorTuiAndWebServer(unittest.TestCase):
         self.assertIn("DDR4_MOE_LIMIT", tui_plain)
         self.assertIn("Next Win:", tui_plain)
         self.assertIn("[IMC]", tui_plain)
+        self.assertIn("MB/t", tui_plain)
+        # Sequential Stage 1..6 headers and zero L1..L5 stage collisions
+        positions = [tui_plain.index(f"[Stage {idx}]") for idx in range(1, 7)]
+        self.assertEqual(positions, sorted(positions))
+        for bad_tok in ("L3 MoE", "L3 Attn", "L4 Kernel", "L5 Spec", "L4="):
+            self.assertNotIn(bad_tok, tui_plain)
         for line in tui_plain.splitlines():
             self.assertLessEqual(len(line), 74, f"TUI line exceeded 74 cols: {line!r}")
 
@@ -625,6 +653,7 @@ class TestDemoSimulatorTuiAndWebServer(unittest.TestCase):
         self.assertEqual(rc, 0)
         parsed_line = json.loads(buf.getvalue().strip())
         self.assertEqual(parsed_line["source_mode"], "demo")
+        self.assertEqual(len(parsed_line["stages"]), 6)
 
     def test_web_dashboard_http_api_and_sse_stream_on_ephemeral_port(self) -> None:
         html_doc = build_web_dashboard_html()
@@ -632,6 +661,10 @@ class TestDemoSimulatorTuiAndWebServer(unittest.TestCase):
         self.assertNotIn("\u2013", html_doc)
         self.assertNotIn("http://", html_doc.lower())
         self.assertNotIn("https://", html_doc.lower())
+        stage_pos = [html_doc.index(f"[Stage {idx}]") for idx in range(1, 7)]
+        self.assertEqual(stage_pos, sorted(stage_pos))
+        for bad_tok in ("L3 MoE", "L3 Attn", "L4 Kernel", "L5 Spec"):
+            self.assertNotIn(bad_tok, html_doc)
 
         sim = DemoTelemetrySimulator(interval_s=0.1, base_timestamp=1732888800.0)
         srv = create_live_web_server(sim, host="127.0.0.1", port=0, interval_s=0.1)
