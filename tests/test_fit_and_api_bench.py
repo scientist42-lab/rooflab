@@ -1959,11 +1959,11 @@ class TestHardeningRegressions(unittest.TestCase):
                         self.close_connection = True
                         return
 
-                # Simulate cold round 1 slow TTFT (35 ms) -> round 2 fast TTFT (3 ms) if contamination test
+                # Simulate cold round 1 slow TTFT (140 ms) -> round 2 fast TTFT (2 ms) if contamination test
                 if mode_cfg["simulate_contamination"] and cur_req == 1:
-                    time.sleep(0.035)
+                    time.sleep(0.14)
                 else:
-                    time.sleep(0.003)
+                    time.sleep(0.002)
 
                 # Emit bursty speculative chunks: 3 tokens fast (<0.5ms), then 20ms verify delay, 2 tokens fast
                 events = []
