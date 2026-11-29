@@ -1,4 +1,4 @@
-name: Orion CI - Zero-NumPy 3-OS & Full Forensics Gate
+name: rooflab CI - Zero-NumPy 3-OS & Full Forensics Gate
 
 on:
   push:

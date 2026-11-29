@@ -9,7 +9,7 @@ from __future__ import annotations
 import orion_opt_lab as _impl
 
 __all__ = list(getattr(_impl, "__all__", []))
-__version__ = "0.4.0"
+__version__ = "0.4.1"
 
 
 def __getattr__(name: str):

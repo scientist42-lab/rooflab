@@ -655,6 +655,64 @@ class TestDemoSimulatorTuiAndWebServer(unittest.TestCase):
         self.assertEqual(parsed_line["source_mode"], "demo")
         self.assertEqual(len(parsed_line["stages"]), 6)
 
+    def test_cp1252_stdout_auto_ascii_fallback_without_unicode_error(self) -> None:
+        sim = DemoTelemetrySimulator(interval_s=1.0, base_timestamp=1732888800.0)
+        f0 = sim.next_frame()
+        f1 = sim.next_frame()
+
+        ascii_direct = render_tui_frame(f1, width=72, color=False, ascii_only=True)
+        self.assertTrue(all(ord(ch) < 128 for ch in ascii_direct))
+        for line in ascii_direct.splitlines():
+            self.assertLessEqual(len(line), 74, f"ASCII TUI line exceeded 74 cols: {line!r}")
+
+        raw_bytes = io.BytesIO()
+        cp1252_out = io.TextIOWrapper(raw_bytes, encoding="cp1252", errors="strict")
+        rc = run_live_tui(sim, once=True, no_color=True, width=72, stream=cp1252_out)
+        self.assertEqual(rc, 0)
+        cp1252_out.flush()
+        decoded = raw_bytes.getvalue().decode("cp1252", errors="strict")
+        self.assertIn("ROOFLAB LIVE [DEMO]", decoded)
+        self.assertIn("[Stage 1]", decoded)
+        self.assertIn("[Stage 6]", decoded)
+        self.assertIn("DDR4_MOE_LIMIT", decoded)
+        self.assertTrue(all(ord(ch) < 128 for ch in decoded))
+        for line in decoded.splitlines():
+            self.assertLessEqual(len(line), 74, f"cp1252 line exceeded 74 cols: {line!r}")
+        cp1252_out.detach()
+
+        # Even if a custom stream advertises utf-8 but rejects a non-ASCII frame glyph, fallback succeeds
+        class _SelectiveStream:
+            encoding = "utf-8"
+
+            def __init__(self) -> None:
+                self.chunks: list[str] = []
+
+            def isatty(self) -> bool:
+                return False
+
+            def write(self, text: str) -> int:
+                if any(ord(ch) >= 128 for ch in text):
+                    raise UnicodeEncodeError("cp1252", text, 0, 1, "mock reject")
+                self.chunks.append(text)
+                return len(text)
+
+            def flush(self) -> None:
+                return None
+
+        sel = _SelectiveStream()
+        f_bad = DemoTelemetrySimulator(interval_s=1.0).next_frame()
+        rc_fallback = run_live_tui(
+            type("_FixedSim", (), {"next_frame": staticmethod(lambda: f_bad)})(),
+            once=True,
+            no_color=True,
+            stream=sel,
+        )
+        self.assertEqual(rc_fallback, 0)
+        joined = "".join(sel.chunks)
+        self.assertIn("ROOFLAB LIVE [DEMO]", joined)
+        self.assertIn("+---", joined)
+        self.assertGreater(len(f0.stages), 0)
+
     def test_web_dashboard_http_api_and_sse_stream_on_ephemeral_port(self) -> None:
         html_doc = build_web_dashboard_html()
         self.assertNotIn("\u2014", html_doc)

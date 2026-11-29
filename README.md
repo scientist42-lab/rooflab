@@ -1,5 +1,7 @@
 # rooflab *(formerly `orion-opt-lab`)*
 
+[![rooflab CI](https://github.com/MarvelousMaveric/rooflab/actions/workflows/ci.yml/badge.svg)](https://github.com/MarvelousMaveric/rooflab/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/MarvelousMaveric/rooflab?style=flat-square)](https://github.com/MarvelousMaveric/rooflab/releases/latest)
 ![Python >=3.10](https://img.shields.io/badge/Python-%3E%3D3.10-blue?style=flat-square)
 ![Zero-Dep Stdlib Core](https://img.shields.io/badge/Core-Zero--Dep%20Stdlib-009E73?style=flat-square)
 ![License: MIT](https://img.shields.io/badge/License-MIT-slate?style=flat-square)
@@ -10,54 +12,86 @@
 
 ---
 
-## 30-Second Quick Start
+## 3-Command Instant Demo (Zero GPU, Zero Dependencies)
 
-Install editable (`rooflab` + `orion-opt-lab` entry points) or run directly from source with zero external dependencies (`python3 -m rooflab ...`):
+Install editable (`rooflab` + `orion-opt-lab` entry points) or run directly from source in pure Python `>= 3.10` stdlib (`python3 -m rooflab ...`):
 
 ```bash
 pip install -e .        # zero required pip dependencies (optional extras: .[forensics])
 ```
 
 ```bash
-# 1. Size models against your machine (local GGUFs, built-in catalog, or remote hf:// URIs)
+# 1. Size models against your machine (auto-detected silicon, catalog, or remote hf:// URIs)
 rooflab fit --profile auto
-rooflab fit --hf hf://Qwen/Qwen3-32B --hf hf://datalab-to/chandra-ocr-2 --profile rtx3090 --engine vllm
 
-# 2. Scan for hardware/OS pitfalls in 5s (TTM pool, NVML P2/Field 82 temp, ReBAR, swap)
+# 2. Live 6-Stage physical limits monitor (zero-sudo IMC/RAPL/NVML; or add --web for 127.0.0.1 SSE)
+rooflab live --demo --once
+
+# 3. Decompose any model across the 6-Stage Physical Stack (Stage 1/6 -> Stage 6/6) or benchmark OCR
+rooflab explain --demo
+rooflab ocr-bench --demo
+```
+
+### Live `Stage 1..6` Physical Monitor Output (`rooflab live --demo --once`)
+
+Every metric separates hard **Hardware Roofs** (`Stage 1`), **Memory Layout** (`Stage 2`), **Block Workload `MB/tok` -> Ideal vs. Real ms** (`Stage 3`), **Kernel Reality** (`Stage 4`), **Spec & Batching** (`Stage 5`), and **Measured Reality + Residual** (`Stage 6`) with an actionable next win:
+
+```text
+╭──────────────────────────────────────────────────────────────────────╮
+│ ROOFLAB LIVE [DEMO] | llamacpp | gemma4-26b-a4b-q4km-mtp | t=0s      │
+├──────────────────────────────────────────────────────────────────────┤
+│ [Stage 1] Hardware Roofs | 71C 29.2W [RAPL] [OK]                     │
+│  VRAM [█████░░░]   62% | PCIe [█░░░░░░░]   18% 2.35G [NVML]          │
+│  DDR4 [███████░]   89% [IMC] 32.7/36.7G | GPU: 74% CPU: 82%          │
+│ [Stage 2] Memory Layout                                              │
+│  VRAM 3680/4031M (91%) | KV 34% | MoE Hit 87.0% | Swap: 0kB OK       │
+│ [Stage 3] Block Workload (MB/tok & Ideal -> Real ms)                 │
+│  3a MoE CPU [████░░░]   658MB/t | 17.9->20.1ms (58%) [MODELED]       │
+│  3b Attn+KV [█░░░░░░]   372MB/t |  4.5-> 7.3ms (21%) [MODELED]       │
+│ [Stage 4] Kernel Reality (Efficiency & Launch/Idle Tax)              │
+│  eta 71% | Tax +9.9ms | Idle 1.4ms | Wait 1.4% [MODELED]             │
+│ [Stage 5] Spec & Batching                                            │
+│  Reqs N=1 | E_uniq 4.60 | Draft/Vfy 2.43ms (7%) | Spec 1.35x         │
+│ [Stage 6] Measured Reality & Residual                                │
+│  28.8/33.4 t/s (86.2%) | PP 148 | ITL 34.7/37.1/38.6ms | 1.01J/t     │
+│  Curve:▇ (pk 28.8) | Fit 95.0% | Delta 1.74ms (5%)                   │
+├──────────────────────────────────────────────────────────────────────┤
+│ BOTTLENECK [DDR4_MOE_LIMIT]: Host DDR4 bandwidth near limit (89.0%   │
+│                              util, 28.8/33.4 t/s)                    │
+│ Next Win: [Fixes Stage 2/3] Tune W4 MoE cache or quantize CPU-routed │
+│           experts (Q4_0) to bridge 28.8 -> 33.4 t/s physical roof.   │
+╰──────────────────────────────────────────────────────────────────────╯
+```
+
+<details>
+<summary>Full CLI Command Tour & Glass-Box <code>rooflab autopilot</code> Output (<code>fit --hf</code>, <code>doctor</code>, <code>probe</code>, <code>autopilot</code>, <code>bench-api</code>, <code>ocr-bench</code>, <code>compare</code>, <code>card</code>, <code>xray</code>)</summary>
+
+```bash
+# Remote hf:// sizing (HTTP-Range < 2 MiB, zero weights downloaded) & 5s hardware pitfall scanner
+rooflab fit --hf hf://Qwen/Qwen3-32B --hf hf://datalab-to/chandra-ocr-2 --profile rtx3090 --engine vllm
 rooflab doctor
 
-# 3. Inspect available engines or run Tier-B engine-native bandwidth/quant calibration
+# Inspect available engines or run Tier-B engine-native bandwidth/quant calibration
 rooflab probe --list-engines
 rooflab probe --engine llamacpp --model /path/to/model.gguf --out silicon_profile_v4.json
 
-# 4. Generate a physics-optimized plan + launch script for any engine (add --sweep --run-ab to verify live)
+# Generate a physics-optimized plan + launch script for any engine (add --sweep --run-ab to verify live)
 rooflab autopilot --model /path/to/model.gguf --profile auto --engine llamacpp --out-dir ./rooflab_out
 
-# 5. Benchmark any live OpenAI-compatible server, compare runs, and render a pure-SVG scorecard
+# Benchmark any live OpenAI-compatible server, compare runs, and render a pure-SVG scorecard
 rooflab bench-api --url http://127.0.0.1:8081/v1 --concurrency 1,2,4 --cache-mode cold --out api_run.json
 rooflab compare run_a.json run_b.json --label-a "Vulkan RADV" --label-b "ROCm HIP"
 rooflab card api_run.json --out scorecard.svg
 
-# 6. Realtime physical limits monitor (ANSI TUI or --web offline SSE dashboard; zero-sudo uncore_imc/RAPL/NVML)
-rooflab live --demo --once
+# Offline single-file 127.0.0.1 SSE monitor, dark HTML+SVG X-Ray, and live OCR pipeline benchmark
 rooflab live --web --demo --port 8765
-
-# 7. Decompose any model across the 5-Layer Physical Model (L1->L5) + export dark HTML/SVG X-Ray
-rooflab explain --demo
 rooflab xray --demo --measured-tps 28.8 --html xray.html
-
-# 8. Universal lossless Multimodal/OCR pipeline benchmark & zero-CER parity gate
-rooflab ocr-bench --demo
 rooflab ocr-bench --url http://127.0.0.1:8000/v1 --concurrency 1,2,4 --prefetch 4 --out ocr_run.json
 ```
 
-### Real Glass-Box Output (`rooflab autopilot`)
-
-Every prediction, bottleneck percentage, and chosen flag includes a plain-English physical rationale (zero black-box magic):
-
 ```text
 +----------------------------------------------------------------------------+
-| ORION AUTOPILOT // STAGE 1: PHYSICS PLAN & PARETO MATRIX                   |
+| ROOFLAB AUTOPILOT // STAGE 1: PHYSICS PLAN & PARETO MATRIX                 |
 +----------------------------------------------------------------------------+
 | Model   : Qwen3.6-35B-A3B-UD-Q4_K_S (19927 MiB, Q4_K, L=40)                |
 +----------------------------------------------------------------------------+
@@ -82,6 +116,8 @@ Every prediction, bottleneck percentage, and chosen flag includes a plain-Englis
 +----------------------------------------------------------------------------+
 ```
 
+</details>
+
 ---
 
 ## Why `rooflab`?
@@ -90,7 +126,7 @@ Every prediction, bottleneck percentage, and chosen flag includes a plain-Englis
 | :--- | :--- | :--- | :--- | :--- |
 | **Zero-Dep Core + Remote `hf://` Sizing** | Pure stdlib `fit` (`GGUF` HTTP-Range `< 2 MiB` + `safetensors` + DeepSeek MLA + VLM `mmproj`) | Static VRAM/RAM calculator + TUI | No catalog sizing matrix | Serving client only |
 | **Hardware Pitfall Scanner (`doctor`)** | AMD `ttm.pages_limit`, NVML `P2` + GDDR6X Field `82` + `BAR1` ReBAR, Apple `iogpu.wired_limit_mb`, swap/governor | Basic hardware detection | Hardware detection | None |
-| **Physics Bottleneck & 5-Layer X-Ray (`explain` / `xray`)** | Coupled `L1 -> L5` Logistics + DAG + Instruction Roofline, `KV` crossover, `ORION_LAYER_PROFILE=1` residual attribution & HTML+SVG export ([LAYER_MODEL.md](docs/LAYER_MODEL.md)) | Heuristic fit score | Black-box sweeps | None |
+| **Physics Bottleneck & 6-Stage X-Ray (`explain` / `xray`)** | Coupled **6-Stage Physical Stack** (`Stage 1/6 -> Stage 6/6`), `MB/tok` & Ideal-vs-Real kernel tax, `KV` crossover, `ORION_LAYER_PROFILE=1` residual attribution & HTML+SVG export ([LAYER_MODEL.md](docs/LAYER_MODEL.md)) | Heuristic fit score | Black-box sweeps | None |
 | **Realtime Physical Monitor (`live` / `--web`)** | Zero-dep 72-col ANSI TUI & `127.0.0.1` SSE dashboard reading zero-sudo `perf_event_open(2)` `uncore_imc` DDR4 BW, Intel RAPL W/J, NVML PCIe & `VmSwap` alarm | None | Static snapshots | None |
 | **Engine-Native Auto-Calibration** | Tier-B `test-backend-ops` (`CPY`, `MUL_MAT`, `FLASH_ATTN_EXT`) + `llama-bench` `-mmp 0` vs `mmap` (`MEAS`/`PRIOR` tagged) | None | None | None |
 | **Multi-Engine Honest Launchers** | `llamacpp`, `vLLM`, `SGLang`, `Ollama`, `MLX`, `openai-http` (explicitly rejects unsupported knobs) | Advisory only | Multi-engine | Any OpenAI HTTP |
@@ -125,9 +161,11 @@ Read the full narrative, all `6` publication figures, terminal scorecards, and W
 | **[docs/ORION_P52_CASE_STUDY.md](docs/ORION_P52_CASE_STUDY.md)** | Complete ThinkPad P52 Wave `0..6B` + Slice `M6` evidence, `6` publication figures (`0..4` + Post-Wave-6B `Figure 9` gap analysis), terminal scorecards, and ledger highlights |
 | **[configs/rtx-3090/](configs/rtx-3090/) & [configs/strix-halo-128g/](configs/strix-halo-128g/)** | Ready-to-run build scripts and `models.ini` templates for RTX 3090 and AMD Strix Halo |
 | **[docs/DRAFTERS.md](docs/DRAFTERS.md)** & **[kits/chandra2_rtx3090/](kits/chandra2_rtx3090/)** | Lossless speculative drafters on Hugging Face ([`Scientist42/chandra-ocr-2-mmflash-dpace`](https://huggingface.co/Scientist42/chandra-ocr-2-mmflash-dpace), `E[tau]=5.00`) + RTX 3090 `vLLM`/`SGLang` launch scripts |
-| **[kits/training/](kits/training/)** | Reproducible Colab L4/A100/RTX 3090 scripts for `Chandra-OCR-2` MMFlash D-PACE, `Gemma-4` QAT-MTP GKD+D-PACE (`--apply-lora-npz`), and 9-pillar BF16 `imatrix` + KLD gating |
+| **[kits/training/](kits/training/)** | Reproducible Colab L4/A100/RTX 3090 scripts for `Chandra-OCR-2` `MMFlash` (`v1`/`v2`) & Stock-`MTP` `v2`, `Gemma-4` QAT-MTP GKD+D-PACE (`--apply-lora-npz`), and 9-pillar BF16 `imatrix` + KLD gating |
 | **[patches/MANIFEST.md](patches/MANIFEST.md)** | Standalone sanitized `llama.cpp` patch buckets (`01..06` + upstream PRs) with SHA-256 digests and `ORION_*` kill-switches |
 | **[ledger/LEDGER.md](ledger/LEDGER.md)** | Tamper-evident SHA-256 hash-chained experiment ledger (`#0..#91`, pinned [ledger/HEAD](ledger/HEAD)) |
+| **[CHANGELOG.md](CHANGELOG.md)** | Release history (`v0.1.0` -> `v0.4.1`) following Keep a Changelog |
+| **[CONTRIBUTING.md](CONTRIBUTING.md)** & **[SECURITY.md](SECURITY.md)** | Zero-`numpy` contribution rules, required CI verification gates, and private vulnerability disclosure + threat model |
 
 <details>
 <summary>Deep Research Reports & Formal Specifications (<code>docs/</code>)</summary>
@@ -147,12 +185,17 @@ Read the full narrative, all `6` publication figures, terminal scorecards, and W
 ## Verification & Audits
 
 ```bash
-python3 -B -m unittest discover -s tests -q     # 264+ unit & Prove-It tests (0 GPU required)
+python3 -B -m unittest discover -s tests -q     # 330+ unit & Prove-It tests (0 GPU required)
 python3 -B scripts/repo_integrity_check.py .    # AST, relative links/figures, JSON/JSONL, patches
 python3 -B scripts/privacy_audit.py .           # PII, secrets, local paths, PNG metadata, dashes
-python3 -B -m rooflab ledger verify ledger/orion_runs.chained.jsonl --min-entries 92 --expect-head ab38987970
+EXPECT_HEAD="$(tr -d ' \t\r\n' < ledger/HEAD)"
+python3 -B -m rooflab ledger verify ledger/orion_runs.chained.jsonl --min-entries 92 --expect-head "$EXPECT_HEAD"
 ```
 
-## License
+---
 
-MIT License. See [LICENSE](LICENSE).
+## Community, Security & License
+
+- Report bugs via [Bug Report](.github/ISSUE_TEMPLATE/bug_report.yml) or share measured hardware profiles via [Hardware Profile Request](.github/ISSUE_TEMPLATE/hardware_profile.yml).
+- Contribution guidelines live in [CONTRIBUTING.md](CONTRIBUTING.md); release notes in [CHANGELOG.md](CHANGELOG.md); responsible security disclosure & threat model in [SECURITY.md](SECURITY.md).
+- **License:** MIT License. See [LICENSE](LICENSE).

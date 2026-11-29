@@ -1,0 +1,72 @@
+name: Bug Report
+description: Report a bug, crash, or cross-platform issue in rooflab
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue in **rooflab**! Please attach `rooflab doctor --json` when reporting hardware or runtime behavior so we can reproduce your exact silicon and OS setup.
+  - type: input
+    id: version
+    attributes:
+      label: rooflab version
+      description: Output of `rooflab --version` (or commit SHA if installed from source)
+      placeholder: "rooflab 0.4.1"
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - Linux (Ubuntu / Debian / Arch / Fedora)
+        - macOS (Apple Silicon)
+        - Windows (Native Python / WSL2)
+        - Google Colab / Container
+    validations:
+      required: true
+  - type: input
+    id: python_version
+    attributes:
+      label: Python version & optional extras
+      placeholder: "Python 3.12.3 (zero-dep stdlib / with numpy)"
+    validations:
+      required: true
+  - type: dropdown
+    id: engine
+    attributes:
+      label: Target Inference Engine (if applicable)
+      options:
+        - Not engine-specific (CLI / fit / doctor / stats)
+        - llama.cpp
+        - vLLM
+        - SGLang
+        - Ollama
+        - MLX
+        - OpenAI-compatible HTTP endpoint
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: Exact command run & expected vs. actual behavior
+      placeholder: |
+        Command:
+        rooflab ...
+
+        Expected:
+        ...
+
+        Actual output / traceback:
+        ...
+    validations:
+      required: true
+  - type: textarea
+    id: doctor_json
+    attributes:
+      label: Output of `rooflab doctor --json` (optional)
+      description: Helps diagnose OS, VRAM/UMA, TTM/NVML/Metal, or swap telemetry issues.
+      render: json
+    validations:
+      required: false

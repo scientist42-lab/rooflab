@@ -5,7 +5,7 @@ from __future__ import annotations
 from importlib import import_module
 from typing import Any
 
-__version__ = "0.4.0"
+__version__ = "0.4.1"
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "analyze_layer_xray": (".layer_model", "analyze_layer_xray"),

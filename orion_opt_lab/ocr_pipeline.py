@@ -2769,7 +2769,7 @@ def render_ocr_bench_table(report: Mapping[str, Any], *, max_width: int = 76) ->
 
     lines: list[str] = [
         bar,
-        _box_row(f"ORION OCR BENCH [{mode_tag}] | {report.get('model', 'unknown')}"),
+        _box_row(f"ROOFLAB OCR BENCH [{mode_tag}] | {report.get('model', 'unknown')}"),
         _box_row(
             f"Endpoint: {report.get('url', '')} (preset={report.get('prompt_preset', 'chandra')}, "
             f"cache={report.get('cache_mode', 'cold')})"

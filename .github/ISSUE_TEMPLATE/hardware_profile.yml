@@ -1,0 +1,55 @@
+name: Hardware Profile Request
+description: Contribute a silicon profile or request first-class support for a GPU, UMA SoC, or Apple Silicon chip
+title: "[Hardware Profile]: "
+labels: ["hardware-profile"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Help expand **rooflab**'s verified `profiles/` database across GPUs, APUs, and unified-memory systems!
+        Do **not** include personal file paths, usernames, or private hostnames.
+  - type: input
+    id: hardware_name
+    attributes:
+      label: GPU / APU / SoC & CPU
+      placeholder: "e.g., NVIDIA RTX 4090 24 GiB + Ryzen 9 7950X / Apple M3 Max 128 GiB / AMD Strix Halo 128 GiB"
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Architecture Tier
+      options:
+        - NVIDIA Discrete GPU (CUDA / Tensor Cores)
+        - AMD Unified Memory / APU (ROCm HIP / Vulkan RADV)
+        - Apple Silicon (Metal / MLX)
+        - Low-VRAM Hybrid Laptop (4-8 GiB dGPU + DDR4/DDR5)
+        - CPU-Only Server / Workstation
+    validations:
+      required: true
+  - type: textarea
+    id: specs
+    attributes:
+      label: Memory Capacities & OS / Driver Stack
+      placeholder: |
+        - OS & kernel:
+        - Driver / runtime (CUDA, ROCm, Mesa RADV, macOS/MLX, llama.cpp commit):
+        - VRAM / Unified memory:
+        - System RAM & channels:
+    validations:
+      required: true
+  - type: textarea
+    id: silicon_json
+    attributes:
+      label: Output of `rooflab probe --out silicon_profile_v4.json` (or `rooflab doctor --json`)
+      description: Paste sanitized `silicon_profile_v4.json` and/or `rooflab doctor --json` output.
+      render: json
+    validations:
+      required: false
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Privacy Check
+      options:
+        - label: I removed any local usernames, `/home/` paths, API keys, or private IP addresses.
+          required: true

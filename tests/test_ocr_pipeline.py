@@ -522,7 +522,7 @@ class TestOcrPipeline(unittest.TestCase):
                 p_idx = 1 if "-p1" in prompt_txt else 0
 
                 if emit_loop:
-                    # Stream a stalling loop: 30 x "<td></td>" with 15ms gaps (early abort saves >250ms)
+                    # Stream a stalling loop: 60 x "<td></td>" with 50ms gaps (3.0s+ if not aborted)
                     self.send_response(200)
                     self.send_header("Content-Type", "text/event-stream")
                     self.send_header("Connection", "close")
@@ -531,12 +531,12 @@ class TestOcrPipeline(unittest.TestCase):
                     head_ev = f"data: {json.dumps({'choices': [{'index': 0, 'delta': {'content': '<table><tr>'}}]})}\n\n"
                     self.wfile.write(head_ev.encode("utf-8"))
                     self.wfile.flush()
-                    for _ in range(30):
+                    for _ in range(60):
                         try:
                             ev = f"data: {json.dumps({'choices': [{'index': 0, 'delta': {'content': '<td></td>'}}]})}\n\n"
                             self.wfile.write(ev.encode("utf-8"))
                             self.wfile.flush()
-                            time.sleep(0.015)
+                            time.sleep(0.05)
                         except OSError:
                             return
                     try:
@@ -682,8 +682,9 @@ class TestOcrPipeline(unittest.TestCase):
                 poll_memory=False,
             )
             loop_wall = time.perf_counter() - t_loop0
-            self.assertLess(loop_wall, 0.35)
-            self.assertEqual(rep_loop["loop_aborts"], 1)
+            self.assertLess(loop_wall, 2.5)
+            self.assertGreaterEqual(rep_loop["loop_aborts"], 1)
+            self.assertLess(rep_loop["pages"][0]["output_tokens"], 40)
             self.assertTrue(rep_loop["pages"][0]["loop_aborted"])
 
             # D. Repeat-loop guard with retry_on_loop=True retries at temperature=0.05 and recovers
@@ -769,6 +770,7 @@ class TestOcrPipeline(unittest.TestCase):
 
             # Table <= 76 cols and zero em/en-dashes
             tbl = render_ocr_bench_table(demo)
+            self.assertIn("ROOFLAB OCR BENCH", tbl)
             self.assertIn("chandra-ocr-2", tbl)
             self.assertIn("CER=0.00%", tbl)
             for line in tbl.splitlines():

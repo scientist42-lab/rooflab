@@ -57,6 +57,8 @@ DEFAULT_GPU_VRAM_ROOF_GBPS: float = 82.39
 DEFAULT_PCIE_GEN3_X16_GBPS: float = 13.03
 
 SPARKLINE_CHARS: str = "▁▂▃▄▅▆▇█"
+ASCII_SPARKLINE_CHARS: str = "_.:-=+*#"
+_UNICODE_SAMPLE_GLYPHS: str = "╭╮╰╯├─┤│█░▁▂▃▄▅▆▇█"
 
 VALID_SOURCE_MODES: frozenset[str] = frozenset({"live", "demo"})
 VALID_ENGINES: frozenset[str] = frozenset({"llamacpp", "vllm", "sglang", "ollama", "unknown"})
@@ -2897,23 +2899,55 @@ def _wrap_plain(text: str, width: int) -> list[str]:
     return out or [""]
 
 
-def _render_bar(pct: float, width: int = 10) -> str:
+def _stream_supports_unicode(stream: Any) -> bool:
+    """Return True when stream.encoding can encode all box/bar/sparkline glyphs."""
+    enc = getattr(stream, "encoding", None) or "utf-8"
+    try:
+        _UNICODE_SAMPLE_GLYPHS.encode(enc)
+        return True
+    except (UnicodeEncodeError, LookupError):
+        return False
+
+
+def _write_stream_text(stream: Any, text: str) -> None:
+    """Write text cleanly, escaping unencodable characters if stream rejects one."""
+    try:
+        stream.write(text)
+    except UnicodeEncodeError:
+        enc = getattr(stream, "encoding", None) or "ascii"
+        safe = text.encode(enc, errors="replace").decode(enc, errors="replace")
+        try:
+            stream.write(safe)
+        except UnicodeEncodeError:
+            stream.write(text.encode("ascii", errors="replace").decode("ascii"))
+    stream.flush()
+
+
+def _render_bar(pct: float, width: int = 10, *, ascii_only: bool = False) -> str:
     filled = int(round(_clamp(pct, 0.0, 100.0) * width / 100.0))
     filled = max(0, min(width, filled))
-    return "█" * filled + "░" * (width - filled)
+    fill_ch, empty_ch = ("#", ".") if ascii_only else ("█", "░")
+    return fill_ch * filled + empty_ch * (width - filled)
 
 
-def _render_sparkline(values: Sequence[float], *, max_points: int = 24, roof: float = 0.0) -> str:
+def _render_sparkline(
+    values: Sequence[float],
+    *,
+    max_points: int = 24,
+    roof: float = 0.0,
+    ascii_only: bool = False,
+) -> str:
     if not values:
         return "-" * min(12, max_points)
+    palette = ASCII_SPARKLINE_CHARS if ascii_only else SPARKLINE_CHARS
     pts = [_finite(v, 0.0) for v in values[-max_points:]]
     hi = max([roof, *pts, 1.0])
     lo = 0.0
     span = max(hi - lo, 1e-6)
     chars: list[str] = []
     for val in pts:
-        idx = int(round((_clamp(val, lo, hi) - lo) / span * (len(SPARKLINE_CHARS) - 1)))
-        chars.append(SPARKLINE_CHARS[max(0, min(len(SPARKLINE_CHARS) - 1, idx))])
+        idx = int(round((_clamp(val, lo, hi) - lo) / span * (len(palette) - 1)))
+        chars.append(palette[max(0, min(len(palette) - 1, idx))])
     return "".join(chars)
 
 
@@ -2934,8 +2968,9 @@ def render_tui_frame(
     width: int = 72,
     *,
     color: bool = True,
+    ascii_only: bool = False,
 ) -> str:
-    """Render a clean <=72-column Unicode box TUI frame (zero em/en-dashes)."""
+    """Render a clean <=72-column Unicode or pure-ASCII box TUI frame (zero em/en-dashes)."""
     box_w = max(60, min(74, int(width)))
     inner = box_w - 4
     data = _frame_to_mapping(frame)
@@ -2943,21 +2978,40 @@ def render_tui_frame(
     lat = dict(data.get("latency_breakdown") or {})
     badges = dict(data.get("sensor_badges") or {})
     hist = list(data.get("history_tok_s") or [])
+    v_bar = "|" if ascii_only else "│"
 
     def _box_line(plain_text: str, ansi_code: str = "") -> str:
-        clipped = _truncate_plain(plain_text, inner)
+        clean_src = (
+            _ascii_no_dashes(plain_text).encode("ascii", errors="replace").decode("ascii")
+            if ascii_only
+            else plain_text
+        )
+        clipped = _truncate_plain(clean_src, inner)
         pad = " " * max(0, inner - len(clipped))
         styled = _ansi(clipped, ansi_code, color=color) + pad
-        return f"│ {styled} │"
+        return f"{v_bar} {styled} {v_bar}"
 
     def _wrapped_box_lines(prefix: str, body_text: str, ansi_code: str = "") -> list[str]:
+        clean_body = (
+            _ascii_no_dashes(body_text).encode("ascii", errors="replace").decode("ascii")
+            if ascii_only
+            else body_text
+        )
         indent = " " * len(prefix)
         avail = max(16, inner - len(prefix))
-        chunks = _wrap_plain(body_text, avail)
+        chunks = _wrap_plain(clean_body, avail)
         return [_box_line(f"{prefix if idx == 0 else indent}{chunk}", ansi_code) for idx, chunk in enumerate(chunks)]
 
-    def _sep(left: str = "├", right: str = "┤") -> str:
-        return f"{left}{'─' * (box_w - 2)}{right}"
+    def _sep(left: str | None = None, right: str | None = None) -> str:
+        if ascii_only:
+            l_ch = "+" if left is None else left
+            r_ch = "+" if right is None else right
+            h_ch = "-"
+        else:
+            l_ch = "├" if left is None else left
+            r_ch = "┤" if right is None else right
+            h_ch = "─"
+        return f"{l_ch}{h_ch * (box_w - 2)}{r_ch}"
 
     src_mode = str(data.get("source_mode") or "live").upper()
     engine = str(data.get("engine_detected") or "unknown")
@@ -2980,7 +3034,12 @@ def render_tui_frame(
     elif b_code not in ("BALANCED", "IDLE"):
         b_color = "33;1"
 
-    spark = _render_sparkline(hist, max_points=min(16, max(8, inner - 48)), roof=roof_tps)
+    spark = _render_sparkline(
+        hist,
+        max_points=min(16, max(8, inner - 48)),
+        roof=roof_tps,
+        ascii_only=ascii_only,
+    )
     hist_max = max(hist) if hist else 0.0
 
     vram_bw = _finite(bus.get("vram_bw_pct"), 0.0)
@@ -3050,7 +3109,7 @@ def render_tui_frame(
         prov_v = str(comp.get("provenance") or "EST")
         mb_s = f"{mb_v:5.0f}MB/t" if (mb_v is not None and mb_v > 0.0) else "   --MB/t"
         idl_s = f"{idl_v:4.1f}->{ms_v:4.1f}ms" if idl_v is not None else f"  {ms_v:6.2f}ms"
-        return f" {tag:<10} [{_render_bar(pct_v, 7)}] {mb_s} | {idl_s} ({pct_v:2.0f}%) [{prov_v}]"
+        return f" {tag:<10} [{_render_bar(pct_v, 7, ascii_only=ascii_only)}] {mb_s} | {idl_s} ({pct_v:2.0f}%) [{prov_v}]"
 
     lat_ms = _finite(lat.get("total_ms"), 0.0)
     fit_pct = _finite(lat.get("explained_pct"), 0.0)
@@ -3070,16 +3129,16 @@ def render_tui_frame(
     spec_s = f"{spec_x:.2f}x" if spec_x is not None else "1.00x"
 
     lines: list[str] = [
-        _sep("╭", "╮"),
+        _sep("+", "+") if ascii_only else _sep("╭", "╮"),
         _box_line(f"ROOFLAB LIVE [{src_mode}] | {engine} | {model} | t={elapsed_s:.0f}s", "36;1"),
         _sep(),
         _box_line(f"[Stage 1] Hardware Roofs | {temp_c:.0f}C {pwr_str} {pwr_tag} [{therm_tag}]", "36"),
         _box_line(
-            f" VRAM [{_render_bar(vram_bw, 8)}] {vram_bw:4.0f}% | "
-            f"PCIe [{_render_bar(pcie_bw, 8)}] {pcie_bw:4.0f}% {pcie_gb_str} {pcie_tag}"
+            f" VRAM [{_render_bar(vram_bw, 8, ascii_only=ascii_only)}] {vram_bw:4.0f}% | "
+            f"PCIe [{_render_bar(pcie_bw, 8, ascii_only=ascii_only)}] {pcie_bw:4.0f}% {pcie_gb_str} {pcie_tag}"
         ),
         _box_line(
-            f" DDR4 [{_render_bar(ram_bw, 8)}] {ram_bw:4.0f}% {ddr4_tag} {ddr4_gb_str} | "
+            f" DDR4 [{_render_bar(ram_bw, 8, ascii_only=ascii_only)}] {ram_bw:4.0f}% {ddr4_tag} {ddr4_gb_str} | "
             f"GPU:{gpu_u:3.0f}% CPU:{cpu_u:3.0f}%"
         ),
         _box_line("[Stage 2] Memory Layout", "36"),
@@ -3114,7 +3173,7 @@ def render_tui_frame(
     ]
     lines.extend(_wrapped_box_lines(f"BOTTLENECK [{b_code}]: ", b_summary, b_color))
     lines.extend(_wrapped_box_lines("Next Win: ", next_win, "33"))
-    lines.append(_sep("╰", "╯"))
+    lines.append(_sep("+", "+") if ascii_only else _sep("╰", "╯"))
     return "\n".join(lines) + "\n"
 
 
@@ -3128,31 +3187,34 @@ def run_live_tui(
     width: int = 72,
     max_frames: int | None = None,
     stream: Any = None,
+    ascii_only: bool | None = None,
 ) -> int:
     """Run the terminal TUI or NDJSON loop with clean TTY cursor restore."""
     out = stream if stream is not None else sys.stdout
     use_color = (not no_color) and (not os.environ.get("NO_COLOR")) and bool(getattr(out, "isatty", lambda: False)())
     is_tty = bool(getattr(out, "isatty", lambda: False)()) and not json_stream and not once
+    use_ascii = (not _stream_supports_unicode(out)) if ascii_only is None else bool(ascii_only)
     bounded_interval = _clamp(_finite(interval_s, DEFAULT_INTERVAL_S), 0.1, 60.0)
 
     count = 0
     if is_tty:
-        out.write("\x1b[?25l")
-        out.flush()
+        _write_stream_text(out, "\x1b[?25l")
     try:
         while True:
             frame = sampler.next_frame()
             count += 1
             if json_stream:
-                out.write(frame.to_json() + "\n")
-                out.flush()
-            elif once or not is_tty:
-                out.write(render_tui_frame(frame, width=width, color=use_color))
-                out.flush()
+                _write_stream_text(out, frame.to_json() + "\n")
             else:
-                out.write("\x1b[H\x1b[J")
-                out.write(render_tui_frame(frame, width=width, color=use_color))
-                out.flush()
+                prefix = "" if (once or not is_tty) else "\x1b[H\x1b[J"
+                rendered = render_tui_frame(frame, width=width, color=use_color, ascii_only=use_ascii)
+                try:
+                    out.write(prefix + rendered)
+                    out.flush()
+                except UnicodeEncodeError:
+                    use_ascii = True
+                    rendered_ascii = render_tui_frame(frame, width=width, color=use_color, ascii_only=True)
+                    _write_stream_text(out, prefix + rendered_ascii)
 
             if once or (max_frames is not None and count >= max_frames):
                 break
@@ -3161,8 +3223,7 @@ def run_live_tui(
         return 0
     finally:
         if is_tty:
-            out.write("\x1b[?25h\x1b[0m\n")
-            out.flush()
+            _write_stream_text(out, "\x1b[?25h\x1b[0m\n")
     return 0
 
 

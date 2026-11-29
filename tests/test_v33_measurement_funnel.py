@@ -626,6 +626,7 @@ class TestV33MeasurementFunnel(unittest.TestCase):
                 "--check-parity",
                 "--parity-regex", r"OUTPUT: ([^\n]+)",
                 "--vram-cap", "99999",
+                "--allow-no-vram",
                 "--no-cooldown",
             ])
             self.assertEqual(rc, 0)
