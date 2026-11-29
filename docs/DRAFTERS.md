@@ -55,7 +55,40 @@ rooflab bench-api --url http://127.0.0.1:8000/v1 --cache-mode cold --concurrency
 rooflab live --web --url http://127.0.0.1:8000
 ```
 
-## 2. Gemma-4-26B-A4B-it MTP D-PACE (`llama.cpp`, `Q4_0` GGUF)
+## 2. Chandra-OCR-2 Drop-In Stock-MTP v2 (`vLLM`, `SGLang`, `llama.cpp`, `0 B` Extra VRAM)
+
+- **Hugging Face Repo:** [`Scientist42/chandra-ocr-2-mtp-dpace-v2`](https://huggingface.co/Scientist42/chandra-ocr-2-mtp-dpace-v2)
+- **Frozen Teacher:** [`datalab-to/chandra-ocr-2`](https://huggingface.co/datalab-to/chandra-ocr-2) (`BF16`, untouched; `0.00%` target drift)
+- **Architecture:** Zero-Init Residual LoRA (`r=16`, `B=0`) merged back in IEEE FP32 (`max_abs_diff = 1.526e-05 << 1e-4`) into the exact `15` canonical stock `mtp.*` tensors (`241,200,904` bytes, **`0 B` extra VRAM** vs. stock `chandra-ocr-2`)
+- **Objective:** Visual-Dependence Token Weighting (`KL(p_vis || p_blind)`, `beta=2.0`) + EAGLE-3 step-weighted `K=1..5` rollout (`85%` gradient on `K=2..5`) + Hidden-State Feature-Alignment Loss (`SmoothL1 + Cosine`) + Step-0 Stock KL Anchor (`lr=3e-5`, `5` epochs)
+- **Training Data:** Public OCR datasets only (`fhswf/german_handwriting`, `naver-clova-ix/cord-v2`, `HuggingFaceM4/DocumentVQA`, `lukbl/LaTeX-OCR-dataset`, plus synthetic OCR templates; `OmniDocBench` / `olmOCR-bench` strictly excluded).
+- **Weights SHA-256 (`model-mtp-dpace-v2.safetensors`, `241,200,904` bytes):**
+  `46a7234c6eb14887ceed3c9b2fd11ce5d6ff98a09c47cf498fc64dab365df76d`
+
+### Held-Out 5-Domain Unseen OOD Acceptance Length (`E[tau]` at `K=4`)
+
+All 5 unseen OCR domains improved monotonically across 5 epochs (`+0.0123 -> +0.0528 -> +0.0775 -> +0.0918 -> +0.0965`) with zero regressions:
+
+| Unseen OCR Domain | Stock `chandra-ocr-2` (`K=4`) | Tuned `MTP v2` (`K=4`) | Delta | Gate |
+| :--- | ---: | ---: | ---: | :--- |
+| `handwriting_forms` | `2.7761` | **`2.9158`** | `+0.1397` | `PASS` |
+| `en_papers` | `2.8690` | **`2.9993`** | `+0.1303` | `PASS` |
+| `de_docs` | `2.7126` | **`2.8021`** | `+0.0895` | `PASS` |
+| `math_latex` | `2.9853` | **`3.0695`** | `+0.0842` | `PASS` |
+| `tables_html` | `3.1491` | **`3.1878`** | `+0.0387` | `PASS` |
+| **Mean (5 Domains)** | **`2.8984`** | **`2.9949`** | **`+0.0965`** | **`PASS_EXPORT_APPROVED`** |
+
+### Repack & Serve (`vLLM`, `SGLang`, or `llama.cpp` GGUF)
+
+```bash
+hf download Scientist42/chandra-ocr-2-mtp-dpace-v2 --local-dir ./chandra2-mtp-v2
+python3 ./chandra2-mtp-v2/repack_chandra2_mtp_v2.py \
+  --base-model datalab-to/chandra-ocr-2 \
+  --mtp-safetensors ./chandra2-mtp-v2/model-mtp-dpace-v2.safetensors \
+  --out-dir ./chandra-ocr-2-mtp-v2-repacked
+```
+
+## 3. Gemma-4-26B-A4B-it MTP D-PACE (`llama.cpp`, `Q4_0` GGUF)
 
 - **Hugging Face Repo:** [`Scientist42/gemma-4-26B-A4B-it-mtp-dpace-Q4_0-GGUF`](https://huggingface.co/Scientist42/gemma-4-26B-A4B-it-mtp-dpace-Q4_0-GGUF)
 - **Frozen Target:** `google/gemma-4-26B-A4B-it` (`0.00%` target drift; bit-identical greedy output under rejection sampling)
@@ -73,7 +106,7 @@ llama-server \
   --draft-max 3 -fa on
 ```
 
-> **Scientific Honesty Note (Unpublished Candidates):** Two additional Wave-5 D-PACE drafter candidates (`W5_F_GEMMA4_E2B_DPACE` `#85` and `W5_C_QWEN36_DFLASH2_DPACE` `#86`) passed offline Colab OOD gates but were **DISPROVEN** on bare-metal ThinkPad P52 end-to-end A/B gates (`-3.67%` and `-1.66%` vs. stock drafters). Per our strict `rooflab` publishing standard, disproven weights are intentionally withheld and logged transparently in [ledger/LEDGER.md](../ledger/LEDGER.md).
+> **Scientific Honesty Note (Unpublished Candidates):** Two Wave-5 D-PACE drafter candidates (`W5_F_GEMMA4_E2B_DPACE` `#85` and `W5_C_QWEN36_DFLASH2_DPACE` `#86`) passed offline Colab OOD gates but were **DISPROVEN** on bare-metal ThinkPad P52 end-to-end A/B gates (`-3.67%` and `-1.66%` vs. stock drafters), and `Session E1 v2` (`MMFlash v2` experimental run) aborted honestly (`ABORTED_OOD_REGRESSION` on `handwriting_forms@B16` after an upstream `olmOCR-mix` streaming timeout fell back to synthetic pages) to protect the published `Scientist42/chandra-ocr-2-mmflash-dpace` v1 checkpoint (`E[tau]=5.00`). Per our strict `rooflab` publishing standard, disproven or regressed weights are intentionally withheld and logged transparently in [ledger/LEDGER.md](../ledger/LEDGER.md).
 
 ## License & Attribution
 

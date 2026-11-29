@@ -1487,31 +1487,54 @@ def verify_lora_merge_equivalence_torch(
     """
     Assert that merging Zero-Init Residual LoRA back into 15-tensor stock MTP weights produces
     numerically equivalent outputs (`max_abs_diff < tol`) with `0 B` extra parameters.
+    Temporarily disables TF32 and autocast so both merged weight formation (`B @ A`) and forward
+    equivalence run in exact IEEE FP32 on Ampere/Ada/Hopper/Blackwell GPUs.
     """
     import torch
 
     dev = next(mtp_head.parameters()).device
     hidden_size = int(text_cfg.get("hidden_size", 2560))
-    gen = torch.Generator(device="cpu").manual_seed(seed)
-    te = torch.randn((1, 6, hidden_size), generator=gen, dtype=torch.float32).to(dev)
-    hp = torch.randn((1, 6, hidden_size), generator=gen, dtype=torch.float32).to(dev)
-    pos = torch.arange(6, device=dev, dtype=torch.long)
+    was_training = bool(mtp_head.training)
+    prev_tf32_mm = bool(torch.backends.cuda.matmul.allow_tf32) if dev.type == "cuda" else False
+    prev_tf32_cudnn = bool(torch.backends.cudnn.allow_tf32) if dev.type == "cuda" else False
+    prev_fp32_prec = torch.get_float32_matmul_precision() if hasattr(torch, "get_float32_matmul_precision") else None
+    merged_head = None
 
-    merged_fp32 = mtp_head.export_merged_canonical_state_dict(export_dtype=torch.float32)
-    assert set(merged_fp32.keys()) == set(CANONICAL_MTP_KEYS), "Merged state_dict key mismatch"
+    try:
+        if dev.type == "cuda":
+            torch.backends.cuda.matmul.allow_tf32 = False
+            torch.backends.cudnn.allow_tf32 = False
+        if hasattr(torch, "set_float32_matmul_precision"):
+            torch.set_float32_matmul_precision("highest")
 
-    merged_head = build_torch_qwen35_mtp_head_lora(text_cfg, lora_rank=1, lora_alpha=1.0).to(dev)
-    real_missing, unexpected = merged_head.load_stock_mtp_weights(merged_fp32)
-    assert not real_missing and not unexpected, f"Unexpected merge load keys: missing={real_missing}, unexpected={unexpected}"
+        gen = torch.Generator(device="cpu").manual_seed(seed)
+        te = torch.randn((1, 6, hidden_size), generator=gen, dtype=torch.float32).to(dev)
+        hp = torch.randn((1, 6, hidden_size), generator=gen, dtype=torch.float32).to(dev)
+        pos = torch.arange(6, device=dev, dtype=torch.long)
 
-    mtp_head.eval()
-    merged_head.eval()
-    with torch.inference_mode():
-        y_lora = mtp_head(te, hp, pos, use_lora=True).float()
-        y_merged = merged_head(te, hp, pos, use_lora=False).float()
-        max_diff = float((y_lora - y_merged).abs().max().item())
+        merged_fp32 = mtp_head.export_merged_canonical_state_dict(export_dtype=torch.float32)
+        assert set(merged_fp32.keys()) == set(CANONICAL_MTP_KEYS), "Merged state_dict key mismatch"
 
-    del merged_head
+        merged_head = build_torch_qwen35_mtp_head_lora(text_cfg, lora_rank=1, lora_alpha=1.0).to(dev)
+        real_missing, unexpected = merged_head.load_stock_mtp_weights(merged_fp32)
+        assert not real_missing and not unexpected, f"Unexpected merge load keys: missing={real_missing}, unexpected={unexpected}"
+
+        mtp_head.eval()
+        merged_head.eval()
+        with torch.inference_mode(), torch.amp.autocast(dev.type, enabled=False):
+            y_lora = mtp_head(te, hp, pos, use_lora=True).float()
+            y_merged = merged_head(te, hp, pos, use_lora=False).float()
+            max_diff = float((y_lora - y_merged).abs().max().item())
+    finally:
+        if merged_head is not None:
+            del merged_head
+        mtp_head.train(was_training)
+        if dev.type == "cuda":
+            torch.backends.cuda.matmul.allow_tf32 = prev_tf32_mm
+            torch.backends.cudnn.allow_tf32 = prev_tf32_cudnn
+        if prev_fp32_prec is not None and hasattr(torch, "set_float32_matmul_precision"):
+            torch.set_float32_matmul_precision(prev_fp32_prec)
+
     if not math.isfinite(max_diff) or max_diff >= float(tol):
         raise AssertionError(f"LoRA merge equivalence failed: max_abs_diff={max_diff:.6e} >= {tol:.1e}")
     return max_diff
@@ -2593,11 +2616,13 @@ def run_self_test() -> int:
             y0_stock = mod(te, hp, po, use_lora=False)
             y0_lora = mod(te, hp, po, use_lora=True)
             assert float((y0_stock - y0_lora).abs().max().item()) == 0.0
-        # Apply non-zero LoRA deltas and verify exact merge into 15 canonical keys
+        # Apply non-zero LoRA deltas and verify exact FP32 merge (with TF32 disabled & training mode restored)
         with torch.no_grad():
             for _, lmod in mod.lora_modules():
                 lmod.lora_b.normal_(mean=0.0, std=0.05)
+        mod.train()
         diff_pt = verify_lora_merge_equivalence_torch(mod, mini_cfg, tol=1e-4)
+        assert mod.training, "verify_lora_merge_equivalence_torch must restore training mode"
         merged_sd = mod.export_merged_canonical_state_dict()
         assert set(merged_sd.keys()) == set(CANONICAL_MTP_KEYS) and len(merged_sd) == 15
         torch_verified = True
@@ -2786,6 +2811,7 @@ def run_self_test() -> int:
     log(f"[PASS 7/{n_tests}] 5-domain OOD gate (PASS, tol=0.01, ABORT_REGRESSION, ABORT_INSUFFICIENT_GAIN) verified")
 
     # Test 8: Export model-mtp-dpace-v2.safetensors + vLLM/SGLang/GGUF bundle + sha256_manifest + GPU profile defaults
+    assert parse_args([]).epochs == 5
     assert probe_gpu_profile(24000)["default_train_shards"] == 600
     assert probe_gpu_profile(80000)["default_train_shards"] == 1200
     with tempfile.TemporaryDirectory(prefix="orion_e2v2_selftest_") as td:
@@ -2908,7 +2934,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap.add_argument("--eval-omnidocbench-max", type=int, default=int(os.environ.get("ORION_EVAL_OMNIDOC_MAX", "24")))
     ap.add_argument("--on-policy-tokens", type=int, default=int(os.environ.get("ORION_ON_POLICY_TOKENS", str(DEFAULT_ON_POLICY_TOKENS))))
     ap.add_argument("--topk-logits", type=int, default=int(os.environ.get("ORION_TOPK_LOGITS", str(DEFAULT_TOPK_LOGITS))))
-    ap.add_argument("--epochs", type=int, default=int(os.environ.get("ORION_EPOCHS", "3")))
+    ap.add_argument("--epochs", type=int, default=int(os.environ.get("ORION_EPOCHS", "5")))
     ap.add_argument("--horizon-k", type=int, default=int(os.environ.get("ORION_HORIZON_K", str(DEFAULT_HORIZON_K))))
     ap.add_argument("--primary-k", type=int, default=int(os.environ.get("ORION_PRIMARY_K", "4")))
     ap.add_argument("--step-weights", default=os.environ.get("ORION_STEP_WEIGHTS", ",".join(str(x) for x in DEFAULT_STEP_WEIGHTS)))

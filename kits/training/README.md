@@ -94,7 +94,7 @@ python3 kits/training/train_chandra2_mtp_dpace_v2.py \
   --out-dir ./out_chandra2_mtp_v2 \
   --out-tar ./out_w5_chandra2_mtp_v2.tar.gz \
   --on-policy-tokens 192 \
-  --epochs 3
+  --epochs 5
 ```
 
 Key environment/CLI knobs: `--lora-rank` (`16`), `--lora-alpha` (`16`), `--lr` (`3e-5`), `--visual-dep-beta` (`2.0`), `--visual-dep-cap` (`4.0`), `--step-weights` (`0.15,0.25,0.25,0.20,0.15`), `--lambda-feat` (`0.5`), `--lambda-k0-anchor` (`0.25`), `--lambda-anchor` (`1e-4`), `--p-ss-start` (`0.30`), `--p-ss-end` (`0.80`), `--n-train-shards` (`0` = auto `600` L4 / `1200` A100), `--eval-omnidocbench` (strictly eval-only).
