@@ -11,10 +11,11 @@ For already-trained weights and ready-to-run `vLLM` / `SGLang` / `llama-server` 
 | Script | Purpose | Key Reproduced Artifact / Output |
 | :--- | :--- | :--- |
 | **[train_chandra2_mmflash_dpace_a100.py](train_chandra2_mmflash_dpace_a100.py)** | Multimodal Block-Diffusion (`DFlash`) drafter training with Visual-Grounding Forward-KL + AngelSpec D-PACE (`rho=0.5`) | [`Scientist42/chandra-ocr-2-mmflash-dpace`](https://huggingface.co/Scientist42/chandra-ocr-2-mmflash-dpace) (`5`-domain mean `E[tau]`: `1.6090 -> 5.0041`) |
+| **[train_chandra2_mtp_dpace_v2.py](train_chandra2_mtp_dpace_v2.py)** | Drop-in stock Qwen3.5 MTP upgrade (`15` canonical `mtp.*` tensors, `0 B` extra VRAM) with Zero-Init Residual LoRA (`r=16`, `B=0`), EAGLE-3 step weights (`85%` on `K=2..5`), hidden-state feature alignment, Step-0 KL anchor, and 4-dataset on-policy streaming mix | Drop-in merged `model-mtp-dpace-v2.safetensors` + `vLLM`/`SGLang`/`llama.cpp --mtp` scripts (gated on 5-domain OOD `E[tau]`) |
 | **[train_gemma4_qat_mtp_dpace_a100.py](train_gemma4_qat_mtp_dpace_a100.py)** | QAT-only Gemma-4 Multi-Token Prediction (MTP) LoRA distillation with on-policy GKD + D-PACE (`rho=0.5`), SHA-256 provenance guard, and offline `--apply-lora-npz` GGUF merger | [`Scientist42/gemma-4-26B-A4B-it-mtp-dpace-Q4_0-GGUF`](https://huggingface.co/Scientist42/gemma-4-26B-A4B-it-mtp-dpace-Q4_0-GGUF) (`5`-domain mean `E[tau]`: `2.5191 -> 2.8455`) |
 | **[job_w5_universal_bf16_imatrix.py](job_w5_universal_bf16_imatrix.py)** | Universal BF16/F16 (or `Q8_0 > 85 GiB`) 9-pillar importance matrix builder & two-stage reference-logit `llama-perplexity --kl-divergence` `SHIP_PASS` gate | Portable `< 40 MiB` `.imatrix.gguf` + `imatrix_kld_report.json` + `corpus_manifest.json` |
 
-All three scripts auto-detect Colab (`/content`) vs. local Linux/workstation (`./`), and respect `ORION_WORK_ROOT` to override the root working directory.
+All four scripts auto-detect Colab (`/content`) vs. local Linux/workstation (`./`), and respect `ORION_WORK_ROOT` to override the root working directory.
 
 ---
 
@@ -24,11 +25,12 @@ Run the built-in self-tests before spending any GPU compute:
 
 ```bash
 python3 -W error kits/training/train_chandra2_mmflash_dpace_a100.py --self-test
+python3 -W error kits/training/train_chandra2_mtp_dpace_v2.py --self-test
 python3 -W error kits/training/train_gemma4_qat_mtp_dpace_a100.py --self-test
 python3 -W error kits/training/job_w5_universal_bf16_imatrix.py --self-test
 ```
 
-Expected checks: `7/7`, `8/8`, and `10/10` PASS respectively (`np` required; PyTorch tensor parity checks activate automatically when `torch` is installed).
+Expected checks: `7/7`, `9/9`, `8/8`, and `10/10` PASS respectively (`np` required; PyTorch tensor parity checks activate automatically when `torch` is installed).
 
 ---
 
@@ -59,6 +61,23 @@ python3 kits/training/train_chandra2_mmflash_dpace_a100.py \
 ```
 
 Key environment/CLI knobs: `--teacher-repo` / `ORION_CHANDRA2_TEACHER`, `--mmflash-repo` / `ORION_CHANDRA2_MMFLASH`, `--n-per-domain` (`40`), `--blocks-per-doc` (`6`), `--dpace-rho` (`0.5`), `--vis-beta` (`1.5`), `--max-wall-min` (`45.0`), `--cu-cap` (`25.0`).
+
+---
+
+## 1b. `train_chandra2_mtp_dpace_v2.py` (Chandra-OCR-2 Drop-In Stock-MTP Upgrade)
+
+Upgrades the native 15-tensor `mtp.*` head of `datalab-to/chandra-ocr-2` (`0 B` extra serving VRAM, 100% drop-in compatible with `vLLM --speculative-config method=mtp`, `SGLang`, and `llama.cpp convert_hf_to_gguf.py --mtp`) using Zero-Init Residual LoRA (`r=16`, `alpha=16`, `B=0` init -> exact step-0 stock identity), conservative cosine LR (`3e-5`, 10% warmup), fast Frobenius L2 + Step-0 KL stock anchors, EAGLE-3 step weights (`[0.15, 0.25, 0.25, 0.20, 0.15]`, `85%` on `K=2..5`), hidden-state feature alignment (`SmoothL1 + 0.5 * (1 - cos)`), and an on-policy 4-dataset public streaming mix (`45%` `olmOCR-mix`, `25%` `fhswf/german_handwriting`, `15%` `cord-v2` + `DocumentVQA`, `15%` LaTeX OCR; strictly excluding `OmniDocBench` / `olmOCR-bench` from training).
+
+```bash
+# Colab L4 (auto 600 shards, ~1.0-1.5 CU), A100 (auto 1200 shards), or RTX 3090
+python3 kits/training/train_chandra2_mtp_dpace_v2.py \
+  --out-dir ./out_chandra2_mtp_v2 \
+  --out-tar ./out_w5_chandra2_mtp_v2.tar.gz \
+  --on-policy-tokens 192 \
+  --epochs 3
+```
+
+Key environment/CLI knobs: `--lora-rank` (`16`), `--lora-alpha` (`16`), `--lr` (`3e-5`), `--step-weights` (`0.15,0.25,0.25,0.20,0.15`), `--lambda-feat` (`0.5`), `--lambda-k0-anchor` (`0.25`), `--lambda-anchor` (`1e-4`), `--p-ss-start` (`0.30`), `--p-ss-end` (`0.80`), `--n-train-shards` (`0` = auto `600` L4 / `1200` A100), `--eval-omnidocbench` (strictly eval-only).
 
 ---
 
