@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Workstation Orion Wave 5 - Session E2 v2: Chandra-OCR-2 Drop-In Stock-MTP Upgrade
-(Zero-Init Residual LoRA + EAGLE-3 Step-Weighted Rollout + Hidden-State Feature Alignment).
+(Zero-Init Residual LoRA + MMFlash Nov-2026 Visual-Dependence KL Weighting + EAGLE-3 + Feature Alignment).
 
 Target hardware:
   - Training: Colab L4-24GB (600 shards, ~1.0-1.5 CU) or A100-40/80GB (1200 shards),
@@ -136,6 +136,9 @@ DEFAULT_WARMUP_FRAC = 0.10
 DEFAULT_LAMBDA_ANCHOR = 1.0e-4
 DEFAULT_LAMBDA_K0_ANCHOR = 0.25
 DEFAULT_LAMBDA_FEAT = 0.5
+DEFAULT_VISUAL_DEP_BETA = 2.0
+DEFAULT_VISUAL_DEP_CAP = 4.0
+DEFAULT_VISUAL_DEP_SCALE = 1.0
 DEFAULT_P_SS_START = 0.30
 DEFAULT_P_SS_END = 0.80
 DEFAULT_DPACE_RHO = 0.5
@@ -1057,10 +1060,61 @@ def compute_dpace_prefix_weights_np(q_probs: np.ndarray, rho: float = DEFAULT_DP
     return w
 
 
-def feature_alignment_loss_np(h_pred: np.ndarray, h_target: np.ndarray, beta: float = 1.0) -> Tuple[float, np.ndarray]:
+def compute_topk_kl_divergence_np(tk_lp_vis: np.ndarray, tk_lp_blind: np.ndarray) -> np.ndarray:
     """
-    NumPy reference for Feature-Alignment Loss:
-      L_feat = mean(SmoothL1(h_pred, h_target, beta)) + 0.5 * mean(1 - cos_sim(h_pred, h_target))
+    Compute per-token KL(p_vis || p_blind) over teacher top-K support:
+      p_vis = softmax(tk_lp_vis), kl = sum_k p_vis_k * (log p_vis_k - tk_lp_blind_k), clamped >= 0.
+    """
+    lv = np.asarray(tk_lp_vis, dtype=np.float64)
+    lb = np.asarray(tk_lp_blind, dtype=np.float64)
+    if lv.shape != lb.shape or lv.ndim < 2:
+        raise ValueError(f"Expected matching >=2D shapes for top-K log-probs, got {lv.shape} vs {lb.shape}")
+    lv_max = np.max(lv, axis=-1, keepdims=True)
+    log_z = lv_max + np.log(np.sum(np.exp(lv - lv_max), axis=-1, keepdims=True))
+    log_pv = lv - log_z
+    pv = np.exp(log_pv)
+    kl = np.sum(pv * (log_pv - lb), axis=-1)
+    return np.where(np.isfinite(kl), np.maximum(kl, 0.0), 0.0)
+
+
+def compute_visual_dependence_weights_np(
+    kl_vis_dep: np.ndarray,
+    *,
+    beta: float = DEFAULT_VISUAL_DEP_BETA,
+    scale: float = DEFAULT_VISUAL_DEP_SCALE,
+    cap: float = DEFAULT_VISUAL_DEP_CAP,
+    normalize_mean: bool = True,
+) -> np.ndarray:
+    """
+    MMFlash (Nov 2026) Visual-Dependence Token Weighting:
+      vis_dep_w(t) = 1.0 + beta * clamp(kl_vis_dep(t) / scale, 0.0, cap)
+    Normalized to mean 1.0 per shard so LR stays calibrated while spending 3x-5x more capacity
+    on visually grounded OCR words, German umlauts, handwriting, and LaTeX symbols over HTML boilerplate.
+    """
+    kl = np.asarray(kl_vis_dep, dtype=np.float64)
+    beta_f = float(beta)
+    if beta_f <= 0.0 or kl.size == 0:
+        return np.ones_like(kl, dtype=np.float64)
+    kl_safe = np.where(np.isfinite(kl), np.maximum(kl, 0.0), 0.0)
+    sc = max(1e-6, float(scale))
+    clamped = np.clip(kl_safe / sc, 0.0, max(0.0, float(cap)))
+    raw = 1.0 + beta_f * clamped
+    if normalize_mean:
+        mean_val = float(np.mean(raw))
+        if math.isfinite(mean_val) and mean_val > 1e-8:
+            raw = raw / mean_val
+    return raw
+
+
+def feature_alignment_loss_np(
+    h_pred: np.ndarray,
+    h_target: np.ndarray,
+    beta: float = 1.0,
+    weights: Optional[np.ndarray] = None,
+) -> Tuple[float, np.ndarray]:
+    """
+    NumPy reference for (optionally token-weighted) Feature-Alignment Loss:
+      L_feat = sum_i w_norm_i * (mean_d SmoothL1(h_pred_i, h_target_i, beta) + 0.5 * (1 - cos_sim(h_pred_i, h_target_i)))
     Returns (scalar_loss, dL/dh_pred).
     """
     hp = np.asarray(h_pred, dtype=np.float64)
@@ -1068,18 +1122,26 @@ def feature_alignment_loss_np(h_pred: np.ndarray, h_target: np.ndarray, beta: fl
     diff = hp - ht
     ad = np.abs(diff)
     b = float(beta)
+    d_dim = float(hp.shape[-1])
+    n_rows = int(hp.shape[0])
+    if weights is None:
+        w_norm = np.full((n_rows,), 1.0 / float(max(1, n_rows)), dtype=np.float64)
+    else:
+        w_raw = np.clip(np.asarray(weights, dtype=np.float64).reshape(n_rows), 1e-6, None)
+        w_norm = w_raw / float(np.sum(w_raw))
+
     sl1_elem = np.where(ad < b, 0.5 * (diff * diff) / b, ad - 0.5 * b)
-    sl1_loss = float(np.mean(sl1_elem))
-    d_sl1 = np.where(ad < b, diff / b, np.sign(diff)) / float(hp.size)
+    sl1_tok = np.mean(sl1_elem, axis=-1)
+    sl1_loss = float(np.sum(w_norm * sl1_tok))
+    d_sl1 = np.where(ad < b, diff / b, np.sign(diff)) * (w_norm[:, None] / d_dim)
 
     eps = 1e-8
     np_norm = np.sqrt(np.sum(hp * hp, axis=-1, keepdims=True) + eps)
     nt_norm = np.sqrt(np.sum(ht * ht, axis=-1, keepdims=True) + eps)
     dot = np.sum(hp * ht, axis=-1, keepdims=True)
     cos = dot / (np_norm * nt_norm)
-    cos_loss = float(0.5 * np.mean(1.0 - cos))
-    n_rows = float(cos.size)
-    d_cos = (-0.5 / n_rows) * (ht / (np_norm * nt_norm) - hp * (dot / (np_norm**3 * nt_norm)))
+    cos_loss = float(0.5 * np.sum(w_norm * (1.0 - cos[:, 0])))
+    d_cos = (-0.5 * w_norm[:, None]) * (ht / (np_norm * nt_norm) - hp * (dot / (np_norm**3 * nt_norm)))
     return sl1_loss + cos_loss, d_sl1 + d_cos
 
 
@@ -1584,6 +1646,155 @@ def _tiled_logsumexp_and_argmax_torch(
     return lse, best_i
 
 
+def _build_tiled_kl_anchor_autograd_fn():
+    import torch
+
+    class _TiledWeightedKLAnchorFn(torch.autograd.Function):
+        """
+        O(1)-activation custom autograd.Function for full-vocab tiled Forward-KL + optional Anchor-KL.
+        Computes online-LSE and analytical grad_h tile-by-tile under no_grad, saving ONLY grad_h
+        ([N, D], < 2 MiB) instead of 248k-vocab logit graphs.
+        """
+
+        @staticmethod
+        def forward(
+            ctx,
+            h_pred: torch.Tensor,
+            lm_head_w: torch.Tensor,
+            tk_ids: torch.Tensor,
+            tk_lp: torch.Tensor,
+            step_weights: torch.Tensor,
+            vocab_chunk: int,
+            p_anchor: Optional[torch.Tensor],
+            log_p_anchor: Optional[torch.Tensor],
+            lambda_anchor: float,
+        ):
+            if ctx.needs_input_grad[1]:
+                raise NotImplementedError("_TiledWeightedKLAnchorFn assumes frozen lm_head_w")
+            n_tok, d_dim = int(h_pred.shape[0]), int(h_pred.shape[1])
+            has_anc = (p_anchor is not None) and (log_p_anchor is not None) and (float(lambda_anchor) > 0.0)
+            if n_tok == 0:
+                z = torch.zeros((), device=h_pred.device, dtype=torch.float32)
+                zi = torch.zeros((0,), device=h_pred.device, dtype=torch.long)
+                zq = torch.zeros((0,), device=h_pred.device, dtype=torch.float32)
+                ctx.mark_non_differentiable(zi, zq)
+                ctx.has_anc = False
+                ctx.save_for_backward(torch.zeros_like(h_pred))
+                return z, z.clone(), zi, zq
+
+            v_sz = int(lm_head_w.shape[0])
+            vc = int(vocab_chunk) if int(vocab_chunk) > 0 else v_sz
+            lam_a = float(lambda_anchor) if has_anc else 0.0
+            need_grad = bool(ctx.needs_input_grad[0])
+
+            with torch.no_grad():
+                h_mm = h_pred.detach().to(lm_head_w.dtype)
+                hf = h_pred.detach().float()
+                t_ids = tk_ids.clamp(min=0).long()
+                sw = step_weights.float().clamp(min=1e-6)
+                w_norm = sw / sw.sum().clamp(min=1e-6)
+
+                # Pass 1: Single-pass online LSE + argmax across V
+                running_max = torch.full((n_tok,), -float("inf"), device=h_pred.device, dtype=torch.float32)
+                sum_exp = torch.zeros((n_tok,), device=h_pred.device, dtype=torch.float32)
+                best_i = torch.zeros((n_tok,), device=h_pred.device, dtype=torch.long)
+                for v0 in range(0, v_sz, vc):
+                    v1 = min(v_sz, v0 + vc)
+                    z = torch.matmul(h_mm, lm_head_w[v0:v1].t()).float()
+                    cm, ci = z.max(dim=-1)
+                    if v0 == 0:
+                        running_max = cm
+                        sum_exp = torch.exp(z - running_max.unsqueeze(-1)).sum(dim=-1)
+                        best_i = ci + v0
+                    else:
+                        new_m = torch.maximum(running_max, cm)
+                        better = cm > running_max
+                        sum_exp = sum_exp * torch.exp(running_max - new_m) + torch.exp(z - new_m.unsqueeze(-1)).sum(dim=-1)
+                        best_i = torch.where(better, ci + v0, best_i)
+                        running_max = new_m
+                lse = running_max + torch.log(sum_exp.clamp_min(1e-12))
+
+                # Pass 2: Shared dense softmax gradient (computed ONCE for both KL and Anchor-KL!)
+                grad_h_kl = torch.zeros((n_tok, d_dim), device=h_pred.device, dtype=torch.float32) if need_grad else None
+                grad_h_anc = torch.zeros((n_tok, d_dim), device=h_pred.device, dtype=torch.float32) if (need_grad and has_anc) else None
+                if need_grad:
+                    for v0 in range(0, v_sz, vc):
+                        v1 = min(v_sz, v0 + vc)
+                        w_c = lm_head_w[v0:v1]
+                        z = torch.matmul(h_mm, w_c.t()).float()
+                        q = torch.exp(z - lse.unsqueeze(-1))
+                        grad_h_kl.addmm_(w_norm.unsqueeze(-1) * q, w_c.float())
+                    if has_anc:
+                        grad_h_anc.copy_(grad_h_kl)
+
+                # Sparse top-K KL + optional Anchor-KL (chunked over k_sub=16 -> low peak scratch)
+                p_t = torch.softmax(tk_lp.float(), dim=-1)
+                log_p_t = torch.log_softmax(tk_lp.float(), dim=-1)
+                k_total = int(t_ids.shape[-1])
+                k_chunk = 16
+                kl_tok = torch.zeros((n_tok,), device=h_pred.device, dtype=torch.float32)
+                anc_tok = torch.zeros((n_tok,), device=h_pred.device, dtype=torch.float32)
+                q_top1 = torch.zeros((n_tok,), device=h_pred.device, dtype=torch.float32)
+
+                for k0 in range(0, k_total, k_chunk):
+                    k1 = min(k_total, k0 + k_chunk)
+                    w_tk = lm_head_w[t_ids[:, k0:k1]].float()
+                    z_tk = torch.bmm(w_tk, hf.unsqueeze(-1)).squeeze(-1)
+                    st_lp = z_tk - lse.unsqueeze(-1)
+                    if k0 == 0:
+                        q_top1 = torch.exp(st_lp[:, 0]).clamp(0.0, 1.0)
+                    pt_c = p_t[:, k0:k1]
+                    kl_tok = kl_tok + (pt_c * (log_p_t[:, k0:k1] - st_lp)).sum(dim=-1)
+                    if need_grad:
+                        du_kl = -(w_norm.unsqueeze(-1) * pt_c)
+                        grad_h_kl.add_(torch.bmm(du_kl.unsqueeze(1), w_tk).squeeze(1))
+                    if has_anc:
+                        pa_c = p_anchor[:, k0:k1].float()
+                        anc_tok = anc_tok + (pa_c * (log_p_anchor[:, k0:k1].float() - st_lp)).sum(dim=-1)
+                        if need_grad:
+                            du_anc = -(w_norm.unsqueeze(-1) * pa_c)
+                            grad_h_anc.add_(torch.bmm(du_anc.unsqueeze(1), w_tk).squeeze(1))
+
+                kl_loss = (w_norm * kl_tok).sum()
+                anc_loss = (lam_a * (w_norm * anc_tok).sum()) if has_anc else torch.zeros((), device=h_pred.device, dtype=torch.float32)
+                if need_grad and has_anc:
+                    grad_h_anc.mul_(lam_a)
+
+            ctx.mark_non_differentiable(best_i, q_top1)
+            ctx.has_anc = bool(need_grad and has_anc)
+            if need_grad and has_anc:
+                ctx.save_for_backward(grad_h_kl.to(h_pred.dtype), grad_h_anc.to(h_pred.dtype))
+            elif need_grad:
+                ctx.save_for_backward(grad_h_kl.to(h_pred.dtype))
+            else:
+                ctx.save_for_backward()
+            return kl_loss, anc_loss, best_i, q_top1
+
+        @staticmethod
+        def backward(ctx, grad_kl, grad_anc, _grad_best, _grad_q):
+            if not ctx.needs_input_grad[0]:
+                return (None,) * 9
+            if ctx.has_anc:
+                g_kl_h, g_anc_h = ctx.saved_tensors
+                acc = torch.zeros_like(g_kl_h, dtype=torch.float32)
+                if grad_kl is not None:
+                    acc.add_(g_kl_h.float() * grad_kl.float())
+                if grad_anc is not None:
+                    acc.add_(g_anc_h.float() * grad_anc.float())
+                g_out = acc.to(g_kl_h.dtype)
+            else:
+                (g_kl_h,) = ctx.saved_tensors
+                if grad_kl is None:
+                    return (None,) * 9
+                g_out = (g_kl_h.float() * grad_kl.float()).to(g_kl_h.dtype)
+            return g_out, None, None, None, None, None, None, None, None
+
+    return _TiledWeightedKLAnchorFn
+
+
+_TILED_KL_ANCHOR_FN_CACHE = None
+
+
 def _tiled_forward_kl_step_torch(
     h_pred: Any,
     lm_head_w: Any,
@@ -1596,46 +1807,59 @@ def _tiled_forward_kl_step_torch(
     lambda_k0_anchor: float = 0.0,
 ) -> Tuple[Any, Any, Any, Any]:
     """
-    Tiled full-vocab Forward-KL against cached top-64 teacher logits + optional Step-0 KL-Anchor
-    against frozen stock MTP logits (`h_stock_k0`, zero extra VRAM).
+    O(1)-activation tiled full-vocab Forward-KL against cached top-K teacher logits + optional Step-0
+    KL-Anchor against frozen stock MTP logits (`h_stock_k0`, zero extra VRAM).
     Returns (kl_loss, anchor_kl_loss, pred_argmax_ids, q_top1).
     """
+    global _TILED_KL_ANCHOR_FN_CACHE
     import torch
-    import torch.nn.functional as F
 
-    lse, best_i = _tiled_logsumexp_and_argmax_torch(h_pred, lm_head_w, vocab_chunk=vocab_chunk)
-    w_tk = F.embedding(tk_ids.clamp(min=0), lm_head_w).to(h_pred.dtype)
-    z_tk = (h_pred.unsqueeze(1) * w_tk).sum(dim=-1).float()
-    st_lp = z_tk - lse.unsqueeze(-1)
-    q_top1 = torch.exp(st_lp[:, 0].detach()).clamp(0.0, 1.0)
-    p_t = torch.softmax(tk_lp.float(), dim=-1)
-    kl = (p_t * (torch.log_softmax(tk_lp.float(), dim=-1) - st_lp)).sum(dim=-1)
-    sw = step_weights.float().clamp(min=1e-6)
-    kl_loss = (sw * kl).sum() / sw.sum().clamp(min=1e-6)
+    if _TILED_KL_ANCHOR_FN_CACHE is None:
+        _TILED_KL_ANCHOR_FN_CACHE = _build_tiled_kl_anchor_autograd_fn()
 
-    k0_anchor_loss = torch.zeros((), device=h_pred.device, dtype=torch.float32)
-    if h_stock_k0 is not None and float(lambda_k0_anchor) > 0.0:
+    p_stock = None
+    log_p_stock = None
+    lam_a = float(lambda_k0_anchor)
+    if h_stock_k0 is not None and lam_a > 0.0:
         with torch.no_grad():
-            lse_st, _ = _tiled_logsumexp_and_argmax_torch(h_stock_k0, lm_head_w, vocab_chunk=vocab_chunk)
-            z_st = (h_stock_k0.unsqueeze(1) * w_tk).sum(dim=-1).float()
-            stock_lp = z_st - lse_st.unsqueeze(-1)
-            p_stock = torch.softmax(stock_lp, dim=-1)
-            log_p_stock = torch.log_softmax(stock_lp, dim=-1)
-        kl_st = (p_stock * (log_p_stock - st_lp)).sum(dim=-1)
-        k0_anchor_loss = float(lambda_k0_anchor) * ((sw * kl_st).sum() / sw.sum().clamp(min=1e-6))
+            # Shift-invariance of softmax: softmax(z_st - lse_st) == softmax(z_st) over tk_ids support!
+            t_ids_c = tk_ids.clamp(min=0).long()
+            hf_st = h_stock_k0.detach().float()
+            k_tot = int(t_ids_c.shape[-1])
+            z_parts = []
+            for k0 in range(0, k_tot, 16):
+                w_tk = lm_head_w[t_ids_c[:, k0:min(k_tot, k0 + 16)]].float()
+                z_parts.append(torch.bmm(w_tk, hf_st.unsqueeze(-1)).squeeze(-1))
+            z_st = torch.cat(z_parts, dim=-1)
+            p_stock = torch.softmax(z_st, dim=-1)
+            log_p_stock = torch.log_softmax(z_st, dim=-1)
 
-    return kl_loss, k0_anchor_loss, best_i, q_top1
+    return _TILED_KL_ANCHOR_FN_CACHE.apply(
+        h_pred,
+        lm_head_w,
+        tk_ids,
+        tk_lp,
+        step_weights,
+        int(vocab_chunk),
+        p_stock,
+        log_p_stock,
+        lam_a,
+    )
 
 
-def _feature_alignment_loss_torch(h_pred: Any, h_target: Any) -> Any:
+def _feature_alignment_loss_torch(h_pred: Any, h_target: Any, weights: Any = None) -> Any:
     import torch
     import torch.nn.functional as F
 
     hp = h_pred.float()
     ht = h_target.detach().float()
-    sl1 = F.smooth_l1_loss(hp, ht, beta=1.0)
-    cos = F.cosine_similarity(hp, ht, dim=-1, eps=1e-8)
-    return sl1 + 0.5 * (1.0 - cos).mean()
+    sl1_tok = F.smooth_l1_loss(hp, ht, beta=1.0, reduction="none").mean(dim=-1)
+    cos_tok = 0.5 * (1.0 - F.cosine_similarity(hp, ht, dim=-1, eps=1e-8))
+    per_tok = sl1_tok + cos_tok
+    if weights is not None:
+        w = weights.float().clamp(min=1e-6)
+        return (w * per_tok).sum() / w.sum().clamp(min=1e-6)
+    return per_tok.mean()
 
 
 def write_mtp_v2_deployment_bundle(export_dir: Path, teacher_repo: str) -> None:
@@ -1825,6 +2049,7 @@ def run_colab_training(args: argparse.Namespace) -> int:
     log(
         f"[Hardware] dev={dev} vram={vram_mib}MiB tier={prof['tier']} dtype={dtype} "
         f"train_shards={n_train_target} lr={args.lr:.2e} r={args.lora_rank} alpha={args.lora_alpha:.1f} "
+        f"vis_beta={args.visual_dep_beta:.2f} vis_cap={args.visual_dep_cap:.1f} "
         f"step_w={[round(w, 3) for w in step_weights]} wall_cap={args.max_wall_min:.1f}m cu_cap={args.cu_cap:.1f}"
     )
 
@@ -1949,12 +2174,47 @@ def run_colab_training(args: argparse.Namespace) -> int:
 
         cap_h.clear()
         in_gpu = {k: (v.to(dev) if hasattr(v, "to") else v) for k, v in in_f.items()}
+        seq_len_f = int(in_f["input_ids"].shape[1])
+        vis_dep_w = np.ones((seq_len_f,), dtype=np.float32)
+        vis_kl_mean = 0.0
         with torch.inference_mode(), torch.amp.autocast("cuda", dtype=dtype, enabled=(dev.type == "cuda")):
             out = teacher(**in_gpu, use_cache=False)
             h_normed = cap_h[0][0].to(torch.bfloat16).cpu()
             logits_all = out.logits[0].float()
             lp_all = torch.log_softmax(logits_all, dim=-1)
             tk_lp, tk_ids = torch.topk(lp_all, k=min(topk_k, lp_all.shape[-1]), dim=-1)
+
+            # MMFlash (Nov 2026) Visual-Dependence Weighting: cheap text-only blind forward pass without image
+            if float(args.visual_dep_beta) > 0.0 and p_len >= 1 and seq_len_f - p_len >= 2:
+                try:
+                    tok_blind = in_f["input_ids"][:, p_len - 1 : seq_len_f - 1].to(dev)
+                    cap_h.clear()
+                    out_blind = teacher(input_ids=tok_blind, use_cache=False)
+                    lp_blind = torch.log_softmax(out_blind.logits[0].float(), dim=-1)
+                    tk_ids_asst = tk_ids[p_len - 1 : seq_len_f - 1]
+                    tk_lp_asst = tk_lp[p_len - 1 : seq_len_f - 1]
+                    lp_blind_tk = torch.gather(lp_blind, dim=-1, index=tk_ids_asst)
+                    p_vis_tk = torch.softmax(tk_lp_asst, dim=-1)
+                    kl_asst = (
+                        (p_vis_tk * (torch.log_softmax(tk_lp_asst, dim=-1) - lp_blind_tk))
+                        .sum(dim=-1)
+                        .clamp(min=0.0)
+                        .cpu()
+                        .numpy()
+                    )
+                    vis_kl_mean = float(np.mean(kl_asst)) if kl_asst.size > 0 else 0.0
+                    w_asst = compute_visual_dependence_weights_np(
+                        kl_asst,
+                        beta=float(args.visual_dep_beta),
+                        scale=float(args.visual_dep_scale),
+                        cap=float(args.visual_dep_cap),
+                        normalize_mean=True,
+                    )
+                    vis_dep_w[p_len - 1 : seq_len_f - 1] = w_asst.astype(np.float32)
+                    del out_blind, lp_blind, tok_blind
+                except Exception as exc:
+                    log(f"[Stage-0] Visual-dependence blind pass fallback for {rec['id']}: {exc}")
+            cap_h.clear()
 
         return {
             "id": rec["id"],
@@ -1964,6 +2224,8 @@ def run_colab_training(args: argparse.Namespace) -> int:
             "h_tgt": h_normed,
             "tk_ids": tk_ids.cpu(),
             "tk_lp": tk_lp.to(torch.float16).cpu(),
+            "vis_dep_w": torch.from_numpy(vis_dep_w),
+            "vis_kl_mean": round(vis_kl_mean, 4),
         }
 
     train_shards: List[Dict[str, Any]] = []
@@ -2016,6 +2278,7 @@ def run_colab_training(args: argparse.Namespace) -> int:
         h_tgt = sh["h_tgt"].to(dev, dtype=dtype)
         tk_ids = sh["tk_ids"].to(dev)
         tk_lp = sh["tk_lp"].to(dev)
+        vis_dep_all = sh["vis_dep_w"].to(dev, dtype=torch.float32) if "vis_dep_w" in sh else torch.ones((int(ids.shape[0]),), device=dev, dtype=torch.float32)
         p_len = int(sh["prompt_len"])
         seq_len = int(ids.shape[0])
         max_t = seq_len - horizon_k - 1
@@ -2059,6 +2322,8 @@ def run_colab_training(args: argparse.Namespace) -> int:
 
             tgt_ids_s = tk_ids[step + 1 : step + 1 + max_t]
             tgt_lp_s = tk_lp[step + 1 : step + 1 + max_t]
+            vis_w_s = vis_dep_all[step + 1 : step + 1 + max_t][asst_slice]
+            kl_tok_w = prefix_w * vis_w_s
             h_asst = h_next[0, asst_slice]
 
             kl_s, k0_s, pred_s, q_s = _tiled_forward_kl_step_torch(
@@ -2066,17 +2331,17 @@ def run_colab_training(args: argparse.Namespace) -> int:
                 lm_head_w,
                 tgt_ids_s[asst_slice],
                 tgt_lp_s[asst_slice],
-                prefix_w,
+                kl_tok_w,
                 vocab_chunk=prof["vocab_chunk"],
                 h_stock_k0=h_stock_k0,
                 lambda_k0_anchor=float(args.lambda_k0_anchor) if step == 0 else 0.0,
             )
 
-            # Teacher hidden-state feature alignment: h_next[t] aligns with teacher h_tgt[t + step + 1]
+            # Teacher hidden-state feature alignment weighted by visual-dependence vis_w_s
             feat_s = torch.zeros((), device=dev, dtype=torch.float32)
             if (not eval_ar) and float(args.lambda_feat) > 0.0:
                 h_teacher_s = h_tgt[step + 1 : step + 1 + max_t][asst_slice]
-                feat_s = float(args.lambda_feat) * _feature_alignment_loss_torch(h_asst, h_teacher_s)
+                feat_s = float(args.lambda_feat) * _feature_alignment_loss_torch(h_asst, h_teacher_s, weights=vis_w_s)
 
             step_loss = sw_k * (kl_s + feat_s) + k0_s
             total_loss = total_loss + step_loss
@@ -2254,6 +2519,9 @@ def run_colab_training(args: argparse.Namespace) -> int:
             "lambda_anchor": float(args.lambda_anchor),
             "lambda_k0_anchor": float(args.lambda_k0_anchor),
             "lambda_feat": float(args.lambda_feat),
+            "visual_dep_beta": float(args.visual_dep_beta),
+            "visual_dep_cap": float(args.visual_dep_cap),
+            "visual_dep_scale": float(args.visual_dep_scale),
             "p_ss_start": float(args.p_ss_start),
             "p_ss_end": float(args.p_ss_end),
             "dpace_rho": float(args.dpace_rho),
@@ -2281,7 +2549,7 @@ def run_colab_training(args: argparse.Namespace) -> int:
 def run_self_test() -> int:
     t0 = time.monotonic()
     log("=== Session E2 v2 (Chandra-OCR-2 Drop-In Stock-MTP Upgrade) CPU Self-Test ===")
-    n_tests = 9
+    n_tests = 10
 
     # Test 1: Zero-Init Residual LoRA (r=16, alpha=16, B=0) exact step-0 identity + Frobenius identity
     rng_np = np.random.default_rng(7)
@@ -2542,13 +2810,84 @@ def run_self_test() -> int:
     assert stop_wall and stop_cu
     log(f"[PASS 8/{n_tests}] 15-tensor model-mtp-dpace-v2.safetensors + vLLM/SGLang/GGUF bundle + budget guard verified")
 
-    # Test 9: Source hygiene (pure ASCII, zero em/en-dashes, zero PII / host paths)
+    # Test 9: MMFlash (Nov 2026) Visual-Dependence Token Weighting KL(p_vis || p_blind) & gradient flow
+    # Tokens 0..2: visually-independent HTML boilerplate (p_vis ~= p_blind -> kl ~= 0)
+    # Tokens 3..5: visually-grounded words/umlauts/LaTeX (p_vis sharply peaked where p_blind is flat/low -> kl >> 1)
+    lp_vis_test = np.full((6, 8), -6.0, dtype=np.float64)
+    lp_vis_test[:, 0] = -0.05
+    lp_blind_test = lp_vis_test.copy()
+    lp_blind_test[3:, 0] = -5.5  # blind text-only model misses visually grounded tokens
+    lp_blind_test[3:, 1:] = -2.1
+    kl_vd = compute_topk_kl_divergence_np(lp_vis_test, lp_blind_test)
+    assert kl_vd[3:].min() > 3.0 and kl_vd[:3].max() < 0.05, f"Unexpected visual-dep KL: {kl_vd}"
+    vd_w = compute_visual_dependence_weights_np(kl_vd, beta=DEFAULT_VISUAL_DEP_BETA, scale=DEFAULT_VISUAL_DEP_SCALE, cap=DEFAULT_VISUAL_DEP_CAP, normalize_mean=True)
+    assert np.isfinite(vd_w).all() and (vd_w > 0.0).all()
+    assert abs(float(np.mean(vd_w)) - 1.0) < 1e-9, f"vis_dep_w mean must be 1.0, got {np.mean(vd_w)}"
+    assert float(vd_w[3:].min()) > 3.0 * float(vd_w[:3].max()), f"vis_dep_w must upweight visual tokens: {vd_w}"
+    # Verify beta=0 identity & NaN/Inf safety
+    vd_zero = compute_visual_dependence_weights_np(np.array([0.0, 5.0, float("nan")]), beta=0.0)
+    assert np.allclose(vd_zero, [1.0, 1.0, 1.0], atol=1e-12)
+    vd_nan = compute_visual_dependence_weights_np(np.array([0.0, float("nan"), 4.0]), beta=2.0, scale=1.0, cap=4.0)
+    assert np.isfinite(vd_nan).all() and abs(float(np.mean(vd_nan)) - 1.0) < 1e-9 and vd_nan[2] > vd_nan[0]
+    # Verify weighted feature-alignment analytical gradient vs central finite differences (< 1e-7)
+    hp_w = rng_np.standard_normal((6, 8))
+    ht_w = rng_np.standard_normal((6, 8))
+    _, g_w_an = feature_alignment_loss_np(hp_w, ht_w, weights=vd_w)
+    g_w_fd = np.zeros_like(hp_w)
+    for r_i in range(6):
+        for c_i in range(8):
+            p_p = hp_w.copy()
+            p_p[r_i, c_i] += 1e-6
+            p_m = hp_w.copy()
+            p_m[r_i, c_i] -= 1e-6
+            g_w_fd[r_i, c_i] = (
+                feature_alignment_loss_np(p_p, ht_w, weights=vd_w)[0]
+                - feature_alignment_loss_np(p_m, ht_w, weights=vd_w)[0]
+            ) / 2e-6
+    assert float(np.max(np.abs(g_w_an - g_w_fd))) < 1e-7, "Weighted feature-alignment gradient mismatch"
+    assert float(np.linalg.norm(g_w_an[3:])) > float(np.linalg.norm(g_w_an[:3])) * 1.5
+    if torch_verified:
+        import torch
+        import torch.nn.functional as F
+
+        h_t = torch.randn(6, 32, requires_grad=True)
+        lm_t = torch.randn(97, 32)
+        tki_t = torch.randint(0, 97, (6, 12))
+        tkl_t = torch.log_softmax(torch.randn(6, 12), dim=-1)
+        h_st_t = torch.randn(6, 32)
+        w_t = torch.from_numpy(vd_w.astype(np.float32))
+        kl_fn, anc_fn, bi_fn, _ = _tiled_forward_kl_step_torch(
+            h_t, lm_t, tki_t, tkl_t, w_t, vocab_chunk=32, h_stock_k0=h_st_t, lambda_k0_anchor=0.25
+        )
+        (0.6 * kl_fn + anc_fn).backward()
+        g_fn = h_t.grad.detach().clone()
+
+        h_ref = h_t.detach().clone().requires_grad_(True)
+        lg_ref = h_ref @ lm_t.t()
+        lp_ref = F.log_softmax(lg_ref, dim=-1).gather(-1, tki_t)
+        wn_ref = w_t / w_t.sum()
+        pt_ref = torch.softmax(tkl_t, dim=-1)
+        kl_ref = (wn_ref * (pt_ref * (tkl_t - lp_ref)).sum(-1)).sum()
+        z_st_ref = (h_st_t @ lm_t.t()).gather(-1, tki_t)
+        pa_ref = torch.softmax(z_st_ref, dim=-1)
+        anc_ref = 0.25 * (wn_ref * (pa_ref * (torch.log_softmax(z_st_ref, dim=-1) - lp_ref)).sum(-1)).sum()
+        (0.6 * kl_ref + anc_ref).backward()
+        assert abs(float(kl_fn.item()) - float(kl_ref.item())) < 1e-5
+        assert abs(float(anc_fn.item()) - float(anc_ref.item())) < 1e-5
+        assert float((g_fn - h_ref.grad).abs().max().item()) < 1e-5
+        assert torch.equal(bi_fn, lg_ref.argmax(dim=-1))
+    log(
+        f"[PASS 9/{n_tests}] MMFlash visual-dependence weighting KL(p_vis||p_blind) "
+        f"(mean=1.0, visual/boilerplate={float(vd_w[3:].mean() / vd_w[:3].mean()):.2f}x, grad verified)"
+    )
+
+    # Test 10: Source hygiene (pure ASCII, zero em/en-dashes, zero PII / host paths)
     src = Path(__file__).read_text(encoding="utf-8")
     assert all(ord(c) < 128 for c in src), "Non-ASCII byte in script source"
     assert "\u2014" not in src and "\u2013" not in src
     assert not re.search(r"/home/[a-zA-Z0-9_]+|192\.168\.|100\.\d+\.\d+\.\d+", src)
     elapsed = time.monotonic() - t0
-    log(f"[PASS 9/{n_tests}] Source hygiene (pure ASCII, 0 dashes, 0 PII) verified | total={elapsed:.2f}s")
+    log(f"[PASS 10/{n_tests}] Source hygiene (pure ASCII, 0 dashes, 0 PII) verified | total={elapsed:.2f}s")
     log(f"=== SESSION E2 v2 (CHANDRA-OCR-2 DROP-IN STOCK-MTP) ALL {n_tests}/{n_tests} SELF-TESTS PASSED ===")
     return 0
 
@@ -2581,6 +2920,9 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap.add_argument("--lambda-anchor", type=float, default=float(os.environ.get("ORION_LAMBDA_ANCHOR", str(DEFAULT_LAMBDA_ANCHOR))))
     ap.add_argument("--lambda-k0-anchor", type=float, default=float(os.environ.get("ORION_LAMBDA_K0_ANCHOR", str(DEFAULT_LAMBDA_K0_ANCHOR))))
     ap.add_argument("--lambda-feat", type=float, default=float(os.environ.get("ORION_LAMBDA_FEAT", str(DEFAULT_LAMBDA_FEAT))))
+    ap.add_argument("--visual-dep-beta", type=float, default=float(os.environ.get("ORION_VISUAL_DEP_BETA", str(DEFAULT_VISUAL_DEP_BETA))))
+    ap.add_argument("--visual-dep-cap", type=float, default=float(os.environ.get("ORION_VISUAL_DEP_CAP", str(DEFAULT_VISUAL_DEP_CAP))))
+    ap.add_argument("--visual-dep-scale", type=float, default=float(os.environ.get("ORION_VISUAL_DEP_SCALE", str(DEFAULT_VISUAL_DEP_SCALE))))
     ap.add_argument("--p-ss-start", type=float, default=float(os.environ.get("ORION_P_SS_START", str(DEFAULT_P_SS_START))))
     ap.add_argument("--p-ss-end", type=float, default=float(os.environ.get("ORION_P_SS_END", str(DEFAULT_P_SS_END))))
     ap.add_argument("--dpace-rho", type=float, default=float(os.environ.get("ORION_DPACE_RHO", str(DEFAULT_DPACE_RHO))))
