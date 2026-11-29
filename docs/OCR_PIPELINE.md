@@ -172,3 +172,21 @@ Point `--url` at any OpenAI-compatible vision server (`Ollama` on `:11434/v1`, `
 ```bash
 rooflab ocr-bench --url http://127.0.0.1:11434/v1 --model qwen2.5vl:7b --prompt-preset markdown --patch-align 28 --concurrency 1,2
 ```
+
+---
+
+## Chandra-OCR-2 Maximum-Stack Kit (`kits/chandra2_rtx3090/`)
+
+For turnkey RTX 3090 (`24 GiB`, `sm_86`) / 4090 / A100 / H100 / `llama.cpp` deployments, [kits/chandra2_rtx3090/](../kits/chandra2_rtx3090/README_RTX3090.md) packages a unified launcher and `ocr-bench`-integrated 5-stage comparator:
+
+- **[`serve_chandra2_maxstack.sh`](../kits/chandra2_rtx3090/serve_chandra2_maxstack.sh):** Single launcher covering all 4 verified stackable profiles (`mmflash-bf16`, `mmflash-w8a16`, `mtp-v2-radix`, `mtp-v2-w8a16`) across `sglang`, `vllm`, and `llamacpp`, with `--dry-run` flag inspection.
+- **[`bench_chandra2_maxstack.py`](../kits/chandra2_rtx3090/bench_chandra2_maxstack.py):** Calls `rooflab ocr-bench` directly to benchmark and compare the 5 multiplicative stages (`Stock BF16` -> `+rooflab Pipeline` -> `+MTP v2 (0B + Radix)` -> `+MMFlash D-PACE` -> `+W8A16 Marlin + MMFlash`) under a strict `0.0%` CER / WER / Table / LaTeX parity gate (`--demo`, `--self-test`, and live `--url` / `--merge-json`).
+
+```bash
+# Inspect exact flags for any serving profile
+./kits/chandra2_rtx3090/serve_chandra2_maxstack.sh --profile mtp-v2-radix --engine vllm --dry-run
+
+# Run offline 5-stage multiplicative demo + zero-CPU self-test
+python3 kits/chandra2_rtx3090/bench_chandra2_maxstack.py --demo
+python3 kits/chandra2_rtx3090/bench_chandra2_maxstack.py --self-test
+```

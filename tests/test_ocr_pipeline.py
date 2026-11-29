@@ -127,14 +127,17 @@ class TestOcrPipeline(unittest.TestCase):
 
     def test_margin_trim_and_loaders_with_optional_pil_and_pdf(self) -> None:
         # Optional PIL test when PIL is available in environment
+        pil_image_mod: Any = None
         try:
-            from PIL import Image
+            from PIL import Image as _pil_img
+
+            pil_image_mod = _pil_img
         except ImportError:
-            Image = None  # type: ignore[assignment]
+            pil_image_mod = None
 
         png = generate_synthetic_ocr_png(0, width=560, height=784)
-        if Image is not None:
-            with Image.open(io.BytesIO(png)) as im:
+        if pil_image_mod is not None:
+            with pil_image_mod.open(io.BytesIO(png)) as im:
                 self.assertEqual(im.size, (560, 784))
 
             trimmed_bytes, orig_sz, new_sz, did_trim = trim_image_margins(
@@ -197,13 +200,13 @@ class TestOcrPipeline(unittest.TestCase):
                     load_ocr_pages(p_pdf)
 
             # Mocked pypdfium2 loader & renderer
-            if Image is not None:
+            if pil_image_mod is not None:
                 class _FakeBitmap:
                     def __init__(self, p_idx: int) -> None:
                         self.p_idx = p_idx
 
                     def to_pil(self) -> Any:
-                        return Image.open(io.BytesIO(generate_synthetic_ocr_png(self.p_idx, 280, 392)))
+                        return pil_image_mod.open(io.BytesIO(generate_synthetic_ocr_png(self.p_idx, 280, 392)))
 
                 class _FakePdfPage:
                     def __init__(self, p_idx: int) -> None:

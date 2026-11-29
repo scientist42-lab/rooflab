@@ -68,6 +68,44 @@ python3 bench_chandra2_rtx3090.py --url http://127.0.0.1:30000/v1 --label "W8A16
 
 - Pass `--image page.png` (or a folder of pages) to test your own scans, `--merge-json run1.json --merge-json run2.json --merge-only` to assemble the 4-way comparison table (`Stock BF16` vs `W8A16 Marlin` vs `W8A16 + MMFlash` vs `W8A16 + Native MTP`), or `--self-test` for a pure-CPU sanity check.
 
+---
+
+## Maximum-Stack Matrix (`serve_chandra2_maxstack.sh` + `bench_chandra2_maxstack.py`)
+
+Stack **async prefetch (`PrefetchPageQueue`) + conservative margin trim + `28px` patch grid + live repeat-loop guard** (`rooflab ocr-bench`) on top of `MMFlash` or `MTP v2 + RadixAttention` with strict `0.0%` CER / WER / Table / LaTeX parity gating:
+
+| `--profile` | Engines | Drafter & Cache Stack | Best For |
+| :--- | :--- | :--- | :--- |
+| **`mmflash-bf16`** | `sglang`, `vllm` | `100%` lossless BF16 + `Scientist42/chandra-ocr-2-mmflash-dpace` (`B=16`) | Exact zero-quantization single/low-batch peak accuracy & speed |
+| **`mmflash-w8a16`** | `sglang`, `vllm` | `W8A16 Marlin` (`compressed-tensors`) + `MMFlash D-PACE` (`B=16`) | Peak `sm_86` `24 GiB` decode throughput + extra KV headroom |
+| **`mtp-v2-radix`** | `sglang`, `vllm`, `llamacpp` | `Scientist42/chandra-ocr-2-mtp-dpace-v2` (`0 B` extra VRAM) + `RadixAttention` / Prefix Cache | High-concurrency `N >= 4` multi-page batches & GGUF (`--mtp`) |
+| **`mtp-v2-w8a16`** | `sglang`, `vllm`, `llamacpp` | `W8A16 Marlin` (`Q4_K_M` on GGUF) + `MTP v2` + `RadixAttention` | Maximum `N=4..8` batched pages/min on `24 GiB` GPUs |
+
+### 1-Command Launch & `rooflab ocr-bench` Audit
+
+```bash
+# Inspect exact flags for any profile without launching (--dry-run)
+./serve_chandra2_maxstack.sh --profile mmflash-bf16 --engine sglang --port 8000 --dry-run
+./serve_chandra2_maxstack.sh --profile mtp-v2-radix --engine vllm --port 8000 --dry-run
+./serve_chandra2_maxstack.sh --profile mtp-v2-radix --engine llamacpp --port 8080 --dry-run
+
+# Launch serving stack (example: Option 1 MMFlash BF16 on SGLang)
+./serve_chandra2_maxstack.sh --profile mmflash-bf16 --engine sglang --port 8000
+
+# Offline 5-stage multiplicative demo + zero-CPU self-test
+python3 bench_chandra2_maxstack.py --demo
+python3 bench_chandra2_maxstack.py --self-test
+
+# Live 5-stage benchmark + strict 0.0% CER gate against Stock BF16 baseline
+python3 bench_chandra2_maxstack.py \
+  --url http://127.0.0.1:8000/v1 \
+  --stage "+MMFlash D-PACE" \
+  --baseline-json stock_bf16.json \
+  --max-cer-pct 0.0 \
+  --out-json maxstack_cand.json \
+  --out-md maxstack_cand.md
+```
+
 ## Integrity Verification
 
 ```bash
