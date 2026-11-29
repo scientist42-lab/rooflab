@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import statistics
 import time
 from typing import Any, Mapping, Sequence
@@ -60,8 +61,12 @@ _SAFETY_BREACH_TOKENS = (
 )
 
 
+_CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
+
+
 def _ascii_clean(text: Any) -> str:
     s = str(text or "").replace("\u2014", "-").replace("\u2013", "-").replace("\t", " ")
+    s = _CTRL_CHARS_RE.sub(" ", s)
     return s.encode("ascii", errors="replace").decode("ascii")
 
 
@@ -186,25 +191,57 @@ def _extract_aa_info(obj: Mapping[str, Any]) -> dict[str, Any] | None:
     return None
 
 
-def _extract_arm(run: Mapping[str, Any], override_label: str | None, fallback_label: str) -> dict[str, Any]:
+def _extract_arm(
+    run: Mapping[str, Any],
+    override_label: str | None,
+    fallback_label: str,
+    *,
+    allow_swap: bool = False,
+) -> dict[str, Any]:
     schema = detect_run_schema(run)
     metrics: dict[str, float | None] = {m["key"]: None for m in COMPARE_METRIC_SPECS}
     samples: dict[str, list[float]] = {}
     provenance = "UNKNOWN"
     aa_info: dict[str, Any] | None = None
-    engine = str(run.get("engine") or "")
+    ea_top = run.get("engine_adapter")
+    engine = str(
+        (ea_top.get("engine") if isinstance(ea_top, Mapping) else None)
+        or run.get("engine")
+        or run.get("engine_preference")
+        or ""
+    )
     model_name = str(run.get("model") or "")
     hardware_name = str(run.get("hardware") or "")
     verdict_raw = str(run.get("verdict") or "")
-    explicit_void = bool(run.get("void", False))
+    explicit_void = bool(run.get("void", False) or run.get("safety_void") is True)
     failure_reasons: list[str] = [str(r) for r in (run.get("failure_reasons") or [])]
+
+    def _read_safety_num(raw_val: Any, tag: str) -> float | None:
+        if raw_val is None:
+            return None
+        if isinstance(raw_val, bool):
+            failure_reasons.append(f"INVALID_{tag}_NONNUMERIC")
+            return None
+        try:
+            f = float(raw_val)
+        except (TypeError, ValueError):
+            failure_reasons.append(f"INVALID_{tag}_NONNUMERIC")
+            return None
+        if not math.isfinite(f):
+            failure_reasons.append(f"INVALID_{tag}_NONFINITE")
+            return None
+        if f < 0.0:
+            failure_reasons.append(f"INVALID_{tag}_NEGATIVE: {f}")
+            return None
+        return f
+
     vram_cap = _to_float(run.get("vram_cap_mib"))
     gtt_cap = _to_float(run.get("gtt_cap_mib"))
-    peak_gtt: float | None = _to_float(run.get("peak_gtt_mib"))
+    peak_gtt: float | None = _read_safety_num(run.get("peak_gtt_mib"), "GTT")
 
     if schema == "bench-api":
         levels = [lv for lv in (run.get("levels") or []) if isinstance(lv, Mapping)]
-        levels_sorted = sorted(levels, key=lambda lv: int(lv.get("concurrency") or 1))
+        levels_sorted = sorted(levels, key=lambda lv: _to_float(lv.get("concurrency")) or 1.0)
         lv0 = levels_sorted[0] if levels_sorted else {}
         mem = run.get("memory") or {}
         rv = run.get("roofline_verdict") or {}
@@ -220,19 +257,25 @@ def _extract_arm(run: Mapping[str, Any], override_label: str | None, fallback_la
         elif metrics["tg_tps"] is not None and metrics["tg_tps"] > 0.0:
             metrics["tpot_ms"] = round(1000.0 / float(metrics["tg_tps"]), 4)
         metrics["itl_p95_ms"] = _to_float(lv0.get("itl_p95_ms"))
-        metrics["peak_vram_mib"] = _to_float(mem.get("peak_vram_mib"))
-        if peak_gtt is None:
-            peak_gtt = _to_float(mem.get("peak_gtt_mib"))
+        metrics["peak_vram_mib"] = _read_safety_num(mem.get("peak_vram_mib"), "VRAM")
+        if peak_gtt is None and "peak_gtt_mib" in mem:
+            peak_gtt = _read_safety_num(mem.get("peak_gtt_mib"), "GTT")
         if metrics["peak_vram_mib"] is None and peak_gtt is not None:
             metrics["peak_vram_mib"] = peak_gtt
-        vm_sw = _to_float(run.get("vm_swap_kb"))
-        if vm_sw is None:
-            vm_sw = _to_float(run.get("max_swap_delta_kb"))
-        if vm_sw is None:
-            vm_sw = _to_float(mem.get("vm_swap_kb"))
-        if vm_sw is None and mem:
-            vm_sw = 0.0
-        metrics["vm_swap_kb"] = vm_sw
+        if vram_cap is None:
+            vram_cap = _to_float(mem.get("vram_cap_mib"))
+        if gtt_cap is None:
+            gtt_cap = _to_float(mem.get("gtt_cap_mib"))
+
+        if "vm_swap_kb" in run:
+            raw_sw = run.get("vm_swap_kb")
+        elif "max_swap_delta_kb" in run:
+            raw_sw = run.get("max_swap_delta_kb")
+        else:
+            raw_sw = mem.get("vm_swap_kb")
+        metrics["vm_swap_kb"] = _read_safety_num(raw_sw, "VMSWAP")
+        if mem.get("swap_breach") or mem.get("vram_breach") or mem.get("gtt_breach"):
+            explicit_void = True
         metrics["pct_silicon_ceiling"] = _to_float(
             run.get("pct_silicon_ceiling") or run.get("pct_of_silicon_ceiling") or rv.get("pct_silicon_ceiling")
         )
@@ -287,16 +330,18 @@ def _extract_arm(run: Mapping[str, Any], override_label: str | None, fallback_la
                 pp_rows = pref_pp
 
         if tg_rows:
-            tg_vals = [float(r["avg_ts"]) for r in tg_rows]
-            metrics["tg_tps"] = round(_median(tg_vals), 4)
+            tg_vals = [v for v in (_to_float(r.get("avg_ts")) for r in tg_rows) if v is not None]
+            if tg_vals:
+                metrics["tg_tps"] = round(_median(tg_vals), 4)
             tg_samp: list[float] = []
             for r in tg_rows:
                 tg_samp.extend(_to_float_list(r.get("samples_ts")))
             if len(tg_samp) >= 2:
                 samples["tg_tps"] = tg_samp
         if pp_rows:
-            pp_vals = [float(r["avg_ts"]) for r in pp_rows]
-            metrics["pp_tps"] = round(_median(pp_vals), 4)
+            pp_vals = [v for v in (_to_float(r.get("avg_ts")) for r in pp_rows) if v is not None]
+            if pp_vals:
+                metrics["pp_tps"] = round(_median(pp_vals), 4)
             pp_samp: list[float] = []
             for r in pp_rows:
                 pp_samp.extend(_to_float_list(r.get("samples_ts")))
@@ -312,19 +357,21 @@ def _extract_arm(run: Mapping[str, Any], override_label: str | None, fallback_la
         metrics["ttft_ms"] = _to_float(run.get("ttft_ms"))
         metrics["itl_p95_ms"] = _to_float(run.get("itl_p95_ms"))
 
-        pv = _to_float(run.get("peak_vram_mib"))
-        if pv is None:
+        pv = _read_safety_num(run.get("peak_vram_mib"), "VRAM")
+        if run.get("peak_vram_mib") is None and pv is None:
             v_tot = _to_float(gdev.get("total_vram_mib"))
             v_free = _to_float(gdev.get("free_vram_mib"))
             if v_tot is not None and v_free is not None and v_tot >= v_free:
                 pv = round(v_tot - v_free, 1)
         metrics["peak_vram_mib"] = pv
-        vm_sw = _to_float(run.get("vm_swap_kb"))
-        if vm_sw is None:
-            vm_sw = _to_float(run.get("max_swap_delta_kb"))
-        if vm_sw is None and "swap_used_mib" in hmeta:
-            # Host swap_used_mib is reported separately; process VmSwap defaults to 0 unless breached
-            vm_sw = 0.0
+
+        raw_sw = run.get("vm_swap_kb") if "vm_swap_kb" in run else run.get("max_swap_delta_kb")
+        vm_sw = _read_safety_num(raw_sw, "VMSWAP")
+        host_sw_mib = _read_safety_num(hmeta.get("swap_used_mib"), "VMSWAP")
+        if host_sw_mib is not None and host_sw_mib > 0.0 and not allow_swap:
+            failure_reasons.append(f"VMSWAP_HOST_ACTIVE: {host_sw_mib:.1f} MiB > 0 MiB")
+        if vm_sw is None and host_sw_mib is not None and host_sw_mib > 0.0:
+            vm_sw = round(host_sw_mib * 1024.0, 1)
         metrics["vm_swap_kb"] = vm_sw
         metrics["pct_silicon_ceiling"] = _to_float(run.get("pct_silicon_ceiling") or run.get("pct_of_silicon_ceiling"))
 
@@ -377,25 +424,35 @@ def _extract_arm(run: Mapping[str, Any], override_label: str | None, fallback_la
         metrics["pp_tps"] = _to_float(run.get("pp_tps") or st2.get("pp_tps"))
         metrics["ttft_ms"] = _to_float(run.get("ttft_ms") or st2.get("ttft_ms"))
         metrics["itl_p95_ms"] = _to_float(run.get("itl_p95_ms") or st2.get("itl_p95_ms"))
-        pv = _to_float(st2.get("peak_vram_mib"))
-        if pv is None or (not executed and pv == 0.0):
-            pv = _to_float(pareto0.get("vram_mib"))
+        raw_pv = st2.get("peak_vram_mib")
+        pv = _read_safety_num(raw_pv, "VRAM")
+        if raw_pv is None or (not executed and pv == 0.0):
+            pv = _read_safety_num(pareto0.get("vram_mib"), "VRAM")
         metrics["peak_vram_mib"] = pv
-        if peak_gtt is None:
-            peak_gtt = _to_float(st2.get("peak_gtt_mib"))
+        if peak_gtt is None and "peak_gtt_mib" in st2:
+            peak_gtt = _read_safety_num(st2.get("peak_gtt_mib"), "GTT")
         if gtt_cap is None:
             gtt_cap = _to_float(mem0.get("gtt_total_mib"))
         if vram_cap is None:
             vram_cap = _to_float(mem0.get("usable_gpu_mib"))
-        metrics["vm_swap_kb"] = _to_float(st2.get("max_swap_delta_kb") if st2.get("max_swap_delta_kb") is not None else run.get("vm_swap_kb"))
+        raw_sw = st2.get("max_swap_delta_kb") if "max_swap_delta_kb" in st2 else run.get("vm_swap_kb")
+        metrics["vm_swap_kb"] = _read_safety_num(raw_sw, "VMSWAP")
         metrics["pct_silicon_ceiling"] = _to_float(bn.get("pct_of_silicon_ceiling"))
 
         provenance = "MEAS" if executed else "PRIOR"
         aa_info = _extract_aa_info(st2) or _extract_aa_info(run)
-        engine = str((st1.get("selected_knobs") or {}).get("engine") or engine or "llamacpp")
+        ea_st1 = st1.get("engine_adapter")
+        engine = str(
+            (ea_top.get("engine") if isinstance(ea_top, Mapping) else None)
+            or (ea_st1.get("engine") if isinstance(ea_st1, Mapping) else None)
+            or (st1.get("selected_knobs") or {}).get("engine")
+            or engine
+            or st1.get("engine_preference")
+            or "llamacpp"
+        )
         model_name = str(ms.get("name") or model_name)
         hardware_name = str(st0.get("gpu_name") or st0.get("profile_name") or hardware_name)
-        if st2.get("void") is True or str(st2.get("verdict") or "").upper() == "VOID":
+        if st2.get("void") is True or str(st2.get("verdict") or "").upper() == "VOID" or st2.get("safety_void") is True:
             explicit_void = True
         if isinstance(st2.get("safety_void"), Mapping) and st2["safety_void"].get("void"):
             explicit_void = True
@@ -418,10 +475,9 @@ def _extract_arm(run: Mapping[str, Any], override_label: str | None, fallback_la
         metrics["pp_tps"] = _to_float(run.get("pp_tps"))
         metrics["ttft_ms"] = _to_float(run.get("ttft_ms"))
         metrics["itl_p95_ms"] = _to_float(run.get("itl_p95_ms"))
-        metrics["peak_vram_mib"] = _to_float(run.get("peak_vram_mib"))
-        metrics["vm_swap_kb"] = _to_float(
-            run.get("max_swap_delta_kb") if run.get("max_swap_delta_kb") is not None else run.get("vm_swap_kb")
-        )
+        metrics["peak_vram_mib"] = _read_safety_num(run.get("peak_vram_mib"), "VRAM")
+        raw_sw = run.get("max_swap_delta_kb") if "max_swap_delta_kb" in run else run.get("vm_swap_kb")
+        metrics["vm_swap_kb"] = _read_safety_num(raw_sw, "VMSWAP")
         metrics["pct_silicon_ceiling"] = _to_float(run.get("pct_silicon_ceiling") or run.get("pct_of_silicon_ceiling"))
         provenance = _norm_prov(run.get("provenance") or ("MEAS" if (vals or stats_d) else "UNKNOWN"))
         aa_info = _extract_aa_info(run)
@@ -431,18 +487,22 @@ def _extract_arm(run: Mapping[str, Any], override_label: str | None, fallback_la
     elif schema == "fit":
         models = [m for m in (run.get("models") or []) if isinstance(m, Mapping)]
         runnable = [m for m in models if m.get("placement_mode") != "OOM"]
-        best = max(runnable, key=lambda m: float(m.get("pred_tg_tps") or 0.0)) if runnable else (models[0] if models else {})
+        best = max(runnable, key=lambda m: _to_float(m.get("pred_tg_tps")) or 0.0) if runnable else (models[0] if models else {})
         metrics["tg_tps"] = _to_float(best.get("pred_tg_tps"))
         metrics["pp_tps"] = _to_float(best.get("pred_pp_tps"))
         if metrics["tg_tps"] is not None and metrics["tg_tps"] > 0.0:
             metrics["tpot_ms"] = round(1000.0 / float(metrics["tg_tps"]), 4)
-        metrics["peak_vram_mib"] = _to_float(best.get("vram_used_mib"))
-        metrics["vm_swap_kb"] = 0.0 if best else None
+        metrics["peak_vram_mib"] = _read_safety_num(best.get("vram_used_mib"), "VRAM")
+        metrics["vm_swap_kb"] = _read_safety_num(run.get("vm_swap_kb"), "VMSWAP")
         metrics["pct_silicon_ceiling"] = _to_float(best.get("pct_silicon_ceiling"))
         hw = run.get("hardware") or {}
         provenance = _norm_prov(hw.get("provenance") or "PRIOR")
         hardware_name = str(hw.get("name") or hardware_name)
         model_name = str(best.get("model_name") or model_name)
+        recs = run.get("engine_recommendations") or []
+        rec0_eng = recs[0].get("engine") if (isinstance(recs, list) and recs and isinstance(recs[0], Mapping)) else None
+        if not engine:
+            engine = str(best.get("recommended_engine") or rec0_eng or "llamacpp")
 
     else:
         metrics["tg_tps"] = _to_float(run.get("tg_tps") if run.get("tg_tps") is not None else run.get("tok_s") or run.get("decode_tps"))
@@ -452,8 +512,10 @@ def _extract_arm(run: Mapping[str, Any], override_label: str | None, fallback_la
         if metrics["tpot_ms"] is None and metrics["tg_tps"] is not None and metrics["tg_tps"] > 0.0:
             metrics["tpot_ms"] = round(1000.0 / float(metrics["tg_tps"]), 4)
         metrics["itl_p95_ms"] = _to_float(run.get("itl_p95_ms"))
-        metrics["peak_vram_mib"] = _to_float(run.get("peak_vram_mib") if run.get("peak_vram_mib") is not None else run.get("vram_mib"))
-        metrics["vm_swap_kb"] = _to_float(run.get("vm_swap_kb") if run.get("vm_swap_kb") is not None else run.get("max_swap_delta_kb"))
+        raw_pv = run.get("peak_vram_mib") if "peak_vram_mib" in run else run.get("vram_mib")
+        metrics["peak_vram_mib"] = _read_safety_num(raw_pv, "VRAM")
+        raw_sw = run.get("vm_swap_kb") if "vm_swap_kb" in run else run.get("max_swap_delta_kb")
+        metrics["vm_swap_kb"] = _read_safety_num(raw_sw, "VMSWAP")
         metrics["pct_silicon_ceiling"] = _to_float(run.get("pct_silicon_ceiling") or run.get("pct_of_silicon_ceiling"))
         for skey in ("tg_tps", "pp_tps", "ttft_ms", "tpot_ms", "itl_p95_ms"):
             s_arr = _to_float_list(run.get(f"{skey}_samples"))
@@ -475,7 +537,7 @@ def _extract_arm(run: Mapping[str, Any], override_label: str | None, fallback_la
         peak_gtt_mib=peak_gtt,
         gtt_cap_mib=gtt_cap,
         failure_reasons=failure_reasons,
-        allow_swap=bool(run.get("allow_swap", False)),
+        allow_swap=bool(allow_swap),
     )
 
     label = override_label or str(run.get("label") or engine or model_name or fallback_label)
@@ -690,10 +752,11 @@ def compare_runs(
     *,
     label_a: str | None = None,
     label_b: str | None = None,
+    allow_swap: bool = False,
 ) -> dict[str, Any]:
     """Compare two benchmark / probe / autopilot / AB-gate reports with VOID safety propagation."""
-    arm_a = _extract_arm(run_a, label_a, "Arm A")
-    arm_b = _extract_arm(run_b, label_b, "Arm B")
+    arm_a = _extract_arm(run_a, label_a, "Arm A", allow_swap=allow_swap)
+    arm_b = _extract_arm(run_b, label_b, "Arm B", allow_swap=allow_swap)
 
     void_reasons: list[str] = []
     for r in arm_a["void_reasons"]:

@@ -23,17 +23,28 @@ Flags physical bottlenecks directly for optimization agents:
 
 from __future__ import annotations
 
+import ctypes
 import math
 import os
-import resource
+import platform
 import shutil
 import statistics
+import struct
 import subprocess
+import sys
 import threading
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Sequence
+
+resource: Any = None
+try:
+    import resource as _resource
+
+    resource = _resource
+except ImportError:
+    resource = None
 
 from .stats_gate import build_balanced_ab_schedule, sample_telemetry
 
@@ -76,6 +87,18 @@ MIN_WARMUP_TOKENS_T2_FLOOR: int = 128
 DEFAULT_VRAM_POLL_INTERVAL_MS: int = 500
 MIN_SAFE_VRAM_POLL_INTERVAL_MS: int = 250
 
+_SYS_PERF_EVENT_OPEN_X86_64: int = 298
+_PERF_TYPE_HARDWARE: int = 0
+_PERF_FLAG_FD_CLOEXEC: int = 8
+_PERF_HW_EVENTS: tuple[tuple[int, str], ...] = (
+    (0, "cycles:u"),
+    (1, "instructions:u"),
+    (2, "cache-references:u"),
+    (3, "cache-misses:u"),
+    (4, "branches:u"),
+    (5, "branch-misses:u"),
+)
+
 
 def _sanitize_finite(obj: Any) -> Any:
     """Replace any non-finite float with None for strict JSON safety."""
@@ -99,16 +122,27 @@ def _to_finite_float(val: Any) -> float | None:
 
 
 @dataclass
+class QuiescenceReport:
+    quiescent: bool
+    verdict: str  # QUIESCENT | VOID_NOISE
+    other_cpu_busy_pct: float | None = None
+    gpu_util_pct: float | None = None
+    waited_s: float = 0.0
+    attempts: int = 1
+    reason: str = ""
+
+
+@dataclass
 class PerfGateReport:
     command: list[str]
-    backend: str  # perf_stat or rusage_fallback
+    backend: str  # perf_stat, perf_event_open, or rusage_fallback
     returncode: int
     wall_time_s: float
-    user_time_s: float
-    sys_time_s: float
-    peak_rss_mib: float
-    voluntary_ctx_sw: int
-    involuntary_ctx_sw: int
+    user_time_s: float | None
+    sys_time_s: float | None
+    peak_rss_mib: float | None
+    voluntary_ctx_sw: int | None
+    involuntary_ctx_sw: int | None
     counters: dict[str, float] = field(default_factory=dict)
     ipc: float | None = None
     cache_miss_rate_pct: float | None = None
@@ -136,6 +170,11 @@ class PerfGateReport:
     child_majflt_delta: int = 0
     proc_majflt_last: int | None = None
     page_cache_headroom: dict[str, Any] | None = None
+    ddr4_read_gbps: float | None = None
+    ddr4_write_gbps: float | None = None
+    ddr4_total_gbps: float | None = None
+    rapl_dram_watts: float | None = None
+    quiescence: dict[str, Any] | None = None
 
 
 @dataclass
@@ -373,7 +412,7 @@ def parse_perf_stat_csv(stderr_text: str) -> dict[str, float]:
 def diagnose_counters(
     counters: dict[str, float],
     wall_time_s: float,
-    involuntary_ctx_sw: int,
+    involuntary_ctx_sw: int | None,
     cpu_min_mhz: float | None,
     cpu_max_mhz: float | None,
     gpu_min_mhz: float | None,
@@ -449,7 +488,7 @@ def diagnose_counters(
             f"(ratio {gpu_min_mhz / gpu_max_mhz:.2f} < 0.90)."
         )
 
-    if wall_time_s > 0.1 and (involuntary_ctx_sw / wall_time_s) > 200.0:
+    if wall_time_s > 0.1 and involuntary_ctx_sw is not None and (involuntary_ctx_sw / wall_time_s) > 200.0:
         diags.append(
             f"OS_CONTENTION_CTX_SW: {involuntary_ctx_sw / wall_time_s:.0f} involuntary ctx-sw/s; "
             "verify background load and thread count."
@@ -497,6 +536,751 @@ def diagnose_counters(
     return ipc, cmiss_pct, bmiss_pct, diags
 
 
+def _read_proc_stat_cpu(proc_stat_path: str | Path = "/proc/stat") -> tuple[int, int] | None:
+    """Read aggregate CPU (total_ticks, idle_ticks) from /proc/stat."""
+    try:
+        text = Path(proc_stat_path).read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return None
+    for line in text.splitlines():
+        if not line.startswith("cpu "):
+            continue
+        parts = line.split()[1:]
+        if len(parts) < 4:
+            return None
+        try:
+            vals = [int(p) for p in parts[:8]]
+        except ValueError:
+            return None
+        idle = vals[3] + (vals[4] if len(vals) > 4 else 0)
+        total = sum(vals)
+        return total, idle
+    return None
+
+
+def _read_pid_cpu_ticks(pid: int | None, proc_root: str | Path = "/proc") -> int | None:
+    """Read cumulative utime + stime ticks for target PID from /proc/<pid>/stat."""
+    if pid is None or int(pid) <= 0:
+        return None
+    p = Path(proc_root) / str(int(pid)) / "stat"
+    try:
+        raw = p.read_text(encoding="utf-8", errors="ignore").strip()
+    except OSError:
+        return None
+    rparen = raw.rfind(")")
+    if rparen < 0:
+        return None
+    fields = raw[rparen + 1 :].strip().split()
+    if len(fields) <= 12:
+        return None
+    try:
+        return max(0, int(fields[11]) + int(fields[12]))
+    except ValueError:
+        return None
+
+
+def _probe_live_gpu_util_pct() -> float | None:
+    """Best-effort zero-sudo GPU utilization % via NVML sidecar or nvidia-smi."""
+    try:
+        from .hw_probe_v2 import NvmlSidecar
+
+        nv = NvmlSidecar(0)
+        if nv.open():
+            try:
+                snap = nv.sample()
+                val = _to_finite_float(snap.get("gpu_util_pct"))
+                if val is not None:
+                    return val
+            finally:
+                nv.close()
+    except Exception:
+        pass
+
+    smi = shutil.which("nvidia-smi")
+    if smi:
+        try:
+            res = subprocess.run(
+                [smi, "--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"],
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+                check=False,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                vals = []
+                for line in res.stdout.strip().splitlines():
+                    v = _to_finite_float(line.strip())
+                    if v is not None:
+                        vals.append(v)
+                if vals:
+                    return max(vals)
+        except Exception:
+            pass
+    return None
+
+
+def check_host_quiescence(
+    *,
+    sample_s: float = 0.25,
+    max_other_cpu_pct: float = 10.0,
+    max_gpu_util_pct: float = 5.0,
+    target_pid: int | None = None,
+    proc_stat_path: str | Path = "/proc/stat",
+    proc_root: str | Path = "/proc",
+    gpu_util_fn: Callable[[], float | None] | None = None,
+    sleep_fn: Callable[[float], Any] | None = None,
+) -> QuiescenceReport:
+    """Measure background CPU busy % (excluding optional target PID) and GPU util %."""
+    sleeper = sleep_fn or time.sleep
+    win = max(0.0, float(sample_s))
+    cpu0 = _read_proc_stat_cpu(proc_stat_path)
+    pid0 = _read_pid_cpu_ticks(target_pid, proc_root=proc_root) if cpu0 is not None else None
+    if cpu0 is not None and win > 0.0:
+        sleeper(win)
+    cpu1 = _read_proc_stat_cpu(proc_stat_path) if cpu0 is not None else None
+    pid1 = _read_pid_cpu_ticks(target_pid, proc_root=proc_root) if cpu1 is not None else None
+
+    other_cpu_busy_pct: float | None = None
+    if cpu0 is not None and cpu1 is not None:
+        d_total = max(0, cpu1[0] - cpu0[0])
+        d_idle = max(0, cpu1[1] - cpu0[1])
+        d_busy = max(0, d_total - d_idle)
+        d_pid = max(0, pid1 - pid0) if (pid0 is not None and pid1 is not None) else 0
+        d_other = max(0, d_busy - d_pid)
+        other_cpu_busy_pct = round((100.0 * d_other / d_total) if d_total > 0 else 0.0, 2)
+
+    gpu_util_pct: float | None = None
+    try:
+        raw_gpu = gpu_util_fn() if gpu_util_fn is not None else _probe_live_gpu_util_pct()
+        gpu_util_pct = _to_finite_float(raw_gpu)
+        if gpu_util_pct is not None:
+            gpu_util_pct = round(max(0.0, gpu_util_pct), 2)
+    except Exception:
+        gpu_util_pct = None
+
+    if other_cpu_busy_pct is None and gpu_util_pct is None:
+        return QuiescenceReport(
+            quiescent=True,
+            verdict="QUIESCENT",
+            other_cpu_busy_pct=None,
+            gpu_util_pct=None,
+            waited_s=0.0,
+            attempts=1,
+            reason="sensors_unavailable",
+        )
+
+    violations: list[str] = []
+    if other_cpu_busy_pct is not None and other_cpu_busy_pct > float(max_other_cpu_pct):
+        violations.append(f"other_cpu_busy_pct={other_cpu_busy_pct:.2f}%>{float(max_other_cpu_pct):.1f}%")
+    if gpu_util_pct is not None and gpu_util_pct > float(max_gpu_util_pct):
+        violations.append(f"gpu_util_pct={gpu_util_pct:.2f}%>{float(max_gpu_util_pct):.1f}%")
+
+    if violations:
+        return QuiescenceReport(
+            quiescent=False,
+            verdict="VOID_NOISE",
+            other_cpu_busy_pct=other_cpu_busy_pct,
+            gpu_util_pct=gpu_util_pct,
+            waited_s=0.0,
+            attempts=1,
+            reason="; ".join(violations),
+        )
+    return QuiescenceReport(
+        quiescent=True,
+        verdict="QUIESCENT",
+        other_cpu_busy_pct=other_cpu_busy_pct,
+        gpu_util_pct=gpu_util_pct,
+        waited_s=0.0,
+        attempts=1,
+        reason="host_quiescent",
+    )
+
+
+def wait_for_host_quiescence(
+    *,
+    max_other_cpu_pct: float = 10.0,
+    max_gpu_util_pct: float = 5.0,
+    max_wait_s: float = 30.0,
+    poll_interval_s: float = 1.0,
+    sample_s: float = 0.25,
+    target_pid: int | None = None,
+    proc_stat_path: str | Path = "/proc/stat",
+    proc_root: str | Path = "/proc",
+    gpu_util_fn: Callable[[], float | None] | None = None,
+    sleep_fn: Callable[[float], Any] | None = None,
+    monotonic_fn: Callable[[], float] | None = None,
+) -> QuiescenceReport:
+    """Poll host quiescence until CPU/GPU noise settles or max_wait_s expires."""
+    sleeper = sleep_fn or time.sleep
+    mono = monotonic_fn or time.monotonic
+    t_start = float(mono())
+    budget = max(0.0, float(max_wait_s))
+    poll_step = max(0.0, float(poll_interval_s))
+    attempts = 0
+
+    while True:
+        attempts += 1
+        rep = check_host_quiescence(
+            sample_s=sample_s,
+            max_other_cpu_pct=max_other_cpu_pct,
+            max_gpu_util_pct=max_gpu_util_pct,
+            target_pid=target_pid,
+            proc_stat_path=proc_stat_path,
+            proc_root=proc_root,
+            gpu_util_fn=gpu_util_fn,
+            sleep_fn=sleeper,
+        )
+        elapsed = max(0.0, float(mono()) - t_start)
+        if rep.quiescent or elapsed >= budget:
+            return QuiescenceReport(
+                quiescent=rep.quiescent,
+                verdict=rep.verdict,
+                other_cpu_busy_pct=rep.other_cpu_busy_pct,
+                gpu_util_pct=rep.gpu_util_pct,
+                waited_s=round(elapsed, 3),
+                attempts=attempts,
+                reason=rep.reason,
+            )
+        step = min(poll_step, max(0.0, budget - elapsed))
+        if step <= 0.0:
+            return QuiescenceReport(
+                quiescent=rep.quiescent,
+                verdict=rep.verdict,
+                other_cpu_busy_pct=rep.other_cpu_busy_pct,
+                gpu_util_pct=rep.gpu_util_pct,
+                waited_s=round(elapsed, 3),
+                attempts=attempts,
+                reason=rep.reason,
+            )
+        sleeper(step)
+
+
+def evaluate_observer_overhead(
+    tps_without_observer: Sequence[float],
+    tps_with_observer: Sequence[float],
+    *,
+    budget_pct: float = 0.3,
+) -> dict[str, Any]:
+    """Compare paired A/A throughput without vs with telemetry observer under budget_pct."""
+    b_pct = float(budget_pct)
+    if not math.isfinite(b_pct) or b_pct < 0.0:
+        raise ValueError(f"budget_pct must be finite and >= 0, got {budget_pct!r}")
+    without_vals = [float(x) for x in tps_without_observer]
+    with_vals = [float(x) for x in tps_with_observer]
+    if not without_vals or len(without_vals) != len(with_vals):
+        raise ValueError("tps_without_observer and tps_with_observer must be non-empty paired sequences of equal length")
+    for v in (*without_vals, *with_vals):
+        if not math.isfinite(v) or v <= 0.0:
+            raise ValueError(f"All throughput samples must be finite positive numbers, got {v!r}")
+
+    mean_wo = statistics.fmean(without_vals)
+    mean_w = statistics.fmean(with_vals)
+    med_wo = statistics.median(without_vals)
+    med_w = statistics.median(with_vals)
+    mean_delta_pct = ((mean_w - mean_wo) / mean_wo) * 100.0
+    med_delta_pct = ((med_w - med_wo) / med_wo) * 100.0
+    passed = bool(abs(mean_delta_pct) <= b_pct)
+    return {
+        "passed": passed,
+        "delta_pct": round(mean_delta_pct, 4),
+        "mean_delta_pct": round(mean_delta_pct, 4),
+        "median_delta_pct": round(med_delta_pct, 4),
+        "budget_pct": b_pct,
+        "verdict": "OBSERVER_SAFE" if passed else "OBSERVER_OVERHEAD_EXCEEDED",
+        "n_pairs": len(without_vals),
+        "mean_without_tps": round(mean_wo, 4),
+        "mean_with_tps": round(mean_w, 4),
+        "median_without_tps": round(med_wo, 4),
+        "median_with_tps": round(med_w, 4),
+    }
+
+
+class _PerfEventAttr(ctypes.Structure):
+    """ABI-compatible Linux struct perf_event_attr (128 bytes)."""
+
+    _fields_ = [
+        ("type", ctypes.c_uint32),
+        ("size", ctypes.c_uint32),
+        ("config", ctypes.c_uint64),
+        ("sample_period", ctypes.c_uint64),
+        ("sample_type", ctypes.c_uint64),
+        ("read_format", ctypes.c_uint64),
+        ("flags", ctypes.c_uint64),
+        ("reserved", ctypes.c_uint64 * 10),
+    ]
+
+
+@dataclass
+class _PerfEventHandle:
+    kind: str  # "hw", "imc_read", "imc_write", "rapl_pkg", "rapl_ram"
+    name: str
+    fd: int
+    scale: float
+    unit: str
+    start_raw: int
+
+
+def _parse_pmu_cpumask(raw: str) -> list[int]:
+    cpus: list[int] = []
+    for tok in raw.strip().split(","):
+        part = tok.strip()
+        if not part:
+            continue
+        if "-" in part:
+            bounds = part.split("-", 1)
+            try:
+                lo, hi = int(bounds[0]), int(bounds[1])
+            except ValueError:
+                continue
+            for cpu_id in range(lo, min(hi, lo + 255) + 1):
+                cpus.append(cpu_id)
+        else:
+            try:
+                cpus.append(int(part))
+            except ValueError:
+                continue
+    return cpus or [0]
+
+
+def _parse_pmu_format_bits(pmu_dir: Path) -> dict[str, tuple[int, int]]:
+    fmt_dir = pmu_dir / "format"
+    mapping: dict[str, tuple[int, int]] = {}
+    if not fmt_dir.is_dir():
+        return {"event": (0, 7)}
+    for item in sorted(fmt_dir.iterdir()):
+        try:
+            txt = item.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            continue
+        if not txt.startswith("config:"):
+            continue
+        spec = txt.split(":", 1)[1].strip()
+        if "-" in spec:
+            lo_s, hi_s = spec.split("-", 1)
+            try:
+                mapping[item.name] = (int(lo_s), int(hi_s))
+            except ValueError:
+                continue
+        else:
+            try:
+                bit = int(spec)
+                mapping[item.name] = (bit, bit)
+            except ValueError:
+                continue
+    return mapping or {"event": (0, 7)}
+
+
+def _parse_pmu_event_config(pmu_dir: Path, event_name: str) -> tuple[int, float, str] | None:
+    evt_path = pmu_dir / "events" / event_name
+    if not evt_path.is_file():
+        return None
+    try:
+        raw_evt = evt_path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return None
+    fmt = _parse_pmu_format_bits(pmu_dir)
+    config = 0
+    for term in raw_evt.split(","):
+        t = term.strip()
+        if "=" not in t:
+            continue
+        k, v = t.split("=", 1)
+        try:
+            val = int(v.strip(), 0)
+        except ValueError:
+            continue
+        lo, hi = fmt.get(k.strip(), (0, 7))
+        width = max(1, hi - lo + 1)
+        mask = (1 << width) - 1
+        config |= (val & mask) << lo
+
+    scale = 1.0
+    scale_path = pmu_dir / "events" / f"{event_name}.scale"
+    if scale_path.is_file():
+        try:
+            parsed_scale = float(scale_path.read_text(encoding="utf-8", errors="replace").strip())
+            if math.isfinite(parsed_scale) and parsed_scale > 0.0:
+                scale = parsed_scale
+        except (OSError, ValueError):
+            scale = 1.0
+
+    unit = ""
+    unit_path = pmu_dir / "events" / f"{event_name}.unit"
+    if unit_path.is_file():
+        try:
+            unit = unit_path.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            unit = ""
+    return config, scale, unit
+
+
+def _bytes_multiplier_for_unit(unit: str) -> float:
+    u = unit.strip().lower()
+    if u == "mib":
+        return 1024.0 * 1024.0
+    if u == "kib":
+        return 1024.0
+    if u == "gib":
+        return 1024.0 * 1024.0 * 1024.0
+    if u == "mb":
+        return 1_000_000.0
+    if u == "kb":
+        return 1_000.0
+    if u == "gb":
+        return 1_000_000_000.0
+    return 1.0
+
+
+def _joules_multiplier_for_unit(unit: str) -> float:
+    u = unit.strip().lower()
+    if u == "mj":
+        return 1e-3
+    if u == "uj":
+        return 1e-6
+    if u == "nj":
+        return 1e-9
+    return 1.0
+
+
+class PerfEventOpenCollector:
+    """Zero-sudo ctypes perf_event_open(2) collector for HW IPC, uncore IMC, and RAPL power PMUs."""
+
+    def __init__(
+        self,
+        *,
+        pid: int | None = 0,
+        include_hw: bool = True,
+        include_uncore_imc: bool = True,
+        include_power_pmu: bool = True,
+        sys_pmu_root: str | Path = "/sys/bus/event_source/devices",
+        syscall_fn: Callable[..., int] | None = None,
+        read_fd_fn: Callable[[int, int], bytes] | None = None,
+        close_fd_fn: Callable[[int], None] | None = None,
+        monotonic_fn: Callable[[], float] | None = None,
+        online_cpus: Sequence[int] | None = None,
+    ) -> None:
+        self.pid = 0 if pid is None else int(pid)
+        self.include_hw = bool(include_hw)
+        self.include_uncore_imc = bool(include_uncore_imc)
+        self.include_power_pmu = bool(include_power_pmu)
+        self.sys_pmu_root = Path(sys_pmu_root)
+        self._custom_io = syscall_fn is not None
+        self._syscall_fn = syscall_fn
+        self._read_fd = read_fd_fn or os.read
+        self._close_fd = close_fd_fn or os.close
+        self._monotonic = monotonic_fn or time.monotonic
+        self._online_cpus = [int(c) for c in online_cpus] if online_cpus is not None else None
+        self._handles: list[_PerfEventHandle] = []
+        self._start_ts: float | None = None
+        self.hw_available = False
+        self.imc_available = False
+        self.rapl_available = False
+        self.opened_fd_count = 0
+        self.closed_fd_count = 0
+
+    @property
+    def active_fd_count(self) -> int:
+        return len(self._handles)
+
+    def __enter__(self) -> PerfEventOpenCollector:
+        self.open()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        _ = (exc_type, exc, tb)
+        self.close()
+
+    def _platform_supported(self) -> bool:
+        if self._custom_io:
+            return True
+        if sys.platform != "linux":
+            return False
+        return platform.machine().lower() in ("x86_64", "amd64")
+
+    def _get_syscall(self) -> Callable[..., int] | None:
+        if self._syscall_fn is not None:
+            return self._syscall_fn
+        if not self._platform_supported():
+            return None
+        try:
+            libc = ctypes.CDLL("libc.so.6", use_errno=True)
+            sc = libc.syscall
+            sc.restype = ctypes.c_long
+            return sc
+        except OSError:
+            return None
+
+    def _open_perf_fd(
+        self,
+        *,
+        pmu_type: int,
+        config: int,
+        pid: int,
+        cpu: int,
+        flags_bits: int,
+    ) -> int | None:
+        sc = self._get_syscall()
+        if sc is None:
+            return None
+        attr = _PerfEventAttr()
+        attr.type = int(pmu_type)
+        attr.size = ctypes.sizeof(_PerfEventAttr)
+        attr.config = int(config)
+        attr.flags = int(flags_bits)
+        try:
+            fd = int(
+                sc(
+                    ctypes.c_long(_SYS_PERF_EVENT_OPEN_X86_64),
+                    ctypes.byref(attr),
+                    ctypes.c_int(int(pid)),
+                    ctypes.c_int(int(cpu)),
+                    ctypes.c_int(-1),
+                    ctypes.c_ulong(_PERF_FLAG_FD_CLOEXEC),
+                )
+            )
+        except (OSError, TypeError, ValueError, ctypes.ArgumentError):
+            return None
+        if fd < 0:
+            return None
+        self.opened_fd_count += 1
+        return fd
+
+    def _safe_close_fd(self, fd: int) -> None:
+        try:
+            self._close_fd(fd)
+        except OSError:
+            pass
+        finally:
+            self.closed_fd_count += 1
+
+    def _read_u64(self, fd: int) -> int | None:
+        try:
+            raw = self._read_fd(fd, 8)
+            if len(raw) != 8:
+                return None
+            return int(struct.unpack("Q", raw)[0])
+        except (OSError, struct.error, ValueError):
+            return None
+
+    def _resolve_online_cpus(self) -> list[int]:
+        if self._online_cpus is not None:
+            return self._online_cpus or [0]
+        online_p = Path("/sys/devices/system/cpu/online")
+        if online_p.is_file():
+            try:
+                return _parse_pmu_cpumask(online_p.read_text(encoding="utf-8", errors="replace"))
+            except OSError:
+                pass
+        cnt = max(1, min(256, int(os.cpu_count() or 1)))
+        return list(range(cnt))
+
+    def _open_pmu_event(self, pmu_dir: Path, event_names: Sequence[str], kind: str, name: str) -> bool:
+        type_path = pmu_dir / "type"
+        if not type_path.is_file():
+            return False
+        try:
+            pmu_type = int(type_path.read_text(encoding="utf-8", errors="replace").strip())
+        except (OSError, ValueError):
+            return False
+
+        parsed = None
+        for ename in event_names:
+            parsed = _parse_pmu_event_config(pmu_dir, ename)
+            if parsed is not None:
+                break
+        if parsed is None:
+            return False
+        config, scale, unit = parsed
+
+        cpumask_path = pmu_dir / "cpumask"
+        cpus = [0]
+        if cpumask_path.is_file():
+            try:
+                cpus = _parse_pmu_cpumask(cpumask_path.read_text(encoding="utf-8", errors="replace"))
+            except OSError:
+                cpus = [0]
+
+        opened_any = False
+        for cpu in cpus:
+            fd = self._open_perf_fd(pmu_type=pmu_type, config=config, pid=-1, cpu=cpu, flags_bits=0)
+            if fd is None:
+                continue
+            val = self._read_u64(fd)
+            if val is None:
+                self._safe_close_fd(fd)
+                continue
+            self._handles.append(
+                _PerfEventHandle(kind=kind, name=name, fd=fd, scale=scale, unit=unit, start_raw=val)
+            )
+            opened_any = True
+        return opened_any
+
+    def open_system_pmus(self) -> bool:
+        """Open system-wide uncore_imc and RAPL power PMU counters."""
+        if not self._platform_supported() or not self.sys_pmu_root.is_dir():
+            return False
+        if self._start_ts is None:
+            self._start_ts = self._monotonic()
+
+        if self.include_uncore_imc:
+            imc_dirs: list[Path] = []
+            single_imc = self.sys_pmu_root / "uncore_imc"
+            if single_imc.is_dir():
+                imc_dirs.append(single_imc)
+            else:
+                imc_dirs.extend(p for p in sorted(self.sys_pmu_root.glob("uncore_imc_*")) if p.is_dir())
+            for imc_dir in imc_dirs:
+                r_ok = self._open_pmu_event(imc_dir, ("data_reads", "cas_count_read"), "imc_read", "data_reads")
+                w_ok = self._open_pmu_event(imc_dir, ("data_writes", "cas_count_write"), "imc_write", "data_writes")
+                self.imc_available = self.imc_available or r_ok or w_ok
+
+        if self.include_power_pmu:
+            rapl_dir = self.sys_pmu_root / "power"
+            if rapl_dir.is_dir():
+                pkg_ok = self._open_pmu_event(rapl_dir, ("energy-pkg",), "rapl_pkg", "energy-pkg")
+                ram_ok = self._open_pmu_event(rapl_dir, ("energy-ram",), "rapl_ram", "energy-ram")
+                self.rapl_available = self.rapl_available or pkg_ok or ram_ok
+
+        return self.imc_available or self.rapl_available
+
+    def attach_pid(self, pid: int | None = None) -> bool:
+        """Open generic PERF_TYPE_HARDWARE counters for pid (or -1 for system-wide)."""
+        if not self.include_hw or not self._platform_supported():
+            return False
+        if self._start_ts is None:
+            self._start_ts = self._monotonic()
+
+        target_pid = self.pid if pid is None else int(pid)
+        if target_pid >= 0:
+            cpus = [-1]
+            # inherit (bit 1) for child processes + exclude_kernel (bit 5) + exclude_hv (bit 6)
+            flags = ((1 << 1) if target_pid > 0 else 0) | (1 << 5) | (1 << 6)
+        else:
+            cpus = self._resolve_online_cpus()
+            flags = (1 << 5) | (1 << 6)
+
+        opened_any = False
+        for cfg, cname in _PERF_HW_EVENTS:
+            for cpu in cpus:
+                fd = self._open_perf_fd(
+                    pmu_type=_PERF_TYPE_HARDWARE,
+                    config=cfg,
+                    pid=target_pid,
+                    cpu=cpu,
+                    flags_bits=flags,
+                )
+                if fd is None:
+                    continue
+                val = self._read_u64(fd)
+                if val is None:
+                    self._safe_close_fd(fd)
+                    continue
+                self._handles.append(
+                    _PerfEventHandle(kind="hw", name=cname, fd=fd, scale=1.0, unit="", start_raw=val)
+                )
+                opened_any = True
+        self.hw_available = self.hw_available or opened_any
+        return opened_any
+
+    def open(self, pid: int | None = None) -> bool:
+        """Open configured HW, uncore_imc, and power PMU counters without sudo."""
+        self.close()
+        if pid is not None:
+            self.pid = int(pid)
+        self._start_ts = self._monotonic()
+        pmu_ok = self.open_system_pmus()
+        hw_ok = self.attach_pid(self.pid) if self.include_hw else False
+        return bool(pmu_ok or hw_ok)
+
+    def read_summary(self, wall_s: float | None = None) -> dict[str, Any]:
+        """Read deltas from opened counters and return IPC, miss rates, DDR4 GB/s, and RAPL Watts."""
+        now_ts = self._monotonic()
+        dt_s = (
+            float(wall_s)
+            if (wall_s is not None and math.isfinite(float(wall_s)) and float(wall_s) > 0.0)
+            else max(1e-6, (now_ts - self._start_ts) if self._start_ts is not None else 1e-6)
+        )
+
+        counters: dict[str, float] = {}
+        imc_read_bytes = 0.0
+        imc_write_bytes = 0.0
+        saw_imc_read = False
+        saw_imc_write = False
+        rapl_pkg_j = 0.0
+        rapl_ram_j = 0.0
+        saw_pkg = False
+        saw_ram = False
+
+        for h in self._handles:
+            cur = self._read_u64(h.fd)
+            if cur is None:
+                continue
+            delta = max(0, cur - h.start_raw)
+            if h.kind == "hw":
+                counters[h.name] = counters.get(h.name, 0.0) + float(delta)
+            elif h.kind == "imc_read":
+                imc_read_bytes += float(delta) * h.scale * _bytes_multiplier_for_unit(h.unit)
+                saw_imc_read = True
+            elif h.kind == "imc_write":
+                imc_write_bytes += float(delta) * h.scale * _bytes_multiplier_for_unit(h.unit)
+                saw_imc_write = True
+            elif h.kind == "rapl_pkg":
+                rapl_pkg_j += float(delta) * h.scale * _joules_multiplier_for_unit(h.unit)
+                saw_pkg = True
+            elif h.kind == "rapl_ram":
+                rapl_ram_j += float(delta) * h.scale * _joules_multiplier_for_unit(h.unit)
+                saw_ram = True
+
+        cycles = counters.get("cycles:u")
+        insns = counters.get("instructions:u")
+        cref = counters.get("cache-references:u")
+        cmiss = counters.get("cache-misses:u")
+        br = counters.get("branches:u")
+        bmiss = counters.get("branch-misses:u")
+
+        ipc = round(insns / cycles, 3) if (cycles and cycles > 0 and insns is not None) else None
+        cmiss_pct = round((cmiss / cref) * 100.0, 2) if (cref and cref > 0 and cmiss is not None) else None
+        bmiss_pct = round((bmiss / br) * 100.0, 2) if (br and br > 0 and bmiss is not None) else None
+
+        ddr4_r = round((imc_read_bytes / 1e9) / dt_s, 3) if saw_imc_read else None
+        ddr4_w = round((imc_write_bytes / 1e9) / dt_s, 3) if saw_imc_write else None
+        ddr4_tot = (
+            round(((imc_read_bytes + imc_write_bytes) / 1e9) / dt_s, 3)
+            if (saw_imc_read or saw_imc_write)
+            else None
+        )
+        pkg_w = round(rapl_pkg_j / dt_s, 2) if saw_pkg else None
+        ram_w = round(rapl_ram_j / dt_s, 2) if saw_ram else None
+
+        return {
+            "available": bool(self._handles),
+            "hw_available": self.hw_available,
+            "imc_available": self.imc_available,
+            "rapl_available": self.rapl_available,
+            "wall_s": round(dt_s, 6),
+            "counters": counters,
+            "ipc": ipc,
+            "cache_miss_rate_pct": cmiss_pct,
+            "branch_miss_rate_pct": bmiss_pct,
+            "ddr4_read_gbps": ddr4_r,
+            "ddr4_write_gbps": ddr4_w,
+            "ddr4_total_gbps": ddr4_tot,
+            "rapl_avg_watts": pkg_w,
+            "rapl_dram_watts": ram_w,
+            "pkg_w": pkg_w,
+            "ram_w": ram_w,
+        }
+
+    def close(self) -> None:
+        for h in self._handles:
+            self._safe_close_fd(h.fd)
+        self._handles.clear()
+        self._start_ts = None
+        self.hw_available = False
+        self.imc_available = False
+        self.rapl_available = False
+
+
 def _read_proc_memavailable_gib(meminfo_path: str | Path = "/proc/meminfo") -> float | None:
     """Read MemAvailable in GiB from /proc/meminfo without elevated privileges."""
     p = Path(meminfo_path)
@@ -523,13 +1307,48 @@ def run_perf_gate(
     model_gib: float | None = None,
     cache_ram_gib: float = 0.0,
     avail_ram_gib: float | None = None,
+    check_quiescence: bool = False,
+    max_other_cpu_pct: float = 10.0,
+    max_gpu_util_pct: float = 5.0,
+    quiescence_wait_s: float = 0.0,
+    quiescence_sample_s: float = 0.25,
+    use_perf_event_open: bool | None = None,
+    sys_pmu_root: str | Path = "/sys/bus/event_source/devices",
+    peo_collector: PerfEventOpenCollector | None = None,
 ) -> PerfGateReport:
-    """Execute command under perf stat (if available) or rusage + vmstat/RAPL/clock/majflt sampling."""
-    use_perf = bool(prefer_perf and shutil.which("perf"))
+    """Execute command under perf stat / perf_event_open or rusage + vmstat/RAPL/clock/majflt sampling."""
+    if use_perf_event_open is True:
+        use_perf = False
+        enable_peo = True
+    elif use_perf_event_open is False:
+        use_perf = bool(prefer_perf and shutil.which("perf"))
+        enable_peo = False
+    else:
+        use_perf = bool(prefer_perf and shutil.which("perf"))
+        enable_peo = bool(prefer_perf and not use_perf)
+
     backend = "perf_stat" if use_perf else "rusage_fallback"
     poll_s = max(0.01, float(sample_interval_s))
     poll_ms = max(1, int(round(poll_s * 1000.0)))
     observer_safe = bool(poll_ms >= MIN_SAFE_VRAM_POLL_INTERVAL_MS)
+
+    quiescence_dict: dict[str, Any] | None = None
+    if check_quiescence:
+        q_rep = (
+            wait_for_host_quiescence(
+                max_other_cpu_pct=max_other_cpu_pct,
+                max_gpu_util_pct=max_gpu_util_pct,
+                max_wait_s=quiescence_wait_s,
+                sample_s=quiescence_sample_s,
+            )
+            if quiescence_wait_s > 0.0
+            else check_host_quiescence(
+                sample_s=quiescence_sample_s,
+                max_other_cpu_pct=max_other_cpu_pct,
+                max_gpu_util_pct=max_gpu_util_pct,
+            )
+        )
+        quiescence_dict = asdict(q_rep)
 
     pc_headroom: dict[str, Any] | None = None
     if model_gib is not None:
@@ -565,29 +1384,49 @@ def run_perf_gate(
                 if mf is not None:
                     proc_majflt_samples.append(mf)
 
+    peo: PerfEventOpenCollector | None = None
+    pmu_summary: dict[str, Any] | None = None
+    if enable_peo:
+        peo = (
+            peo_collector
+            if peo_collector is not None
+            else PerfEventOpenCollector(sys_pmu_root=sys_pmu_root)
+        )
+
     t_poller = threading.Thread(target=_poll, daemon=True)
-    ru_before = resource.getrusage(resource.RUSAGE_CHILDREN)
-    t_run_start = time.perf_counter()
-    proc = subprocess.Popen(
-        run_cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    child_pid_box[0] = proc.pid
-    t_poller.start()
+    ru_before = resource.getrusage(resource.RUSAGE_CHILDREN) if resource is not None else None
+    stderr_txt = ""
     try:
+        if peo is not None:
+            peo.open_system_pmus()
+        t_run_start = time.perf_counter()
+        proc = subprocess.Popen(
+            run_cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        child_pid_box[0] = proc.pid
+        if peo is not None:
+            peo.attach_pid(proc.pid)
+        t_poller.start()
         try:
             _, stderr_txt = proc.communicate(timeout=timeout_s)
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.communicate()
             raise
+        wall_s = time.perf_counter() - t_run_start
+        if peo is not None:
+            pmu_summary = peo.read_summary(wall_s=wall_s)
     finally:
         stop_evt.set()
-        t_poller.join(timeout=1.0)
-    wall_s = time.perf_counter() - t_run_start
-    ru_after = resource.getrusage(resource.RUSAGE_CHILDREN)
+        if t_poller.is_alive():
+            t_poller.join(timeout=1.0)
+        if peo is not None:
+            peo.close()
+
+    ru_after = resource.getrusage(resource.RUSAGE_CHILDREN) if resource is not None else None
     timed_samples.append((time.perf_counter() - t0, sample_telemetry()))
 
     vmstat_after = read_proc_vmstat(vmstat_path)
@@ -597,16 +1436,44 @@ def run_perf_gate(
     pl1_limit_w = rapl_after.get("pl1_limit_w") or rapl_before.get("pl1_limit_w")
     pl2_limit_w = rapl_after.get("pl2_limit_w") or rapl_before.get("pl2_limit_w")
 
-    user_s = max(0.0, ru_after.ru_utime - ru_before.ru_utime)
-    sys_s = max(0.0, ru_after.ru_stime - ru_before.ru_stime)
-    peak_rss_mib = round(ru_after.ru_maxrss / 1024.0, 2)
-    vol_cs = max(0, int(ru_after.ru_nvcsw - ru_before.ru_nvcsw))
-    invol_cs = max(0, int(ru_after.ru_nivcsw - ru_before.ru_nivcsw))
-    ru_majflt_delta = max(0, int(ru_after.ru_majflt - ru_before.ru_majflt))
+    if ru_before is not None and ru_after is not None:
+        user_s: float | None = max(0.0, ru_after.ru_utime - ru_before.ru_utime)
+        sys_s: float | None = max(0.0, ru_after.ru_stime - ru_before.ru_stime)
+        peak_rss_mib: float | None = round(ru_after.ru_maxrss / 1024.0, 2)
+        vol_cs: int | None = max(0, int(ru_after.ru_nvcsw - ru_before.ru_nvcsw))
+        invol_cs: int | None = max(0, int(ru_after.ru_nivcsw - ru_before.ru_nivcsw))
+        ru_majflt_delta = max(0, int(ru_after.ru_majflt - ru_before.ru_majflt))
+    else:
+        user_s = None
+        sys_s = None
+        peak_rss_mib = None
+        vol_cs = None
+        invol_cs = None
+        ru_majflt_delta = 0
     proc_majflt_last = proc_majflt_samples[-1] if proc_majflt_samples else None
     child_majflt_delta = max(ru_majflt_delta, proc_majflt_last or 0)
 
+    rapl_status_val = str(rapl_after.get("status", "unavailable"))
     counters = parse_perf_stat_csv(stderr_txt or "") if use_perf else {}
+    ddr4_read_gbps: float | None = None
+    ddr4_write_gbps: float | None = None
+    ddr4_total_gbps: float | None = None
+    rapl_dram_watts: float | None = None
+    if pmu_summary and pmu_summary.get("available"):
+        backend = "perf_event_open"
+        counters = {
+            str(k): float(v)
+            for k, v in (pmu_summary.get("counters") or {}).items()
+            if isinstance(v, (int, float)) and math.isfinite(float(v))
+        }
+        ddr4_read_gbps = _to_finite_float(pmu_summary.get("ddr4_read_gbps"))
+        ddr4_write_gbps = _to_finite_float(pmu_summary.get("ddr4_write_gbps"))
+        ddr4_total_gbps = _to_finite_float(pmu_summary.get("ddr4_total_gbps"))
+        rapl_dram_watts = _to_finite_float(pmu_summary.get("rapl_dram_watts"))
+        pmu_pkg_w = _to_finite_float(pmu_summary.get("rapl_avg_watts"))
+        if rapl_avg_w is None and pmu_pkg_w is not None:
+            rapl_avg_w = pmu_pkg_w
+            rapl_status_val = "perf_event_open"
 
     samples = [s for _, s in timed_samples]
     freq_series = [
@@ -648,14 +1515,20 @@ def run_perf_gate(
         vram_poll_interval_ms=poll_ms,
         page_cache_headroom=pc_headroom,
     )
+    if quiescence_dict is not None and not quiescence_dict.get("quiescent", True):
+        diags.append(
+            f"VOID_NOISE: host not quiescent (reason={quiescence_dict.get('reason')}, "
+            f"other_cpu_busy_pct={quiescence_dict.get('other_cpu_busy_pct')}, "
+            f"gpu_util_pct={quiescence_dict.get('gpu_util_pct')})."
+        )
 
     return PerfGateReport(
         command=list(command),
         backend=backend,
         returncode=int(proc.returncode if proc.returncode is not None else -1),
         wall_time_s=round(wall_s, 4),
-        user_time_s=round(user_s, 4),
-        sys_time_s=round(sys_s, 4),
+        user_time_s=round(user_s, 4) if user_s is not None else None,
+        sys_time_s=round(sys_s, 4) if sys_s is not None else None,
         peak_rss_mib=peak_rss_mib,
         voluntary_ctx_sw=vol_cs,
         involuntary_ctx_sw=invol_cs,
@@ -672,7 +1545,7 @@ def run_perf_gate(
         max_cpu_temp_c=max(cpu_temps) if cpu_temps else None,
         diagnostics=diags,
         vmstat_delta=vmstat_delta,
-        rapl_status=str(rapl_after.get("status", "unavailable")),
+        rapl_status=rapl_status_val,
         rapl_avg_watts=rapl_avg_w,
         rapl_pl1_limit_w=pl1_limit_w,
         rapl_pl2_limit_w=pl2_limit_w,
@@ -686,6 +1559,11 @@ def run_perf_gate(
         child_majflt_delta=child_majflt_delta,
         proc_majflt_last=proc_majflt_last,
         page_cache_headroom=pc_headroom,
+        ddr4_read_gbps=ddr4_read_gbps,
+        ddr4_write_gbps=ddr4_write_gbps,
+        ddr4_total_gbps=ddr4_total_gbps,
+        rapl_dram_watts=rapl_dram_watts,
+        quiescence=quiescence_dict,
     )
 
 

@@ -18,9 +18,11 @@ import math
 import os
 import platform
 import re
+import shlex
 import shutil
 import statistics
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
@@ -41,16 +43,35 @@ TIER_B_SCHEMA_VERSION = "4.0.0"
 
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*m")
 _BACKEND_HEADER_RE = re.compile(r"^Backend\s+\d+/\d+:\s+(\S+)", re.IGNORECASE)
+_BACKEND_DEVICE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]*$")
+_KNOWN_GGML_PREFIXES = (
+    "CUDA",
+    "ROCM",
+    "HIP",
+    "VULKAN",
+    "METAL",
+    "MTL",
+    "SYCL",
+    "CPU",
+    "OPENCL",
+    "RPC",
+    "CANN",
+    "MUSA",
+    "BLAS",
+)
+_BINARY_GIB_TO_DECIMAL_GB = (1024.0 ** 3) / 1_000_000_000.0
 _DEVICE_DESC_RE = re.compile(r"^Device description:\s*(.+)$", re.IGNORECASE)
 _DEVICE_MEM_RE = re.compile(r"^Device memory:\s*(\d+)\s*MB\s*\((\d+)\s*MB\s*free\)", re.IGNORECASE)
 _PERF_OP_RE = re.compile(
     r"^\s*([A-Z0-9_]+)\(([^)]*)\)\s*:\s*(.+)$"
 )
 _PERF_RUNS_TIME_RE = re.compile(
-    r"(\d+)\s+runs\s*-\s*([0-9]+(?:\.[0-9]+)?)\s+us/run\s*-\s*(.+)$"
+    r"(\d+)\s+runs\s*-\s*([0-9]+(?:\.[0-9]+)?)\s+(us|ms|s)/run\s*-\s*(.+)$",
+    re.IGNORECASE,
 )
 _PERF_BW_RE = re.compile(
-    r"([0-9]+(?:\.[0-9]+)?)\s*(kB|KiB|MB|MiB|GB|GiB)/run\s*-\s*([0-9]+(?:\.[0-9]+)?)\s*(GB/s|GiB/s|MB/s)",
+    r"([0-9]+(?:\.[0-9]+)?)\s*(B|kB|KiB|MB|MiB|GB|GiB|TB|TiB)/run\s*-\s*([0-9]+(?:\.[0-9]+)?)\s*"
+    r"(TB/s|TiB/s|GB/s|GiB/s|MB/s|MiB/s|kB/s|KiB/s)",
     re.IGNORECASE,
 )
 _PERF_FLOPS_RE = re.compile(
@@ -90,7 +111,7 @@ _GGML_TYPE_LAYOUT: dict[str, tuple[int, int]] = {
     "TQ1_0": (256, 54),
     "TQ2_0": (256, 66),
     "MXFP4": (32, 17),
-    "NVFP4": (16, 10),
+    "NVFP4": (64, 36),
 }
 
 
@@ -269,19 +290,49 @@ def _gflops_from_unit(val: float, unit: str) -> float:
 
 def _kb_from_unit(val: float, unit: str) -> float:
     u = unit.lower()
+    if u == "b":
+        return val / 1024.0
     if u in ("kb", "kib"):
         return val
     if u in ("mb", "mib"):
         return val * 1024.0
     if u in ("gb", "gib"):
         return val * 1024.0 * 1024.0
+    if u in ("tb", "tib"):
+        return val * 1024.0 * 1024.0 * 1024.0
     return val
 
 
 def _gbps_from_unit(val: float, unit: str) -> float:
+    """Convert parsed throughput to decimal GB/s (1e9 bytes/s).
+
+    llama.cpp `test-backend-ops` computes `bytes / 1024^3` while printing `"GB/s"`,
+    so both `"GB/s"` and `"GiB/s"` are scaled by `1.073741824`.
+    """
     u = unit.lower()
+    if u in ("gb/s", "gib/s"):
+        return val * _BINARY_GIB_TO_DECIMAL_GB
+    if u == "tib/s":
+        return val * 1024.0 * _BINARY_GIB_TO_DECIMAL_GB
+    if u == "tb/s":
+        return val * 1000.0
     if u == "mb/s":
-        return val / 1024.0
+        return val / 1000.0
+    if u == "mib/s":
+        return val * (1024.0 ** 2) / 1_000_000_000.0
+    if u == "kb/s":
+        return val / 1_000_000.0
+    if u == "kib/s":
+        return val * 1024.0 / 1_000_000_000.0
+    return val
+
+
+def _time_us_from_unit(val: float, unit: str) -> float:
+    u = unit.lower()
+    if u == "ms":
+        return val * 1000.0
+    if u == "s":
+        return val * 1_000_000.0
     return val
 
 
@@ -301,12 +352,20 @@ def parse_test_backend_ops_perf(
       - Long-context FLASH_ATTN_EXT floor latency and effective bandwidth
     """
     clean = _ANSI_ESCAPE_RE.sub("", output or "")
-    current_backend = backend or "UNKNOWN"
+    target_bk_low = backend.strip().lower() if (backend and backend.strip()) else None
+    current_backend = backend.strip() if (backend and backend.strip()) else "UNKNOWN"
+    saw_backend_header = False
     devices_seen: dict[str, dict[str, Any]] = {}
+
+    def _section_matches() -> bool:
+        if target_bk_low is None or not saw_backend_header:
+            return True
+        return current_backend.strip().lower() == target_bk_low
 
     cpy_samples: list[dict[str, Any]] = []
     mul_mat_samples: list[dict[str, Any]] = []
     flash_attn_samples: list[dict[str, Any]] = []
+    rms_norm_samples: list[float] = []
     unsupported_ops: list[dict[str, str]] = []
 
     for raw_line in clean.splitlines():
@@ -316,8 +375,13 @@ def parse_test_backend_ops_perf(
 
         m_bk = _BACKEND_HEADER_RE.match(line)
         if m_bk:
-            current_backend = m_bk.group(1)
-            devices_seen.setdefault(current_backend, {"backend": current_backend})
+            current_backend = m_bk.group(1).rstrip(":")
+            saw_backend_header = True
+            if _section_matches():
+                devices_seen.setdefault(current_backend, {"backend": current_backend})
+            continue
+
+        if not _section_matches():
             continue
 
         m_desc = _DEVICE_DESC_RE.match(line)
@@ -347,8 +411,8 @@ def parse_test_backend_ops_perf(
         if not m_rt:
             continue
         n_runs = int(m_rt.group(1))
-        time_us = float(m_rt.group(2))
-        metrics_part = m_rt.group(3).strip()
+        time_us = _time_us_from_unit(float(m_rt.group(2)), m_rt.group(3))
+        metrics_part = m_rt.group(4).strip()
 
         m_bw = _PERF_BW_RE.search(metrics_part)
         m_fl = _PERF_FLOPS_RE.search(metrics_part)
@@ -367,7 +431,7 @@ def parse_test_backend_ops_perf(
                     elems *= max(1, int(dim))
                 tot_bytes = _type_bytes(type_src, elems) + _type_bytes(type_dst, elems)
                 ws_mib = tot_bytes / (1024.0 * 1024.0)
-                bw_gbps = (tot_bytes / (1024.0 ** 3)) / max(1e-9, time_us * 1e-6)
+                bw_gbps = (tot_bytes / 1_000_000_000.0) / max(1e-9, time_us * 1e-6)
             else:
                 continue
 
@@ -419,7 +483,7 @@ def parse_test_backend_ops_perf(
                 bytes_b = _type_bytes(type_b, n_dim * k_dim * batch_mult)
                 bytes_out = float(m_dim * n_dim * batch_mult) * 4.0
                 total_bytes = bytes_a + bytes_b + bytes_out
-                ach_bw = (total_bytes / (1024.0 ** 3)) / (time_us * 1e-6)
+                ach_bw = (total_bytes / 1_000_000_000.0) / (time_us * 1e-6)
             else:
                 continue
 
@@ -445,14 +509,16 @@ def parse_test_backend_ops_perf(
             hsv = int(params.get("hsv", hsk) or hsk)
             nh = int(params.get("nh", 1) or 1)
             nr23 = params.get("nr23") if isinstance(params.get("nr23"), list) else [1, 1]
-            nh_total = nh * max(1, int(nr23[0])) * max(1, int(nr23[1]))
+            nr2 = max(1, int(nr23[0])) if len(nr23) >= 1 else 1
+            nr3 = max(1, int(nr23[1])) if len(nr23) >= 2 else 1
+            nh_total = nh * nr2 * nr3
             kv_len = int(params.get("kv", 0) or 0)
             nb = int(params.get("nb", 1) or 1)
             type_k = _norm_ggml_type(str(params.get("type_K", "F16")))
             type_v = _norm_ggml_type(str(params.get("type_V", "F16")))
             gflops = _gflops_from_unit(float(m_fl.group(3)), m_fl.group(4)) if m_fl else None
             kv_bytes = _type_bytes(type_k, kv_len * hsk * nh) + _type_bytes(type_v, kv_len * hsv * nh)
-            fa_bw = (kv_bytes / (1024.0 ** 3)) / max(1e-9, time_us * 1e-6) if kv_bytes > 0 else 0.0
+            fa_bw = (kv_bytes / 1_000_000_000.0) / max(1e-9, time_us * 1e-6) if kv_bytes > 0 else 0.0
             flash_attn_samples.append(
                 {
                     "backend": current_backend,
@@ -470,6 +536,10 @@ def parse_test_backend_ops_perf(
                     "kv_bw_gbps": round(fa_bw, 3),
                 }
             )
+
+        elif op_name == "RMS_NORM":
+            if math.isfinite(time_us) and time_us > 0.0:
+                rms_norm_samples.append(time_us)
 
     # Derive CPY attainable bandwidth strictly bypassing cache (working_set_mib > min_cpy_working_set_mib)
     large_cpy = [s for s in cpy_samples if s["bypasses_cache"]]
@@ -533,6 +603,8 @@ def parse_test_backend_ops_perf(
         longest = [s for s in flash_attn_samples if int(s["kv_len"]) == fa_max_kv]
         fa_floor_us = round(statistics.median(float(s["time_us"]) for s in longest), 3)
 
+    small_op_floor_us = round(statistics.median(rms_norm_samples), 3) if rms_norm_samples else None
+
     return _sanitize_finite(
         {
             "backend": backend or (next(iter(devices_seen)) if devices_seen else current_backend),
@@ -552,9 +624,23 @@ def parse_test_backend_ops_perf(
             "flash_attn_samples": flash_attn_samples,
             "flash_attn_long_ctx_floor_us": fa_floor_us,
             "flash_attn_max_kv": fa_max_kv,
+            "small_op_floor_us": small_op_floor_us,
             "unsupported_ops": unsupported_ops,
         }
     )
+
+
+def _parse_bool_flag(val: Any) -> bool | None:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(int(val))
+    s = str(val or "").strip().lower()
+    if s in ("1", "true", "yes", "on"):
+        return True
+    if s in ("0", "false", "no", "off"):
+        return False
+    return None
 
 
 def parse_llama_bench_jsonl(output: str) -> list[dict[str, Any]]:
@@ -614,10 +700,20 @@ def parse_llama_bench_jsonl(output: str) -> list[dict[str, Any]]:
             phase = "pp+tg"
 
         load_mode = str(item.get("load_mode") or "").strip().lower()
-        if not load_mode and "no_mmap" in item:
-            load_mode = "none" if bool(item.get("no_mmap")) else "mmap"
+        if not load_mode and "use_mmap" in item and item.get("use_mmap") is not None:
+            um = _parse_bool_flag(item.get("use_mmap"))
+            if um is not None:
+                load_mode = "mmap" if um else "none"
+        if not load_mode and "no_mmap" in item and item.get("no_mmap") is not None:
+            nm = _parse_bool_flag(item.get("no_mmap"))
+            if nm is not None:
+                load_mode = "none" if nm else "mmap"
         if not load_mode:
             load_mode = "auto"
+
+        fa_raw = item.get("flash_attn")
+        fa_flag = _parse_bool_flag(fa_raw)
+        fa_int = int(fa_flag) if fa_flag is not None else 0
 
         avg_ts = float(item.get("avg_ts") or 0.0)
         stddev_ts = float(item.get("stddev_ts") or 0.0)
@@ -638,7 +734,7 @@ def parse_llama_bench_jsonl(output: str) -> list[dict[str, Any]]:
                     "n_ubatch": int(item.get("n_ubatch") or 0),
                     "n_threads": int(item.get("n_threads") or 0),
                     "n_gpu_layers": int(item.get("n_gpu_layers") or 0),
-                    "flash_attn": int(item.get("flash_attn") or 0),
+                    "flash_attn": fa_int,
                     "type_k": str(item.get("type_k") or ""),
                     "type_v": str(item.get("type_v") or ""),
                     "load_mode": load_mode,
@@ -655,6 +751,13 @@ def parse_llama_bench_jsonl(output: str) -> list[dict[str, Any]]:
             )
         )
     return rows
+
+
+def _is_known_ggml_device(dev: str) -> bool:
+    if not _BACKEND_DEVICE_RE.fullmatch(dev):
+        return False
+    up = dev.upper()
+    return any(up.startswith(pfx) for pfx in _KNOWN_GGML_PREFIXES)
 
 
 def discover_backend_devices(
@@ -674,11 +777,25 @@ def discover_backend_devices(
     list_bin = llama_bench_bin or which("llama-cli")
     if list_bin and (cmd_runner is not None or Path(list_bin).is_file()):
         rc, out, err = _invoke_cmd([list_bin, "--list-devices"], cmd_runner=cmd_runner, timeout=10.0)
+        in_avail_section = False
+        _log_noise = {"available", "warn", "warning", "error", "info", "debug", "note", "build", "main"}
         for line in f"{out}\n{err}".splitlines():
-            m = re.match(r"^\s*([A-Za-z0-9_]+)\s*:\s+.+$", line)
-            if m:
-                dev = m.group(1).strip()
-                if dev not in ("Available", "ggml_vulkan", "ggml_cuda") and dev not in devices:
+            stripped = line.strip()
+            if re.match(r"^Available devices\s*:\s*$", stripped, re.IGNORECASE):
+                in_avail_section = True
+                continue
+            m = re.match(r"^\s*([A-Za-z0-9][A-Za-z0-9_.:-]*)\s*:\s+.+$", line)
+            if not m:
+                if in_avail_section and not stripped:
+                    in_avail_section = False
+                continue
+            dev = m.group(1).strip()
+            low_dev = dev.lower()
+            if low_dev in _log_noise or low_dev.startswith("ggml_"):
+                continue
+            is_indented = line[:1].isspace()
+            if _is_known_ggml_device(dev) or (in_avail_section and is_indented):
+                if dev not in devices:
                     devices.append(dev)
 
     # 2. Try `test-backend-ops support -o CPY` if no GPU device discovered yet
@@ -692,14 +809,14 @@ def discover_backend_devices(
             for line in f"{out_s}\n{err_s}".splitlines():
                 m_bk = _BACKEND_HEADER_RE.match(line.strip())
                 if m_bk:
-                    dev = m_bk.group(1).strip()
-                    if dev not in devices:
+                    dev = m_bk.group(1).strip().rstrip(":")
+                    if _BACKEND_DEVICE_RE.fullmatch(dev) and dev not in devices:
                         devices.append(dev)
                 m_err = re.search(r"devices:\s*([^)]+)\)", line, re.IGNORECASE)
                 if m_err:
                     for tok in m_err.group(1).split(","):
                         dev = tok.strip()
-                        if dev and dev not in devices:
+                        if _is_known_ggml_device(dev) and dev not in devices:
                             devices.append(dev)
 
     # 3. Fallback: infer from Tier-A host_info
@@ -769,7 +886,7 @@ def _build_os_recommendations(
     recs: list[dict[str, str]] = []
     ram_mib = int(host_info.get("ram_total_mib") or 0)
     ttm = host_info.get("ttm") or {}
-    if ttm.get("below_half_ram"):
+    if ttm.get("below_half_ram") or ttm.get("pages_limit_default") or ttm.get("pages_limit_pages") == 0:
         rec_pages = int(ttm.get("recommended_pages_limit") or max(1, int(ram_mib * 0.85 * 256)))
         rec_gtt = int(ttm.get("recommended_gttsize_mib") or int(ram_mib * 0.85))
         recs.append(
@@ -780,10 +897,11 @@ def _build_os_recommendations(
                     f"GRUB_CMDLINE_LINUX=\"... ttm.pages_limit={rec_pages} ttm.page_pool_size={rec_pages}\" "
                     f"# legacy kernel: amdgpu.gttsize={rec_gtt}"
                 ),
-                "reason": "Linux TTM pages_limit < 50% of system RAM caps AMD UMA GPU allocation.",
+                "reason": "Linux TTM pages_limit caps AMD UMA GPU allocation (~50% RAM when 0 or <50% RAM).",
             }
         )
-    if int(host_info.get("swap_used_mib") or 0) > 0:
+    sw_used = host_info.get("swap_used_mib")
+    if sw_used is not None and int(sw_used) > 0:
         recs.append(
             {
                 "scope": "linux_swap",
@@ -906,7 +1024,7 @@ def _run_aa_determinism_check(
     timeout_s: float,
 ) -> dict[str, Any] | None:
     reps = max(2, int(aa_repeats))
-    cmd = [bench_bin, "-m", str(model_path), "-p", "0", "-n", "128", "-r", "3", "-o", "json"]
+    cmd = [bench_bin, "-m", str(model_path), "-fa", "1", "-p", "0", "-n", "128", "-r", "3", "-o", "json"]
     run_tps: list[float] = []
     for _ in range(reps):
         rc, out, _ = _invoke_cmd(cmd, cmd_runner=cmd_runner, timeout=timeout_s)
@@ -1035,20 +1153,31 @@ def run_tier_b_probe(
         )
     elif isinstance(backend, str):
         target_devices = [tok.strip() for tok in backend.split(",") if tok.strip()]
+        if not target_devices:
+            raise ValueError(f"Invalid backend device specification: {backend!r}")
     else:
         target_devices = [str(tok).strip() for tok in backend if str(tok).strip()]
+        if not target_devices:
+            raise ValueError("backend device list cannot be empty")
+
+    for dev_tok in target_devices:
+        if not _BACKEND_DEVICE_RE.fullmatch(dev_tok):
+            raise ValueError(
+                f"Invalid backend device token {dev_tok!r}; must match ^[A-Za-z0-9][A-Za-z0-9_.:-]*$"
+            )
 
     # 4. Execute `test-backend-ops perf` per target device
     backend_reports: dict[str, dict[str, Any]] = {}
     commands_executed: list[str] = []
     if tbo_bin:
         for dev in target_devices:
+            cmd_cpy = [tbo_bin, "perf", "-b", dev, "-o", "CPY"]
             rc_cpy, out_cpy, _ = _invoke_cmd(
-                [tbo_bin, "perf", "-b", dev, "-o", "CPY"],
+                cmd_cpy,
                 cmd_runner=cmd_runner,
                 timeout=timeout_s,
             )
-            commands_executed.append(f"{tbo_bin} perf -b {dev} -o CPY")
+            commands_executed.append(shlex.join(cmd_cpy))
             cpy_parsed = parse_test_backend_ops_perf(
                 out_cpy if rc_cpy == 0 else "",
                 backend=dev,
@@ -1056,12 +1185,13 @@ def run_tier_b_probe(
             )
             peak_bw = cpy_parsed.get("bw_mem_gbps")
 
+            cmd_mm = [tbo_bin, "perf", "-b", dev, "-o", "MUL_MAT"]
             rc_mm, out_mm, _ = _invoke_cmd(
-                [tbo_bin, "perf", "-b", dev, "-o", "MUL_MAT"],
+                cmd_mm,
                 cmd_runner=cmd_runner,
                 timeout=timeout_s,
             )
-            commands_executed.append(f"{tbo_bin} perf -b {dev} -o MUL_MAT")
+            commands_executed.append(shlex.join(cmd_mm))
             mm_parsed = parse_test_backend_ops_perf(
                 out_mm if rc_mm == 0 else "",
                 backend=dev,
@@ -1069,12 +1199,13 @@ def run_tier_b_probe(
                 peak_bw_gbps=peak_bw,
             )
 
+            cmd_fa = [tbo_bin, "perf", "-b", dev, "-o", "FLASH_ATTN_EXT"]
             rc_fa, out_fa, _ = _invoke_cmd(
-                [tbo_bin, "perf", "-b", dev, "-o", "FLASH_ATTN_EXT"],
+                cmd_fa,
                 cmd_runner=cmd_runner,
                 timeout=timeout_s,
             )
-            commands_executed.append(f"{tbo_bin} perf -b {dev} -o FLASH_ATTN_EXT")
+            commands_executed.append(shlex.join(cmd_fa))
             fa_parsed = parse_test_backend_ops_perf(
                 out_fa if rc_fa == 0 else "",
                 backend=dev,
@@ -1098,6 +1229,11 @@ def run_tier_b_probe(
                 "flash_attn_long_ctx_floor_us": fa_parsed.get("flash_attn_long_ctx_floor_us"),
                 "flash_attn_max_kv": fa_parsed.get("flash_attn_max_kv", 0),
                 "flash_attn_count": len(fa_parsed.get("flash_attn_samples") or []),
+                "small_op_floor_us": (
+                    fa_parsed.get("small_op_floor_us")
+                    or mm_parsed.get("small_op_floor_us")
+                    or cpy_parsed.get("small_op_floor_us")
+                ),
             }
             if (
                 merged["bw_mem_gbps"] is not None
@@ -1106,7 +1242,7 @@ def run_tier_b_probe(
             ):
                 backend_reports[dev] = merged
 
-    # 5. Execute optional `llama-bench` (`-lm none` vs `-lm mmap`, optional A/B backends, A/A check)
+    # 5. Execute optional `llama-bench` (`-mmp 0` vs `-mmp 1` with `-fa 1`, matched A/B, A/A check)
     llama_bench_rows: list[dict[str, Any]] = []
     llama_bench_rows_b: list[dict[str, Any]] = []
     mmap_comparison: dict[str, Any] | None = None
@@ -1114,22 +1250,40 @@ def run_tier_b_probe(
     aa_determinism: dict[str, Any] | None = None
 
     if lb_bin and model_path:
-        if compare_mmap:
-            for lm in ("none", "mmap"):
-                cmd_lm = [lb_bin, "-m", str(model_path), "-lm", lm, "-p", "512", "-n", "128", "-r", "3", "-o", "json"]
-                rc_lb, out_lb, _ = _invoke_cmd(cmd_lm, cmd_runner=cmd_runner, timeout=timeout_s)
-                commands_executed.append(" ".join(cmd_lm))
+        def _run_bench_arm(bin_path: str, dest_rows: list[dict[str, Any]]) -> None:
+            if compare_mmap:
+                for mmp_flag in ("0", "1"):
+                    cmd_mmp = [
+                        bin_path,
+                        "-m",
+                        str(model_path),
+                        "-mmp",
+                        mmp_flag,
+                        "-fa",
+                        "1",
+                        "-p",
+                        "512",
+                        "-n",
+                        "128",
+                        "-r",
+                        "3",
+                        "-o",
+                        "json",
+                    ]
+                    rc_lb, out_lb, _ = _invoke_cmd(cmd_mmp, cmd_runner=cmd_runner, timeout=timeout_s)
+                    commands_executed.append(shlex.join(cmd_mmp))
+                    if rc_lb == 0 and out_lb:
+                        for row in parse_llama_bench_jsonl(out_lb):
+                            if row not in dest_rows:
+                                dest_rows.append(row)
+            else:
+                cmd_lb = [bin_path, "-m", str(model_path), "-fa", "1", "-p", "512", "-n", "128", "-r", "3", "-o", "json"]
+                rc_lb, out_lb, _ = _invoke_cmd(cmd_lb, cmd_runner=cmd_runner, timeout=timeout_s)
+                commands_executed.append(shlex.join(cmd_lb))
                 if rc_lb == 0 and out_lb:
-                    for row in parse_llama_bench_jsonl(out_lb):
-                        if row not in llama_bench_rows:
-                            llama_bench_rows.append(row)
-        else:
-            cmd_lb = [lb_bin, "-m", str(model_path), "-p", "512", "-n", "128", "-r", "3", "-o", "json"]
-            rc_lb, out_lb, _ = _invoke_cmd(cmd_lb, cmd_runner=cmd_runner, timeout=timeout_s)
-            commands_executed.append(" ".join(cmd_lb))
-            if rc_lb == 0 and out_lb:
-                llama_bench_rows.extend(parse_llama_bench_jsonl(out_lb))
+                    dest_rows.extend(parse_llama_bench_jsonl(out_lb))
 
+        _run_bench_arm(lb_bin, llama_bench_rows)
         mmap_comparison = _compare_mmap_rows(llama_bench_rows)
         aa_determinism = _run_aa_determinism_check(
             lb_bin,
@@ -1140,11 +1294,7 @@ def run_tier_b_probe(
         )
 
         if lb_bin_2:
-            cmd_b = [lb_bin_2, "-m", str(model_path), "-p", "512", "-n", "128", "-r", "3", "-o", "json"]
-            rc_b, out_b, _ = _invoke_cmd(cmd_b, cmd_runner=cmd_runner, timeout=timeout_s)
-            commands_executed.append(" ".join(cmd_b))
-            if rc_b == 0 and out_b:
-                llama_bench_rows_b.extend(parse_llama_bench_jsonl(out_b))
+            _run_bench_arm(lb_bin_2, llama_bench_rows_b)
 
             def _infer_label(rows: Sequence[Mapping[str, Any]], bin_p: str, default_lbl: str) -> str:
                 if rows and rows[0].get("backends"):
@@ -1173,6 +1323,8 @@ def run_tier_b_probe(
 
     gpu_bw_meas = primary_gpu_rep.get("bw_mem_gbps") if primary_gpu_rep else None
     cpu_bw_meas = cpu_rep.get("bw_mem_gbps") if cpu_rep else None
+    gpu_bw_cache_only = bool(primary_gpu_rep and primary_gpu_rep.get("cpy_source") == "small_cpy_fallback_cache_warning")
+    cpu_bw_cache_only = bool(cpu_rep and cpu_rep.get("cpy_source") == "small_cpy_fallback_cache_warning")
     eta_anchors_meas = (primary_gpu_rep.get("eta_q_anchors") if primary_gpu_rep else None) or (
         cpu_rep.get("eta_q_anchors") if cpu_rep else []
     )
@@ -1182,15 +1334,32 @@ def run_tier_b_probe(
     fa_floor_meas = (primary_gpu_rep.get("flash_attn_long_ctx_floor_us") if primary_gpu_rep else None) or (
         cpu_rep.get("flash_attn_long_ctx_floor_us") if cpu_rep else None
     )
+    fa_max_kv_meas = (
+        primary_gpu_rep.get("flash_attn_max_kv")
+        if (primary_gpu_rep and primary_gpu_rep.get("flash_attn_long_ctx_floor_us") is not None)
+        else (cpu_rep.get("flash_attn_max_kv") if cpu_rep else 0)
+    )
+    small_op_floor_meas = (primary_gpu_rep.get("small_op_floor_us") if primary_gpu_rep else None) or (
+        cpu_rep.get("small_op_floor_us") if cpu_rep else None
+    )
 
+    has_non_cache_bw = (gpu_bw_meas is not None and not gpu_bw_cache_only) or (
+        cpu_bw_meas is not None and not cpu_bw_cache_only
+    )
     has_tier_b_meas = bool(
-        gpu_bw_meas is not None
-        or cpu_bw_meas is not None
+        has_non_cache_bw
         or eta_anchors_meas
         or fa_floor_meas is not None
+        or small_op_floor_meas is not None
         or llama_bench_rows
     )
-    tier_b_status = "MEASURED" if has_tier_b_meas else "UNAVAILABLE_NO_BINARIES"
+    has_any_tier_b_data = bool(has_tier_b_meas or gpu_bw_meas is not None or cpu_bw_meas is not None)
+    tier_b_status = (
+        "MEASURED"
+        if has_tier_b_meas
+        else ("PRIOR_CACHE_ONLY" if has_any_tier_b_data else "UNAVAILABLE_NO_BINARIES")
+    )
+    top_provenance = "MEASURED" if has_tier_b_meas else ("PRIOR" if has_any_tier_b_data else "UNKNOWN")
 
     ram_total_mib = int(tier_a_host.get("ram_total_mib") or 0)
     ram_avail_mib = int(tier_a_host.get("ram_available_mib") or 0)
@@ -1232,6 +1401,26 @@ def run_tier_b_probe(
                 device=primary_gpu_dev or ("CPU" if cpu_rep else None),
             )
 
+    def _bw_prov_and_method(dev_label: str, bw_val: Any, is_cache_only: bool) -> tuple[str, str | None, str]:
+        if bw_val is None:
+            return "UNKNOWN", None, ""
+        if is_cache_only:
+            return (
+                "PRIOR",
+                "B",
+                f"test-backend-ops perf -b {dev_label} -o CPY (<= {min_cpy_working_set_mib:.0f} MiB cache-resident fallback; downgraded from MEAS)",
+            )
+        return (
+            "MEAS",
+            "B",
+            f"test-backend-ops perf -b {dev_label} -o CPY (>{min_cpy_working_set_mib:.0f} MiB)",
+        )
+
+    cpu_bw_prov, cpu_bw_tier, cpu_bw_method = _bw_prov_and_method("CPU", cpu_bw_meas, cpu_bw_cache_only)
+    gpu_bw_prov, gpu_bw_tier, gpu_bw_method = _bw_prov_and_method(
+        str(primary_gpu_dev or "GPU"), gpu_bw_meas, gpu_bw_cache_only
+    )
+
     facts: dict[str, Any] = {
         "cpu_ram_total_mib": make_fact(
             ram_total_mib if ram_total_mib > 0 else None,
@@ -1243,9 +1432,9 @@ def run_tier_b_probe(
         "cpu_mem_bw_gbps": make_fact(
             cpu_bw_meas,
             unit="GB/s",
-            prov="MEAS" if cpu_bw_meas is not None else "UNKNOWN",
-            tier="B" if cpu_bw_meas is not None else None,
-            method="test-backend-ops perf -b CPU -o CPY (>64 MiB)" if cpu_bw_meas is not None else "",
+            prov=cpu_bw_prov,
+            tier=cpu_bw_tier,
+            method=cpu_bw_method,
             device="CPU" if cpu_bw_meas is not None else None,
         ),
         "gpu_vram_total_mib": make_fact(
@@ -1258,9 +1447,9 @@ def run_tier_b_probe(
         "gpu_mem_bw_gbps": make_fact(
             gpu_bw_meas,
             unit="GB/s",
-            prov="MEAS" if gpu_bw_meas is not None else "UNKNOWN",
-            tier="B" if gpu_bw_meas is not None else None,
-            method=f"test-backend-ops perf -b {primary_gpu_dev} -o CPY (>64 MiB)" if gpu_bw_meas is not None else "",
+            prov=gpu_bw_prov,
+            tier=gpu_bw_tier,
+            method=gpu_bw_method,
             device=primary_gpu_dev,
         ),
         "eta_q": eta_facts,
@@ -1277,7 +1466,7 @@ def run_tier_b_probe(
             unit="%",
             prov="MEAS" if mmap_comparison is not None else "UNKNOWN",
             tier="B" if mmap_comparison is not None else None,
-            method="llama-bench -lm none vs -lm mmap" if mmap_comparison is not None else "",
+            method="llama-bench -mmp 0 vs -mmp 1" if mmap_comparison is not None else "",
         ),
         "backend_ab": make_fact(
             backend_ab_comparison,
@@ -1316,13 +1505,19 @@ def run_tier_b_probe(
         ),
         "backends": {
             dev_name: {
-                "bw_mem_gbps": make_fact(
+                "bw_mem_gbps": (lambda _p, _t, _m: make_fact(
                     rep.get("bw_mem_gbps"),
                     unit="GB/s",
-                    prov="MEAS" if rep.get("bw_mem_gbps") is not None else "UNKNOWN",
-                    tier="B" if rep.get("bw_mem_gbps") is not None else None,
-                    method=f"test-backend-ops perf -b {dev_name} -o CPY (>64 MiB)" if rep.get("bw_mem_gbps") is not None else "",
+                    prov=_p,
+                    tier=_t,
+                    method=_m,
                     device=dev_name,
+                ))(
+                    *_bw_prov_and_method(
+                        dev_name,
+                        rep.get("bw_mem_gbps"),
+                        rep.get("cpy_source") == "small_cpy_fallback_cache_warning",
+                    )
                 ),
                 "flash_attn_long_ctx_floor_us": make_fact(
                     rep.get("flash_attn_long_ctx_floor_us"),
@@ -1341,10 +1536,15 @@ def run_tier_b_probe(
     os_warnings = list(tier_a_host.get("os_warnings") or [])
     if primary_gpu_rep and primary_gpu_rep.get("cpy_warning"):
         os_warnings.append(str(primary_gpu_rep["cpy_warning"]))
+    if cpu_rep and cpu_rep.get("cpy_warning"):
+        c_warn = str(cpu_rep["cpy_warning"])
+        if c_warn not in os_warnings:
+            os_warnings.append(c_warn)
 
     # Compatibility fields for `model_fit.py`, `autopilot.py`, `dag_solver.py`, `validate_silicon_profile`
     eff_cpu_bw = float(cpu_bw_meas) if cpu_bw_meas is not None else None
     eff_gpu_bw = float(gpu_bw_meas) if gpu_bw_meas is not None else None
+    raw_swap_mib = tier_a_host.get("swap_used_mib")
     gpu_name_str = str(
         primary_gpu_a.get("name")
         or (
@@ -1359,7 +1559,7 @@ def run_tier_b_probe(
         "profile_id": f"tier-b-{primary_gpu_dev or 'cpu'}".lower(),
         "source": "rooflab_tier_b_probe",
         "probe_binary": "test-backend-ops" if tbo_bin else ("llama-bench" if lb_bin else None),
-        "provenance": "MEASURED" if has_tier_b_meas else "UNKNOWN",
+        "provenance": top_provenance,
         "synthetic": False,
         "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "gpu_available": has_gpu,
@@ -1370,18 +1570,20 @@ def run_tier_b_probe(
             "logical_cpus": logical_cpus,
             "total_ram_mib": ram_total_mib,
             "available_ram_mib": ram_avail_mib,
-            "swap_used_mib": int(tier_a_host.get("swap_used_mib") or 0),
+            "swap_used_mib": int(raw_swap_mib) if raw_swap_mib is not None else None,
         },
         "probe1_cpu_imc": {
-            "ok": cpu_bw_meas is not None,
-            "measured": cpu_bw_meas is not None,
-            "provenance": "MEASURED" if cpu_bw_meas is not None else "UNKNOWN",
+            "ok": cpu_bw_meas is not None and not cpu_bw_cache_only,
+            "measured": cpu_bw_meas is not None and not cpu_bw_cache_only,
+            "provenance": "PRIOR" if cpu_bw_cache_only else ("MEASURED" if cpu_bw_meas is not None else "UNKNOWN"),
             "logical_cpus": logical_cpus,
             "physical_cores": phys_cores,
             "total_ram_mib": ram_total_mib,
             "latency_ladder": [],
             "stream_scaling": (
-                [{"threads": phys_cores, "copy_gbps": cpu_bw_meas}] if cpu_bw_meas is not None else []
+                [{"threads": phys_cores, "read_gbps": cpu_bw_meas, "copy_gbps": cpu_bw_meas}]
+                if cpu_bw_meas is not None
+                else []
             ),
             "strided_access": [],
         },
@@ -1399,17 +1601,29 @@ def run_tier_b_probe(
                 {
                     "peak_read_gbps": eff_gpu_bw,
                     "peak_copy_gbps": eff_gpu_bw,
+                    "l2_peak_read_gbps": None,
                     "eta_q_anchors": eta_map_meas if eta_map_meas else None,
-                    "provenance": "MEASURED" if (eff_gpu_bw is not None or eta_map_meas) else "UNKNOWN",
+                    "provenance": (
+                        "MEASURED"
+                        if ((eff_gpu_bw is not None and not gpu_bw_cache_only) or eta_map_meas)
+                        else ("PRIOR" if gpu_bw_cache_only else "UNKNOWN")
+                    ),
                 }
                 if has_gpu
                 else None
             ),
             "gpu_control": (
                 {
-                    "small_op_floor_us": fa_floor_meas,
+                    "small_op_floor_us": small_op_floor_meas,
+                    "flash_attn_long_ctx_us": fa_floor_meas,
+                    "flash_attn_long_ctx_kv_len": fa_max_kv_meas if fa_floor_meas is not None else None,
                     "flash_attn_long_ctx_floor_us": fa_floor_meas,
-                    "provenance": "MEASURED" if fa_floor_meas is not None else "UNKNOWN",
+                    "loggp": None,
+                    "provenance": (
+                        "MEASURED"
+                        if (fa_floor_meas is not None or small_op_floor_meas is not None)
+                        else "UNKNOWN"
+                    ),
                 }
                 if has_gpu
                 else None
@@ -1493,25 +1707,63 @@ def run_tier_b_probe(
         profile_v4["probe3_coupled_contention"] = {"ok": False, "measured": False, "provenance": "UNKNOWN"}
         profile_v4["probe4_gpu_control_path"] = {"ok": False, "measured": False, "provenance": "UNKNOWN"}
         profile_v4["probe5_gpu_mem_controller"] = {
-            "ok": eff_gpu_bw is not None or bool(eta_anchors_meas),
-            "measured": eff_gpu_bw is not None or bool(eta_anchors_meas),
-            "provenance": "MEASURED" if (eff_gpu_bw is not None or eta_anchors_meas) else "UNKNOWN",
-            "peak_copy_gbps": {"median": eff_gpu_bw} if eff_gpu_bw is not None else None,
-            "peak_read_gbps": {"median": eff_gpu_bw} if eff_gpu_bw is not None else None,
+            "ok": (eff_gpu_bw is not None and not gpu_bw_cache_only) or bool(eta_anchors_meas),
+            "measured": (eff_gpu_bw is not None and not gpu_bw_cache_only) or bool(eta_anchors_meas),
+            "provenance": (
+                "MEASURED"
+                if ((eff_gpu_bw is not None and not gpu_bw_cache_only) or eta_anchors_meas)
+                else ("PRIOR" if gpu_bw_cache_only else "UNKNOWN")
+            ),
+            "peak_copy_gbps": eff_gpu_bw,
+            "peak_read_gbps": eff_gpu_bw,
+            "l2_peak_read_gbps": None,
             "eta_q_anchors": eta_map_meas if eta_map_meas else None,
         }
 
     clean_profile = _sanitize_finite(profile_v4)
     if out_path is not None:
-        out_p = Path(out_path)
-        out_p.parent.mkdir(parents=True, exist_ok=True)
-        out_p.write_text(json.dumps(clean_profile, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+        _atomic_write_text(out_path, json.dumps(clean_profile, indent=2, allow_nan=False) + "\n")
 
     return clean_profile
 
 
+def _atomic_write_text(path: str | Path, text: str) -> Path:
+    """Write text atomically via a sibling temp file, refusing symlinks."""
+    target = Path(path)
+    if target.is_symlink():
+        raise OSError(f"Refusing to write through symlink: {target}")
+    for parent in target.parents:
+        if parent.is_symlink() and not parent.is_dir():
+            raise OSError(f"Refusing to write through symlinked parent: {parent}")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if target.is_symlink():
+        raise OSError(f"Refusing to overwrite symlink: {target}")
+    if target.exists() and target.is_dir():
+        raise IsADirectoryError(f"Output path is a directory: {target}")
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(target.parent),
+        prefix=f".{target.name}.",
+        suffix=".tmp",
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, target)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return target
+
+
 def _ascii_clean(text: str) -> str:
     s = str(text).replace("\u2014", "-").replace("\u2013", "-").replace("\t", " ")
+    s = re.sub(r"[\x00-\x1f\x7f]+", " ", s)
     return s.encode("ascii", errors="replace").decode("ascii")
 
 
@@ -1598,7 +1850,7 @@ def render_tier_b_ascii(report: Mapping[str, Any], *, max_width: int = 78) -> st
         lines.append(bar)
         lines.append(
             _row(
-                f"llama-bench -lm none vs mmap: none={mmap_cmp.get('none_tg_tps')} t/s "
+                f"llama-bench -mmp 0 vs 1: none={mmap_cmp.get('none_tg_tps')} t/s "
                 f"mmap={mmap_cmp.get('mmap_tg_tps')} t/s (rec={mmap_cmp.get('recommended_load_mode')})"
             )
         )

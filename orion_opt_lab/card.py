@@ -11,7 +11,10 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
+import re
 import statistics
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Mapping
@@ -84,8 +87,12 @@ _THEMES: dict[str, dict[str, str]] = {
 }
 
 
+_CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
+
+
 def _ascii_clean(text: Any) -> str:
     s = str(text or "").replace("\u2014", "-").replace("\u2013", "-").replace("\t", " ")
+    s = _CTRL_CHARS_RE.sub(" ", s)
     return s.encode("ascii", errors="replace").decode("ascii")
 
 
@@ -111,6 +118,57 @@ def _to_float(val: Any) -> float | None:
     except (TypeError, ValueError):
         return None
     return f if math.isfinite(f) else None
+
+
+def _is_bad_telemetry(val: Any) -> bool:
+    """Return True when a non-None telemetry sample is non-numeric, non-finite, or negative."""
+    if val is None:
+        return False
+    if isinstance(val, bool):
+        return True
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return True
+    return (not math.isfinite(f)) or f < 0.0
+
+
+def _atomic_write_text(path: str | Path, text: str, *, mode: int = 0o644) -> Path:
+    """Atomically write UTF-8 text via sibling temp file + os.fchmod + os.replace, refusing symlinks."""
+    target = Path(path)
+    if target.is_symlink():
+        raise OSError(f"Refusing to write through symlink: {target}")
+    for parent in target.parents:
+        if parent.is_symlink() and not parent.is_dir():
+            raise OSError(f"Refusing to write through symlinked parent: {parent}")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if target.is_symlink():
+        raise OSError(f"Refusing to overwrite symlink: {target}")
+    if target.exists() and target.is_dir():
+        raise IsADirectoryError(f"Output path is a directory: {target}")
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(target.parent),
+        prefix=f".{target.name}.",
+        suffix=".tmp",
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            if hasattr(os, "fchmod"):
+                os.fchmod(fh.fileno(), mode)
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if target.is_symlink():
+            raise OSError(f"Refusing to overwrite symlink: {target}")
+        os.replace(tmp_path, target)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return target
 
 
 def _normalize_bottleneck_tag(raw: Any, *, is_void: bool = False) -> str:
@@ -192,7 +250,7 @@ def _extract_card_view(report: Mapping[str, Any], title_override: str | None) ->
     if schema == "bench-api":
         levels = sorted(
             [lv for lv in (report.get("levels") or []) if isinstance(lv, Mapping)],
-            key=lambda x: int(x.get("concurrency") or 1),
+            key=lambda x: _to_float(x.get("concurrency")) or 1.0,
         )
         lv0 = levels[0] if levels else {}
         lv_hi = levels[-1] if levels else {}
@@ -204,16 +262,38 @@ def _extract_card_view(report: Mapping[str, Any], title_override: str | None) ->
         hw_name = str(report.get("hardware") or mem.get("poller_source") or "API Endpoint")
         topology = str(report.get("topology") or "openai-sse")
         url_s = str(report.get("url") or "")
-        engine = str(report.get("engine") or ("vllm" if ":8000" in url_s else "sglang" if ":30000" in url_s else "ollama" if ":11434" in url_s else "openai-http"))
+        ea = report.get("engine_adapter") or {}
+        engine = str(
+            (ea.get("engine") if isinstance(ea, Mapping) else None)
+            or report.get("engine")
+            or report.get("engine_preference")
+            or ("vllm" if ":8000" in url_s else "sglang" if ":30000" in url_s else "ollama" if ":11434" in url_s else "openai-http")
+        )
 
-        vm_swap = _to_float(report.get("vm_swap_kb") if report.get("vm_swap_kb") is not None else mem.get("vm_swap_kb"))
+        raw_swap = report.get("vm_swap_kb") if "vm_swap_kb" in report else mem.get("vm_swap_kb")
+        vm_swap = _to_float(raw_swap)
+        raw_pv = mem.get("peak_vram_mib") if "peak_vram_mib" in mem else report.get("peak_vram_mib")
+        pv = _to_float(raw_pv)
+        raw_pg = mem.get("peak_gtt_mib") if "peak_gtt_mib" in mem else report.get("peak_gtt_mib")
+        pg = _to_float(raw_pg)
+        vram_cap = _to_float(report.get("vram_cap_mib") if report.get("vram_cap_mib") is not None else mem.get("vram_cap_mib"))
+        gtt_cap = _to_float(report.get("gtt_cap_mib") if report.get("gtt_cap_mib") is not None else mem.get("gtt_cap_mib"))
         rv_verdict = str(rv.get("verdict") or "MEMORY_BW_BOUND")
-        ok_tot = sum(int(lv.get("requests_ok") or 0) for lv in levels)
-        req_tot = sum(int(lv.get("requests_total") or 0) for lv in levels)
+        ok_tot = sum(int(_to_float(lv.get("requests_ok")) or 0) for lv in levels)
+        req_tot = sum(int(_to_float(lv.get("requests_total")) or 0) for lv in levels)
+
+        vram_breach = bool((pv is not None and vram_cap is not None and vram_cap > 0.0 and pv > vram_cap) or mem.get("vram_breach"))
+        gtt_breach = bool((pg is not None and gtt_cap is not None and gtt_cap > 0.0 and pg > gtt_cap) or mem.get("gtt_breach"))
+        bad_tel = _is_bad_telemetry(raw_swap) or _is_bad_telemetry(raw_pv) or _is_bad_telemetry(raw_pg)
         is_void = bool(
             report.get("void")
+            or report.get("safety_void")
+            or mem.get("swap_breach")
             or rv_verdict.upper() == "VOID"
             or (vm_swap is not None and vm_swap > 0.0)
+            or bad_tel
+            or vram_breach
+            or gtt_breach
             or (req_tot > 0 and ok_tot == 0)
         )
         prov_raw = str(report.get("provenance") or "MEAS").upper()
@@ -221,11 +301,11 @@ def _extract_card_view(report: Mapping[str, Any], title_override: str | None) ->
 
         tg = _to_float(lv0.get("per_stream_decode_tps"))
         agg = _to_float(lv_hi.get("aggregate_tps"))
-        c0 = int(lv0.get("concurrency") or 1)
-        chi = int(lv_hi.get("concurrency") or 1)
+        c0 = int(_to_float(lv0.get("concurrency")) or 1)
+        chi = int(_to_float(lv_hi.get("concurrency")) or 1)
         if is_void:
             kpi_decode_val = "VOID"
-            kpi_decode_sub = "Safety breach"
+            kpi_decode_sub = "VRAM cap breach" if (vram_breach or gtt_breach) else "Safety breach"
         elif tg is not None:
             kpi_decode_val = f"{tg:.1f} t/s"
             kpi_decode_sub = f"C={c0} per-stream"
@@ -241,51 +321,65 @@ def _extract_card_view(report: Mapping[str, Any], title_override: str | None) ->
             if itl50 is not None and itl95 is not None:
                 kpi_prefill_note = f"ITL p50/95: {itl50:.1f}/{itl95:.1f} ms"
 
-        pv = _to_float(mem.get("peak_vram_mib"))
-        pg = _to_float(mem.get("peak_gtt_mib"))
         mf = _to_float(mem.get("min_free_vram_mib"))
         if pv is not None:
             kpi_vram_val = f"{pv:.0f} MiB"
-            kpi_vram_sub = f"Peak VRAM ({mem.get('poller_source', 'poller')})"
+            kpi_vram_sub = f"Cap {vram_cap:.0f} MiB" if vram_cap is not None else f"Peak VRAM ({mem.get('poller_source', 'poller')})"
             if mf is not None:
                 kpi_vram_note = f"Min free: {mf:.0f} MiB"
         elif pg is not None:
             kpi_vram_val = f"{pg:.0f} MiB"
             kpi_vram_sub = "Peak AMD GTT"
 
-        sw_s = f"{int(round(vm_swap))} kB" if vm_swap is not None else "0 kB"
+        sw_s = (
+            f"{int(round(vm_swap))} kB"
+            if vm_swap is not None
+            else ("INVALID" if _is_bad_telemetry(raw_swap) else "N/A")
+        )
         if is_void:
             kpi_safety_val = "VOID"
-            kpi_safety_sub = f"Swap: {sw_s} | OK {ok_tot}/{req_tot}"
-            kpi_safety_note = "Gate invalidated"
+            kpi_safety_sub = f"Swap: {sw_s} | OK {ok_tot}/{req_tot}" if req_tot > 0 else f"Swap: {sw_s}"
+            kpi_safety_note = "VRAM/GTT cap exceeded" if (vram_breach or gtt_breach) else "Gate invalidated"
         else:
             kpi_safety_val = f"OK {ok_tot}/{req_tot}" if req_tot > 0 else "SAFE"
             kpi_safety_sub = f"Swap: {sw_s}"
-            if lv_hi.get("scaling_vs_c1") is not None:
-                kpi_safety_note = f"Scale C={chi}: {float(lv_hi['scaling_vs_c1']):.2f}x"
+            scale_v = _to_float(lv_hi.get("scaling_vs_c1"))
+            if scale_v is not None:
+                kpi_safety_note = f"Scale C={chi}: {scale_v:.2f}x"
 
         pct_ceiling = _to_float(report.get("pct_silicon_ceiling") or report.get("pct_of_silicon_ceiling"))
         bottleneck_raw = rv_verdict
-        insight = str(rv.get("reason") or f"API endpoint {url_s}")
+        if vram_breach and rv_verdict.upper() != "VOID":
+            insight = f"VOID: VRAM cap exceeded ({pv:.0f} > {vram_cap:.0f} MiB)"
+        elif gtt_breach and rv_verdict.upper() != "VOID":
+            insight = f"VOID: GTT cap exceeded ({pg:.0f} > {gtt_cap:.0f} MiB)"
+        else:
+            insight = str(rv.get("reason") or f"API endpoint {url_s}")
 
     elif schema == "compare":
         arms = report.get("arms") or {}
         aa = arms.get("a") or {}
         ab = arms.get("b") or {}
         m_map = {str(m.get("key")): m for m in (report.get("metrics") or []) if isinstance(m, Mapping)}
-        is_void = bool(report.get("void"))
         if not title:
             title = f"{aa.get('label', 'Arm A')} vs {ab.get('label', 'Arm B')}"
         hw_b = str(ab.get("hardware") or "unknown")
         hw_a = str(aa.get("hardware") or "unknown")
         hw_name = hw_b if hw_b != "unknown" else hw_a
         topology = f"{aa.get('schema', '?')} vs {ab.get('schema', '?')}"
-        eng_a = str(aa.get("engine") or "?")
-        eng_b = str(ab.get("engine") or "?")
+        eng_a = str(
+            aa.get("engine")
+            or ((aa.get("engine_adapter") or {}).get("engine") if isinstance(aa.get("engine_adapter"), Mapping) else None)
+            or aa.get("engine_preference")
+            or "?"
+        )
+        eng_b = str(
+            ab.get("engine")
+            or ((ab.get("engine_adapter") or {}).get("engine") if isinstance(ab.get("engine_adapter"), Mapping) else None)
+            or ab.get("engine_preference")
+            or "?"
+        )
         engine = eng_a if eng_a == eng_b else f"{eng_a} vs {eng_b}"
-
-        provs = {str(aa.get("provenance") or "UNKNOWN"), str(ab.get("provenance") or "UNKNOWN")}
-        prov_badge = "VOID" if is_void else ("MEAS/B" if "MEAS" in provs else "PRIOR")
 
         tg_m = m_map.get("tg_tps") or {}
         pp_m = m_map.get("pp_tps") or {}
@@ -294,49 +388,82 @@ def _extract_card_view(report: Mapping[str, Any], title_override: str | None) ->
         sw_m = m_map.get("vm_swap_kb") or {}
         ceil_m = m_map.get("pct_silicon_ceiling") or {}
 
+        raw_swa, raw_swb = sw_m.get("val_a"), sw_m.get("val_b")
+        swa = _to_float(raw_swa)
+        swb = _to_float(raw_swb)
+        raw_vra, raw_vrb = vram_m.get("val_a"), vram_m.get("val_b")
+        va_vr = _to_float(raw_vra)
+        vb_vr = _to_float(raw_vrb)
+
+        bad_cmp_tel = any(_is_bad_telemetry(x) for x in (raw_swa, raw_swb, raw_vra, raw_vrb))
+        is_void = bool(
+            report.get("void")
+            or str(report.get("verdict") or "").upper() == "VOID"
+            or bad_cmp_tel
+            or (swa is not None and swa > 0.0)
+            or (swb is not None and swb > 0.0)
+        )
+        provs = {str(aa.get("provenance") or "UNKNOWN"), str(ab.get("provenance") or "UNKNOWN")}
+        prov_badge = "VOID" if is_void else ("MEAS/B" if "MEAS" in provs else "PRIOR")
+
+        tg_a = _to_float(tg_m.get("val_a"))
+        tg_b = _to_float(tg_m.get("val_b"))
+        tg_d = _to_float(tg_m.get("delta_pct"))
         if is_void:
             kpi_decode_val = "VOID"
             kpi_decode_sub = "No winner declared"
             kpi_decode_note = "Deltas suppressed"
-        elif tg_m.get("val_a") is not None and tg_m.get("val_b") is not None:
-            kpi_decode_val = f"{float(tg_m['val_a']):.1f} -> {float(tg_m['val_b']):.1f}"
-            d_s = f"{float(tg_m['delta_pct']):+.2f}%" if tg_m.get("delta_pct") is not None else "n/a"
+        elif tg_a is not None and tg_b is not None:
+            kpi_decode_val = f"{tg_a:.1f} -> {tg_b:.1f}"
+            d_s = f"{tg_d:+.2f}%" if tg_d is not None else "n/a"
             kpi_decode_sub = f"t/s ({d_s})"
             kpi_decode_note = f"Winner: {report.get('winner_label', 'TIE')}"
-        elif tg_m.get("val_b") is not None or tg_m.get("val_a") is not None:
-            v = tg_m.get("val_b") if tg_m.get("val_b") is not None else tg_m.get("val_a")
-            kpi_decode_val = f"{float(v):.1f} t/s"
+        elif tg_b is not None or tg_a is not None:
+            v = tg_b if tg_b is not None else tg_a
+            kpi_decode_val = f"{v:.1f} t/s"
             kpi_decode_sub = "Single-arm decode"
 
-        if pp_m.get("val_a") is not None and pp_m.get("val_b") is not None:
-            kpi_prefill_val = f"{float(pp_m['val_a']):.0f} -> {float(pp_m['val_b']):.0f}"
-            d_s = f"{float(pp_m['delta_pct']):+.2f}%" if (not is_void and pp_m.get("delta_pct") is not None) else ("VOID" if is_void else "")
+        pp_a = _to_float(pp_m.get("val_a"))
+        pp_b = _to_float(pp_m.get("val_b"))
+        pp_d = _to_float(pp_m.get("delta_pct"))
+        ttft_a = _to_float(ttft_m.get("val_a"))
+        ttft_b = _to_float(ttft_m.get("val_b"))
+        ttft_d = _to_float(ttft_m.get("delta_pct"))
+        if pp_a is not None and pp_b is not None:
+            kpi_prefill_val = f"{pp_a:.0f} -> {pp_b:.0f}"
+            d_s = f"{pp_d:+.2f}%" if (not is_void and pp_d is not None) else ("VOID" if is_void else "")
             kpi_prefill_sub = f"Prefill t/s ({d_s})" if d_s else "Prefill t/s"
-        elif ttft_m.get("val_a") is not None and ttft_m.get("val_b") is not None:
-            kpi_prefill_val = f"{float(ttft_m['val_a']):.0f} -> {float(ttft_m['val_b']):.0f}"
-            d_s = f"{float(ttft_m['delta_pct']):+.2f}%" if (not is_void and ttft_m.get("delta_pct") is not None) else ("VOID" if is_void else "")
+        elif ttft_a is not None and ttft_b is not None:
+            kpi_prefill_val = f"{ttft_a:.0f} -> {ttft_b:.0f}"
+            d_s = f"{ttft_d:+.2f}%" if (not is_void and ttft_d is not None) else ("VOID" if is_void else "")
             kpi_prefill_sub = f"TTFT ms ({d_s})" if d_s else "TTFT ms"
 
-        va_vr, vb_vr = vram_m.get("val_a"), vram_m.get("val_b")
         if va_vr is not None and vb_vr is not None:
-            kpi_vram_val = f"{float(va_vr):.0f} -> {float(vb_vr):.0f}"
+            kpi_vram_val = f"{va_vr:.0f} -> {vb_vr:.0f}"
             kpi_vram_sub = "Peak VRAM (MiB)"
         elif va_vr is not None or vb_vr is not None:
             v = vb_vr if vb_vr is not None else va_vr
-            kpi_vram_val = f"{float(v):.0f} MiB"
+            kpi_vram_val = f"{v:.0f} MiB"
             kpi_vram_sub = "Peak VRAM"
 
-        swa, swb = sw_m.get("val_a"), sw_m.get("val_b")
         aa_a = (aa.get("aa_status") or {}).get("status") if isinstance(aa.get("aa_status"), Mapping) else None
         aa_b = (ab.get("aa_status") or {}).get("status") if isinstance(ab.get("aa_status"), Mapping) else None
+        swa_s = f"{int(round(swa))}" if swa is not None else ("INVALID" if _is_bad_telemetry(raw_swa) else "N/A")
+        swb_s = f"{int(round(swb))}" if swb is not None else ("INVALID" if _is_bad_telemetry(raw_swb) else "N/A")
+        if swa is None and swb is None and not _is_bad_telemetry(raw_swa) and not _is_bad_telemetry(raw_swb):
+            sw_sub_s = "Swap: N/A"
+            sw_note_s = "Swap: N/A"
+        else:
+            sw_sub_s = f"Swap: {swa_s}/{swb_s} kB"
+            sw_note_s = f"Swap A={swa_s} B={swb_s} kB"
         if is_void:
             kpi_safety_val = "VOID"
             reasons = report.get("void_reasons") or ["Safety breach"]
             kpi_safety_sub = str(reasons[0])
-            kpi_safety_note = f"Swap A={swa or 0:.0f} B={swb or 0:.0f} kB"
+            kpi_safety_note = sw_note_s
         else:
             kpi_safety_val = str(report.get("verdict") or "SAFE")
-            kpi_safety_sub = f"Swap: {int(round(swa or 0))}/{int(round(swb or 0))} kB"
+            kpi_safety_sub = sw_sub_s
             if aa_a or aa_b:
                 kpi_safety_note = f"A/A: {aa_a or 'n/a'} / {aa_b or 'n/a'}"
 
@@ -344,18 +471,24 @@ def _extract_card_view(report: Mapping[str, Any], title_override: str | None) ->
         ps = report.get("primary_stats") or {}
         pt = ps.get("paired_student_t")
         hl = ps.get("hodges_lehmann")
+        pt_m = _to_float(pt.get("mean_delta_pct")) if isinstance(pt, Mapping) else None
+        pt_lo = _to_float(pt.get("ci95_low_pct")) if isinstance(pt, Mapping) else None
+        pt_hi = _to_float(pt.get("ci95_high_pct")) if isinstance(pt, Mapping) else None
+        pt_p = _to_float(pt.get("p_value")) if isinstance(pt, Mapping) else None
+        hl_s = _to_float(hl.get("shift_pct")) if isinstance(hl, Mapping) else None
+        hl_p = _to_float(hl.get("mann_whitney_p_value")) if isinstance(hl, Mapping) else None
         if is_void:
             insight = "VOID: " + "; ".join(str(r) for r in (report.get("void_reasons") or ["safety breach"]))
-        elif pt:
+        elif pt_m is not None and pt_lo is not None and pt_hi is not None and pt_p is not None:
             insight = (
-                f"Paired t: {pt['mean_delta_pct']:+.2f}% "
-                f"95%CI [{pt['ci95_low_pct']:+.2f}%, {pt['ci95_high_pct']:+.2f}%] "
-                f"(p={pt['p_value']:.4f})"
+                f"Paired t: {pt_m:+.2f}% "
+                f"95%CI [{pt_lo:+.2f}%, {pt_hi:+.2f}%] "
+                f"(p={pt_p:.4f})"
             )
-        elif hl and hl.get("shift_pct") is not None:
+        elif hl_s is not None and hl_p is not None:
             insight = (
-                f"Hodges-Lehmann: {hl['shift_pct']:+.2f}% "
-                f"(MW p={hl['mann_whitney_p_value']:.4f})"
+                f"Hodges-Lehmann: {hl_s:+.2f}% "
+                f"(MW p={hl_p:.4f})"
             )
         else:
             insight = f"Verdict: {report.get('verdict', 'INCONCLUSIVE')} | Winner: {report.get('winner_label', 'n/a')}"
@@ -373,13 +506,36 @@ def _extract_card_view(report: Mapping[str, Any], title_override: str | None) ->
             title = str(ms.get("name") or "Autopilot Report")
         hw_name = str(st0.get("gpu_name") or st0.get("profile_name") or "unknown")
         topology = str(st0.get("topology_class") or "unknown")
-        engine = str((st1.get("selected_knobs") or {}).get("engine") or "llamacpp")
+        ea_top = report.get("engine_adapter") or st1.get("engine_adapter") or {}
+        engine = str(
+            (ea_top.get("engine") if isinstance(ea_top, Mapping) else None)
+            or (st1.get("selected_knobs") or {}).get("engine")
+            or report.get("engine_preference")
+            or st1.get("engine_preference")
+            or report.get("engine")
+            or "llamacpp"
+        )
 
         executed = str(st2.get("status") or "").upper() == "EXECUTED"
-        is_void = bool(st2.get("void") or str(st2.get("verdict") or "").upper() == "VOID")
+        raw_sw_kb = st2.get("max_swap_delta_kb")
+        sw_kb = _to_float(raw_sw_kb)
+        raw_pv = st2.get("peak_vram_mib") if executed else pareto0.get("vram_mib")
+        raw_pg = st2.get("peak_gtt_mib")
+        pv = _to_float(raw_pv)
+        pg = _to_float(raw_pg)
+        bad_auto_tel = _is_bad_telemetry(raw_sw_kb) or _is_bad_telemetry(raw_pv) or _is_bad_telemetry(raw_pg)
+        is_void = bool(
+            st2.get("void")
+            or st2.get("safety_void")
+            or report.get("void")
+            or report.get("safety_void")
+            or str(st2.get("verdict") or "").upper() == "VOID"
+            or (sw_kb is not None and sw_kb > 0.0)
+            or bad_auto_tel
+        )
         prov_badge = "VOID" if is_void else ("MEAS/B" if executed else "PRIOR")
 
-        on_vals = [float(x) for x in (st2.get("on_values") or []) if _to_float(x) is not None]
+        on_vals = [v for v in (_to_float(x) for x in (st2.get("on_values") or [])) if v is not None]
         tg_meas = statistics.mean(on_vals) if (executed and on_vals) else _to_float((st2.get("stats") or {}).get("mean_on"))
         tg_pred = _to_float(bn.get("predicted_tok_s"))
         tg_show = tg_meas if (executed and tg_meas is not None) else tg_pred
@@ -399,24 +555,27 @@ def _extract_card_view(report: Mapping[str, Any], title_override: str | None) ->
             if ceil_tps is not None:
                 kpi_prefill_note = f"Ceiling: {ceil_tps:.1f} t/s"
 
-        pv = _to_float(st2.get("peak_vram_mib")) if executed else _to_float(pareto0.get("vram_mib"))
-        pg = _to_float(st2.get("peak_gtt_mib"))
+        usable_gpu = _to_float(mem0.get("usable_gpu_mib"))
         if pv is not None:
             kpi_vram_val = f"{pv:.0f} MiB"
-            kpi_vram_sub = f"Cap {mem0.get('usable_gpu_mib', '?')} MiB"
+            kpi_vram_sub = f"Cap {usable_gpu:.0f} MiB" if usable_gpu is not None else "Cap ? MiB"
             if pg is not None:
                 kpi_vram_note = f"Peak GTT: {pg:.0f} MiB"
 
-        sw_kb = int(st2.get("max_swap_delta_kb") or 0)
+        sw_s = (
+            f"Swap: {int(round(sw_kb))} kB"
+            if sw_kb is not None
+            else ("Swap: INVALID" if _is_bad_telemetry(raw_sw_kb) else "Swap: N/A")
+        )
         par_s = str(st2.get("parity_status") or "NOT_RUN")
         if is_void:
             kpi_safety_val = "VOID"
-            reasons = st2.get("failure_reasons") or ["Safety breach"]
+            reasons = st2.get("failure_reasons") or (["Host swap detected"] if (sw_kb is not None and sw_kb > 0.0) else ["Safety breach"])
             kpi_safety_sub = str(reasons[0])
-            kpi_safety_note = f"Swap: {sw_kb} kB"
+            kpi_safety_note = sw_s
         else:
             kpi_safety_val = str(st2.get("verdict") or "PLAN_ONLY")
-            kpi_safety_sub = f"Swap: {sw_kb} kB"
+            kpi_safety_sub = sw_s
             kpi_safety_note = f"Parity: {par_s}"
 
         pct_ceiling = _to_float(bn.get("pct_of_silicon_ceiling"))
@@ -431,14 +590,26 @@ def _extract_card_view(report: Mapping[str, Any], title_override: str | None) ->
         hw = report.get("hardware") or {}
         models = [m for m in (report.get("models") or []) if isinstance(m, Mapping)]
         runnable = [m for m in models if m.get("placement_mode") != "OOM"]
-        best = max(runnable, key=lambda m: float(m.get("pred_tg_tps") or 0.0)) if runnable else (models[0] if models else {})
+        best = max(runnable, key=lambda m: _to_float(m.get("pred_tg_tps")) or 0.0) if runnable else (models[0] if models else {})
         if not title:
             title = f"Fit: {best.get('model_name') or hw.get('name', 'Catalog')}"
         hw_name = str(hw.get("name") or "unknown")
         topology = str(hw.get("topology") or "unknown")
-        engine = str(report.get("engine") or "llamacpp")
+        ea = report.get("engine_adapter") or {}
+        recs = report.get("engine_recommendations") or []
+        first_rec_eng = recs[0].get("engine") if (isinstance(recs, list) and recs and isinstance(recs[0], Mapping)) else None
+        engine = str(
+            (ea.get("engine") if isinstance(ea, Mapping) else None)
+            or best.get("recommended_engine")
+            or first_rec_eng
+            or report.get("engine")
+            or report.get("engine_preference")
+            or "llamacpp"
+        )
         hw_prov = str(hw.get("provenance") or "PRIOR").upper()
-        prov_badge = "MEAS/B" if hw_prov.startswith("MEAS") else "PRIOR"
+        hw_meas = hw_prov.startswith("MEAS")
+        prov_badge = "EST" if hw_meas else "PRIOR"
+        hw_prov_label = "MEAS/A" if "MEAS/A" in hw_prov else ("MEAS/B" if hw_meas else hw_prov)
 
         pred_tg = _to_float(best.get("pred_tg_tps"))
         pred_pp = _to_float(best.get("pred_pp_tps"))
@@ -455,14 +626,23 @@ def _extract_card_view(report: Mapping[str, Any], title_override: str | None) ->
         if v_used is not None:
             kpi_vram_val = f"{v_used:.0f} MiB"
             kpi_vram_sub = f"Usable cap {v_cap:.0f} MiB" if v_cap is not None else "Est. VRAM"
-            if best.get("max_safe_ctx"):
-                kpi_vram_note = f"Safe ctx: {best['max_safe_ctx']}"
-        kpi_safety_val = f"{len(runnable)}/{len(models)} FIT"
-        kpi_safety_sub = "Swap: 0 kB (planned)"
+            safe_ctx = _to_float(best.get("max_safe_ctx"))
+            if safe_ctx is not None:
+                kpi_vram_note = f"Safe ctx: {int(round(safe_ctx))}"
+        raw_fit_sw = report.get("vm_swap_kb")
+        vm_sw = _to_float(raw_fit_sw)
+        is_void = bool(report.get("void") or (vm_sw is not None and vm_sw > 0.0) or _is_bad_telemetry(raw_fit_sw))
+        if is_void:
+            prov_badge = "VOID"
+            kpi_safety_val = "VOID"
+            kpi_safety_sub = f"Swap: {int(round(vm_sw))} kB" if vm_sw is not None else "Swap: INVALID"
+        else:
+            kpi_safety_val = f"{len(runnable)}/{len(models)} FIT"
+            kpi_safety_sub = f"Swap: {int(round(vm_sw))} kB" if vm_sw is not None else "Swap: N/A"
         kpi_safety_note = f"Fastest: {(report.get('recommendations') or {}).get('fastest_runnable') or 'none'}"
         pct_ceiling = _to_float(best.get("pct_silicon_ceiling"))
         bottleneck_raw = "PCIe/UMA" if best.get("placement_mode") == "HYBRID_MOE_CACHE" else "MEMORY_BW"
-        insight = f"Largest runnable: {(report.get('recommendations') or {}).get('largest_runnable') or 'none'}"
+        insight = f"HW: {hw_prov_label} | Largest runnable: {(report.get('recommendations') or {}).get('largest_runnable') or 'none'}"
 
     elif schema == "tier_b_probe":
         tb = report.get("tier_b") or {}
@@ -478,21 +658,43 @@ def _extract_card_view(report: Mapping[str, Any], title_override: str | None) ->
         hw_name = str(gdev.get("name") or hmeta.get("cpu_model") or "unknown")
         topology = "UMA" if gdev.get("integrated") else ("discrete_gpu" if report.get("gpu_available") else "cpu_only")
         devs = tb.get("target_devices") or []
-        engine = f"llamacpp ({devs[0]})" if devs else "llamacpp"
+        ea = report.get("engine_adapter") or {}
+        raw_eng = (
+            (ea.get("engine") if isinstance(ea, Mapping) else None)
+            or report.get("engine")
+            or report.get("engine_preference")
+        )
+        engine = str(raw_eng) if raw_eng else (f"llamacpp ({devs[0]})" if devs else "llamacpp")
 
         has_b = str(tb.get("status") or "").upper() == "MEASURED"
         has_a = str((facts.get("cpu_ram_total_mib") or {}).get("prov") or "").upper() == "MEAS"
-        is_void = bool(report.get("void"))
+        raw_sw_mib = hmeta.get("swap_used_mib")
+        raw_sw_kb = report.get("vm_swap_kb")
+        sw_mib = _to_float(raw_sw_mib)
+        sw_kb = _to_float(raw_sw_kb)
+        bad_tb_sw = _is_bad_telemetry(raw_sw_mib) or _is_bad_telemetry(raw_sw_kb)
+        is_void = bool(
+            report.get("void")
+            or report.get("safety_void")
+            or (sw_mib is not None and sw_mib > 0.0)
+            or (sw_kb is not None and sw_kb > 0.0)
+            or bad_tb_sw
+        )
         prov_badge = "VOID" if is_void else ("MEAS/B" if has_b else ("MEAS/A" if has_a else "PRIOR"))
 
         gpu_bw = _to_float((facts.get("gpu_mem_bw_gbps") or {}).get("value"))
         cpu_bw = _to_float((facts.get("cpu_mem_bw_gbps") or {}).get("value"))
-        if tg_rows:
-            tg = statistics.median(float(r["avg_ts"]) for r in tg_rows)
-            kpi_decode_val = f"{tg:.1f} t/s"
-            kpi_decode_sub = "llama-bench tg"
-            if gpu_bw is not None:
-                kpi_decode_note = f"GPU BW: {gpu_bw:.1f} GB/s"
+        if is_void:
+            kpi_decode_val = "VOID"
+            kpi_decode_sub = "Swap/Safety breach"
+        elif tg_rows:
+            tg_vals = [v for v in (_to_float(r.get("avg_ts")) for r in tg_rows) if v is not None]
+            if tg_vals:
+                tg = statistics.median(tg_vals)
+                kpi_decode_val = f"{tg:.1f} t/s"
+                kpi_decode_sub = "llama-bench tg"
+                if gpu_bw is not None:
+                    kpi_decode_note = f"GPU BW: {gpu_bw:.1f} GB/s"
         elif gpu_bw is not None:
             kpi_decode_val = f"{gpu_bw:.1f} GB/s"
             kpi_decode_sub = "GPU CPY (>64 MiB)"
@@ -504,36 +706,62 @@ def _extract_card_view(report: Mapping[str, Any], title_override: str | None) ->
 
         fa_us = _to_float((facts.get("flash_attn_long_ctx_floor_us") or {}).get("value"))
         if pp_rows:
-            pp = statistics.median(float(r["avg_ts"]) for r in pp_rows)
-            kpi_prefill_val = f"{pp:.0f} t/s"
-            kpi_prefill_sub = "llama-bench pp"
-            if fa_us is not None:
-                kpi_prefill_note = f"FA floor: {fa_us:.0f} us"
+            pp_vals = [v for v in (_to_float(r.get("avg_ts")) for r in pp_rows) if v is not None]
+            if pp_vals:
+                pp = statistics.median(pp_vals)
+                kpi_prefill_val = f"{pp:.0f} t/s"
+                kpi_prefill_sub = "llama-bench pp"
+                if fa_us is not None:
+                    kpi_prefill_note = f"FA floor: {fa_us:.0f} us"
         elif fa_us is not None:
             kpi_prefill_val = f"{fa_us:.0f} us"
             kpi_prefill_sub = "FLASH_ATTN floor"
 
         v_tot = _to_float(gdev.get("total_vram_mib"))
         g_tot = _to_float(gdev.get("gtt_total_mib"))
+        free_vr = _to_float(gdev.get("free_vram_mib"))
         if v_tot is not None:
             kpi_vram_val = f"{v_tot:.0f} MiB"
-            kpi_vram_sub = f"Free: {gdev.get('free_vram_mib') or '?'} MiB"
+            kpi_vram_sub = f"Free: {free_vr:.0f} MiB" if free_vr is not None else "Free: ? MiB"
             if g_tot is not None:
                 kpi_vram_note = f"GTT: {g_tot:.0f} MiB"
 
         aa = tb.get("aa_determinism") or {}
-        sw_mib = int(hmeta.get("swap_used_mib") or 0)
-        kpi_safety_val = "PASS" if (aa.get("self_consistent") is True and sw_mib == 0) else ("WARN" if sw_mib > 0 else "SAFE")
-        kpi_safety_sub = f"Host swap: {sw_mib} MiB"
+        if is_void:
+            kpi_safety_val = "VOID"
+        elif aa.get("self_consistent") is True and (sw_mib is not None and sw_mib == 0.0):
+            kpi_safety_val = "PASS"
+        else:
+            kpi_safety_val = "SAFE"
+        if sw_mib is not None:
+            kpi_safety_sub = f"Host swap: {int(round(sw_mib))} MiB"
+        elif sw_kb is not None:
+            kpi_safety_sub = f"Swap: {int(round(sw_kb))} kB"
+        elif bad_tb_sw:
+            kpi_safety_sub = "Swap: INVALID"
+        else:
+            kpi_safety_sub = "Swap: N/A"
+        aa_cv = _to_float(aa.get("aa_cv_pct"))
         if aa:
-            kpi_safety_note = f"A/A CV={aa.get('aa_cv_pct', '?')}%"
+            kpi_safety_note = f"A/A CV={aa_cv:.2f}%" if aa_cv is not None else "A/A CV=?"
 
         pct_ceiling = _to_float(report.get("pct_silicon_ceiling"))
         mmap_cmp = tb.get("mmap_comparison") or {}
-        if mmap_cmp:
+        if is_void:
+            if sw_mib is not None and sw_mib > 0.0:
+                insight = f"VOID: host swap active ({sw_mib:.1f} MiB)"
+            elif sw_kb is not None and sw_kb > 0.0:
+                insight = f"VOID: swap active ({sw_kb:.0f} kB)"
+            elif bad_tb_sw:
+                insight = "VOID: non-finite or negative swap telemetry"
+            else:
+                insight = "VOID: probe safety breach"
+        elif mmap_cmp:
+            d_pct = _to_float(mmap_cmp.get("tg_delta_pct"))
+            d_s = f"{d_pct:+.2f}%" if d_pct is not None else "n/a"
             insight = (
                 f"load_mode={mmap_cmp.get('recommended_load_mode', '?')} "
-                f"(none vs mmap: {mmap_cmp.get('tg_delta_pct', 0):+.2f}%)"
+                f"(none vs mmap: {d_s})"
             )
         else:
             warns = report.get("os_warnings") or []
@@ -545,12 +773,27 @@ def _extract_card_view(report: Mapping[str, Any], title_override: str | None) ->
             title = str(report.get("label") or report.get("model") or "rooflab Report")
         hw_name = str(report.get("hardware") or "unknown")
         topology = str(report.get("topology") or "unknown")
-        engine = str(report.get("engine") or "auto")
-        vm_sw = _to_float(report.get("vm_swap_kb") if report.get("vm_swap_kb") is not None else report.get("max_swap_delta_kb"))
+        ea = report.get("engine_adapter") or {}
+        engine = str(
+            (ea.get("engine") if isinstance(ea, Mapping) else None)
+            or report.get("engine")
+            or report.get("engine_preference")
+            or "auto"
+        )
+        raw_sw = report.get("vm_swap_kb") if "vm_swap_kb" in report else report.get("max_swap_delta_kb")
+        vm_sw = _to_float(raw_sw)
+        raw_pv = report.get("peak_vram_mib")
+        pv = _to_float(raw_pv)
+        vram_cap = _to_float(report.get("vram_cap_mib"))
+        vram_breach = bool(pv is not None and vram_cap is not None and vram_cap > 0.0 and pv > vram_cap)
+        bad_gen_tel = _is_bad_telemetry(raw_sw) or _is_bad_telemetry(raw_pv)
         is_void = bool(
             report.get("void")
+            or report.get("safety_void")
             or str(report.get("verdict") or "").upper() == "VOID"
             or (vm_sw is not None and vm_sw > 0.0)
+            or bad_gen_tel
+            or vram_breach
         )
         prov_raw = str(report.get("provenance") or "MEAS").upper()
         prov_badge = "VOID" if is_void else ("PRIOR" if prov_raw == "PRIOR" else "MEAS/B")
@@ -558,10 +801,9 @@ def _extract_card_view(report: Mapping[str, Any], title_override: str | None) ->
         tg = _to_float(report.get("tg_tps") or (report.get("stats") or {}).get("mean_on"))
         pp = _to_float(report.get("pp_tps"))
         ttft = _to_float(report.get("ttft_ms"))
-        pv = _to_float(report.get("peak_vram_mib"))
         if is_void:
             kpi_decode_val = "VOID"
-            kpi_decode_sub = "Safety breach"
+            kpi_decode_sub = "VRAM cap breach" if vram_breach else "Safety breach"
         elif tg is not None:
             kpi_decode_val = f"{tg:.1f} t/s"
             kpi_decode_sub = "Decode throughput"
@@ -573,9 +815,13 @@ def _extract_card_view(report: Mapping[str, Any], title_override: str | None) ->
             kpi_prefill_sub = "TTFT"
         if pv is not None:
             kpi_vram_val = f"{pv:.0f} MiB"
-            kpi_vram_sub = "Peak VRAM"
+            kpi_vram_sub = f"Cap {vram_cap:.0f} MiB" if vram_cap is not None else "Peak VRAM"
         kpi_safety_val = "VOID" if is_void else str(report.get("verdict") or "SAFE")
-        kpi_safety_sub = f"Swap: {int(round(vm_sw or 0))} kB"
+        kpi_safety_sub = (
+            f"Swap: {int(round(vm_sw))} kB"
+            if vm_sw is not None
+            else ("Swap: INVALID" if _is_bad_telemetry(raw_sw) else "Swap: N/A")
+        )
         kpi_safety_note = f"Parity: {report.get('parity_status', 'n/a')}"
         pct_ceiling = _to_float(report.get("pct_silicon_ceiling") or report.get("pct_of_silicon_ceiling"))
         bottleneck_raw = str(report.get("bottleneck") or report.get("dominant_bottleneck") or "")
@@ -622,7 +868,7 @@ def render_svg_card(
         badge_bg = pal["void"]
     elif prov == "MEAS/B":
         badge_bg = pal["good"]
-    elif prov == "MEAS/A":
+    elif prov in ("MEAS/A", "EST"):
         badge_bg = pal["accent"]
     else:
         badge_bg = pal["warn"]
@@ -733,9 +979,6 @@ def write_svg_card(
     title: str | None = None,
     theme: str = "light",
 ) -> Path:
-    """Render an SVG scorecard and write it to `out_path`, returning the resolved Path."""
+    """Render an SVG scorecard and atomically write it to `out_path`, returning the Path."""
     svg = render_svg_card(report, title=title, theme=theme)
-    dst = Path(out_path)
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    dst.write_text(svg, encoding="utf-8")
-    return dst
+    return _atomic_write_text(out_path, svg, mode=0o644)

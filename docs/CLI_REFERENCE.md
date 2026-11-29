@@ -61,7 +61,7 @@ rooflab probe --engine llamacpp --model /path/to/model.gguf --out silicon_profil
 - `--list-engines`: Detect all 6 adapters (`llamacpp`, `vllm`, `sglang`, `ollama`, `mlx`, `openai-http`) and capabilities.
 - `--engine [NAME]`: Run Tier-B engine-native microprobes (`test-backend-ops perf -o CPY/MUL_MAT/FLASH_ATTN_EXT` + `llama-bench -o json`) and emit provenance-tagged `silicon_profile_v4.json` (`MEAS`/`B`). Defaults to `llamacpp`.
 - `--test-backend-ops PATH`: Path to `test-backend-ops` binary or build directory.
-- `--llama-bench PATH`: Path to `llama-bench` binary or build directory (repeatable for Vulkan vs. ROCm A/B comparison).
+- `--llama-bench PATH` / `--compare-llama-bench PATH`: Path to `llama-bench` binary or build directory (repeatable for Vulkan vs. ROCm A/B comparison).
 - `--model PATH`: Optional `.gguf` model for `-lm none` vs. `mmap` comparison and `A/A` self-determinism check.
 - `--backend LIST`: Explicit backend device(s) (e.g., `CUDA0,Vulkan0,CPU`).
 - `--json [PATH]`, `--out PATH`: Print JSON or write to file.
@@ -73,14 +73,16 @@ Runs Stage 0 discovery -> Stage 1 coupled physics plan (Top-K Pareto + bottlenec
 
 ```bash
 rooflab autopilot --model /path/to/model.gguf --profile auto --engine llamacpp --out-dir ./out
+rooflab autopilot --hf hf://Qwen/Qwen3-32B --profile rtx3090 --engine vllm --out-dir ./out
 rooflab autopilot --workload qwen36-35b-a3b --profile rtx3090 --engine vllm --plan-only --out-dir ./out
 rooflab autopilot --model /path/to/model.gguf --drafter /path/to/draft.gguf \
   --llama-server /path/to/llama-server --sweep --run-ab --pairs 4 --out-dir ./out
 ```
 
-- `--model PATH` / `--workload PRESET`: Target local `.gguf` file or built-in preset (`qwen36-35b-a3b`, `gemma4-26b-a4b`, `lfm24b-a2b`, `inkling2-mini`, `gemma4-e2b`, `lfm3-1.7b`).
+- `--model PATH` / `--hf URI` / `--workload PRESET`: Target local `.gguf` file, remote `hf://` URI, or built-in preset (`qwen36-35b-a3b`, `gemma4-26b-a4b`, `lfm24b-a2b`, `inkling2-mini`, `gemma4-e2b`, `lfm3-1.7b`).
 - `--drafter PATH`: Optional speculative drafter `.gguf`.
 - `--llama-server PATH`: Path to `llama-server` (Stage 2 locates sibling `llama-bench` automatically for CLI A/B gates).
+- `--orion-fork`: Emit Orion `llama.cpp` fork flags (`--moe-cache-mib`, `--spec-type`, `--spec-draft-n-max`); stock `llama-server` omits fork flags and uses `--draft-max` (default: off).
 - `--profile NAME`: `auto`, `p52`, `rtx3090`, `strix-halo`, `apple`, or `cpu` (default: `auto`).
 - `--silicon-json PATH`: Layer-0 / Tier-B JSON profile override.
 - `--ctx N`, `--slots N`: Override context window and parallel serving slots (default: `1` slot).
@@ -93,10 +95,10 @@ rooflab autopilot --model /path/to/model.gguf --drafter /path/to/draft.gguf \
 ---
 
 ### `bench-api` -- Universal OpenAI SSE Concurrency & Roofline Benchmark
-Sweeps concurrency levels against any OpenAI-compatible HTTP endpoint (`llama-server`, `vLLM`, `SGLang`, `Ollama`, `MLX`, `TabbyAPI`), streams SSE chunks for exact `TTFT p50/p95`, `ITL p50/p95`, per-stream and aggregate `t/s`, polls live VRAM/GTT memory, and classifies the roofline bottleneck (`MEMORY_BW_BOUND`, `COMPUTE_BOUND`, `KV_OR_GRAPH_CLIFF`, `DISPATCH_OR_HOST_BOUND`).
+Sweeps concurrency levels against any OpenAI-compatible HTTP endpoint (`llama-server`, `vLLM`, `SGLang`, `Ollama`, `MLX`, `TabbyAPI`) using persistent HTTP Keep-Alive + `TCP_NODELAY`, streams SSE chunks for burst-aware step-cycle `ITL p50/p95/p99`, `TTFT p50/p95`, per-stream and aggregate `t/s`, enforces cold vs. warm prompt cache hygiene (`--cache-mode`), polls live VRAM/GTT memory, and classifies the roofline bottleneck (`MEMORY_BW_BOUND`, `COMPUTE_BOUND`, `KV_OR_GRAPH_CLIFF`, `DISPATCH_OR_HOST_BOUND`).
 
 ```bash
-rooflab bench-api --url http://127.0.0.1:8081/v1 --concurrency 1,2,4 --max-tokens 128 --out api_run.json
+rooflab bench-api --url http://127.0.0.1:8081/v1 --concurrency 1,2,4 --max-tokens 128 --cache-mode cold --out api_run.json
 ```
 
 - `--url URL`: OpenAI-compatible base URL (default: `http://127.0.0.1:8081/v1`).
@@ -104,13 +106,14 @@ rooflab bench-api --url http://127.0.0.1:8081/v1 --concurrency 1,2,4 --max-token
 - `--concurrency LIST`: Comma-separated concurrency levels (default: `1,2,4`).
 - `--max-tokens N`: Output tokens per request (default: `128`).
 - `--rounds N`, `--warmup N`: Timed rounds per level and pre-sweep warmup count (default: `1`).
+- `--cache-mode {cold,warm}`: `cold` prepends unique per-run salt across warmup/rounds and flags `PREFIX_CACHE_CONTAMINATED` if `TTFT p50` collapses across rounds; `warm` reuses exact prompts (default: `cold`).
 - `--no-mem-poll`: Disable background NVML / AMD sysfs memory polling.
 - `--json`, `--out PATH`: Print or save strict finite JSON report.
 
 ---
 
 ### `compare` -- Schema-Aware Run Comparator & `VOID` Propagator
-Auto-detects `bench-api`, `tier_b_probe`, `autopilot`, or paired `ab_gate` JSON reports, computes exact KPI deltas (`tg`, `pp`, `TTFT`, `TPOT`, `ITL p95`, `Peak VRAM`, `VmSwap`, `% of Silicon Ceiling`), computes Student-`t` and Hodges-Lehmann / Mann-Whitney U stats when sample arrays are present, and propagates **`VOID`** if either arm breached safety gates.
+Auto-detects `bench-api`, `tier_b_probe`, `autopilot`, or paired `ab_gate` JSON reports, computes exact KPI deltas (`tg`, `pp`, `TTFT`, `TPOT`, `ITL p95`, `Peak VRAM`, `VmSwap`, `% of Silicon Ceiling`), computes Student-`t` and Hodges-Lehmann / Mann-Whitney U stats when sample arrays are present, and propagates **`VOID`** (returning exit code **`2`**) if either arm breached safety gates.
 
 ```bash
 rooflab compare run_a.json run_b.json --label-a "Vulkan RADV" --label-b "ROCm HIP"
@@ -121,12 +124,12 @@ rooflab compare run_a.json run_b.json --md --out compare.md
 - `--label-a TEXT`, `--label-b TEXT`: Optional display labels for Arm A and Arm B.
 - `--md`: Render GitHub-flavored Markdown comparison table instead of ASCII box.
 - `--json`: Print strict finite JSON report (`allow_nan=False`).
-- `--out PATH`: Write report output to `PATH`.
+- `--out PATH`: Write report output to `PATH`. Exits `2` whenever `void` is `true`, `0` otherwise.
 
 ---
 
 ### `card` -- Zero-Dependency Pure-SVG Benchmark Scorecard
-Generates a clean, publication-grade `880 x 440 px` colorblind-safe SVG scorecard (zero `matplotlib` or `numpy`) directly from any `bench-api`, `compare`, `autopilot`, `fit`, or `tier_b_probe` JSON report (displaying `MEAS` / `PRIOR` / `VOID` provenance badges).
+Generates a clean, publication-grade `880 x 440 px` colorblind-safe SVG scorecard (zero `matplotlib` or `numpy`) directly from any `bench-api`, `compare`, `autopilot`, `fit`, or `tier_b_probe` JSON report (displaying `MEAS/B` / `MEAS/A` / `EST` / `PRIOR` / `VOID` provenance badges).
 
 ```bash
 rooflab card api_run.json --out scorecard.svg --theme light
@@ -134,9 +137,49 @@ rooflab card compare.json --out scorecard_dark.svg --title "Vulkan vs ROCm" --th
 ```
 
 - `report.json`: Path to a `bench-api`, `compare`, `autopilot`, `fit`, `tier_b_probe`, or `ab_gate` JSON file.
-- `--out PATH`: Destination `.svg` file path (required).
+- `--out PATH`: Optional destination `.svg` file path (prints SVG XML to stdout if omitted).
 - `--title TEXT`: Optional custom card header title.
 - `--theme {light,dark}`: Scorecard color palette theme (default: `light`).
+
+---
+
+### `live` -- Realtime Physical Limits Visualizer (TUI & Offline Web Dashboard)
+Displays real-time bus utilization (`VRAM BW`, `DDR4/RAM BW`, `PCIe`), latency decomposition (`L3 MoE CPU`, `L3 Attn+KV`, `L4 Kernel/Launch`, `L5 Spec`), swap alarms (`SWAP_THRASH_ALARM`), and rolling decode sparkline against your silicon roof using pure stdlib + zero-sudo `perf_event_open(2)` (`uncore_imc` + Intel `RAPL`), `NVML` PCIe/`nvidia-smi`, `/proc`, and engine `/metrics`.
+
+```bash
+rooflab live --demo --once
+rooflab live --url http://127.0.0.1:8081 --profile silicon_profile_v4.json
+rooflab live --web --demo --port 8765
+```
+
+- `--url URL` (alias `--endpoint`): Engine HTTP/HTTPS base URL (default: `http://127.0.0.1:8081`).
+- `--web`: Launch offline single-file HTML5/Canvas SSE dashboard (bound strictly to `127.0.0.1` by default).
+- `--host HOST`, `--port PORT`: Web bind host (`127.0.0.1`) and port (`8765`).
+- `--interval SEC`: Sampling interval in seconds (default: `0.5`).
+- `--profile PATH|NAME`: Optional `silicon_profile_v4.json` path or profile name for DDR4/roof normalization.
+- `--demo`: Run deterministic Orion P52 `gemma4-26b-mtp` simulator (zero GPU/server required).
+- `--once`, `--json-stream` (alias `--json`), `--no-color`, `--width N`: Print single frame, emit NDJSON `LiveFrame` stream, disable ANSI colors, or set TUI width (`72`).
+- `--pid PID`, `--roof TPS`, `--open`: Target server PID for `/proc/<pid>/status` tracking, manual tok/s roof override, or browser launch.
+
+---
+
+### `explain` & `xray` -- 5-Layer Physical System Model & Residual X-Ray
+Decomposes `L1` (Silicon & Bus Roofs) through `L5` (Speculation, 2D-Prefill & `KV` Crossover) and attributes measured-vs-modeled gaps across E2E `tok/s`, `ORION_LAYER_PROFILE=1` per-op JSONs, and live IMC/RAPL/NVML sensors. See [LAYER_MODEL.md](LAYER_MODEL.md).
+
+```bash
+rooflab explain --demo
+rooflab xray --demo --measured-tps 28.8 --html xray_report.html
+rooflab xray --model /path/to/model.gguf --profile profiles/orion_p52_v2.json --context-len 32768 --json
+```
+
+- `--demo`, `--preset NAME`: Built-in physical scenarios (`gemma4-26b-mtp`, `gemma4-e2b-mtp`, `lfm3-1.7b-dflash`, `rtx3090-llama3-8b`, `m4max-qwen-32b`).
+- `--model PATH|URI`: Local `.gguf` model or remote `hf://` URI (inspected via `model_fit`).
+- `--profile PATH|NAME`: `silicon_profile_v4.json` path or hardware profile name (`auto`, `p52`, `rtx3090`, `strix-halo`, `apple`, `m4max`).
+- `--context-len N`, `--n-slots N`, `--prompt-len N`: Context length, concurrent slots, and 2D prefill prompt length (default: `512`).
+- `--ngl N`, `--moe-cache-mib MIB`, `--no-cuda-graph`: Layer offload, MoE cache override, and CUDA-Graph flag.
+- `--measured-tps F`, `--measured-ops-json JSON|PATH`: Observed decode `tok/s` and per-op bucket timings for residual decomposition.
+- `--measured-ddr4-gbps F`, `--measured-pcie-gbps F`, `--measured-gpu-idle-ms F`, `--measured-moe-hit-rate F`, `--measured-j-per-tok F`: Direct hardware sensor overrides (`uncore_imc`, NVML PCIe, launch idle, MoE hit ratio, RAPL energy).
+- `--html PATH`, `--json`, `--width N`: Atomic standalone dark-mode HTML+SVG report export, strict finite JSON (`allow_nan=False`), or terminal width (`74`).
 
 ---
 
@@ -231,9 +274,9 @@ rooflab export-patches --repo /path/to/llama.cpp --out ./patches --base e300919
 |---|---|---|
 | `predict` | Compare `B=1` roofline ceilings across built-in profiles from `inspect` JSON | `rooflab predict --inspect model.json --profiles orion-p52,rtx-3090,strix-halo-128g` |
 | `auto-plan` | Generate per-model `.orionplan.json` sidecar and `models.ini` stanza | `rooflab auto-plan model.gguf --profile auto --ini` |
-| `gate` | End-to-end binary hash, unit-test, cooldown, `AB/BA/BA/AB`, parity, `majflt`, and stats gate | `rooflab gate --label M6 --kill-switch ORION_DISABLE_M6_Q40_MMVQ --cmd "..." --check-parity` |
+| `gate` | End-to-end binary hash, host quiescence (`VOID_NOISE`), native zero-sudo `perf_event_open(2)`, observer-overhead check, `AB/BA/BA/AB`, parity, `majflt`, and stats gate | `rooflab gate --label M6 --kill-switch ORION_DISABLE_M6_Q40_MMVQ --cmd "..." --check-parity` |
 | `test-shard` | Parallel crash-isolated `test-backend-ops` runner (`CPU` sharded, `GPU` serial) | `rooflab test-shard ./build/bin/test-backend-ops --backend CPU --workers 6` |
-| `perf` | `perf stat` / `rusage`, funnel config, `context-ladder`, `prefill-sweep`, `page-cache`, `majflt` | `rooflab perf page-cache --model-gib 19.5 --strict` |
+| `perf` | `perf stat` / native `PerfEventOpenCollector` (`uncore_imc`, `power` RAPL) / host quiescence, funnel config, `context-ladder`, `prefill-sweep`, `page-cache`, `majflt` | `rooflab perf page-cache --model-gib 19.5 --strict` |
 | `doe` | Morris OAT screening and Taguchi `L4/L8/L9/L16` plans | `rooflab doe taguchi --preset strix-halo-uma` |
 | `domain` | Domain prompt suites (`code_edit`, `german_prose`, `json_agent`, `long_rag`) & self-distillation | `rooflab domain list` |
 | `cuda-bench` | Export `orion_nvbench_lite.cuh`, compute `sm_61`/`sm_86` occupancy, parse `ptxas -v` | `rooflab cuda-bench occ --regs 64 --threads 128 --arch sm_61` |

@@ -1,6 +1,6 @@
 """Statistical Uncertainty, Paired A/B Confidence Intervals, and A/A Noise-Floor Calibration.
 
-Zero external dependencies beyond stdlib + numpy.
+Zero external dependencies (100% pure Python >= 3.10 standard library, zero numpy).
 Designed for rigorous small-N hardware benchmarking (e.g. N=3..10 alternating AB/BA pairs)
 under thermal throttling (ThinkPad P52 45 W PL1), OS jitter, and GPU boost variance.
 
@@ -23,23 +23,89 @@ from __future__ import annotations
 
 import hashlib
 import math
+import numbers
+import random
 import shutil
+import statistics
 import subprocess
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
-try:
-    import numpy as np
-except ImportError:  # pragma: no cover - optional dependency
-    np = None  # type: ignore[assignment]
+
+def _is_scalar_num(val: Any) -> bool:
+    if isinstance(val, (bool, str, bytes, list, tuple, dict, set)):
+        return False
+    if getattr(val, "ndim", 0) not in (0, None):
+        return False
+    if isinstance(val, numbers.Real):
+        return True
+    mod = type(val).__module__
+    return bool(mod.startswith("numpy") and hasattr(val, "item"))
 
 
-def _require_numpy() -> Any:
-    if np is None:
-        raise ImportError("numpy is required for statistical math in stats_gate; install numpy")
-    return np
+def _as_finite_float_list(
+    seq: Any,
+    name: str,
+    *,
+    min_len: int = 1,
+    strictly_positive: bool = False,
+    len_msg: str | None = None,
+    finite_msg: str | None = None,
+    pos_msg: str | None = None,
+) -> list[float]:
+    if isinstance(seq, (str, bytes)) or _is_scalar_num(seq) or getattr(seq, "ndim", 1) != 1:
+        raise ValueError(len_msg or f"{name} must be a 1D sequence")
+    try:
+        raw_items = list(seq)
+    except TypeError as exc:
+        raise ValueError(len_msg or f"{name} must be a 1D sequence") from exc
+    out: list[float] = []
+    for item in raw_items:
+        if not _is_scalar_num(item):
+            raise ValueError(len_msg or f"{name} must be a 1D sequence")
+        f = float(item)
+        if not math.isfinite(f):
+            raise ValueError(finite_msg or f"{name} must contain only finite numbers")
+        out.append(f)
+    if len(out) < min_len:
+        raise ValueError(len_msg or f"{name} must have length >= {min_len}")
+    if strictly_positive and any(v <= 0.0 for v in out):
+        raise ValueError(pos_msg or f"All {name} must be strictly positive")
+    return out
+
+
+def _mean(vals: Sequence[float]) -> float:
+    return float(sum(vals)) / float(len(vals))
+
+
+def _std(vals: Sequence[float], ddof: int = 1) -> float:
+    n = len(vals)
+    if n <= ddof:
+        return 0.0
+    m = _mean(vals)
+    var = sum((x - m) ** 2 for x in vals) / float(n - ddof)
+    return math.sqrt(max(0.0, var))
+
+
+def _median(vals: Sequence[float]) -> float:
+    return float(statistics.median(vals))
+
+
+def _quantile(vals: Sequence[float], q_pct: float) -> float:
+    """Linear-interpolated percentile matching numpy.percentile(..., method='linear')."""
+    s = sorted(float(v) for v in vals)
+    if not s:
+        raise ValueError("Cannot compute quantile of empty sequence")
+    if len(s) == 1:
+        return s[0]
+    q = max(0.0, min(100.0, float(q_pct))) / 100.0
+    pos = q * float(len(s) - 1)
+    lo = int(math.floor(pos))
+    hi = min(len(s) - 1, lo + 1)
+    frac = pos - float(lo)
+    return s[lo] + frac * (s[hi] - s[lo])
 
 # Exact two-tailed Student-t critical values for alpha = 0.05 (95% CI), df = 1..30
 _T_CRIT_95: dict[int, float] = {
@@ -224,12 +290,14 @@ def newey_west_hac_sem(deltas: Sequence[float]) -> dict[str, Any]:
     is present using the Bartlett-kernel Newey-West long-run variance with an AR(1)
     Bartlett small-N floor.
     """
-    _require_numpy()
-    arr = np.asarray(deltas, dtype=np.float64)
-    if arr.ndim != 1 or arr.size < 2:
-        raise ValueError("deltas must be a 1D sequence of length >= 2")
-    n = int(arr.size)
-    std_iid = float(np.std(arr, ddof=1))
+    arr = _as_finite_float_list(
+        deltas,
+        "deltas",
+        min_len=2,
+        len_msg="deltas must be a 1D sequence of length >= 2",
+    )
+    n = len(arr)
+    std_iid = _std(arr, ddof=1)
     sem_iid = std_iid / math.sqrt(float(n))
     if n < 3:
         return {
@@ -259,14 +327,15 @@ def newey_west_hac_sem(deltas: Sequence[float]) -> dict[str, Any]:
             "hac_applied": False,
         }
 
-    centered = arr - float(np.mean(arr))
+    mean_a = _mean(arr)
+    centered = [v - mean_a for v in arr]
     denom_df = float(n - 1)
-    g0 = float(np.sum(centered * centered)) / denom_df
+    g0 = sum(c * c for c in centered) / denom_df
     max_lag = max(1, min(n - 2, int(math.floor(float(n) ** (1.0 / 3.0)))))
     lrv_nw = g0
     for k in range(1, max_lag + 1):
         w_k = 1.0 - float(k) / float(max_lag + 1)
-        g_k = float(np.sum(centered[k:] * centered[:-k])) / denom_df
+        g_k = sum(centered[i] * centered[i - k] for i in range(k, n)) / denom_df
         lrv_nw += 2.0 * w_k * g_k
     rho_cap = min(0.90, rho_1)
     lrv_bartlett = g0 * (1.0 + rho_cap) / max(0.05, 1.0 - rho_cap)
@@ -319,12 +388,13 @@ def required_pairs_for_mde(
     return None
 
 
-def _exact_or_mc_signflip_p(deltas: np.ndarray, seed: int = 42, mc_iters: int = 20000) -> float:
+def _exact_or_mc_signflip_p(deltas: Sequence[float], seed: int = 42, mc_iters: int = 20000) -> float:
     """Two-sided paired sign-flip randomization p-value (exact for N <= 14)."""
-    n = int(deltas.size)
+    vals = [float(d) for d in deltas]
+    n = len(vals)
     if n == 0:
         return 1.0
-    obs = abs(float(np.mean(deltas)))
+    obs = abs(_mean(vals))
     if obs <= 1e-12:
         return 1.0
     if n <= 14:
@@ -334,28 +404,34 @@ def _exact_or_mc_signflip_p(deltas: np.ndarray, seed: int = 42, mc_iters: int = 
         for mask in range(total):
             s = 0.0
             for i in range(n):
-                s += float(deltas[i]) if ((mask >> i) & 1) else -float(deltas[i])
+                s += vals[i] if ((mask >> i) & 1) else -vals[i]
             if abs(s / n) >= obs - 1e-12:
                 ge += 1
         return ge / float(total)
-    rng = np.random.default_rng(seed)
-    signs = rng.choice([-1.0, 1.0], size=(mc_iters, n))
-    means = np.abs(np.mean(signs * deltas[None, :], axis=1))
-    return float((np.sum(means >= obs - 1e-12) + 1) / (mc_iters + 1))
+    rng = random.Random(seed)
+    ge = 0
+    threshold = (obs - 1e-12) * float(n)
+    for _ in range(mc_iters):
+        s = 0.0
+        for d in vals:
+            s += d if rng.getrandbits(1) else -d
+        if abs(s) >= threshold:
+            ge += 1
+    return float(ge + 1) / float(mc_iters + 1)
 
 
-def _linear_drift_pct_per_step(values: np.ndarray) -> float:
-    """Compute linear trend slope across index as % of mean per step."""
-    n = int(values.size)
-    mean_v = float(np.mean(values)) if n > 0 else 0.0
+def _linear_drift_pct_per_step(values: Sequence[float]) -> float:
+    """Compute linear OLS trend slope across index as % of mean per step."""
+    vals = [float(v) for v in values]
+    n = len(vals)
+    mean_v = _mean(vals) if n > 0 else 0.0
     if n < 3 or abs(mean_v) <= 1e-12:
         return 0.0
-    x = np.arange(n, dtype=np.float64)
-    xc = x - np.mean(x)
-    denom = float(np.sum(xc * xc))
+    mean_x = 0.5 * float(n - 1)
+    denom = float(n * (n * n - 1)) / 12.0
     if denom <= 1e-12:
         return 0.0
-    slope = float(np.sum(xc * (values - mean_v)) / denom)
+    slope = sum((float(i) - mean_x) * (v - mean_v) for i, v in enumerate(vals)) / denom
     return (slope / mean_v) * 100.0
 
 
@@ -413,8 +489,8 @@ class AANullCalibration:
 
 
 def analyze_paired_ab(
-    off_values: list[float],
-    on_values: list[float],
+    off_values: Sequence[float],
+    on_values: Sequence[float],
     *,
     higher_is_better: bool = True,
     noise_floor_pct: float | None = None,
@@ -424,18 +500,28 @@ def analyze_paired_ab(
     position_bias_warn_pct: float = 1.0,
 ) -> PairedABStats:
     """Compute rigorous uncertainty bounds and verdict for paired alternating AB/BA runs."""
-    _require_numpy()
-    if len(off_values) != len(on_values) or len(off_values) < 2:
+    off = _as_finite_float_list(
+        off_values,
+        "off_values",
+        min_len=2,
+        strictly_positive=True,
+        len_msg="off_values and on_values must have equal length >= 2",
+        finite_msg="off_values and on_values must contain only finite numbers",
+        pos_msg="All off_values and on_values must be strictly positive",
+    )
+    on = _as_finite_float_list(
+        on_values,
+        "on_values",
+        min_len=2,
+        strictly_positive=True,
+        len_msg="off_values and on_values must have equal length >= 2",
+        finite_msg="off_values and on_values must contain only finite numbers",
+        pos_msg="All off_values and on_values must be strictly positive",
+    )
+    if len(off) != len(on):
         raise ValueError("off_values and on_values must have equal length >= 2")
 
-    off = np.asarray(off_values, dtype=np.float64)
-    on = np.asarray(on_values, dtype=np.float64)
-    if not (bool(np.all(np.isfinite(off))) and bool(np.all(np.isfinite(on)))):
-        raise ValueError("off_values and on_values must contain only finite numbers")
-    if np.any(off <= 0.0) or np.any(on <= 0.0):
-        raise ValueError("All off_values and on_values must be strictly positive")
-
-    n = int(off.size)
+    n = len(off)
     if pair_orders is None:
         eff_orders = list(build_balanced_ab_schedule(n)["orders"])
         orders_inferred = True
@@ -445,22 +531,22 @@ def analyze_paired_ab(
         eff_orders = [_normalize_pair_order(o) for o in pair_orders]
         orders_inferred = False
     if higher_is_better:
-        deltas = ((on - off) / off) * 100.0
+        deltas = [((b - a) / a) * 100.0 for a, b in zip(off, on)]
     else:
         # Lower is better (e.g., ms/ev or us): positive delta means speedup (reduction)
-        deltas = ((off - on) / off) * 100.0
+        deltas = [((a - b) / a) * 100.0 for a, b in zip(off, on)]
 
-    wins = int(np.sum(deltas > 0.0))
-    mean_off = float(np.mean(off))
-    mean_on = float(np.mean(on))
-    std_off = float(np.std(off, ddof=1))
-    std_on = float(np.std(on, ddof=1))
+    wins = sum(1 for d in deltas if d > 0.0)
+    mean_off = _mean(off)
+    mean_on = _mean(on)
+    std_off = _std(off, ddof=1)
+    std_on = _std(on, ddof=1)
     cv_off = (std_off / mean_off) * 100.0
     cv_on = (std_on / mean_on) * 100.0 if mean_on > 0 else 0.0
 
-    mean_d = float(np.mean(deltas))
-    median_d = float(np.median(deltas))
-    std_d = float(np.std(deltas, ddof=1))
+    mean_d = _mean(deltas)
+    median_d = _median(deltas)
+    std_d = _std(deltas, ddof=1)
     ac_info = newey_west_hac_sem(deltas)
     sem_d = float(ac_info["sem_eff_pct"])
     t_crit = t_critical_95(n - 1)
@@ -468,12 +554,15 @@ def analyze_paired_ab(
     t_lo = mean_d - half_width
     t_hi = mean_d + half_width
 
-    # Deterministic paired bootstrap CI
-    rng = np.random.default_rng(seed)
-    idx = rng.integers(0, n, size=(n_boot, n))
-    boot_means = np.mean(deltas[idx], axis=1)
-    boot_lo = float(np.percentile(boot_means, 2.5))
-    boot_hi = float(np.percentile(boot_means, 97.5))
+    # Deterministic paired bootstrap CI (pure stdlib PRNG)
+    rng = random.Random(seed)
+    boot_count = max(1, int(n_boot))
+    boot_means = [
+        sum(deltas[rng.randrange(n)] for _ in range(n)) / float(n)
+        for _ in range(boot_count)
+    ]
+    boot_lo = _quantile(boot_means, 2.5)
+    boot_hi = _quantile(boot_means, 97.5)
 
     perm_p = _exact_or_mc_signflip_p(deltas, seed=seed)
 
@@ -580,38 +669,39 @@ def _cochran_c4_df(df: int) -> float:
     )
 
 
-def analyze_aa_null(values: list[float]) -> AANullCalibration:
+def analyze_aa_null(values: Sequence[float]) -> AANullCalibration:
     """Calibrate true hardware noise floor from >=4 consecutive identical (A/A) runs."""
-    _require_numpy()
-    if len(values) < 4:
-        raise ValueError("A/A null calibration requires at least 4 consecutive identical runs")
-    arr = np.asarray(values, dtype=np.float64)
-    if not bool(np.all(np.isfinite(arr))):
-        raise ValueError("All measured values must be finite numbers")
-    if np.any(arr <= 0.0):
-        raise ValueError("All measured values must be strictly positive")
+    arr = _as_finite_float_list(
+        values,
+        "values",
+        min_len=4,
+        strictly_positive=True,
+        len_msg="A/A null calibration requires at least 4 consecutive identical runs",
+        finite_msg="All measured values must be finite numbers",
+        pos_msg="All measured values must be strictly positive",
+    )
 
-    mean_v = float(np.mean(arr))
-    std_v = float(np.std(arr, ddof=1))
+    mean_v = _mean(arr)
+    std_v = _std(arr, ddof=1)
     cv_pct = (std_v / mean_v) * 100.0
-    q25, q75 = np.percentile(arr, [25.0, 75.0])
-    iqr_pct = ((float(q75) - float(q25)) / mean_v) * 100.0
+    q25 = _quantile(arr, 25.0)
+    q75 = _quantile(arr, 75.0)
+    iqr_pct = ((q75 - q25) / mean_v) * 100.0
 
     # Pair adjacent runs with alternating AB/BA sign cancellation: (1-0), (2-3), (5-4), ...
     n_pairs = len(arr) // 2
     pair_diffs: list[float] = []
     for k in range(n_pairs):
-        a = float(arr[2 * k])
-        b = float(arr[2 * k + 1])
+        a = arr[2 * k]
+        b = arr[2 * k + 1]
         if k % 2 == 0:
             pair_diffs.append(((b - a) / a) * 100.0)
         else:
             pair_diffs.append(((a - b) / b) * 100.0)
-    pd = np.asarray(pair_diffs, dtype=np.float64)
     # Zero-mean null RMS with Cochran c4(df=n_pairs) unbiasing (uses all n_pairs df cleanly)
-    rms_pd = math.sqrt(float(np.mean(pd * pd)))
+    rms_pd = math.sqrt(sum(x * x for x in pair_diffs) / float(len(pair_diffs)))
     paired_std = rms_pd / _cochran_c4_df(n_pairs)
-    p95_abs = float(np.percentile(np.abs(pd), 95.0))
+    p95_abs = _quantile([abs(x) for x in pair_diffs], 95.0)
 
     drift = _linear_drift_pct_per_step(arr)
     total_drift = abs(drift) * (len(arr) - 1)
@@ -622,7 +712,7 @@ def analyze_aa_null(values: list[float]) -> AANullCalibration:
         mde_table[f"N={k_pairs}_pairs"] = round(t_critical_95(k_pairs - 1) * paired_std / math.sqrt(k_pairs), 3)
 
     return AANullCalibration(
-        n_runs=len(values),
+        n_runs=len(arr),
         n_pairs=n_pairs,
         mean=round(mean_v, 4),
         std=round(std_v, 4),
@@ -780,28 +870,37 @@ def clock_normalize(
     ref_clock_mhz: float | None = None,
 ) -> dict[str, Any]:
     """Normalize throughput or latency by observed hardware clock to suppress PL1/boost jitter."""
-    _require_numpy()
-    if len(values) != len(clocks_mhz) or len(values) < 2:
+    v = _as_finite_float_list(
+        values,
+        "values",
+        min_len=2,
+        len_msg="values and clocks_mhz must have equal length >= 2",
+        finite_msg="All values and clocks_mhz must be finite numbers",
+    )
+    c = _as_finite_float_list(
+        clocks_mhz,
+        "clocks_mhz",
+        min_len=2,
+        len_msg="values and clocks_mhz must have equal length >= 2",
+        finite_msg="All values and clocks_mhz must be finite numbers",
+    )
+    if len(v) != len(c):
         raise ValueError("values and clocks_mhz must have equal length >= 2")
-    v = np.asarray(values, dtype=np.float64)
-    c = np.asarray(clocks_mhz, dtype=np.float64)
-    if not (bool(np.all(np.isfinite(v))) and bool(np.all(np.isfinite(c)))):
-        raise ValueError("All values and clocks_mhz must be finite numbers")
-    if np.any(v <= 0.0) or np.any(c <= 0.0):
+    if any(x <= 0.0 for x in v) or any(x <= 0.0 for x in c):
         raise ValueError("All values and clocks_mhz must be strictly positive")
 
-    ref = float(ref_clock_mhz) if ref_clock_mhz is not None else float(np.mean(c))
+    ref = float(ref_clock_mhz) if ref_clock_mhz is not None else _mean(c)
     if higher_is_better:
         # Throughput scales ~linearly with clock: normalize up/down to reference clock
-        norm = v * (ref / c)
+        norm = [vi * (ref / ci) for vi, ci in zip(v, c)]
     else:
         # Latency scales inversely with clock: higher clock -> lower ms -> scale by (c / ref)
-        norm = v * (c / ref)
+        norm = [vi * (ci / ref) for vi, ci in zip(v, c)]
 
-    raw_cv = float(np.std(v, ddof=1) / np.mean(v) * 100.0)
-    norm_cv = float(np.std(norm, ddof=1) / np.mean(norm) * 100.0)
+    raw_cv = (_std(v, ddof=1) / _mean(v)) * 100.0
+    norm_cv = (_std(norm, ddof=1) / _mean(norm)) * 100.0
     reduction = round(raw_cv / norm_cv, 2) if norm_cv > 1e-9 else float("inf")
-    clock_ratio = float(np.min(c) / np.max(c))
+    clock_ratio = min(c) / max(c)
 
     return {
         "ref_clock_mhz": round(ref, 2),
@@ -1005,28 +1104,37 @@ def compute_log_accuracy_metrics(
     Uses ln(pred / obs), which is scale-symmetric across multiplicative over- and under-prediction
     and avoids MAPE's systematic bias toward underpredicting models.
     """
-    _require_numpy()
-    y_pred = np.asarray(pred, dtype=np.float64)
-    y_obs = np.asarray(obs, dtype=np.float64)
-    if y_pred.ndim != 1 or y_obs.ndim != 1 or y_obs.size == 0 or y_obs.size != y_pred.size:
+    y_pred = _as_finite_float_list(
+        pred,
+        "pred",
+        min_len=1,
+        len_msg="pred and obs must be 1D sequences of equal length >= 1",
+        finite_msg="pred and obs must contain only finite numbers",
+    )
+    y_obs = _as_finite_float_list(
+        obs,
+        "obs",
+        min_len=1,
+        len_msg="pred and obs must be 1D sequences of equal length >= 1",
+        finite_msg="pred and obs must contain only finite numbers",
+    )
+    if len(y_obs) != len(y_pred):
         raise ValueError("pred and obs must be 1D sequences of equal length >= 1")
-    if not (bool(np.all(np.isfinite(y_pred))) and bool(np.all(np.isfinite(y_obs)))):
-        raise ValueError("pred and obs must contain only finite numbers")
-    if bool(np.any(y_pred <= 0.0)) or bool(np.any(y_obs <= 0.0)):
+    if any(v <= 0.0 for v in y_pred) or any(v <= 0.0 for v in y_obs):
         raise ValueError("pred and obs must be strictly positive for log-accuracy ratios")
 
-    n = int(y_obs.size)
-    log_r = np.log(y_pred / y_obs)
-    abs_log_r = np.abs(log_r)
+    n = len(y_obs)
+    log_r = [math.log(p / o) for p, o in zip(y_pred, y_obs)]
+    abs_log_r = [abs(x) for x in log_r]
 
-    mean_lr = float(np.mean(log_r))
-    geomean_r = float(math.exp(mean_lr))
-    med_abs_lr = float(np.median(abs_log_r))
-    p90_abs_lr = float(np.percentile(abs_log_r, 90.0))
-    rms_lr = float(math.sqrt(float(np.mean(log_r * log_r))))
+    mean_lr = _mean(log_r)
+    geomean_r = math.exp(mean_lr)
+    med_abs_lr = _median(abs_log_r)
+    p90_abs_lr = _quantile(abs_log_r, 90.0)
+    rms_lr = math.sqrt(_mean([x * x for x in log_r]))
     med_log_acc_pct = (math.exp(med_abs_lr) - 1.0) * 100.0
     signed_bias_pct = (geomean_r - 1.0) * 100.0
-    frac_under = float(np.mean(log_r < 0.0))
+    frac_under = float(sum(1 for x in log_r if x < 0.0)) / float(n)
     under_flag = bool((mean_lr < float(underpredict_threshold)) and (frac_under >= 0.5))
 
     return {
@@ -1106,22 +1214,24 @@ def ljung_box_whiteness_test(
 
     Uses pure-stdlib upper regularized incomplete gamma for exact chi-squared p-values.
     """
-    _require_numpy()
-    arr = np.asarray(residuals, dtype=np.float64)
-    if arr.ndim != 1 or arr.size < 3:
-        raise ValueError("residuals must be a 1D sequence of length >= 3")
-    if not bool(np.all(np.isfinite(arr))):
-        raise ValueError("residuals must contain only finite numbers")
+    arr = _as_finite_float_list(
+        residuals,
+        "residuals",
+        min_len=3,
+        len_msg="residuals must be a 1D sequence of length >= 3",
+        finite_msg="residuals must contain only finite numbers",
+    )
     if not (0.0 < float(alpha) < 1.0):
         raise ValueError("alpha must lie strictly in (0, 1)")
 
-    n = int(arr.size)
+    n = len(arr)
     h = min(10, max(1, n // 5)) if max_lag is None else int(max_lag)
     if h < 1 or h >= n:
         raise ValueError(f"max_lag must satisfy 1 <= max_lag < len(residuals) (got {h} for n={n})")
 
-    centered = arr - float(np.mean(arr))
-    denom = float(np.sum(centered * centered))
+    m = _mean(arr)
+    centered = [x - m for x in arr]
+    denom = sum(x * x for x in centered)
     if denom <= 1e-15:
         return {
             "n": n,
@@ -1139,7 +1249,7 @@ def ljung_box_whiteness_test(
     rhos: list[float] = []
     q_sum = 0.0
     for k in range(1, h + 1):
-        num = float(np.sum(centered[k:] * centered[:-k]))
+        num = sum(a * b for a, b in zip(centered[k:], centered[:-k]))
         rk = num / denom
         rhos.append(rk)
         q_sum += (rk * rk) / float(n - k)
@@ -1176,41 +1286,51 @@ def compute_forecast_metrics(
     Companion metrics to MAPE guard against small-denominator inflation (e.g. fast dense models
     dominating cross-model MAPE) and underprediction bias (Tofallis 2015; Hoefler & Belli SC15).
     """
-    _require_numpy()
-    y_obs = np.asarray(obs, dtype=np.float64)
-    y_pred = np.asarray(pred, dtype=np.float64)
-    if y_obs.ndim != 1 or y_pred.ndim != 1 or y_obs.size == 0 or y_obs.size != y_pred.size:
+    y_obs = _as_finite_float_list(
+        obs,
+        "obs",
+        min_len=1,
+        len_msg="obs and pred must be 1D sequences of equal length >= 1",
+        finite_msg="obs and pred must contain only finite numbers",
+    )
+    y_pred = _as_finite_float_list(
+        pred,
+        "pred",
+        min_len=1,
+        len_msg="obs and pred must be 1D sequences of equal length >= 1",
+        finite_msg="obs and pred must contain only finite numbers",
+    )
+    if len(y_obs) != len(y_pred):
         raise ValueError("obs and pred must be 1D sequences of equal length >= 1")
-    if not (bool(np.all(np.isfinite(y_obs))) and bool(np.all(np.isfinite(y_pred)))):
-        raise ValueError("obs and pred must contain only finite numbers")
 
-    n = int(y_obs.size)
-    abs_err = np.abs(y_obs - y_pred)
-    mae = float(np.mean(abs_err))
+    n = len(y_obs)
+    abs_err = [abs(o - p) for o, p in zip(y_obs, y_pred)]
+    mae = _mean(abs_err)
 
     # APE metrics on non-zero denominators (plus exact 0/0 -> 0.0)
-    nz_mask = np.abs(y_obs) > 1e-12
-    zero_exact_mask = (~nz_mask) & (abs_err <= 1e-12)
     ape_vals: list[float] = []
-    if bool(np.any(nz_mask)):
-        ape_vals.extend(((abs_err[nz_mask] / np.abs(y_obs[nz_mask])) * 100.0).tolist())
-    if bool(np.any(zero_exact_mask)):
-        ape_vals.extend([0.0] * int(np.sum(zero_exact_mask)))
+    for o, e in zip(y_obs, abs_err):
+        ao = abs(o)
+        if ao > 1e-12:
+            ape_vals.append((e / ao) * 100.0)
+        elif e <= 1e-12:
+            ape_vals.append(0.0)
 
     if ape_vals:
-        ape_arr = np.asarray(ape_vals, dtype=np.float64)
-        mape_pct: float | None = float(np.mean(ape_arr))
-        median_ape_pct: float | None = float(np.median(ape_arr))
-        max_ape_pct: float | None = float(np.max(ape_arr))
+        mape_pct: float | None = _mean(ape_vals)
+        median_ape_pct: float | None = _median(ape_vals)
+        max_ape_pct: float | None = max(ape_vals)
     else:
         mape_pct = None
         median_ape_pct = None
         max_ape_pct = None
 
     # Symmetric MAPE (Hyndman & Athanasopoulos 0..200% scale)
-    denom_sum = np.abs(y_obs) + np.abs(y_pred)
-    smape_terms = np.where(denom_sum > 1e-12, (200.0 * abs_err) / np.where(denom_sum > 1e-12, denom_sum, 1.0), 0.0)
-    smape_pct = float(np.mean(smape_terms))
+    smape_terms = [
+        (200.0 * e) / (abs(o) + abs(p)) if (abs(o) + abs(p)) > 1e-12 else 0.0
+        for o, p, e in zip(y_obs, y_pred, abs_err)
+    ]
+    smape_pct = _mean(smape_terms)
 
     # Mean Absolute Scaled Error (Hyndman & Athanasopoulos 2006)
     scale_used: float | None = None
@@ -1221,7 +1341,7 @@ def compute_forecast_metrics(
         scale_used = float(naive_scale)
         mase = mae / scale_used
     elif n >= 2:
-        rw_scale = float(np.mean(np.abs(np.diff(y_obs))))
+        rw_scale = _mean([abs(y_obs[i] - y_obs[i - 1]) for i in range(1, n)])
         if rw_scale > 1e-12:
             scale_used = rw_scale
             mase = mae / scale_used
@@ -1232,7 +1352,7 @@ def compute_forecast_metrics(
         mase = 0.0
 
     # Additive Tofallis (2015) log-accuracy & Hoefler-Belli (SC15) geomean summary keys
-    if bool(np.all(y_obs > 0.0)) and bool(np.all(y_pred > 0.0)):
+    if all(o > 0.0 for o in y_obs) and all(p > 0.0 for p in y_pred):
         log_m = compute_log_accuracy_metrics(y_pred, y_obs)
         log_keys: dict[str, Any] = {
             "mean_log_ratio": log_m["mean_log_ratio"],
@@ -1287,23 +1407,24 @@ def adaptive_ab_decision(
     escalation (3 -> 5 -> 7) plus Newey-West HAC SE inflation when lag-1 rho_1 > 0, keeping
     family-wise Type-I error controlled at <= nominal alpha (default 0.05).
     """
-    _require_numpy()
-    arr = np.asarray(pair_deltas, dtype=np.float64)
-    if arr.ndim != 1 or arr.size == 0:
-        raise ValueError("pair_deltas must be a non-empty 1D sequence")
-    if not bool(np.all(np.isfinite(arr))):
-        raise ValueError("pair_deltas must contain only finite numbers")
+    arr = _as_finite_float_list(
+        pair_deltas,
+        "pair_deltas",
+        min_len=1,
+        len_msg="pair_deltas must be a non-empty 1D sequence",
+        finite_msg="pair_deltas must contain only finite numbers",
+    )
     if max_pairs < 1 or min_pairs < 1:
         raise ValueError("max_pairs and min_pairs must be >= 1")
     spend_mode = str(alpha_spending).strip().lower()
     if spend_mode not in ("obf", "none"):
         raise ValueError(f"Unsupported alpha_spending mode: {alpha_spending!r} (expected 'obf' or 'none')")
 
-    n = int(arr.size)
-    wins = int(np.sum(arr > 0.0))
-    losses = int(np.sum(arr < 0.0))
-    mean_d = float(np.mean(arr))
-    median_d = float(np.median(arr))
+    n = len(arr)
+    wins = sum(1 for x in arr if x > 0.0)
+    losses = sum(1 for x in arr if x < 0.0)
+    mean_d = _mean(arr)
+    median_d = _median(arr)
     floor = max(0.0, float(noise_floor_pct))
     equiv_band = max(float(min_effect_pct), floor)
 
@@ -1348,7 +1469,7 @@ def adaptive_ab_decision(
             "autocorrelation": {},
         }
 
-    std_d = float(np.std(arr, ddof=1))
+    std_d = _std(arr, ddof=1)
     ac_info = newey_west_hac_sem(arr)
     sem_d = float(ac_info["sem_eff_pct"])
 
@@ -1556,18 +1677,25 @@ def mann_whitney_u_test(
     Direction convention: sample_a = baseline (OFF), sample_b = candidate (ON).
     rank_biserial > 0 and cles > 0.5 indicate sample_b tends to be larger than sample_a.
     """
-    _require_numpy()
-    a = np.asarray(sample_a, dtype=np.float64)
-    b = np.asarray(sample_b, dtype=np.float64)
-    if a.ndim != 1 or b.ndim != 1 or a.size == 0 or b.size == 0:
-        raise ValueError("sample_a and sample_b must be non-empty 1D sequences")
-    if not (bool(np.all(np.isfinite(a))) and bool(np.all(np.isfinite(b)))):
-        raise ValueError("sample_a and sample_b must contain only finite numbers")
+    a = _as_finite_float_list(
+        sample_a,
+        "sample_a",
+        min_len=1,
+        len_msg="sample_a and sample_b must be non-empty 1D sequences",
+        finite_msg="sample_a and sample_b must contain only finite numbers",
+    )
+    b = _as_finite_float_list(
+        sample_b,
+        "sample_b",
+        min_len=1,
+        len_msg="sample_a and sample_b must be non-empty 1D sequences",
+        finite_msg="sample_a and sample_b must contain only finite numbers",
+    )
     if not (0.0 < float(alpha) < 1.0):
         raise ValueError("alpha must lie strictly in (0, 1)")
 
-    n1 = int(a.size)
-    n2 = int(b.size)
+    n1 = len(a)
+    n2 = len(b)
     n_tot = n1 + n2
 
     # Compute pooled midranks and exact tie-correction sum T = sum(t_k^3 - t_k)
@@ -1676,37 +1804,39 @@ def hodges_lehmann_shift_ci(
       - higher_is_better=False: pairwise differences a_i - b_j (e.g. ms latency)
     Also computes pairwise relative percentage shift and CI when all values are strictly positive.
     """
-    _require_numpy()
-    a = np.asarray(sample_a, dtype=np.float64)
-    b = np.asarray(sample_b, dtype=np.float64)
-    if a.ndim != 1 or b.ndim != 1 or a.size == 0 or b.size == 0:
-        raise ValueError("sample_a and sample_b must be non-empty 1D sequences")
-    if not (bool(np.all(np.isfinite(a))) and bool(np.all(np.isfinite(b)))):
-        raise ValueError("sample_a and sample_b must contain only finite numbers")
+    a = _as_finite_float_list(
+        sample_a,
+        "sample_a",
+        min_len=1,
+        len_msg="sample_a and sample_b must be non-empty 1D sequences",
+        finite_msg="sample_a and sample_b must contain only finite numbers",
+    )
+    b = _as_finite_float_list(
+        sample_b,
+        "sample_b",
+        min_len=1,
+        len_msg="sample_a and sample_b must be non-empty 1D sequences",
+        finite_msg="sample_a and sample_b must contain only finite numbers",
+    )
     if not (0.0 < float(alpha) < 1.0):
         raise ValueError("alpha must lie strictly in (0, 1)")
 
-    n1 = int(a.size)
-    n2 = int(b.size)
+    n1 = len(a)
+    n2 = len(b)
     m = n1 * n2
 
-    if higher_is_better:
-        diffs = (b[None, :] - a[:, None]).ravel()
-    else:
-        diffs = (a[:, None] - b[None, :]).ravel()
-    diffs.sort()
-    shift = float(np.median(diffs))
+    diffs = sorted((bj - ai) if higher_is_better else (ai - bj) for ai in a for bj in b)
+    shift = _median(diffs)
 
-    all_pos = bool(np.all(a > 0.0) and np.all(b > 0.0))
+    all_pos = all(ai > 0.0 for ai in a) and all(bj > 0.0 for bj in b)
     if all_pos:
         if higher_is_better:
-            rel_pct = (((b[None, :] - a[:, None]) / a[:, None]) * 100.0).ravel()
+            rel_pct = sorted(((bj - ai) / ai) * 100.0 for ai in a for bj in b)
         else:
-            rel_pct = (((a[:, None] - b[None, :]) / a[:, None]) * 100.0).ravel()
-        rel_pct.sort()
-        shift_pct: float | None = float(np.median(rel_pct))
+            rel_pct = sorted(((ai - bj) / ai) * 100.0 for ai in a for bj in b)
+        shift_pct: float | None = _median(rel_pct)
     else:
-        rel_pct = np.empty(0, dtype=np.float64)
+        rel_pct = []
         shift_pct = None
 
     use_exact = (n1 <= exact_max_n) and (n2 <= exact_max_n) and (m <= 400)
@@ -1829,21 +1959,31 @@ def evaluate_delta_iqr_drift(
     [Q25 - k_fence * IQR_eff, Q75 + k_fence * IQR_eff] relative to historical runs, and
     checks the historical series itself for monotonic boiling-frog drift via Theil-Sen slope.
     """
-    _require_numpy()
-    hist = np.asarray(history, dtype=np.float64)
-    if hist.ndim != 1 or hist.size < 4:
-        raise ValueError("history must be a 1D sequence with at least 4 observations")
-    if not bool(np.all(np.isfinite(hist))):
-        raise ValueError("history must contain only finite numbers")
-    if isinstance(candidate, (int, float, np.floating, np.integer)):
-        cand_arr = np.asarray([float(candidate)], dtype=np.float64)
+    hist = _as_finite_float_list(
+        history,
+        "history",
+        min_len=4,
+        len_msg="history must be a 1D sequence with at least 4 observations",
+        finite_msg="history must contain only finite numbers",
+    )
+    if _is_scalar_num(candidate):
+        cand_f = float(candidate)
+        if not math.isfinite(cand_f):
+            raise ValueError("candidate must be a finite scalar or non-empty 1D sequence")
+        cand_arr = [cand_f]
     else:
-        cand_arr = np.asarray(candidate, dtype=np.float64)
-    if cand_arr.ndim != 1 or cand_arr.size == 0 or not bool(np.all(np.isfinite(cand_arr))):
-        raise ValueError("candidate must be a finite scalar or non-empty 1D sequence")
+        cand_arr = _as_finite_float_list(
+            candidate,
+            "candidate",
+            min_len=1,
+            len_msg="candidate must be a finite scalar or non-empty 1D sequence",
+            finite_msg="candidate must be a finite scalar or non-empty 1D sequence",
+        )
 
-    cand_val = float(np.median(cand_arr))
-    q25, q50, q75 = (float(x) for x in np.percentile(hist, [25.0, 50.0, 75.0]))
+    cand_val = _median(cand_arr)
+    q25 = _quantile(hist, 25.0)
+    q50 = _quantile(hist, 50.0)
+    q75 = _quantile(hist, 75.0)
     iqr = max(0.0, q75 - q25)
     iqr_eff = max(iqr, abs(q50) * (max(0.0, float(min_rel_floor_pct)) / 100.0), 1e-12)
 
@@ -1866,13 +2006,13 @@ def evaluate_delta_iqr_drift(
         status = "STABLE"
 
     # Nonparametric Theil-Sen median pairwise slope over history
-    n = int(hist.size)
+    n = len(hist)
     slopes = [
         (float(hist[j]) - float(hist[i])) / float(j - i)
         for i in range(n)
         for j in range(i + 1, n)
     ]
-    ts_raw = float(np.median(slopes)) if slopes else 0.0
+    ts_raw = _median(slopes) if slopes else 0.0
     ts_dir = ts_raw if higher_is_better else -ts_raw
     ts_pct_step = (ts_dir / abs(q50)) * 100.0 if abs(q50) > 1e-12 else 0.0
     cum_trend_iqr = (ts_dir * float(n - 1)) / iqr_eff

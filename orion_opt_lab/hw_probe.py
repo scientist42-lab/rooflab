@@ -17,12 +17,19 @@ import json
 import math
 import os
 import platform
-import resource
 import shutil
 import subprocess
 import time
 from pathlib import Path
 from typing import Any, Sequence
+
+resource: Any = None
+try:
+    import resource as _resource
+
+    resource = _resource
+except ImportError:
+    resource = None
 
 from .hw_probe_v2 import (
     OMP_BARRIER_PROBE_CPP,
@@ -108,6 +115,8 @@ __all__ = [
 
 def enforce_no_core_dumps() -> None:
     """Enforce RLIMIT_CORE=0 for this process and child subprocesses."""
+    if resource is None:
+        return
     try:
         resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     except (ValueError, OSError):
@@ -418,15 +427,27 @@ def detect_cache_knees(ladder: Sequence[dict[str, Any]]) -> dict[str, Any]:
     return out
 
 
-def _stat_median(obj: Any, default: float = 0.0) -> float:
+def _unwrap_num(obj: Any, default: float | None = None) -> float | None:
+    """Safely extract a finite float from either a scalar or a summary dict (e.g. {'median': x})."""
     if isinstance(obj, dict):
-        v = float(obj.get("median", default))
-        return v if math.isfinite(v) else default
+        for key in ("median", "value", "mean"):
+            if obj.get(key) is not None:
+                obj = obj[key]
+                break
+        else:
+            return default
+    if obj is None or isinstance(obj, bool):
+        return default
     try:
         v = float(obj)
         return v if math.isfinite(v) else default
     except (TypeError, ValueError):
         return default
+
+
+def _stat_median(obj: Any, default: float = 0.0) -> float:
+    v = _unwrap_num(obj, default)
+    return default if v is None else v
 
 
 def fit_silicon_parameters(raw: dict[str, Any]) -> dict[str, Any]:
@@ -460,7 +481,8 @@ def fit_silicon_parameters(raw: dict[str, Any]) -> dict[str, Any]:
             bw_64 = bw
         elif sb == 16384:
             bw_16k = bw
-    row_miss_ratio = round(bw_64 / bw_16k, 4) if (bw_64 and bw_16k and bw_16k > 1e-6) else round(float(p1.get("row_miss_ratio", 1.0)), 4)
+    row_miss_fallback = _stat_median(p1.get("row_miss_ratio"), 1.0)
+    row_miss_ratio = round(bw_64 / bw_16k, 4) if (bw_64 and bw_16k and bw_16k > 1e-6) else round(row_miss_fallback, 4)
 
     tlb = p1.get("tlb") or {}
     tlb_4k = _stat_median(tlb.get("lat_4k_ns"))
@@ -469,7 +491,8 @@ def fit_silicon_parameters(raw: dict[str, Any]) -> dict[str, Any]:
     ll_raw = p1.get("loaded_latency")
     ll_fit: dict[str, Any] | None = None
     if isinstance(ll_raw, dict) and ll_raw.get("ok") and ll_raw.get("points"):
-        ll_fit = fit_loaded_latency_closed_loop(ll_raw["points"], dram_write_rfo_factor=float(p1.get("dram_write_rfo_factor", 2.0)))
+        rfo_fac = _stat_median(p1.get("dram_write_rfo_factor"), 2.0)
+        ll_fit = fit_loaded_latency_closed_loop(ll_raw["points"], dram_write_rfo_factor=rfo_fac)
         ll_fit["mode"] = ll_raw.get("mode", "physical_cores")
         ll_fit["valid_for_imc_fit"] = bool(ll_raw.get("valid_for_imc_fit", True))
         ll_fit["reason"] = ll_raw.get("reason", "")
@@ -517,22 +540,29 @@ def fit_silicon_parameters(raw: dict[str, Any]) -> dict[str, Any]:
             )
             omp_barrier_us = omp_fit.get("omp_barrier_us")
         elif omp_raw.get("omp_barrier_us") is not None:
-            v = float(omp_raw["omp_barrier_us"])
-            if math.isfinite(v) and v >= 0.0:
+            v = _unwrap_num(omp_raw["omp_barrier_us"])
+            if v is not None and v >= 0.0:
                 omp_barrier_us = round(v, 4)
                 omp_fit = {"ok": True, "omp_barrier_us": omp_barrier_us, "method": str(omp_raw.get("method", "direct"))}
 
+    log_cpus_raw = _unwrap_num(p1.get("logical_cpus"))
+    log_cpus = max(1, int(round(log_cpus_raw))) if log_cpus_raw is not None else (os.cpu_count() or 1)
+    phys_raw = _unwrap_num(p1.get("physical_cores")) or _unwrap_num((raw.get("env_hygiene") or {}).get("physical_cores"))
+    phys_cores = max(1, int(round(phys_raw))) if phys_raw is not None else log_cpus
+    tot_ram_v = int(round(_stat_median(p1.get("total_ram_mib"), 0.0)))
+    av_ram_v = int(round(_stat_median(p1.get("avail_ram_mib"), 0.0)))
+
     derived["cpu"] = {
-        "logical_cpus": int(p1.get("logical_cpus", os.cpu_count() or 1)),
-        "physical_cores": int(p1.get("physical_cores") or (raw.get("env_hygiene") or {}).get("physical_cores") or p1.get("logical_cpus", os.cpu_count() or 1)),
-        "total_ram_mib": int(p1.get("total_ram_mib", 0)),
-        "avail_ram_mib": int(p1.get("avail_ram_mib", 0)),
+        "logical_cpus": log_cpus,
+        "physical_cores": phys_cores,
+        "total_ram_mib": tot_ram_v,
+        "avail_ram_mib": av_ram_v,
         "peak_read_gbps": round(peak_read, 3),
         "peak_write_gbps": round(peak_write, 3),
         "peak_write_dram_rfo_gbps": round(peak_write * 2.0, 3),
         "peak_copy_gbps": round(peak_copy, 3),
         "peak_triad_gbps": round(peak_triad, 3),
-        "dram_write_rfo_factor": float(p1.get("dram_write_rfo_factor", 2.0)),
+        "dram_write_rfo_factor": _stat_median(p1.get("dram_write_rfo_factor"), 2.0),
         "best_read_threads": best_threads,
         "l1_ns": knees["l1_ns"],
         "dram_ns": knees["dram_ns"],
@@ -612,8 +642,8 @@ def fit_silicon_parameters(raw: dict[str, Any]) -> dict[str, Any]:
         c_u_d2h = _stat_median(p3.get("bw_cpu_under_d2h"), 0.0)
         d2h_u_c = _stat_median(p3.get("bw_d2h_under_cpu"), 0.0)
         has_d2h = d2h_solo > 1e-6 and c_u_d2h > 1e-6
-        k_c_d2h = round(c_u_d2h / c_solo, 4) if (has_d2h and c_solo > 1e-6) else float(p3.get("k_cpu_d2h") or 1.0)
-        k_d2h_c = round(d2h_u_c / d2h_solo, 4) if has_d2h else float(p3.get("k_d2h_cpu") or 1.0)
+        k_c_d2h = round(c_u_d2h / c_solo, 4) if (has_d2h and c_solo > 1e-6) else (_unwrap_num(p3.get("k_cpu_d2h"), 1.0) or 1.0)
+        k_d2h_c = round(d2h_u_c / d2h_solo, 4) if has_d2h else (_unwrap_num(p3.get("k_d2h_cpu"), 1.0) or 1.0)
 
         derived["contention"] = {
             "bw_cpu_solo_gbps": round(c_solo, 3),
@@ -664,8 +694,8 @@ def fit_silicon_parameters(raw: dict[str, Any]) -> dict[str, Any]:
                 )
                 small_op_floor_us = sof_fit.get("small_op_floor_us")
             elif sof_raw.get("small_op_floor_us") is not None or sof_raw.get("per_op_floor_us") is not None:
-                v = float(sof_raw.get("small_op_floor_us", sof_raw.get("per_op_floor_us")))
-                if math.isfinite(v) and v > 0.0:
+                v = _unwrap_num(sof_raw.get("small_op_floor_us", sof_raw.get("per_op_floor_us")))
+                if v is not None and v > 0.0:
                     small_op_floor_us = round(v, 4)
                     sof_fit = {"ok": True, "small_op_floor_us": small_op_floor_us}
         derived["gpu_control"] = {
@@ -709,22 +739,23 @@ def fit_silicon_parameters(raw: dict[str, Any]) -> dict[str, Any]:
             peak_w = max((_stat_median(x.get("write_gbps")) for x in offchip_rows), default=0.0)
             peak_c = max((_stat_median(x.get("copy_gbps")) for x in offchip_rows), default=0.0)
         else:
-            peak_r = float(p5.get("peak_read_gbps") or 0.0)
-            peak_w = float(p5.get("peak_write_gbps") or 0.0)
-            peak_c = float(p5.get("peak_copy_gbps") or 0.0)
+            peak_r = _stat_median(p5.get("peak_read_gbps"), 0.0)
+            peak_w = _stat_median(p5.get("peak_write_gbps"), 0.0)
+            peak_c = _stat_median(p5.get("peak_copy_gbps"), 0.0)
 
         l2_peak_r: float | None = None
         if l2_bytes > 0:
             l2_rows = [r for r in cbw_rows if 0 < int(r.get("size_bytes", 0)) <= l2_bytes]
             if l2_rows:
                 l2_peak_r = round(max(_stat_median(x.get("read_gbps")) for x in l2_rows), 3)
-        if l2_peak_r is None and p5.get("l2_peak_read_gbps") is not None:
-            l2_peak_r = round(float(p5["l2_peak_read_gbps"]), 3)
+        p5_l2 = _unwrap_num(p5.get("l2_peak_read_gbps"))
+        if l2_peak_r is None and p5_l2 is not None:
+            l2_peak_r = round(p5_l2, 3)
 
         # Fixed 2.0x DDR multiplier on cudaDevAttrMemoryClockRate
-        mclk_khz = float(gdev.get("mem_clock_khz") or 0.0)
-        mbus_bits = float(gdev.get("mem_bus_width_bits") or 0.0)
-        theo_peak = float(p5.get("vram_theoretical_peak_gbps") or gdev.get("vram_theoretical_peak_gbps") or 0.0)
+        mclk_khz = _stat_median(gdev.get("mem_clock_khz"), 0.0)
+        mbus_bits = _stat_median(gdev.get("mem_bus_width_bits"), 0.0)
+        theo_peak = _unwrap_num(p5.get("vram_theoretical_peak_gbps")) or _unwrap_num(gdev.get("vram_theoretical_peak_gbps")) or 0.0
         if theo_peak <= 0.0 and mclk_khz > 0.0 and mbus_bits > 0.0:
             theo_peak = (mclk_khz * 1e3 * 2.0 * (mbus_bits / 8.0)) / 1e9
         aliased = bool(theo_peak > 1.0 and peak_r > 1.05 * theo_peak)
@@ -732,7 +763,7 @@ def fit_silicon_parameters(raw: dict[str, Any]) -> dict[str, Any]:
         pen_s32 = 1.0
         for row in p5.get("strided_coalescing") or []:
             if int(row.get("stride_floats", 0)) == 32:
-                pen_s32 = float(row.get("penalty_vs_s1", 1.0))
+                pen_s32 = _stat_median(row.get("penalty_vs_s1"), 1.0)
         g_ladder = p5.get("latency_ladder") or []
         g_knees = detect_cache_knees(g_ladder)
         g_vram_cyc = _stat_median(g_ladder[-1].get("cycles_per_access")) if g_ladder else 0.0
@@ -780,9 +811,9 @@ def fit_silicon_parameters(raw: dict[str, Any]) -> dict[str, Any]:
         both = phases.get("both") or {}
 
         def _ratio(a_val: Any, b_val: Any) -> float | None:
-            if a_val is None or b_val is None:
+            fa, fb = _unwrap_num(a_val), _unwrap_num(b_val)
+            if fa is None or fb is None:
                 return None
-            fa, fb = float(a_val), float(b_val)
             return round(fa / fb, 4) if fb > 1e-6 else None
 
         cpu_clk_ret = _ratio(both.get("cpu_freq_mean_mhz"), cpu_solo.get("cpu_freq_mean_mhz"))
@@ -813,15 +844,15 @@ def fit_silicon_parameters(raw: dict[str, Any]) -> dict[str, Any]:
             "phases_nvml": phases_nvml or None,
             "any_nvml_drift_detected": any_drift,
             "cpu_temp_peak_c": max(
-                (float(ph["cpu_temp_max_c"]) for ph in phases.values() if isinstance(ph, dict) and ph.get("cpu_temp_max_c") is not None),
+                (v for ph in phases.values() if isinstance(ph, dict) for v in (_unwrap_num(ph.get("cpu_temp_max_c")),) if v is not None),
                 default=None,
             ),
             "gpu_temp_peak_c": max(
-                (float(ph["gpu_temp_max_c"]) for ph in phases.values() if isinstance(ph, dict) and ph.get("gpu_temp_max_c") is not None),
+                (v for ph in phases.values() if isinstance(ph, dict) for v in (_unwrap_num(ph.get("gpu_temp_max_c")),) if v is not None),
                 default=None,
             ),
             "gpu_power_peak_w": max(
-                (float(ph["gpu_power_max_w"]) for ph in phases.values() if isinstance(ph, dict) and ph.get("gpu_power_max_w") is not None),
+                (v for ph in phases.values() if isinstance(ph, dict) for v in (_unwrap_num(ph.get("gpu_power_max_w")),) if v is not None),
                 default=None,
             ),
         }
@@ -1190,6 +1221,8 @@ def run_hw_probe(
 
 
 def _needs_derived_upgrade(raw: dict[str, Any], derived: Any) -> bool:
+    if str(raw.get("schema_version", "")).startswith("4."):
+        return False
     if not isinstance(derived, dict):
         return True
     if raw.get("gpu_available"):
@@ -1218,13 +1251,15 @@ def profile_from_silicon_json(
     derived = raw.get("derived")
     if _needs_derived_upgrade(raw, derived):
         derived = fit_silicon_parameters(raw)
-    cpu_d = derived["cpu"]
+    elif not isinstance(derived, dict):
+        derived = {}
+    cpu_d = derived.get("cpu") or {}
     host_meta = raw.get("host_meta") or {}
     cpu_isa = tuple(host_meta.get("cpu_isa") or ["AVX2"])
-    logical_cpus = max(1, int(cpu_d.get("logical_cpus", 1)))
-    total_ram_mib = max(2048.0, float(cpu_d.get("total_ram_mib", 8192)))
-    host_bw = max(1.0, float(cpu_d.get("peak_read_gbps") or cpu_d.get("peak_triad_gbps") or 10.0))
-    dram_lat_us = max(0.01, float(cpu_d.get("dram_ns") or 85.0) / 1000.0)
+    logical_cpus = max(1, int(_unwrap_num(cpu_d.get("logical_cpus"), 1) or 1))
+    total_ram_mib = max(2048.0, float(_unwrap_num(cpu_d.get("total_ram_mib"), 8192.0) or 8192.0))
+    host_bw = max(1.0, float(_unwrap_num(cpu_d.get("peak_read_gbps")) or _unwrap_num(cpu_d.get("peak_triad_gbps")) or 10.0))
+    dram_lat_us = max(0.01, float(_unwrap_num(cpu_d.get("dram_ns"), 85.0) or 85.0) / 1000.0)
     host_bg = max(2048.0, total_ram_mib * 0.12)
 
     cont = derived.get("contention") or {}
@@ -1327,13 +1362,17 @@ def profile_from_silicon_json(
     arch_spec = GPU_ARCH_SPECS.get(gpu_arch)
     is_cuda_arch = gpu_arch.startswith("sm_")
     default_cc = int(gpu_arch.split("_", 1)[1][0]) if (is_cuda_arch and len(gpu_arch.split("_", 1)[1]) >= 1 and gpu_arch.split("_", 1)[1][0].isdigit()) else (8 if is_cuda_arch else 0)
-    cc_major = int(gdev.get("cc_major", default_cc))
+    cc_major = int(_unwrap_num(gdev.get("cc_major"), float(default_cc)) or 0)
     default_sm = arch_spec.sm_count if arch_spec is not None else 16
-    sm_count = max(1, int(gdev.get("sm_count", default_sm)))
+    sm_count = max(1, int(_unwrap_num(gdev.get("sm_count"), float(default_sm)) or default_sm))
     default_clk_khz = int(round(arch_spec.clock_ghz * 1e6)) if arch_spec is not None else 1500000
-    clock_ghz = max(0.5, float(gdev.get("clock_khz", default_clk_khz)) / 1e6)
-    total_vram_mib = max(256.0, float(gdev.get("total_vram_mib", gdev.get("vram_total_mib", 4096.0))))
-    free_vram_mib = float(gdev.get("free_vram_mib", total_vram_mib * 0.95))
+    clock_ghz = max(0.5, float(_unwrap_num(gdev.get("clock_khz"), float(default_clk_khz)) or default_clk_khz) / 1e6)
+    tot_v_raw = _unwrap_num(gdev.get("total_vram_mib"))
+    if tot_v_raw is None:
+        tot_v_raw = _unwrap_num(gdev.get("vram_total_mib"), 4096.0)
+    total_vram_mib = max(256.0, float(tot_v_raw if tot_v_raw is not None else 4096.0))
+    free_v_raw = _unwrap_num(gdev.get("free_vram_mib"))
+    free_vram_mib = float(free_v_raw if free_v_raw is not None else total_vram_mib * 0.95)
     bg_vram = (
         float(vram_bg_headroom_mib)
         if vram_bg_headroom_mib is not None
@@ -1347,15 +1386,16 @@ def profile_from_silicon_json(
     quirks["integrated_gpu"] = is_uma
     quirks["gpu_arch"] = gpu_arch
     quirks["gpu_sm_count"] = sm_count
-    quirks["uma_pool_alpha"] = float(gdev.get("uma_pool_alpha", 0.18 if is_uma else 0.0))
+    uma_a_raw = _unwrap_num(gdev.get("uma_pool_alpha"))
+    quirks["uma_pool_alpha"] = float(uma_a_raw if uma_a_raw is not None else (0.18 if is_uma else 0.0))
     if arch_spec is not None:
-        quirks["gpu_l2_bytes"] = int(gdev.get("l2_bytes", arch_spec.l2_bytes))
+        quirks["gpu_l2_bytes"] = int(_unwrap_num(gdev.get("l2_bytes"), float(arch_spec.l2_bytes)) or arch_spec.l2_bytes)
     elif gdev.get("l2_bytes"):
         quirks["gpu_l2_bytes"] = int(gdev["l2_bytes"])
     quirks["pageable_uses_host_page_tables"] = bool(gdev.get("pageable_uses_host_page_tables", False))
 
-    vram_bw = max(1.0, float(gmem.get("peak_copy_gbps") or gmem.get("peak_read_gbps") or 50.0))
-    vram_lat_us = max(0.05, float(gmem.get("vram_ns") or 250.0) / 1000.0)
+    vram_bw = max(1.0, float(_unwrap_num(gmem.get("peak_copy_gbps")) or _unwrap_num(gmem.get("peak_read_gbps")) or 50.0))
+    vram_lat_us = max(0.05, float(_unwrap_num(gmem.get("vram_ns"), 250.0) or 250.0) / 1000.0)
     pcie_h2d = max(1.0, float(pcie.get("beta_gbps") or (vram_bw if is_uma else 12.0)))
     pcie_d2h = max(1.0, float(pcie.get("beta_d2h_gbps") or pcie_h2d))
 
@@ -1464,7 +1504,9 @@ def silicon_profile_to_ascii(data: dict[str, Any], max_width: int = 74) -> str:
     derived = data.get("derived")
     if _needs_derived_upgrade(data, derived):
         derived = fit_silicon_parameters(data)
-    cpu = derived["cpu"]
+    elif not isinstance(derived, dict):
+        derived = {}
+    cpu = derived.get("cpu") or {}
     pcie = derived.get("pcie")
     cont = derived.get("contention")
     ovl = derived.get("overlap_tensor")
@@ -1480,19 +1522,27 @@ def silicon_profile_to_ascii(data: dict[str, Any], max_width: int = 74) -> str:
     ]
     if data.get("gpu_available"):
         uma_tag = " UMA" if gdev.get("integrated") else ""
-        gpu_line = f"GPU: {gdev.get('name', 'CUDA')} ({gdev.get('arch', 'sm_?')}{uma_tag}, {float(gdev.get('total_vram_mib', 0.0)):.0f} MiB)"
+        vram_val = _unwrap_num(gdev.get("total_vram_mib"), 0.0) or 0.0
+        gpu_line = f"GPU: {gdev.get('name', 'CUDA')} ({gdev.get('arch', 'sm_?')}{uma_tag}, {vram_val:.0f} MiB)"
     else:
         gpu_line = "GPU: none (CPU-only mode)"
     lines.append(_row(gpu_line))
-    lines.append(_row(f"CPU: {cpu['physical_cores']}C/{cpu['logical_cpus']}T | RAM={cpu['total_ram_mib']} MiB | elapsed={float(data.get('elapsed_s', 0.0)):.1f}s"))
+    elapsed_v = _unwrap_num(data.get("elapsed_s"), 0.0) or 0.0
+    lines.append(_row(f"CPU: {cpu.get('physical_cores', '?')}C/{cpu.get('logical_cpus', '?')}T | RAM={cpu.get('total_ram_mib', 0)} MiB | elapsed={elapsed_v:.1f}s"))
     lines.append(border)
 
     # Probe 1
     lines.append(_row("PROBE 1: CPU IMC, LOADED LATENCY & CACHE/TLB"))
-    lines.append(_row(f"  STREAM ({cpu['best_read_threads']}T): R={cpu['peak_read_gbps']:.2f} W={cpu['peak_write_gbps']:.2f} C={cpu['peak_copy_gbps']:.2f} T={cpu['peak_triad_gbps']:.2f} GB/s"))
-    l1_s = f"{cpu['l1_ns']:.2f}" if cpu["l1_ns"] is not None else "n/a"
-    dr_s = f"{cpu['dram_ns']:.1f}" if cpu["dram_ns"] is not None else "n/a"
-    lines.append(_row(f"  Chase: L1={l1_s}ns DRAM={dr_s}ns | TLB 4K-2M={cpu['tlb_delta_ns']:+.2f}ns | row={cpu['row_miss_ratio']:.2f}x"))
+    r_bw = _unwrap_num(cpu.get("peak_read_gbps"), 0.0) or 0.0
+    w_bw = _unwrap_num(cpu.get("peak_write_gbps"), 0.0) or 0.0
+    c_bw = _unwrap_num(cpu.get("peak_copy_gbps"), 0.0) or 0.0
+    t_bw = _unwrap_num(cpu.get("peak_triad_gbps"), 0.0) or 0.0
+    lines.append(_row(f"  STREAM ({cpu.get('best_read_threads', '?')}T): R={r_bw:.2f} W={w_bw:.2f} C={c_bw:.2f} T={t_bw:.2f} GB/s"))
+    l1_s = f"{cpu['l1_ns']:.2f}" if cpu.get("l1_ns") is not None else "n/a"
+    dr_s = f"{cpu['dram_ns']:.1f}" if cpu.get("dram_ns") is not None else "n/a"
+    tlb_d = _unwrap_num(cpu.get("tlb_delta_ns"), 0.0) or 0.0
+    row_m = _unwrap_num(cpu.get("row_miss_ratio"), 1.0) or 1.0
+    lines.append(_row(f"  Chase: L1={l1_s}ns DRAM={dr_s}ns | TLB 4K-2M={tlb_d:+.2f}ns | row={row_m:.2f}x"))
     ll = cpu.get("loaded_latency") or {}
     if ll.get("ok") and ll.get("b_knee_20pct_gbps") is not None:
         lines.append(_row(f"  Loaded: B_sat={ll['b_sat_gbps']:.1f} B_k20={ll['b_knee_20pct_gbps']:.1f} GB/s | N_eff={ll['n_eff_lines']:.1f} lines"))
@@ -1522,20 +1572,28 @@ def silicon_profile_to_ascii(data: dict[str, Any], max_width: int = 74) -> str:
     if ctrl:
         lines.append(border)
         lines.append(_row("PROBE 4: SPLIT LOGGP CONTROL-PATH & CLOCK ALIGN"))
-        lines.append(_row(f"  Stream: o_s={ctrl['o_s_stream_us']:.2f}us g={ctrl['g_stream_us']:.2f}us | Graph: o_gl={ctrl['o_s_graph_us']:.2f}us g={ctrl['g_graph_us']:.2f}us"))
-        cal_s = f" | align<={ctrl['clock_align_bound_ns']:.0f}ns" if ctrl.get("clock_align_bound_ns") is not None else ""
-        lines.append(_row(f"  Event={ctrl['event_sync_us']:.2f}us | SyncRT={ctrl['stream_sync_rt_us']:.2f}us | D2H-4B={ctrl['d2h_4b_flag_us']:.2f}us{cal_s}"))
+        if ctrl.get("o_s_stream_us") is not None:
+            lines.append(_row(f"  Stream: o_s={ctrl['o_s_stream_us']:.2f}us g={ctrl.get('g_stream_us', 0.0):.2f}us | Graph: o_gl={ctrl.get('o_s_graph_us', 0.0):.2f}us g={ctrl.get('g_graph_us', 0.0):.2f}us"))
+            cal_s = f" | align<={ctrl['clock_align_bound_ns']:.0f}ns" if ctrl.get("clock_align_bound_ns") is not None else ""
+            lines.append(_row(f"  Event={ctrl.get('event_sync_us', 0.0):.2f}us | SyncRT={ctrl.get('stream_sync_rt_us', 0.0):.2f}us | D2H-4B={ctrl.get('d2h_4b_flag_us', 0.0):.2f}us{cal_s}"))
+        elif ctrl.get("flash_attn_long_ctx_us") is not None:
+            lines.append(_row(f"  FLASH_ATTN_EXT long-ctx: {ctrl['flash_attn_long_ctx_us']:.2f}us (kv={ctrl.get('flash_attn_long_ctx_kv_len') or '?'})"))
 
     # Probe 5
     if gmem:
         lines.append(border)
         lines.append(_row("PROBE 5: GPU MEMORY CONTROLLER"))
         al_s = " [ALIASED]" if gmem.get("vram_aliased_flag") else ""
-        lines.append(_row(f"  VRAM BW: R={gmem['peak_read_gbps']:.2f} W={gmem['peak_write_gbps']:.2f} C={gmem['peak_copy_gbps']:.2f} GB/s | s32={gmem['coalesce_penalty_s32']:.2f}x{al_s}"))
-        gl1 = f"{gmem['l1_ns']:.1f}" if gmem["l1_ns"] is not None else "n/a"
-        gvr = f"{gmem['vram_ns']:.1f}" if gmem["vram_ns"] is not None else "n/a"
+        gr = _unwrap_num(gmem.get("peak_read_gbps"), 0.0) or 0.0
+        gw = _unwrap_num(gmem.get("peak_write_gbps"), 0.0) or 0.0
+        gc = _unwrap_num(gmem.get("peak_copy_gbps"), 0.0) or 0.0
+        gs32 = _unwrap_num(gmem.get("coalesce_penalty_s32"), 1.0) or 1.0
+        lines.append(_row(f"  VRAM BW: R={gr:.2f} W={gw:.2f} C={gc:.2f} GB/s | s32={gs32:.2f}x{al_s}"))
+        gl1 = f"{gmem['l1_ns']:.1f}" if gmem.get("l1_ns") is not None else "n/a"
+        gvr = f"{gmem['vram_ns']:.1f}" if gmem.get("vram_ns") is not None else "n/a"
+        gcyc = _unwrap_num(gmem.get("vram_cycles"), 0.0) or 0.0
         l2_s = f" | L2_R={gmem['l2_peak_read_gbps']:.1f} GB/s" if gmem.get("l2_peak_read_gbps") is not None else ""
-        lines.append(_row(f"  Warp chase: L1={gl1}ns VRAM={gvr}ns ({gmem['vram_cycles']:.0f} cyc){l2_s}"))
+        lines.append(_row(f"  Warp chase: L1={gl1}ns VRAM={gvr}ns ({gcyc:.0f} cyc){l2_s}"))
 
     # Probe 6
     if therm:

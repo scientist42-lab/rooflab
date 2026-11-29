@@ -28,6 +28,7 @@ from orion_opt_lab.api_bench import (
     ROOFLINE_VERDICTS,
     api_bench_to_json,
     classify_roofline_verdict,
+    coalesce_step_cycles_ms,
     read_amd_sysfs_memory_mib,
     render_api_bench_table,
     run_api_bench,
@@ -135,7 +136,7 @@ def _make_mock_sse_server(
     lock = threading.Lock()
 
     class MockSSEHandler(http.server.BaseHTTPRequestHandler):
-        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+        def log_message(self, fmt: str, *args: Any) -> None:
             return
 
         def do_GET(self) -> None:
@@ -762,7 +763,7 @@ class TestModelFitMatrix(unittest.TestCase):
 
         def _mock_range_fetcher(url: str, start: int, end: int) -> tuple[bytes, int]:
             range_calls.append((url, start, end))
-            self.assertEqual(start, 0)
+            self.assertGreaterEqual(start, 0)
             self.assertLess(end, 2 * 1024 * 1024)
             return full_blob[start : end + 1], total_remote_bytes
 
@@ -772,14 +773,14 @@ class TestModelFitMatrix(unittest.TestCase):
                 range_fetcher=_mock_range_fetcher,
             )
 
-        # Must resolve HuggingFace URL, grow 256 KiB -> 512 KiB, and only probe 0-0 for shards 2 & 3
+        # Must resolve HuggingFace URL, fetch non-overlapping 256 KiB -> next 256 KiB chunks, and probe 0-0 for shards 2 & 3
         self.assertEqual(
             range_calls[0],
             ("https://huggingface.co/unsloth/DeepSeek-V3-GGUF/resolve/main/DeepSeek-V3-Q4_K-00001-of-00003.gguf", 0, 262143),
         )
         self.assertEqual(
             range_calls[1],
-            ("https://huggingface.co/unsloth/DeepSeek-V3-GGUF/resolve/main/DeepSeek-V3-Q4_K-00001-of-00003.gguf", 0, 524287),
+            ("https://huggingface.co/unsloth/DeepSeek-V3-GGUF/resolve/main/DeepSeek-V3-Q4_K-00001-of-00003.gguf", 262144, 524287),
         )
         self.assertEqual(len(range_calls), 4)
         self.assertEqual(spec.model_name, "DeepSeek-V3-Remote-MLA")
@@ -1073,7 +1074,7 @@ class TestApiBench(unittest.TestCase):
             self.assertAlmostEqual(snap["vram_used_mib"], 512.0, places=1)
             self.assertAlmostEqual(snap["gtt_used_mib"], 24576.0, places=1)
             self.assertAlmostEqual(snap["gtt_total_mib"], 106000.0, places=1)
-            self.assertAlmostEqual(snap["free_mib"], 106000.0 - (512.0 + 24576.0), places=1)
+            self.assertAlmostEqual(snap["free_mib"], (512.0 + 106000.0) - (512.0 + 24576.0), places=1)
 
 
 class TestCliFitAndBenchApi(unittest.TestCase):
@@ -1421,6 +1422,669 @@ class TestCliFitAndBenchApi(unittest.TestCase):
             self.assertNotIn("\u2013", txt_out)
             for line in txt_out.splitlines():
                 self.assertLessEqual(len(line), 78)
+
+
+class TestHardeningRegressions(unittest.TestCase):
+    def test_remote_hf_ssrf_scheme_ip_redirects_shard_dos_hf_token_and_projector(self) -> None:
+        import io as _io
+        import os
+        import urllib.error
+        import urllib.request
+        from orion_opt_lab.model_fit import (
+            _ValidatingHTTPRedirectHandler,
+            _default_http_fetcher,
+            _parse_hf_uri,
+        )
+
+        # 1. Scheme, credential, traversal, query/fragment, control-char, and IP-literal rejections
+        cred_url = "https://" + "user:pass" + "@huggingface.co/org/repo/model.gguf"
+        cred_hf = "hf://" + "user" + "@evil.invalid/repo/model.gguf"
+        priv_ip_url = "https://" + "10." + "0.0.1/model.gguf"
+        bad_uris = [
+            "http://huggingface.co/org/repo/model.gguf",
+            "file:///etc/passwd",
+            "ftp://huggingface.co/org/repo/model.gguf",
+            cred_url,
+            "https://huggingface.co/org/repo/../../etc/passwd",
+            "hf://org/repo/../../secret.gguf",
+            cred_hf,
+            "https://huggingface.co/org/repo/model.gguf?download=true",
+            "https://huggingface.co/org/repo/model.gguf#frag",
+            "hf://org/repo/model.gguf\r\nX-Injected: 1",
+            "https://127.0.0.1/model.gguf",
+            "https://169.254.169.254/latest/meta-data/config.json",
+            priv_ip_url,
+            "https://[::1]/model.gguf",
+            "https://localhost/model.gguf",
+        ]
+        for uri in bad_uris:
+            with self.subTest(uri=uri):
+                with self.assertRaises(ValueError):
+                    _parse_hf_uri(uri)
+
+        # 2. DNS resolution rejecting private/loopback IP via socket.getaddrinfo
+        with mock.patch("socket.getaddrinfo", return_value=[(2, 1, 6, "", ("127.0.0.1", 443))]):
+            with self.assertRaises(ValueError):
+                _default_http_fetcher("https://rebind.example.com/config.json", 4096)
+
+        # 3. Redirect handler + OpenerDirector: blocks http://, private IP, >5 hops; strips Authorization
+        from orion_opt_lab.model_fit import _build_hf_opener
+
+        opener = _build_hf_opener()
+        with self.assertRaises(urllib.error.URLError):
+            opener.open("http://huggingface.co/x")
+
+        handler = _ValidatingHTTPRedirectHandler()
+        orig_req = urllib.request.Request(
+            "https://huggingface.co/org/repo/resolve/main/config.json",
+            headers={"Authorization": "Bearer secret_tok"},
+        )
+        with mock.patch("socket.getaddrinfo", return_value=[(2, 1, 6, "", ("104.18.0.1", 443))]):
+            with self.assertRaises(ValueError):
+                handler.redirect_request(orig_req, _io.BytesIO(), 302, "Found", {}, "http://huggingface.co/x")
+            with self.assertRaises(ValueError):
+                handler.redirect_request(orig_req, _io.BytesIO(), 302, "Found", {}, "https://127.0.0.1/secret")
+            cross_req = handler.redirect_request(
+                orig_req,
+                _io.BytesIO(),
+                302,
+                "Found",
+                {},
+                "https://cdn-lfs.example.org/blob?X-Amz-Signature=abc",
+            )
+            assert cross_req is not None
+            self.assertNotIn("Authorization", cross_req.headers)
+            self.assertEqual(getattr(cross_req, "_redirect_count", 0), 1)
+            cur_req = cross_req
+            for hop in range(2, 6):
+                cur_req = handler.redirect_request(
+                    cur_req, _io.BytesIO(), 302, "Found", {}, f"https://cdn-lfs.example.org/hop{hop}"
+                )
+                assert cur_req is not None
+            with self.assertRaises(ValueError):
+                handler.redirect_request(cur_req, _io.BytesIO(), 302, "Found", {}, "https://cdn-lfs.example.org/hop6")
+
+        # 4. HF_TOKEN and HUGGING_FACE_HUB_TOKEN Bearer auth header sent to HuggingFace host
+        seen_auth: list[str | None] = []
+
+        class _FakeResp:
+            status = 200
+            headers = {"Content-Length": "2"}
+
+            def read(self, n: int = -1) -> bytes:
+                return b"{}"[:n] if n >= 0 else b"{}"
+
+            def __enter__(self) -> "_FakeResp":
+                return self
+
+            def __exit__(self, *_args: Any) -> None:
+                return None
+
+        def _fake_urlopen(req: Any, timeout: float = 20.0) -> _FakeResp:
+            seen_auth.append(req.headers.get("Authorization"))
+            return _FakeResp()
+
+        tok_a = "tok_" + "alpha_123"
+        tok_b = "tok_" + "beta_456"
+        with mock.patch.dict(os.environ, {"HF_TOKEN": tok_a, "HUGGING_FACE_HUB_TOKEN": ""}, clear=False):
+            with mock.patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+                _ = _default_http_fetcher("https://huggingface.co/org/repo/resolve/main/config.json", 4096)
+        with mock.patch.dict(os.environ, {"HF_TOKEN": "", "HUGGING_FACE_HUB_TOKEN": tok_b}, clear=False):
+            with mock.patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+                _ = _default_http_fetcher("https://huggingface.co/org/repo/resolve/main/config.json", 4096)
+        self.assertEqual(seen_auth, [f"Bearer {tok_a}", f"Bearer {tok_b}"])
+
+        # 5. Shard-DoS cap (> 128 shards) for GGUF and safetensors
+        with self.assertRaises(ValueError):
+            inspect_remote_hf_gguf(
+                "hf://org/repo/model-00001-of-00200.gguf",
+                range_fetcher=lambda _u, _s, _e: (b"", 0),
+            )
+        too_many_shards_idx = json.dumps(
+            {
+                "metadata": {"total_size": 1024 * 1024 * 1024},
+                "weight_map": {f"layer.{i}.weight": f"model-{i:05d}-of-00130.safetensors" for i in range(130)},
+            }
+        )
+        cfg_ok = json.dumps({"model_type": "llama", "hidden_size": 4096, "num_hidden_layers": 32})
+        with self.assertRaises(ValueError):
+            inspect_remote_hf_safetensors(
+                "hf://org/huge-shards",
+                http_fetcher=lambda u: (cfg_ok if u.endswith("config.json") else too_many_shards_idx).encode("utf-8"),
+            )
+
+        # 6. Invalid JSON in model.safetensors.index.json handled cleanly
+        st_bad_idx = inspect_remote_hf_safetensors(
+            "hf://org/bad-index",
+            http_fetcher=lambda u: (cfg_ok if u.endswith("config.json") else "<html>Not JSON</html>").encode("utf-8"),
+        )
+        self.assertEqual(st_bad_idx.shard_count, 1)
+        self.assertGreater(st_bad_idx.total_weight_mib, 0.0)
+
+        # 7. VLM projector subtracted from text-decode shared_weight_mib
+        with tempfile.TemporaryDirectory(prefix="orion_vlm_proj_") as td:
+            def _pack_s(s: str) -> bytes:
+                b = s.encode("utf-8")
+                return struct.pack("<Q", len(b)) + b
+
+            vlm_path = pathlib.Path(td) / "vlm.gguf"
+            kvs = [
+                ("general.architecture", 8, _pack_s("qwen2vl")),
+                ("general.name", 8, _pack_s("VLM-Proj-Sub")),
+                ("qwen2vl.block_count", 4, struct.pack("<I", 28)),
+                ("qwen2vl.embedding_length", 4, struct.pack("<I", 2048)),
+                ("qwen2vl.attention.head_count_kv", 4, struct.pack("<I", 4)),
+                ("qwen2vl.attention.key_length", 4, struct.pack("<I", 128)),
+            ]
+            # 10 MiB text weight (F16: 5*1024*1024 elems) + 4 MiB projector (F16: 2*1024*1024 elems)
+            tensors = [
+                ("blk.0.attn_q.weight", (5 * 1024 * 1024,), 1),
+                ("vision.patch_embd.weight", (2 * 1024 * 1024,), 1),
+            ]
+            buf = bytearray(b"GGUF" + struct.pack("<IQQ", 3, len(tensors), len(kvs)))
+            for k, vt, rv in kvs:
+                buf += _pack_s(k) + struct.pack("<I", vt) + rv
+            for tn, dims, tid in tensors:
+                buf += _pack_s(tn) + struct.pack("<I", len(dims))
+                for d in dims:
+                    buf += struct.pack("<Q", d)
+                buf += struct.pack("<IQ", tid, 0)
+            vlm_path.write_bytes(bytes(buf))
+            vspec = load_gguf_fit_spec(vlm_path)
+            self.assertAlmostEqual(vspec.total_weight_mib, 14.0, places=1)
+            self.assertAlmostEqual(vspec.vision_projector_mib, 4.0, places=1)
+            self.assertAlmostEqual(vspec.shared_weight_mib, 10.0, places=1)
+
+    def test_hostile_gguf_bounds_in_model_fit_and_wsp_inspect(self) -> None:
+        from orion_opt_lab.model_fit import _parse_gguf_stream
+        from orion_opt_lab.wsp_inspect import parse_gguf_header
+
+        def _pack_s(s: str) -> bytes:
+            b = s.encode("utf-8")
+            return struct.pack("<Q", len(b)) + b
+
+        with tempfile.TemporaryDirectory(prefix="orion_hostile_gguf_") as td:
+            td_p = pathlib.Path(td)
+
+            # 1. Huge kv_count (> 65536)
+            p_kv = td_p / "huge_kv.gguf"
+            p_kv.write_bytes(b"GGUF" + struct.pack("<IQQ", 3, 0, 100_000))
+            with self.assertRaises(ValueError):
+                parse_gguf_header(p_kv)
+            with p_kv.open("rb") as f, self.assertRaises(ValueError):
+                _parse_gguf_stream(f, total_len=p_kv.stat().st_size, source_label="huge_kv")
+
+            # 2. Huge string_len (> 1 MiB)
+            p_str = td_p / "huge_str.gguf"
+            p_str.write_bytes(
+                b"GGUF"
+                + struct.pack("<IQQ", 3, 0, 1)
+                + _pack_s("general.name")
+                + struct.pack("<I", 8)
+                + struct.pack("<Q", 50 * 1024 * 1024)
+            )
+            with self.assertRaises(ValueError):
+                parse_gguf_header(p_str)
+            with p_str.open("rb") as f, self.assertRaises(ValueError):
+                _parse_gguf_stream(f, total_len=p_str.stat().st_size, source_label="huge_str")
+
+            # 3. Excessive array_depth (> 4)
+            p_arr = td_p / "deep_arr.gguf"
+            raw = bytearray(b"GGUF" + struct.pack("<IQQ", 3, 0, 1) + _pack_s("deep"))
+            for _ in range(5):
+                raw += struct.pack("<I", 9) + struct.pack("<IQ", 9, 1)
+            raw += struct.pack("<I", 4)
+            p_arr.write_bytes(bytes(raw))
+            with self.assertRaises(ValueError):
+                parse_gguf_header(p_arr)
+            with p_arr.open("rb") as f, self.assertRaises(ValueError):
+                _parse_gguf_stream(f, total_len=p_arr.stat().st_size, source_label="deep_arr")
+
+            # 4. Invalid general.alignment (non-power-of-two, zero, bool)
+            for align_vt, align_raw in (
+                (4, struct.pack("<I", 12)),
+                (4, struct.pack("<I", 0)),
+                (7, struct.pack("<?", True)),
+            ):
+                p_align = td_p / "bad_align.gguf"
+                p_align.write_bytes(
+                    b"GGUF"
+                    + struct.pack("<IQQ", 3, 0, 1)
+                    + _pack_s("general.alignment")
+                    + struct.pack("<I", align_vt)
+                    + align_raw
+                )
+                with self.assertRaises(ValueError):
+                    parse_gguf_header(p_align)
+
+            # 5. Huge tensor_count (> 131072), ndims (> 16), key_len (> 4096), array_count (> 1_000_000)
+            p_tc = td_p / "huge_tc.gguf"
+            p_tc.write_bytes(b"GGUF" + struct.pack("<IQQ", 3, 200_000, 0))
+            with self.assertRaises(ValueError):
+                parse_gguf_header(p_tc)
+            with p_tc.open("rb") as f, self.assertRaises(ValueError):
+                _parse_gguf_stream(f, total_len=p_tc.stat().st_size, source_label="huge_tc")
+
+            p_key = td_p / "huge_key.gguf"
+            p_key.write_bytes(b"GGUF" + struct.pack("<IQQ", 3, 0, 1) + struct.pack("<Q", 8192))
+            with self.assertRaises(ValueError):
+                parse_gguf_header(p_key)
+
+            p_ndims = td_p / "huge_ndims.gguf"
+            p_ndims.write_bytes(
+                b"GGUF" + struct.pack("<IQQ", 3, 1, 0) + _pack_s("t0") + struct.pack("<I", 32)
+            )
+            with self.assertRaises(ValueError):
+                parse_gguf_header(p_ndims)
+
+            p_acnt = td_p / "huge_acnt.gguf"
+            p_acnt.write_bytes(
+                b"GGUF"
+                + struct.pack("<IQQ", 3, 0, 1)
+                + _pack_s("arr")
+                + struct.pack("<I", 9)
+                + struct.pack("<IQ", 4, 2_000_000)
+            )
+            with self.assertRaises(ValueError):
+                parse_gguf_header(p_acnt)
+
+    def test_strix_halo_sysfs_connector_skip_and_api_bench_hardening(self) -> None:
+        from orion_opt_lab.api_bench import _clean_ascii, _parse_endpoint
+
+        # 1. Strix Halo sysfs: skips card0-DP-1 connector and computes v_tot + g_tot
+        with tempfile.TemporaryDirectory(prefix="orion_strix_sysfs_") as td:
+            root = pathlib.Path(td)
+            (root / "card0-DP-1" / "device").mkdir(parents=True)
+            (root / "card0-DP-1" / "device" / "mem_info_vram_used").write_text("999999999999\n", encoding="utf-8")
+            dev = root / "card0" / "device"
+            dev.mkdir(parents=True)
+            mib = 1024 * 1024
+            (dev / "mem_info_vram_total").write_text(str(16384 * mib) + "\n", encoding="utf-8")
+            (dev / "mem_info_vram_used").write_text(str(1024 * mib) + "\n", encoding="utf-8")
+            (dev / "mem_info_gtt_total").write_text(str(114688 * mib) + "\n", encoding="utf-8")
+            (dev / "mem_info_gtt_used").write_text(str(8192 * mib) + "\n", encoding="utf-8")
+
+            snap = read_amd_sysfs_memory_mib(root)
+            assert snap is not None
+            self.assertAlmostEqual(snap["used_mib"], 9216.0, places=1)
+            self.assertAlmostEqual(snap["free_mib"], (16384.0 + 114688.0) - 9216.0, places=1)
+
+        # 2. _parse_endpoint rejects bad schemes, empty host, bad port, CRLF
+        for bad_url in (
+            "file:///etc/passwd",
+            "ftp://127.0.0.1/v1",
+            "http://:8080/v1",
+            "http://127.0.0.1:0/v1",
+            "http://127.0.0.1:70000/v1",
+            "http://127.0.0.1:8080/v1\r\nEvil: 1",
+        ):
+            with self.assertRaises(ValueError):
+                _parse_endpoint(bad_url)
+
+        # 3. Cleartext api_key over non-loopback http:// rejected unless allow_insecure_http=True; CRLF api_key rejected
+        with self.assertRaises(ValueError):
+            run_api_bench("http://192.0.2.10:8080/v1", api_key="secret", poll_memory=False)
+        with self.assertRaises(ValueError):
+            run_api_bench("http://127.0.0.1:8080/v1", api_key="bad\r\nkey", poll_memory=False)
+
+        # 4. Concurrency / rounds / warmup / max_tokens bounds
+        for bad_kw in (
+            {"concurrency": (0,)},
+            {"concurrency": (257,)},
+            {"rounds": 0},
+            {"rounds": 101},
+            {"warmup": -1},
+            {"warmup": 33},
+            {"max_tokens": 0},
+            {"max_tokens": 16385},
+        ):
+            with self.assertRaises(ValueError):
+                run_api_bench("http://127.0.0.1:8080/v1", poll_memory=False, **bad_kw)
+
+        # 5. _clean_ascii strips control chars
+        cleaned = _clean_ascii("ok\x1b[31m\x00\x07\x7f\n\tline")
+        self.assertFalse(any(ord(c) < 32 or ord(c) == 127 for c in cleaned))
+
+    def test_engine_adapters_fp8_gate_injection_and_detect_hardening(self) -> None:
+        from orion_opt_lab.engine_adapters import (
+            LlamaCppAdapter,
+            MlxAdapter,
+            OllamaAdapter,
+            OpenAIHttpAdapter,
+            SglangAdapter,
+            VllmAdapter,
+        )
+
+        # 1. VllmAdapter & SglangAdapter gate FP8 KV cache on cc >= 8.9 (sm_86 RTX 3090 falls back to auto)
+        vllm = VllmAdapter()
+        sgl = SglangAdapter()
+        cmd_3090 = vllm.render_launch_cmd(
+            "Qwen/Qwen3-8B",
+            {"kv_cache_dtype": "fp8", "stage0_hardware": {"gpu_arch": "sm_86"}},
+        )
+        self.assertIn("--kv-cache-dtype auto", cmd_3090)
+        self.assertNotIn("--kv-cache-dtype fp8", cmd_3090)
+        cmd_ada = vllm.render_launch_cmd("Qwen/Qwen3-8B", {"kv_cache_dtype": "fp8", "gpu_arch": "sm_89"})
+        self.assertIn("--kv-cache-dtype fp8", cmd_ada)
+
+        sgl_3090 = sgl.render_launch_cmd("Qwen/Qwen3-8B", {"kv_cache_dtype": "fp8_e5m2", "gpu_arch": "sm_86"})
+        self.assertIn("--kv-cache-dtype auto", sgl_3090)
+        self.assertNotIn("fp8_e5m2", sgl_3090)
+        sgl_cfg = sgl.render_config_snippet("Qwen/Qwen3-8B", {"kv_cache_dtype": "fp8_e5m2", "gpu_arch": "sm_86"})
+        self.assertFalse(sgl_cfg.lstrip().startswith("#"))
+        parsed_sgl = json.loads(sgl_cfg)
+        self.assertEqual(parsed_sgl["kv_cache_dtype"], "auto")
+
+        # 2. Env-key injection rejection & LlamaCpp KV allowlist & VllmAdapter speculative_config JSON validation
+        lcpp = LlamaCppAdapter(orion_fork=True)
+        with self.assertRaises(ValueError):
+            lcpp.validate_knobs({"ORION_BAD;rm -rf /": "1"})
+        with self.assertRaises(ValueError):
+            vllm.validate_knobs({"env_vars": {"BAD KEY": "1"}})
+        _, unsup_kv = lcpp.validate_knobs({"kv_dtype": "fp8", "cache_type_k": "q8_0\nevil"})
+        self.assertIn("kv_dtype", unsup_kv)
+        self.assertIn("cache_type_k", unsup_kv)
+        _, unsup_spec = vllm.validate_knobs({"speculative_config": "not-json\nfoo"})
+        self.assertIn("speculative_config", unsup_spec)
+
+        # 3. OllamaAdapter separates daemon serve env and quotes Modelfile FROM with spaces
+        ol = OllamaAdapter()
+        ol_cmd = ol.render_launch_cmd("/models/my model/qwen.gguf", {"kv_dtype": "q8_0"})
+        self.assertIn("ollama serve", ol_cmd)
+        self.assertIn("ollama create", ol_cmd)
+        self.assertIn("ollama run", ol_cmd)
+        ol_cfg = ol.render_config_snippet('/models/my "model"/qwen.gguf', {"kv_dtype": "q8_0"})
+        self.assertIn('FROM "/models/my \\"model\\"/qwen.gguf"', ol_cfg)
+
+        # 4. MlxAdapter returns available=False on Linux; SglangAdapter.detect(cmd_runner=None) does not fail
+        mlx_linux = MlxAdapter().detect(
+            which_fn=lambda x: "/usr/local/bin/mlx_lm.server" if "mlx" in x else None,
+            system_name="linux",
+        )
+        self.assertFalse(mlx_linux.available)
+        sgl_info = sgl.detect(which_fn=lambda x: "/nonexistent/sglang" if x == "sglang" else None, cmd_runner=None)
+        self.assertTrue(sgl_info.available)
+
+        # 5. OpenAIHttpAdapter quotes shell arguments & rejects newline injection
+        oai = OpenAIHttpAdapter()
+        with self.assertRaises(ValueError):
+            oai.render_config_snippet("model", {"base_url": "http://127.0.0.1:8000/v1\nrm -rf /"})
+        oai_cfg = oai.render_config_snippet("model with spaces;id", {"host": "127.0.0.1", "port": 8000})
+        self.assertIn("'model with spaces;id'", oai_cfg)
+
+    def test_ledger_force_safe_import_and_symlink_rejection(self) -> None:
+        from orion_opt_lab.ledger import LedgerEntry, append_entry, import_legacy_runs_jsonl
+
+        with tempfile.TemporaryDirectory(prefix="orion_ledger_sec_") as td:
+            root = pathlib.Path(td)
+            src_ok = root / "legacy_ok.jsonl"
+            src_ok.write_text(json.dumps({"id": "OK1", "verdict": "REVERTED", "target": "m"}) + "\n", encoding="utf-8")
+            dst = root / "runs.chained.jsonl"
+            self.assertEqual(import_legacy_runs_jsonl(src_ok, dst), 1)
+            orig_bytes = dst.read_text(encoding="utf-8")
+
+            # Corrupt source with force=True MUST NOT destroy existing dst!
+            src_bad = root / "legacy_bad.jsonl"
+            src_bad.write_text("{not valid json\n", encoding="utf-8")
+            with self.assertRaises(json.JSONDecodeError):
+                import_legacy_runs_jsonl(src_bad, dst, force=True)
+            self.assertEqual(dst.read_text(encoding="utf-8"), orig_bytes)
+
+            # Same-path import rejected
+            with self.assertRaises(ValueError):
+                import_legacy_runs_jsonl(dst, dst, force=True)
+
+            # Symlink rejection for both import_legacy_runs_jsonl and append_entry
+            sym = root / "sym_ledger.jsonl"
+            sym.symlink_to(dst)
+            with self.assertRaises((OSError, ValueError)):
+                import_legacy_runs_jsonl(src_ok, sym, force=True)
+            entry = LedgerEntry(
+                seq=0,
+                timestamp_utc="2026-11-29T00:00:00Z",
+                slice_id="S_SYM",
+                hardware_profile="orion-p52",
+                target_model="m",
+                hypothesis="h",
+                kill_switch="KS",
+                verdict="REVERTED",
+                ab_pairs_won=0,
+                ab_pairs_total=3,
+                pp_delta_pct=0.0,
+                tg_delta_pct=0.0,
+                parity_status="NOT_RUN",
+                kld_delta=None,
+                peak_vram_mib=0,
+                vram_cap_mib=3900,
+                vm_swap_kb=0,
+                unit_tests_passed="1/1",
+            )
+            with self.assertRaises(OSError):
+                append_entry(sym, entry)
+
+            # Non-empty file missing trailing newline still appends cleanly
+            no_nl = root / "no_nl.jsonl"
+            append_entry(no_nl, entry)
+            no_nl.write_text(no_nl.read_text(encoding="utf-8").rstrip("\n"), encoding="utf-8")
+            append_entry(no_nl, entry)
+            lines = [json.loads(ln) for ln in no_nl.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual(len(lines), 2)
+
+            # Corrupt tail missing entry_hash rejected cleanly
+            bad_tail = root / "bad_tail.jsonl"
+            bad_tail.write_text('{"seq": 0}\n', encoding="utf-8")
+            with self.assertRaises(ValueError):
+                append_entry(bad_tail, entry)
+
+    def test_api_bench_cache_mode_keep_alive_and_speculative_burst(self) -> None:
+        # 1. Invalid cache_mode rejected
+        with self.assertRaises(ValueError):
+            run_api_bench("http://127.0.0.1:8081/v1", cache_mode="bogus", poll_memory=False)
+
+        # 2. Speculative burst coalescing math & verdict suppression of false cliff/jitter
+        cycles = coalesce_step_cycles_ms([0.1, 0.1, 0.1, 90.0, 0.1, 0.1, 92.0])
+        self.assertEqual(cycles, [90.3, 92.2])
+        burst_c1 = ConcurrencyLevelSummary(
+            concurrency=1,
+            requests_total=1,
+            requests_ok=1,
+            requests_failed=0,
+            level_wall_s=1.0,
+            total_output_tokens=16,
+            ttft_p50_ms=30.0,
+            ttft_p95_ms=32.0,
+            itl_p50_ms=0.2,
+            itl_p95_ms=90.0,
+            per_stream_decode_tps=40.0,
+            aggregate_tps=40.0,
+            scaling_vs_c1=1.0,
+            itl_p99_ms=92.0,
+            step_cycle_p50_ms=90.3,
+            step_cycle_p95_ms=92.2,
+            speculative_burst_detected=True,
+            server_predicted_ms_per_tok=25.0,
+        )
+        verdict_burst = classify_roofline_verdict([burst_c1], {"min_free_vram_mib": 2000.0})
+        self.assertEqual(verdict_burst["verdict"], "MEMORY_BW_BOUND")
+        self.assertLess(verdict_burst["itl_p95_to_p50"], 1.1)
+
+        # 3. HTTP/1.1 Keep-Alive connection reuse + cold salt uniqueness vs warm reuse + contamination detector
+        seen_prompts: list[str] = []
+        setup_count = 0
+        req_count = 0
+        state_lock = threading.Lock()
+        mode_cfg = {"simulate_contamination": False, "drop_after_first": False}
+
+        class KeepAliveSSEHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, fmt: str, *args: Any) -> None:
+                return
+
+            def setup(self) -> None:
+                nonlocal setup_count
+                import socket as _sock
+                super().setup()
+                try:
+                    self.request.setsockopt(_sock.IPPROTO_TCP, _sock.TCP_NODELAY, 1)
+                except OSError:
+                    pass
+                with state_lock:
+                    setup_count += 1
+
+            def do_GET(self) -> None:
+                if self.path.rstrip("/") == "/v1/models":
+                    body = json.dumps({"object": "list", "data": [{"id": "ka-spec-model"}]}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Connection", "keep-alive")
+                    self.end_headers()
+                    self.wfile.write(body)
+                    self.wfile.flush()
+                    return
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def do_POST(self) -> None:
+                nonlocal req_count
+                clen = int(self.headers.get("Content-Length") or "0")
+                payload = json.loads(self.rfile.read(clen).decode("utf-8"))
+                with state_lock:
+                    req_count += 1
+                    cur_req = req_count
+                    seen_prompts.append(str(payload["messages"][0]["content"]))
+                    if mode_cfg["drop_after_first"] and cur_req == 2:
+                        self.close_connection = True
+                        return
+
+                # Simulate cold round 1 slow TTFT (35 ms) -> round 2 fast TTFT (3 ms) if contamination test
+                if mode_cfg["simulate_contamination"] and cur_req == 1:
+                    time.sleep(0.035)
+                else:
+                    time.sleep(0.003)
+
+                # Emit bursty speculative chunks: 3 tokens fast (<0.5ms), then 20ms verify delay, 2 tokens fast
+                events = []
+                for idx in range(5):
+                    events.append(
+                        f"data: {json.dumps({'choices': [{'index': 0, 'delta': {'content': f't{idx} '}}]})}\n\n"
+                    )
+                tail = {
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 16, "completion_tokens": 5, "total_tokens": 21},
+                    "timings": {
+                        "predicted_n": 5,
+                        "predicted_per_token_ms": 4.25,
+                        "prompt_per_token_ms": 1.15,
+                    },
+                }
+                events.append(f"data: {json.dumps(tail)}\n\n")
+                events.append("data: [DONE]\n\n")
+
+                if mode_cfg["simulate_contamination"]:
+                    full_body = "".join(events).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Content-Length", str(len(full_body)))
+                    self.send_header("Connection", "keep-alive")
+                    self.end_headers()
+                    self.wfile.write(full_body)
+                    self.wfile.flush()
+                    return
+
+                # Stream with Content-Length precomputed so HTTP/1.1 Keep-Alive stays open while emitting timed chunks
+                part_a = "".join(events[:3]).encode("utf-8")
+                part_b = "".join(events[3:]).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Content-Length", str(len(part_a) + len(part_b)))
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+                self.wfile.write(part_a)
+                self.wfile.flush()
+                time.sleep(0.025)
+                self.wfile.write(part_b)
+                self.wfile.flush()
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), KeepAliveSSEHandler)
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            url = f"http://127.0.0.1:{srv.server_address[1]}/v1"
+
+            # A. Cold mode + HTTP/1.1 Keep-Alive reuse across warmup + 3 rounds + burst timings
+            rep_cold = run_api_bench(
+                url,
+                concurrency=(1,),
+                rounds=3,
+                warmup=1,
+                max_tokens=32,
+                cache_mode="cold",
+                poll_memory=False,
+            )
+            self.assertEqual(rep_cold["cache_mode"], "cold")
+            self.assertFalse(rep_cold["prefix_cache_contaminated"])
+            self.assertEqual(rep_cold["diagnostics"], [])
+            # 1 GET /models + 1 warmup POST + 3 measured POSTs = 5 requests over 1 single Keep-Alive TCP socket!
+            self.assertEqual(setup_count, 1)
+            self.assertEqual(len(seen_prompts), 4)
+            self.assertEqual(len(set(seen_prompts)), 4)
+            self.assertTrue(all(p.startswith("[bench-run=") for p in seen_prompts))
+
+            lv0 = rep_cold["levels"][0]
+            self.assertTrue(lv0["speculative_burst_detected"])
+            self.assertGreaterEqual(lv0["step_cycle_p50_ms"], 20.0)
+            self.assertGreaterEqual(lv0["itl_p99_ms"], lv0["itl_p95_ms"])
+            self.assertAlmostEqual(lv0["server_predicted_ms_per_tok"], 4.25, places=2)
+            self.assertEqual(rep_cold["roofline_verdict"]["verdict"], "MEMORY_BW_BOUND")
+
+            # B. Warm mode reuses exact identical prompts + handles RemoteDisconnected reconnect cleanly
+            seen_prompts.clear()
+            setup_count = 0
+            req_count = 0
+            mode_cfg["drop_after_first"] = True
+            rep_warm = run_api_bench(
+                url,
+                model="ka-spec-model",
+                concurrency=(1,),
+                rounds=3,
+                warmup=0,
+                max_tokens=32,
+                cache_mode="warm",
+                prompts=("Static prompt",),
+                poll_memory=False,
+            )
+            self.assertEqual(rep_warm["cache_mode"], "warm")
+            self.assertFalse(rep_warm["prefix_cache_contaminated"])
+            self.assertEqual(rep_warm["levels"][0]["requests_ok"], 3)
+            self.assertEqual(set(seen_prompts), {"Static prompt"})
+            self.assertEqual(setup_count, 2)  # Initial connect + 1 clean reconnect on dropped socket
+
+            # C. Cold mode contamination detection (round 1 TTFT ~35ms -> round 2 TTFT ~3ms < 60%)
+            req_count = 0
+            mode_cfg["drop_after_first"] = False
+            mode_cfg["simulate_contamination"] = True
+            rep_contam = run_api_bench(
+                url,
+                model="ka-spec-model",
+                concurrency=(1,),
+                rounds=2,
+                warmup=0,
+                max_tokens=32,
+                cache_mode="cold",
+                poll_memory=False,
+            )
+            self.assertTrue(rep_contam["prefix_cache_contaminated"])
+            self.assertIn("PREFIX_CACHE_CONTAMINATED", rep_contam["diagnostics"])
+            tbl = render_api_bench_table(rep_contam)
+            self.assertIn("PREFIX_CACHE_CONTAMINATED", tbl)
+            for line in tbl.splitlines():
+                self.assertLessEqual(len(line), 78)
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == "__main__":

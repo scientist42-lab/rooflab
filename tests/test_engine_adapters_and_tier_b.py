@@ -19,6 +19,12 @@ from types import SimpleNamespace
 from typing import Any
 from unittest import mock
 
+from orion_opt_lab import doctor as doctor_mod
+from orion_opt_lab import hw_probe as hw_probe_mod
+from orion_opt_lab import model_fit as model_fit_mod
+from orion_opt_lab import perf_gate as perf_gate_mod
+from orion_opt_lab import roofline_probe as roofline_probe_mod
+from orion_opt_lab import tier_b_probe as tier_b_mod
 from orion_opt_lab.dag_solver import SiliconModel, gpu_mem_attainment_details
 from orion_opt_lab.engine_adapters import (
     ENGINE_NAMES,
@@ -36,9 +42,18 @@ from orion_opt_lab.engine_adapters import (
     list_engine_adapters,
     recommend_engine_for_model,
 )
-from orion_opt_lab.hw_probe import validate_silicon_profile
+from orion_opt_lab.hw_probe import (
+    fit_silicon_parameters,
+    profile_from_silicon_json,
+    silicon_profile_to_ascii,
+    validate_silicon_profile,
+)
 from orion_opt_lab.model_fit import resolve_fit_hardware
-from orion_opt_lab.roofline_probe import detect_host_silicon
+from orion_opt_lab.roofline_probe import (
+    detect_host_hardware,
+    detect_host_silicon,
+    probe_nvml_device_telemetry,
+)
 from orion_opt_lab.tier_b_probe import (
     TIER_B_SCHEMA_VERSION,
     discover_backend_devices,
@@ -339,10 +354,12 @@ class TestTierBProbe(unittest.TestCase):
         combined = MOCK_TBO_CPY_OUTPUT + "\n" + MOCK_TBO_MUL_MAT_OUTPUT + "\n" + MOCK_TBO_FA_OUTPUT
         parsed = parse_test_backend_ops_perf(combined, backend="CUDA0")
 
-        # Small 9 MiB / 24 MiB CPY (~1480 / 1320 GB/s) must be excluded by > 64 MiB filter
+        # Small 9 MiB / 24 MiB CPY (~1480 / 1320 GiB/s) must be excluded by > 64 MiB filter;
+        # test-backend-ops prints 1024^3 binary GiB/s as "GB/s", so decimal GB/s scales by 1.073741824.
         self.assertEqual(parsed["cpy_large_count"], 2)
         self.assertEqual(parsed["cpy_cache_resident_count"], 2)
-        self.assertAlmostEqual(parsed["bw_mem_gbps"], 877.22, places=2)
+        self.assertAlmostEqual(parsed["bw_mem_gbps"], 877.22 * 1.073741824, places=2)
+        self.assertIsNone(parsed["small_op_floor_us"])
 
         # MUL_MAT eta_q(B) for Q4_K at B=1,4,8 and Q8_0/Q4_0 at B=1
         eta_q = parsed["eta_q"]
@@ -374,15 +391,17 @@ class TestTierBProbe(unittest.TestCase):
 
         jsonl_txt = (
             "warning: noisy header line\n"
-            + json.dumps({"backends": "HIP", "load_mode": "mmap", "n_prompt": 512, "n_gen": 0, "avg_ts": 1150.0, "stddev_ts": 8.0})
+            + json.dumps({"backends": "HIP", "use_mmap": 1, "flash_attn": 1, "n_prompt": 512, "n_gen": 0, "avg_ts": 1150.0, "stddev_ts": 8.0})
             + "\n"
-            + json.dumps({"backends": "HIP", "load_mode": "mmap", "n_prompt": 0, "n_gen": 128, "avg_ts": 39.8, "stddev_ts": 0.4})
+            + json.dumps({"backends": "HIP", "use_mmap": 0, "flash_attn": True, "n_prompt": 0, "n_gen": 128, "avg_ts": 39.8, "stddev_ts": 0.4})
             + "\n"
         )
         rows_jl = parse_llama_bench_jsonl(jsonl_txt)
         self.assertEqual(len(rows_jl), 2)
         self.assertEqual(rows_jl[0]["backends"], "HIP")
-        self.assertEqual(rows_jl[1]["load_mode"], "mmap")
+        self.assertEqual(rows_jl[0]["load_mode"], "mmap")
+        self.assertEqual(rows_jl[1]["load_mode"], "none")
+        self.assertEqual(rows_jl[1]["flash_attn"], 1)
 
     def test_run_tier_b_probe_end_to_end_offline_and_solver_compat(self) -> None:
         mock_host = {
@@ -452,25 +471,28 @@ Backend 1/2: Vulkan0
                     return SimpleNamespace(returncode=0, stdout=vk_fa, stderr="")
             if exe == "llama-bench":
                 is_hip = "build-hip" in cmd[0]
-                if is_hip:
+                if "-mmp" in cmd:
+                    mmp = cmd[cmd.index("-mmp") + 1]
+                    use_mmap_val = 1 if mmp == "1" else 0
+                    if is_hip:
+                        tg = 36.2 if mmp == "0" else 34.0
+                        pp = 910.0 if mmp == "0" else 890.0
+                        rows = [
+                            {"backends": "HIP", "use_mmap": use_mmap_val, "flash_attn": 1, "n_prompt": 512, "n_gen": 0, "avg_ts": pp, "stddev_ts": 6.0},
+                            {"backends": "HIP", "use_mmap": use_mmap_val, "flash_attn": 1, "n_prompt": 0, "n_gen": 128, "avg_ts": tg, "stddev_ts": 0.3},
+                        ]
+                        return SimpleNamespace(returncode=0, stdout=json.dumps(rows), stderr="")
+                    tg = 42.5 if mmp == "0" else 39.0
+                    pp = 640.0 if mmp == "0" else 610.0
                     rows = [
-                        {"backends": "HIP", "load_mode": "none", "n_prompt": 512, "n_gen": 0, "avg_ts": 910.0, "stddev_ts": 6.0},
-                        {"backends": "HIP", "load_mode": "none", "n_prompt": 0, "n_gen": 128, "avg_ts": 36.2, "stddev_ts": 0.3},
-                    ]
-                    return SimpleNamespace(returncode=0, stdout=json.dumps(rows), stderr="")
-                if "-lm" in cmd:
-                    lm = cmd[cmd.index("-lm") + 1]
-                    tg = 42.5 if lm == "none" else 39.0
-                    pp = 640.0 if lm == "none" else 610.0
-                    rows = [
-                        {"backends": "Vulkan", "load_mode": lm, "n_prompt": 512, "n_gen": 0, "avg_ts": pp, "stddev_ts": 3.0},
-                        {"backends": "Vulkan", "load_mode": lm, "n_prompt": 0, "n_gen": 128, "avg_ts": tg, "stddev_ts": 0.2},
+                        {"backends": "Vulkan", "use_mmap": use_mmap_val, "flash_attn": 1, "n_prompt": 512, "n_gen": 0, "avg_ts": pp, "stddev_ts": 3.0},
+                        {"backends": "Vulkan", "use_mmap": use_mmap_val, "flash_attn": 1, "n_prompt": 0, "n_gen": 128, "avg_ts": tg, "stddev_ts": 0.2},
                     ]
                     return SimpleNamespace(returncode=0, stdout=json.dumps(rows), stderr="")
                 aa_calls += 1
                 tg_aa = 42.4 if aa_calls % 2 == 1 else 42.6
                 rows = [
-                    {"backends": "Vulkan", "load_mode": "auto", "n_prompt": 0, "n_gen": 128, "avg_ts": tg_aa, "stddev_ts": 0.2},
+                    {"backends": "Vulkan", "use_mmap": 1, "flash_attn": 1, "n_prompt": 0, "n_gen": 128, "avg_ts": tg_aa, "stddev_ts": 0.2},
                 ]
                 return SimpleNamespace(returncode=0, stdout=json.dumps(rows), stderr="")
             return SimpleNamespace(returncode=1, stdout="", stderr="")
@@ -495,10 +517,16 @@ Backend 1/2: Vulkan0
             self.assertEqual(prof["tier_b"]["status"], "MEASURED")
 
             # Provenance tags: MEAS / B on Tier-B facts, MEAS / A on Tier-A facts
+            expected_vk_gbps = 211.86 * 1.073741824
             facts = prof["facts"]
             self.assertEqual(facts["gpu_mem_bw_gbps"]["prov"], "MEAS")
             self.assertEqual(facts["gpu_mem_bw_gbps"]["tier"], "B")
-            self.assertAlmostEqual(facts["gpu_mem_bw_gbps"]["value"], 211.86, places=2)
+            self.assertAlmostEqual(facts["gpu_mem_bw_gbps"]["value"], expected_vk_gbps, places=2)
+            self.assertAlmostEqual(prof["derived"]["gpu_mem"]["peak_read_gbps"], expected_vk_gbps, places=2)
+            self.assertAlmostEqual(prof["probe5_gpu_mem_controller"]["peak_read_gbps"], expected_vk_gbps, places=2)
+            self.assertIsNone(prof["derived"]["gpu_control"]["small_op_floor_us"])
+            self.assertAlmostEqual(prof["derived"]["gpu_control"]["flash_attn_long_ctx_us"], 2840.0, places=1)
+            self.assertEqual(prof["derived"]["gpu_control"]["flash_attn_long_ctx_kv_len"], 32768)
             self.assertEqual(facts["eta_q"]["Q4_K"]["1"]["prov"], "MEAS")
             self.assertEqual(facts["eta_q"]["Q4_K"]["1"]["tier"], "B")
             self.assertEqual(facts["flash_attn_long_ctx_floor_us"]["prov"], "MEAS")
@@ -507,7 +535,12 @@ Backend 1/2: Vulkan0
             self.assertEqual(facts["cpu_ram_total_mib"]["prov"], "MEAS")
             self.assertEqual(facts["cpu_ram_total_mib"]["tier"], "A")
 
-            # -lm none vs -lm mmap comparison
+            # Upstream -mmp 0 vs -mmp 1 comparison & matched flags on both arms
+            cmds_joined = "\n".join(prof["tier_b"]["commands_executed"])
+            self.assertIn("-mmp 0 -fa 1", cmds_joined)
+            self.assertIn("-mmp 1 -fa 1", cmds_joined)
+            self.assertIn("build-hip/llama-bench -m /models/qwen3-30b-a3b-q4_k_m.gguf -mmp 0 -fa 1", cmds_joined)
+            self.assertIn("build-hip/llama-bench -m /models/qwen3-30b-a3b-q4_k_m.gguf -mmp 1 -fa 1", cmds_joined)
             mmap_cmp = prof["tier_b"]["mmap_comparison"]
             self.assertEqual(mmap_cmp["recommended_load_mode"], "none")
             self.assertGreater(mmap_cmp["tg_delta_pct"], 5.0)
@@ -525,10 +558,13 @@ Backend 1/2: Vulkan0
             # Advisory OS/GRUB recommendation present (never written)
             self.assertTrue(any("ttm.pages_limit=" in r["command"] for r in prof["recommendations"]))
 
-            # Backward compatibility with validate_silicon_profile, SiliconModel, model_fit, detect_host_silicon
+            # Backward compatibility with validate_silicon_profile, profile_from_silicon_json, SiliconModel, model_fit, detect_host_silicon
             self.assertEqual(validate_silicon_profile(prof), [])
+            vn_prof = profile_from_silicon_json(prof)
+            self.assertAlmostEqual(vn_prof.primary_tier().measured_bw_gbs, expected_vk_gbps, places=2)
             sil = SiliconModel.from_silicon_json(prof)
-            self.assertAlmostEqual(sil.bw_gpu_gbps, 211.86, places=2)
+            self.assertAlmostEqual(sil.bw_gpu_gbps, expected_vk_gbps, places=2)
+            self.assertIsNone(sil.small_op_floor_us)
             self.assertTrue(len(sil.eta_q_anchors) >= 3)
             att = gpu_mem_attainment_details(
                 sil,
@@ -637,6 +673,350 @@ Backend 1/2: Vulkan0
         )
         self.assertTrue(info.available)
         self.assertTrue(info.orion_fork)
+
+
+class TestHardeningRegressions(unittest.TestCase):
+    def test_tier_b_v4_roundtrip_no_typeerror_and_no_100ms_small_op_corruption(self) -> None:
+        mock_host = {
+            "platform": "linux x86_64",
+            "system": "linux",
+            "machine": "x86_64",
+            "cpu_model": "Test CPU",
+            "logical_cpus": 16,
+            "physical_cores": 8,
+            "cpu_isa": ["AVX2"],
+            "ram_total_mib": 65536,
+            "ram_available_mib": 60000,
+            "swap_used_mib": 0,
+            "gpus": [
+                {
+                    "vendor": "NVIDIA",
+                    "name": "RTX 3090",
+                    "arch": "sm_86",
+                    "cc_major": 8,
+                    "cc_minor": 6,
+                    "is_uma": False,
+                    "vram_total_mib": 24576,
+                    "vram_free_mib": 24000,
+                }
+            ],
+            "ttm": {},
+            "backends_detected": {"cuda": True},
+            "os_warnings": [],
+        }
+        long_fa_100ms = (
+            "Backend 1/1: CUDA0\n"
+            "  FLASH_ATTN_EXT(hsk=128,hsv=128,nh=32,nr23=[4],kv=65536,nb=1,type_K=f16,type_V=f16): "
+            "10 runs - 100.00 ms/run - 4.20 GFLOP/run - 42.00 GFLOPS\n"
+        )
+
+        def fake_runner(cmd: list[str], **_: Any) -> SimpleNamespace:
+            if "CPY" in cmd:
+                return SimpleNamespace(returncode=0, stdout=MOCK_TBO_CPY_OUTPUT, stderr="")
+            if "MUL_MAT" in cmd:
+                return SimpleNamespace(returncode=0, stdout=MOCK_TBO_MUL_MAT_OUTPUT, stderr="")
+            if "FLASH_ATTN_EXT" in cmd:
+                return SimpleNamespace(returncode=0, stdout=long_fa_100ms, stderr="")
+            return SimpleNamespace(returncode=1, stdout="", stderr="")
+
+        prof = run_tier_b_probe(
+            test_backend_ops_bin="/opt/bin with spaces/test-backend-ops",
+            backend="CUDA0",
+            host_info=mock_host,
+            cmd_runner=fake_runner,
+            which_fn=lambda _: None,
+        )
+        # shlex.join must safely quote binary paths with spaces
+        self.assertTrue(
+            any("'/opt/bin with spaces/test-backend-ops' perf -b CUDA0 -o CPY" == c for c in prof["tier_b"]["commands_executed"])
+        )
+        # 100 ms FLASH_ATTN_EXT must NOT corrupt small_op_floor_us!
+        ctrl = prof["derived"]["gpu_control"]
+        self.assertIsNone(ctrl["small_op_floor_us"])
+        self.assertAlmostEqual(ctrl["flash_attn_long_ctx_us"], 100000.0, places=2)
+        self.assertEqual(ctrl["flash_attn_long_ctx_kv_len"], 65536)
+
+        # Feed v4 JSON directly into profile_from_silicon_json(), SiliconModel.from_silicon_json(),
+        # silicon_profile_to_ascii(), and fit_silicon_parameters() (even with {"median": x} dicts).
+        vn = profile_from_silicon_json(prof)
+        self.assertAlmostEqual(vn.primary_tier().measured_bw_gbs, 877.22 * 1.073741824, places=2)
+        sil = SiliconModel.from_silicon_json(prof)
+        self.assertIsNone(sil.small_op_floor_us)
+        self.assertAlmostEqual(sil.bw_gpu_gbps, 877.22 * 1.073741824, places=2)
+        ascii_v4 = silicon_profile_to_ascii(prof)
+        self.assertIn("FLASH_ATTN_EXT long-ctx", ascii_v4)
+
+        # Legacy dict-wrapped probe5 fields must not trigger TypeError in fit_silicon_parameters()
+        legacy_dict_wrapped = dict(prof)
+        legacy_dict_wrapped["probe5_gpu_mem_controller"] = {
+            "ok": True,
+            "peak_read_gbps": {"median": 941.91},
+            "peak_write_gbps": {"median": 910.0},
+            "peak_copy_gbps": {"median": 941.91},
+            "l2_peak_read_gbps": {"median": 3200.0},
+        }
+        fitted = fit_silicon_parameters(legacy_dict_wrapped)
+        self.assertAlmostEqual(fitted["gpu_mem"]["peak_read_gbps"], 941.91, places=2)
+        self.assertAlmostEqual(fitted["gpu_mem"]["l2_peak_read_gbps"], 3200.0, places=1)
+
+        # Optional RMS_NORM non-GEMM op populates small_op_floor_us cleanly
+        rms_out = "Backend 1/1: CUDA0\n  RMS_NORM(ne=[4096,1,1,1]): 1000 runs - 2.40 us/run - 16.00 kB/run - 6.67 GB/s\n"
+        rms_parsed = parse_test_backend_ops_perf(rms_out, backend="CUDA0")
+        self.assertAlmostEqual(rms_parsed["small_op_floor_us"], 2.4, places=2)
+
+    def test_multi_backend_isolation_units_device_discovery_and_small_cpy_prior(self) -> None:
+        multi_out = (
+            "Backend 1/2: CUDA0\n"
+            "  Device description: NVIDIA GeForce RTX 3090\n"
+            "  Device memory: 24576 MB (24000 MB free)\n"
+            "  CPY(type_src=f32,type_dst=f32,ne_src=[786432,256,1,1],permute_src=[0,0,0,0],_src_transpose=0): "
+            "42 runs - 1720.00 us/run - 1572864 kB/run - 872.09 GB/s\n"
+            "Backend 2/2: CPU\n"
+            "  Device description: Intel Xeon CPU\n"
+            "  CPY(type_src=f32,type_dst=f32,ne_src=[786432,256,1,1],permute_src=[0,0,0,0],_src_transpose=0): "
+            "10 runs - 50.00 ms/run - 1572864 kB/run - 30.00 GB/s\n"
+        )
+        cuda_only = parse_test_backend_ops_perf(multi_out, backend="CUDA0")
+        cpu_only = parse_test_backend_ops_perf(multi_out, backend="CPU")
+        self.assertEqual(len(cuda_only["cpy_samples"]), 1)
+        self.assertEqual(len(cpu_only["cpy_samples"]), 1)
+        self.assertAlmostEqual(cuda_only["bw_mem_gbps"], 872.09 * 1.073741824, places=2)
+        self.assertAlmostEqual(cpu_only["bw_mem_gbps"], 30.00 * 1.073741824, places=2)
+        self.assertEqual([d["backend"] for d in cuda_only["devices"]], ["CUDA0"])
+        self.assertEqual([d["backend"] for d in cpu_only["devices"]], ["CPU"])
+
+        # Units: s/run, TB/s, TiB/s, MB/s (/ 1000.0)
+        units_out = (
+            "Backend 1/3: CUDA0\n"
+            "  CPY(type_src=f32,type_dst=f32,ne_src=[1024,1024,256,1]): 1 runs - 1.00 s/run - 1.00 TB/run - 1.50 TB/s\n"
+            "Backend 2/3: Vulkan0\n"
+            "  CPY(type_src=f32,type_dst=f32,ne_src=[1024,1024,256,1]): 1 runs - 2.00 ms/run - 1.00 TiB/run - 1.00 TiB/s\n"
+            "Backend 3/3: CPU\n"
+            "  CPY(type_src=f32,type_dst=f32,ne_src=[1024,1024,256,1]): 1 runs - 10.00 ms/run - 128.00 MB/run - 500.00 MB/s\n"
+        )
+        u_tb = parse_test_backend_ops_perf(units_out, backend="CUDA0")
+        u_tib = parse_test_backend_ops_perf(units_out, backend="Vulkan0")
+        u_mb = parse_test_backend_ops_perf(units_out, backend="CPU")
+        self.assertAlmostEqual(u_tb["bw_mem_gbps"], 1500.0, places=2)
+        self.assertAlmostEqual(u_tib["bw_mem_gbps"], 1024.0 * 1.073741824, places=2)
+        self.assertAlmostEqual(u_mb["bw_mem_gbps"], 0.500, places=3)
+
+        # discover_backend_devices must ignore log lines before "Available devices:" and unknown noise
+        noisy_devs = discover_backend_devices(
+            llama_bench_bin="/opt/bin/llama-bench",
+            which_fn=lambda _: None,
+            cmd_runner=lambda cmd, **_: SimpleNamespace(
+                returncode=0,
+                stdout=(
+                    "ggml_cuda_init: found 1 devices\n"
+                    "build: 5123 (upstream)\n"
+                    "warn: something benign\n"
+                    "Available devices:\n"
+                    "  CUDA0: NVIDIA RTX 3090\n"
+                    "  CPU: x86_64\n"
+                ),
+                stderr="",
+            ),
+        )
+        self.assertEqual(noisy_devs, ["CUDA0", "CPU"])
+
+        # Invalid --backend token must raise ValueError
+        with self.assertRaises(ValueError):
+            run_tier_b_probe(backend="CUDA0;rm -rf /", host_info={"ram_total_mib": 8192, "gpus": []}, which_fn=lambda _: None)
+        with self.assertRaises(ValueError):
+            run_tier_b_probe(backend="-evil", host_info={"ram_total_mib": 8192, "gpus": []}, which_fn=lambda _: None)
+
+        # Small CPY fallback must downgrade provenance from MEAS to PRIOR with accurate method
+        small_cpy_out = (
+            "Backend 1/1: Vulkan0\n"
+            "  CPY(type_src=f32,type_dst=f32,ne_src=[512,3072,1,1]): 2048 runs - 19.00 us/run - 12288 kB/run - 610.00 GB/s\n"
+        )
+        prof_small = run_tier_b_probe(
+            test_backend_ops_bin="/opt/bin/test-backend-ops",
+            backend="Vulkan0",
+            host_info={"ram_total_mib": 32768, "swap_used_mib": 0, "gpus": [{"vendor": "AMD", "name": "Radeon", "is_uma": True}]},
+            cmd_runner=lambda cmd, **_: SimpleNamespace(returncode=0, stdout=small_cpy_out if "CPY" in cmd else "", stderr=""),
+            which_fn=lambda _: None,
+        )
+        self.assertEqual(prof_small["provenance"], "PRIOR")
+        self.assertEqual(prof_small["facts"]["gpu_mem_bw_gbps"]["prov"], "PRIOR")
+        self.assertIn("cache-resident fallback", prof_small["facts"]["gpu_mem_bw_gbps"]["method"])
+        self.assertNotIn("(>64 MiB)", prof_small["facts"]["gpu_mem_bw_gbps"]["method"])
+        self.assertEqual(prof_small["facts"]["backends"]["Vulkan0"]["bw_mem_gbps"]["prov"], "PRIOR")
+
+    def test_strix_halo_pages_limit_zero_macos_swap_nvidia_float_and_provenance(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            proc = root / "proc"
+            sys_r = root / "sys"
+            proc.mkdir(parents=True)
+            (proc / "cpuinfo").write_text("processor\t: 0\nmodel name\t: AMD Ryzen AI Max+ 395\n", encoding="utf-8")
+            mem_total_kb = 128 * 1024 * 1024
+            (proc / "meminfo").write_text(
+                f"MemTotal: {mem_total_kb} kB\nMemAvailable: {110 * 1024 * 1024} kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n",
+                encoding="utf-8",
+            )
+            ttm = sys_r / "module" / "ttm" / "parameters"
+            ttm.mkdir(parents=True)
+            (ttm / "pages_limit").write_text("0\n", encoding="utf-8")
+            (ttm / "page_pool_size").write_text("0\n", encoding="utf-8")
+            drm_dev = sys_r / "class" / "drm" / "card0" / "device"
+            drm_dev.mkdir(parents=True)
+            (drm_dev / "vendor").write_text("0x1002\n", encoding="utf-8")
+            (drm_dev / "product_name").write_text("Radeon 8060S\n", encoding="utf-8")
+            (drm_dev / "mem_info_vram_total").write_text(str(512 * 1024 * 1024), encoding="utf-8")
+            (drm_dev / "mem_info_vram_used").write_text(str(32 * 1024 * 1024), encoding="utf-8")
+            (drm_dev / "mem_info_gtt_total").write_text(str(65536 * 1024 * 1024), encoding="utf-8")
+            (drm_dev / "mem_info_gtt_used").write_text(str(64 * 1024 * 1024), encoding="utf-8")
+
+            host = detect_host_hardware(
+                drm_root=sys_r / "class" / "drm",
+                ttm_root=ttm,
+                proc_root=proc,
+                which_fn=lambda _: None,
+                system_name="Linux",
+            )
+            self.assertTrue(host["ttm"]["pages_limit_default"])
+            self.assertEqual(host["ttm"]["pages_limit_mib"], 65536)
+            self.assertFalse(host["ttm"]["below_half_ram"])
+            self.assertTrue(any("ttm.pages_limit=" in w for w in host["os_warnings"]))
+
+            doc = doctor_mod.run_doctor(proc_root=proc, sys_root=sys_r)
+            chk_map = {c["id"]: c for c in doc["checks"]}
+            self.assertEqual(chk_map["amd_ttm_pages_limit"]["status"], "WARN")
+            self.assertIn("ttm.pages_limit=", chk_map["amd_ttm_pages_limit"]["fix_cmd"])
+
+            # detect_host_silicon must NOT promote UNKNOWN provenance to MEASURED
+            unk_path = root / "unk_sil.json"
+            unk_path.write_text(
+                json.dumps({"schema_version": "4.0.0", "provenance": "UNKNOWN", "gpu_available": False}),
+                encoding="utf-8",
+            )
+            det_unk = detect_host_silicon(silicon_json_path=unk_path)
+            self.assertEqual(det_unk["provenance"], "UNKNOWN")
+
+        # macOS vm.swapusage + iogpu.wired_limit_mb, and None swap when unavailable
+        def mac_runner_ok(cmd: list[str], **_: Any) -> SimpleNamespace:
+            key = cmd[-1]
+            mapping = {
+                "machdep.cpu.brand_string": "Apple M3 Max",
+                "hw.memsize": str(64 * 1024 * 1024 * 1024),
+                "hw.physicalcpu": "16",
+                "hw.logicalcpu": "16",
+                "vm.swapusage": "total = 2048.00M  used = 384.50M  free = 1663.50M  (encrypted)",
+                "iogpu.wired_limit_mb": "57344",
+            }
+            return SimpleNamespace(returncode=0, stdout=mapping.get(key, "") + "\n", stderr="")
+
+        mac_ok = detect_host_hardware(cmd_runner=mac_runner_ok, which_fn=lambda _: None, system_name="Darwin")
+        self.assertEqual(mac_ok["swap_used_mib"], 384)
+        self.assertEqual(mac_ok["iogpu_wired_limit_mb"], 57344)
+        self.assertEqual(mac_ok["gpus"][0]["vram_total_mib"], 57344)
+
+        mac_miss = detect_host_hardware(
+            cmd_runner=lambda *_, **__: SimpleNamespace(returncode=1, stdout="", stderr=""),
+            which_fn=lambda _: None,
+            system_name="Darwin",
+        )
+        self.assertIsNone(mac_miss["swap_used_mib"])
+
+        # Float VRAM strings in nvidia-smi parsing
+        nv_host = detect_host_hardware(
+            which_fn=lambda name: "/usr/bin/nvidia-smi" if name == "nvidia-smi" else None,
+            cmd_runner=lambda cmd, **_: SimpleNamespace(
+                returncode=0,
+                stdout="NVIDIA GeForce RTX 3090, 24576.0, 420.5, 24155.5, 8.6, 4, 16\n",
+                stderr="",
+            ),
+            system_name="Linux",
+        )
+        self.assertEqual(nv_host["gpus"][0]["vram_total_mib"], 24576)
+        self.assertEqual(nv_host["gpus"][0]["vram_used_mib"], 420)
+        self.assertEqual(nv_host["gpus"][0]["vram_free_mib"], 24156)
+
+    def test_doctor_na_handling_wrap_control_chars_and_atomic_no_symlink(self) -> None:
+        smi_extra = doctor_mod._query_nvidia_smi_extra(
+            lambda cmd, **_: SimpleNamespace(
+                returncode=0,
+                stdout="0, P0, [N/A], [Not Supported], 4, 4, 16, 16, [N/A]\n",
+                stderr="",
+            )
+        )
+        self.assertIn(0, smi_extra)
+        self.assertIsNone(smi_extra[0]["display_active"])
+        self.assertIsNone(smi_extra[0]["mem_clock_mhz"])
+        self.assertIsNone(smi_extra[0]["max_mem_clock_mhz"])
+
+        # Long token wrapping must chunk cleanly across multiple lines without losing tail chars
+        long_tok = "A" * 135
+        chunks = doctor_mod._wrap_text(f"prefix {long_tok} end", 40)
+        self.assertTrue(all(len(c) <= 40 for c in chunks))
+        self.assertEqual("".join(chunks).replace(" ", ""), f"prefix{long_tok}end")
+
+        # ASCII control chars stripped cleanly
+        cleaned = doctor_mod._ascii_clean("GPU\x1b[31mName\x07\x00OK")
+        self.assertNotIn("\x1b", cleaned)
+        self.assertNotIn("\x07", cleaned)
+        self.assertNotIn("\x00", cleaned)
+
+        # Atomic no-symlink output in doctor and tier_b_probe
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            real_target = root / "real.json"
+            sym_target = root / "link.json"
+            sym_target.symlink_to(real_target)
+            with self.assertRaises(OSError):
+                doctor_mod.run_doctor(
+                    host_info={"system": "linux", "ram_total_mib": 32768, "ram_available_mib": 28000, "swap_used_mib": 0, "gpus": []},
+                    out_path=sym_target,
+                )
+            with self.assertRaises(OSError):
+                tier_b_mod.run_tier_b_probe(
+                    host_info={"ram_total_mib": 32768, "swap_used_mib": 0, "gpus": []},
+                    which_fn=lambda _: None,
+                    out_path=sym_target,
+                )
+            self.assertFalse(real_target.exists())
+            out_ok = root / "doctor.json"
+            doctor_mod.run_doctor(
+                host_info={"system": "linux", "ram_total_mib": 32768, "ram_available_mib": 28000, "swap_used_mib": 0, "gpus": []},
+                out_path=out_ok,
+            )
+            self.assertTrue(out_ok.is_file())
+
+    def test_nvfp4_layout_cross_module_parity(self) -> None:
+        self.assertEqual(tier_b_mod._GGML_TYPE_LAYOUT["NVFP4"], (64, 36))
+        self.assertEqual(tier_b_mod._type_bytes("NVFP4", 64), 36.0)
+        self.assertEqual(model_fit_mod._GGML_TYPES[40], ("NVFP4", 64, 36))
+        self.assertAlmostEqual(model_fit_mod.QUANT_BYTES_PER_WEIGHT["NVFP4"], 36.0 / 64.0, places=9)
+
+    def test_windows_resource_fallback_and_nvml_dll_candidate(self) -> None:
+        with mock.patch.object(perf_gate_mod, "resource", None):
+            with mock.patch("orion_opt_lab.perf_gate.sample_telemetry", return_value={}):
+                rep = perf_gate_mod.run_perf_gate(
+                    [sys.executable, "-c", "print('ok')"],
+                    prefer_perf=False,
+                    sample_interval_s=0.05,
+                )
+            self.assertEqual(rep.returncode, 0)
+            self.assertIsNone(rep.user_time_s)
+            self.assertIsNone(rep.sys_time_s)
+            self.assertIsNone(rep.peak_rss_mib)
+            self.assertIsNone(rep.voluntary_ctx_sw)
+            self.assertIsNone(rep.involuntary_ctx_sw)
+
+        with mock.patch.object(hw_probe_mod, "resource", None):
+            hw_probe_mod.enforce_no_core_dumps()
+
+        tried: list[str] = []
+
+        def _rec_loader(name: str) -> Any:
+            tried.append(name)
+            raise OSError("missing")
+
+        with mock.patch.object(roofline_probe_mod.sys, "platform", "win32"):
+            probe_nvml_device_telemetry(0, lib_loader=_rec_loader)
+        self.assertEqual(tried[0], "nvml.dll")
 
 
 if __name__ == "__main__":

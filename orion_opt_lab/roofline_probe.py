@@ -20,6 +20,7 @@ import platform
 import re
 import shutil
 import subprocess
+import sys
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -108,7 +109,11 @@ def probe_nvml_device_telemetry(
     }
     loader = lib_loader or ctypes.CDLL
     lib: Any = None
-    for libname in ("libnvidia-ml.so.1", "libnvidia-ml.so"):
+    if sys.platform == "win32":
+        lib_candidates = ("nvml.dll", "libnvidia-ml.so.1", "libnvidia-ml.so")
+    else:
+        lib_candidates = ("libnvidia-ml.so.1", "libnvidia-ml.so", "nvml.dll")
+    for libname in lib_candidates:
         try:
             lib = loader(libname)
             if lib is not None:
@@ -415,12 +420,32 @@ def _run_probe_cmd(
 ) -> tuple[int, str]:
     runner = cmd_runner or subprocess.run
     try:
-        res = runner(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+        try:
+            res = runner(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+        except TypeError:
+            res = runner(cmd)
+        if isinstance(res, tuple):
+            rc = int(res[0]) if len(res) >= 1 else 1
+            out = str(res[1]) if len(res) >= 2 and res[1] is not None else ""
+            return rc, out
         rc = int(getattr(res, "returncode", 1))
         out = str(getattr(res, "stdout", "") or "")
         return rc, out
     except Exception:
         return 1, ""
+
+
+def _parse_mib_int(raw: str) -> int | None:
+    s = str(raw or "").strip()
+    if not s or s.startswith("["):
+        return None
+    try:
+        val = float(s)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(val) or val < 0.0:
+        return None
+    return int(round(val))
 
 
 def _parse_ttm_parameters(
@@ -433,6 +458,7 @@ def _parse_ttm_parameters(
         "present": False,
         "pages_limit_pages": None,
         "pages_limit_mib": None,
+        "pages_limit_default": False,
         "page_pool_size_pages": None,
         "page_pool_size_mib": None,
         "below_half_ram": False,
@@ -452,12 +478,34 @@ def _parse_ttm_parameters(
     if pages_limit is not None and pages_limit > 0:
         ttm_info["pages_limit_pages"] = int(pages_limit)
         ttm_info["pages_limit_mib"] = int((pages_limit * 4096) // (1024 * 1024))
+    elif pages_limit == 0:
+        ttm_info["pages_limit_pages"] = 0
+        ttm_info["pages_limit_default"] = True
+        if ram_total_mib > 0:
+            ttm_info["pages_limit_mib"] = int(ram_total_mib * 0.50)
     if page_pool is not None and page_pool >= 0:
         ttm_info["page_pool_size_pages"] = int(page_pool)
         ttm_info["page_pool_size_mib"] = int((page_pool * 4096) // (1024 * 1024))
 
     pl_mib = ttm_info["pages_limit_mib"]
-    if pl_mib is not None and ram_total_mib > 0 and pl_mib < int(ram_total_mib * 0.50):
+    if ttm_info["pages_limit_default"]:
+        # pages_limit == 0 selects the Linux kernel default 50% RAM cap.
+        if ram_total_mib > 0:
+            reserve_mib = min(16384, max(4096, int(ram_total_mib * 0.15)))
+            rec_gtt_mib = max(4096, ((ram_total_mib - reserve_mib) // 1024) * 1024)
+            rec_pages = int((rec_gtt_mib * 1024 * 1024) // 4096)
+        else:
+            rec_gtt_mib = 110592
+            rec_pages = 28311552
+        ttm_info["recommended_gttsize_mib"] = rec_gtt_mib
+        ttm_info["recommended_pages_limit"] = rec_pages
+        if has_amd_gpu:
+            cap_s = f"~{pl_mib} MiB of {ram_total_mib} MiB RAM" if (pl_mib is not None and ram_total_mib > 0) else "50% of system RAM"
+            warnings.append(
+                f"AMD UMA/GTT cap at Linux default 50% RAM: ttm.pages_limit=0 ({cap_s}). "
+                f"Fix in GRUB_CMDLINE_LINUX: ttm.pages_limit={rec_pages} ttm.page_pool_size={rec_pages} (legacy kernel: amdgpu.gttsize={rec_gtt_mib})"
+            )
+    elif pl_mib is not None and ram_total_mib > 0 and pl_mib < int(ram_total_mib * 0.50):
         ttm_info["below_half_ram"] = True
         # Target ~85% of RAM (keeping >= 12-16 GiB for Linux OS + page cache)
         reserve_mib = min(16384, max(4096, int(ram_total_mib * 0.15)))
@@ -502,7 +550,7 @@ def detect_host_hardware(
         "cpu_isa": [],
         "ram_total_mib": 0,
         "ram_available_mib": 0,
-        "swap_used_mib": 0,
+        "swap_used_mib": None,
         "thp_mode": "unknown",
         "gpus": [],
         "ttm": {},
@@ -536,11 +584,32 @@ def detect_host_hardware(
         rc_l, log_s = _run_probe_cmd(["sysctl", "-n", "hw.logicalcpu"], cmd_runner=cmd_runner)
         if rc_l == 0 and log_s.strip().isdigit():
             info["logical_cpus"] = int(log_s.strip())
+        rc_sw, sw_s = _run_probe_cmd(["sysctl", "-n", "vm.swapusage"], cmd_runner=cmd_runner)
+        if rc_sw == 0 and sw_s.strip():
+            m_sw = re.search(r"used\s*=\s*([0-9]+(?:\.[0-9]+)?)\s*([KMGTP]?)(?:i?B)?", sw_s, re.IGNORECASE)
+            if m_sw:
+                sw_val = float(m_sw.group(1))
+                sw_unit = (m_sw.group(2) or "M").upper()
+                sw_mult = {"K": 1.0 / 1024.0, "M": 1.0, "G": 1024.0, "T": 1024.0 * 1024.0, "P": 1024.0 ** 3}.get(sw_unit, 1.0)
+                if math.isfinite(sw_val) and sw_val >= 0.0:
+                    info["swap_used_mib"] = max(0, int(round(sw_val * sw_mult)))
+        wired_limit_mb: int | None = None
+        rc_wl, wl_s = _run_probe_cmd(["sysctl", "-n", "iogpu.wired_limit_mb"], cmd_runner=cmd_runner)
+        if rc_wl == 0 and wl_s.strip():
+            wl_parsed = _parse_mib_int(wl_s)
+            if wl_parsed is not None:
+                wired_limit_mb = wl_parsed
+                info["iogpu_wired_limit_mb"] = wl_parsed
         if "apple" in info["cpu_model"].lower() or platform.machine().lower() in ("arm64", "aarch64"):
             info["cpu_isa"] = ["NEON", "DOTPROD", "FP16", "AMX"]
             info["backends_detected"]["metal"] = True
-            ram_mib = max(8192, int(info["ram_total_mib"] or 16384))
-            wired_mib = int(ram_mib * 0.75)
+            ram_mib = int(info["ram_total_mib"] or 0)
+            if wired_limit_mb is not None and wired_limit_mb > 0:
+                wired_mib: int | None = wired_limit_mb
+            elif ram_mib > 0:
+                wired_mib = int(ram_mib * 0.75)
+            else:
+                wired_mib = None
             info["gpus"].append(
                 {
                     "vendor": "Apple",
@@ -548,7 +617,7 @@ def detect_host_hardware(
                     "arch": "apple_metal_uma",
                     "is_uma": True,
                     "vram_total_mib": wired_mib,
-                    "vram_used_mib": 0,
+                    "vram_used_mib": 0 if wired_mib is not None else None,
                     "vram_free_mib": wired_mib,
                 }
             )
@@ -594,9 +663,8 @@ def detect_host_hardware(
                     kv[parts[0].rstrip(":")] = int(parts[1])
             info["ram_total_mib"] = kv.get("MemTotal", 0) // 1024
             info["ram_available_mib"] = kv.get("MemAvailable", 0) // 1024
-            swap_tot = kv.get("SwapTotal", 0)
-            swap_free = kv.get("SwapFree", 0)
-            info["swap_used_mib"] = max(0, (swap_tot - swap_free) // 1024)
+            if "SwapTotal" in kv and "SwapFree" in kv:
+                info["swap_used_mib"] = max(0, (kv["SwapTotal"] - kv["SwapFree"]) // 1024)
 
         thp = Path("/sys/kernel/mm/transparent_hugepage/enabled")
         if proc_root is None and thp.exists():
@@ -605,7 +673,7 @@ def detect_host_hardware(
     if info["physical_cores"] <= 0:
         info["physical_cores"] = max(1, int(info["logical_cpus"]) // 2 if int(info["logical_cpus"]) >= 2 else 1)
 
-    if int(info["swap_used_mib"]) > 0:
+    if info["swap_used_mib"] is not None and int(info["swap_used_mib"]) > 0:
         info["os_warnings"].append(
             f"Host swap is non-zero ({info['swap_used_mib']} MiB used). Clear swap before benchmarking for deterministic memory timing."
         )
@@ -642,11 +710,11 @@ def detect_host_hardware(
                     "rebar_enabled": nv_extra.get("rebar_enabled"),
                 }
                 if len(cols) >= 7:
-                    v_tot = int(cols[1]) if cols[1].isdigit() else None
-                    v_used = int(cols[2]) if cols[2].isdigit() else None
-                    v_free = int(cols[3]) if cols[3].isdigit() else (
-                        max(0, v_tot - v_used) if (v_tot is not None and v_used is not None) else None
-                    )
+                    v_tot = _parse_mib_int(cols[1])
+                    v_used = _parse_mib_int(cols[2])
+                    v_free = _parse_mib_int(cols[3])
+                    if v_free is None and v_tot is not None and v_used is not None:
+                        v_free = max(0, v_tot - v_used)
                     cc_raw = cols[4]
                     cc_maj, cc_min, arch_s = 0, 0, ""
                     m_cc = re.match(r"^(\d+)\.(\d+)$", cc_raw)
@@ -670,8 +738,8 @@ def detect_host_hardware(
                         }
                     )
                 elif len(cols) >= 5:
-                    v_tot = int(cols[1]) if cols[1].isdigit() else None
-                    v_used = int(cols[2]) if cols[2].isdigit() else None
+                    v_tot = _parse_mib_int(cols[1])
+                    v_used = _parse_mib_int(cols[2])
                     v_free = max(0, v_tot - v_used) if (v_tot is not None and v_used is not None) else None
                     info["gpus"].append(
                         {
@@ -1465,7 +1533,13 @@ def detect_host_silicon(
             or 0.0
         )
         ram_tot = int(round(ram_tot_f))
-        provenance = "PRIOR" if (raw_sil.get("synthetic") or str(raw_sil.get("provenance") or "").upper() == "PRIOR") else "MEASURED"
+        raw_prov = str(raw_sil.get("provenance") or "").strip().upper()
+        if raw_sil.get("synthetic") or raw_prov == "PRIOR":
+            provenance = "PRIOR"
+        elif raw_prov in ("MEAS", "MEASURED"):
+            provenance = "MEASURED"
+        else:
+            provenance = "UNKNOWN"
         hw_prof = HardwareProfile(
             name=str(raw_sil.get("profile_id") or sil_model.profile_id or "custom-silicon"),
             description=f"Loaded silicon_profile.json ({gdev.get('name', 'CPU-only')})",
@@ -1495,10 +1569,11 @@ def detect_host_silicon(
         )
         topo = _classify_topology_class(hw_prof)
         ram_avail = int(hmeta.get("available_ram_mib") or dcpu.get("avail_ram_mib") or int(ram_tot * 0.85))
+        hmeta_swap = hmeta.get("swap_used_mib")
         mem_summary = {
             "ram_total_mib": ram_tot,
             "ram_available_mib": ram_avail,
-            "swap_used_mib": 0,
+            "swap_used_mib": int(hmeta_swap) if hmeta_swap is not None else None,
             "vram_total_mib": v_tot,
             "vram_used_mib": max(0, v_tot - v_free),
             "vram_free_mib": v_free,
@@ -1574,10 +1649,11 @@ def detect_host_silicon(
         max(0, int(gtt_tot) - int(gtt_free)) if (gtt_tot is not None and gtt_free is not None) else None
     )
 
+    live_swap = (live_host or {}).get("swap_used_mib")
     mem_summary = {
         "ram_total_mib": int(hw_prof.host_ram_mib),
         "ram_available_mib": int((live_host or {}).get("ram_available_mib") or int(hw_prof.host_ram_mib * 0.85)),
-        "swap_used_mib": int((live_host or {}).get("swap_used_mib") or 0),
+        "swap_used_mib": int(live_swap) if live_swap is not None else None,
         "vram_total_mib": v_tot,
         "vram_used_mib": v_used,
         "vram_free_mib": v_free,

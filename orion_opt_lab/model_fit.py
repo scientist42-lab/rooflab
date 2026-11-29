@@ -21,10 +21,12 @@ from __future__ import annotations
 
 import inspect
 import io
+import ipaddress
 import json
 import math
 import os
 import re
+import socket
 import struct
 import urllib.error
 import urllib.parse
@@ -107,8 +109,17 @@ _EMPIRICAL_MRC_GAMMA: dict[str, float] = {
     "lfm2moe": 0.402,
 }
 
-# Pure-stdlib GGUF v2/v3 tables (zero numpy dependency)
+# Pure-stdlib GGUF v2/v3 tables and bounds (zero numpy dependency)
 _GGUF_MAGIC = b"GGUF"
+MAX_KV_COUNT = 65536
+MAX_TENSOR_COUNT = 131072
+MAX_NDIMS = 16
+MAX_KEY_BYTES = 4096
+MAX_STR_BYTES = 1 * 1024 * 1024
+MAX_ARRAY_COUNT = 1_000_000
+MAX_ARRAY_DEPTH = 4
+MAX_REMOTE_SHARD_COUNT = 128
+MAX_REMOTE_REDIRECTS = 5
 _RE_SHARD_GGUF = re.compile(r"^(?P<base>.+)-(?P<idx>\d{4,6})-of-(?P<total>\d{4,6})\.gguf$", re.IGNORECASE)
 _SCALAR_FMT: dict[int, tuple[str, int]] = {
     0: ("<B", 1),
@@ -1041,16 +1052,22 @@ def resolve_fit_hardware(
     )
 
 
-def _read_exact(f: BinaryIO, n: int) -> bytes:
+def _read_exact(f: BinaryIO, n: int, *, total_len: int | None = None) -> bytes:
+    if n < 0:
+        raise ValueError(f"Negative GGUF read size: {n}")
+    if total_len is not None and f.tell() + n > total_len:
+        raise EOFError(f"Truncated GGUF stream (expected {n}B at {f.tell()}, total={total_len}B)")
     buf = f.read(n)
     if len(buf) != n:
         raise EOFError(f"Truncated GGUF stream (expected {n}B, got {len(buf)}B)")
     return buf
 
 
-def _read_str(f: BinaryIO) -> str:
-    (slen,) = struct.unpack("<Q", _read_exact(f, 8))
-    return _read_exact(f, slen).decode("utf-8", errors="replace")
+def _read_str(f: BinaryIO, *, max_bytes: int = MAX_STR_BYTES, total_len: int | None = None) -> str:
+    (slen,) = struct.unpack("<Q", _read_exact(f, 8, total_len=total_len))
+    if slen > max_bytes:
+        raise ValueError(f"GGUF string length {slen} exceeds cap {max_bytes}")
+    return _read_exact(f, slen, total_len=total_len).decode("utf-8", errors="replace")
 
 
 def _skip_exact(f: BinaryIO, n: int, *, total_len: int | None = None) -> None:
@@ -1065,28 +1082,47 @@ def _skip_exact(f: BinaryIO, n: int, *, total_len: int | None = None) -> None:
     f.seek(n, os.SEEK_CUR)
 
 
-def _read_kv_val(f: BinaryIO, vtype: int, *, total_len: int | None = None) -> Any:
+def _read_kv_val(
+    f: BinaryIO,
+    vtype: int,
+    *,
+    total_len: int | None = None,
+    depth: int = 0,
+) -> Any:
     if vtype in _SCALAR_FMT:
         fmt, sz = _SCALAR_FMT[vtype]
-        return struct.unpack(fmt, _read_exact(f, sz))[0]
+        return struct.unpack(fmt, _read_exact(f, sz, total_len=total_len))[0]
     if vtype == 8:
-        return _read_str(f)
+        return _read_str(f, max_bytes=MAX_STR_BYTES, total_len=total_len)
     if vtype == 9:
-        et, cnt = struct.unpack("<IQ", _read_exact(f, 12))
+        if depth >= MAX_ARRAY_DEPTH:
+            raise ValueError(f"GGUF array nesting depth exceeded {MAX_ARRAY_DEPTH}")
+        et, cnt = struct.unpack("<IQ", _read_exact(f, 12, total_len=total_len))
+        if cnt > MAX_ARRAY_COUNT:
+            raise ValueError(f"GGUF array count {cnt} exceeds cap {MAX_ARRAY_COUNT}")
         if et in _SCALAR_FMT:
             fmt, sz = _SCALAR_FMT[et]
+            nbytes = cnt * sz
             if cnt <= 256:
-                return list(struct.unpack("<" + fmt[1] * cnt, _read_exact(f, cnt * sz)))
-            _skip_exact(f, cnt * sz, total_len=total_len)
+                return list(struct.unpack("<" + fmt[1] * cnt, _read_exact(f, nbytes, total_len=total_len)))
+            _skip_exact(f, nbytes, total_len=total_len)
             return None
         if et == 8:
+            if total_len is not None and f.tell() + cnt * 8 > total_len:
+                raise EOFError(f"Truncated GGUF string array of {cnt} items")
             for _ in range(cnt):
-                (slen,) = struct.unpack("<Q", _read_exact(f, 8))
+                (slen,) = struct.unpack("<Q", _read_exact(f, 8, total_len=total_len))
+                if slen > MAX_STR_BYTES:
+                    raise ValueError(f"GGUF string element length {slen} exceeds cap {MAX_STR_BYTES}")
                 _skip_exact(f, slen, total_len=total_len)
             return None
-        for _ in range(cnt):
-            _read_kv_val(f, et, total_len=total_len)
-        return None
+        if et == 9:
+            if total_len is not None and f.tell() + cnt * 12 > total_len:
+                raise EOFError(f"Truncated GGUF nested array of {cnt} items")
+            for _ in range(cnt):
+                _read_kv_val(f, et, total_len=total_len, depth=depth + 1)
+            return None
+        raise ValueError(f"Unsupported GGUF array element type: {et}")
     raise ValueError(f"Unsupported GGUF value type: {vtype}")
 
 
@@ -1109,13 +1145,16 @@ def _parse_gguf_stream(
     remote_total_bytes: int | None = None,
 ) -> dict[str, Any]:
     """Pure-stdlib GGUF v2/v3 header + tensor table parser on any seekable BinaryIO stream."""
-    if _read_exact(f, 4) != _GGUF_MAGIC:
+    if _read_exact(f, 4, total_len=total_len) != _GGUF_MAGIC:
         raise ValueError(f"Not a valid GGUF file: {source_label}")
-    version, tensor_count, kv_count = struct.unpack("<IQQ", _read_exact(f, 20))
+    version, tensor_count, kv_count = struct.unpack("<IQQ", _read_exact(f, 20, total_len=total_len))
     if version not in (2, 3):
         raise ValueError(f"Unsupported GGUF version: {version}")
-    if tensor_count > 500000 or kv_count > 500000:
-        raise ValueError(f"Unreasonable GGUF header counts: tensors={tensor_count}, kvs={kv_count}")
+    if kv_count > MAX_KV_COUNT or tensor_count > MAX_TENSOR_COUNT:
+        raise ValueError(
+            f"Unreasonable GGUF header counts: tensors={tensor_count} (max {MAX_TENSOR_COUNT}), "
+            f"kvs={kv_count} (max {MAX_KV_COUNT})"
+        )
 
     meta: dict[str, Any] = {}
     dtype_bytes: dict[str, int] = {}
@@ -1124,17 +1163,17 @@ def _parse_gguf_stream(
 
     try:
         for _ in range(kv_count):
-            k = _read_str(f)
-            (vt,) = struct.unpack("<I", _read_exact(f, 4))
+            k = _read_str(f, max_bytes=MAX_KEY_BYTES, total_len=total_len)
+            (vt,) = struct.unpack("<I", _read_exact(f, 4, total_len=total_len))
             meta[k] = _read_kv_val(f, vt, total_len=total_len)
 
         for _ in range(tensor_count):
-            tname = _read_str(f)
-            (ndims,) = struct.unpack("<I", _read_exact(f, 4))
-            if ndims > 16:
+            tname = _read_str(f, max_bytes=MAX_KEY_BYTES, total_len=total_len)
+            (ndims,) = struct.unpack("<I", _read_exact(f, 4, total_len=total_len))
+            if ndims > MAX_NDIMS:
                 raise ValueError(f"Unreasonable GGUF tensor ndims={ndims} for {tname}")
-            dims = struct.unpack("<" + "Q" * ndims, _read_exact(f, 8 * ndims))
-            tid, _offset = struct.unpack("<IQ", _read_exact(f, 12))
+            dims = struct.unpack("<" + "Q" * ndims, _read_exact(f, 8 * ndims, total_len=total_len))
+            tid, _offset = struct.unpack("<IQ", _read_exact(f, 12, total_len=total_len))
             t_label, blk_sz, t_sz = _GGML_TYPES.get(tid, (f"UNKNOWN_{tid}", 1, 0))
             n_el = 1
             for d in dims:
@@ -1277,7 +1316,7 @@ def _build_fit_spec_from_parsed(
     emb_mib = emb_b / mib
     exp_mib = exp_b / mib
     proj_mib = proj_b / mib
-    shared_mib = max(1.0, total_mib - emb_mib - exp_mib)
+    shared_mib = max(1.0, total_mib - emb_mib - exp_mib - proj_mib)
     dom_quant = max(dtype_bytes.items(), key=lambda kv: kv[1])[0] if dtype_bytes else "Q4_K"
     if not dtype_bytes:
         ft = meta.get("general.file_type")
@@ -1469,28 +1508,234 @@ _MAX_REMOTE_INDEX_BYTES = 2 * 1024 * 1024
 _HF_HTTP_TIMEOUT_S = 20.0
 
 
+def _is_forbidden_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        if _is_forbidden_ip(ip.ipv4_mapped):
+            return True
+    return bool(
+        ip.is_loopback
+        or ip.is_private
+        or ip.is_link_local
+        or ip.is_reserved
+        or ip.is_multicast
+        or ip.is_unspecified
+        or not ip.is_global
+    )
+
+
+def _validate_https_url_for_ssrf(
+    url: str,
+    *,
+    resolve_dns: bool = True,
+    allow_query: bool = False,
+) -> urllib.parse.SplitResult:
+    raw_in = str(url)
+    if re.search(r"[\x00-\x1f\x7f]", raw_in):
+        raise ValueError("Remote URL must not contain ASCII control characters")
+    raw = raw_in.strip()
+    if not raw:
+        raise ValueError("Remote URL must not be empty")
+    if not allow_query and ("?" in raw or "#" in raw):
+        raise ValueError(f"Remote HF URL must not contain query '?' or fragment '#': {url!r}")
+    if "#" in raw:
+        raise ValueError(f"Remote URL must not contain fragment '#': {url!r}")
+    if "\\" in raw:
+        raise ValueError(f"Remote URL must not contain backslash: {url!r}")
+
+    parsed = urllib.parse.urlsplit(raw)
+    if parsed.scheme.lower() != "https":
+        raise ValueError(f"Only https:// remote URLs are allowed (got {parsed.scheme!r}): {url!r}")
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise ValueError(f"Credentials (user@host) are forbidden in remote URLs: {url!r}")
+    host = parsed.hostname
+    if not host or not host.strip() or "%" in host or any(ch.isspace() for ch in host):
+        raise ValueError(f"Remote URL requires a valid non-empty hostname: {url!r}")
+    try:
+        port_val = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"Invalid port in remote URL {url!r}: {exc}") from exc
+    if port_val is not None and (port_val < 1 or port_val > 65535):
+        raise ValueError(f"Port out of range [1, 65535] in remote URL: {url!r}")
+
+    if not allow_query:
+        for seg in parsed.path.split("/"):
+            decoded = urllib.parse.unquote(seg)
+            if seg in (".", "..") or decoded in (".", "..") or ".." in decoded or "\\" in decoded:
+                raise ValueError(f"Unsafe path traversal segment '..' in remote URL: {url!r}")
+        if ".." in parsed.path:
+            raise ValueError(f"Unsafe '..' sequence in remote URL: {url!r}")
+
+    host_low = host.lower().rstrip(".")
+    if (
+        host_low in ("localhost", "localhost.localdomain")
+        or host_low.endswith((".localhost", ".local", ".internal"))
+    ):
+        raise ValueError(f"Blocked loopback/local remote hostname {host!r}: {url!r}")
+    try:
+        lit_ip = ipaddress.ip_address(host_low)
+    except ValueError:
+        lit_ip = None
+    if lit_ip is not None and _is_forbidden_ip(lit_ip):
+        raise ValueError(f"Blocked non-public remote IP literal {host!r}: {url!r}")
+
+    if resolve_dns:
+        eff_port = port_val or 443
+        try:
+            addr_infos = socket.getaddrinfo(host_low, eff_port, type=socket.SOCK_STREAM)
+        except OSError as exc:
+            raise urllib.error.URLError(f"DNS resolution failed for {host_low!r}: {exc}") from exc
+        if not addr_infos:
+            raise ValueError(f"No IP addresses resolved for remote host {host_low!r}")
+        for info in addr_infos:
+            sockaddr = info[4]
+            if not sockaddr:
+                continue
+            ip_str = str(sockaddr[0]).split("%", 1)[0]
+            ip_obj = ipaddress.ip_address(ip_str)
+            if _is_forbidden_ip(ip_obj):
+                raise ValueError(f"Blocked remote host {host_low!r} resolving to forbidden IP {ip_str}")
+
+    return parsed
+
+
+class _ValidatingHTTPRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Redirect handler enforcing max 5 hops, https:// only, and non-private DNS/IP resolution."""
+
+    max_repeats = MAX_REMOTE_REDIRECTS
+    max_redirections = MAX_REMOTE_REDIRECTS
+
+    def _check_and_prepare(self, req: urllib.request.Request, newurl: str) -> tuple[str, int]:
+        if not newurl or re.search(r"[\x00-\x1f\x7f]", newurl):
+            raise ValueError(f"Invalid redirect Location header: {newurl!r}")
+        joined = urllib.parse.urljoin(req.full_url, newurl.strip())
+        _validate_https_url_for_ssrf(joined, resolve_dns=True, allow_query=True)
+        count = int(getattr(req, "_redirect_count", 0)) + 1
+        if count > MAX_REMOTE_REDIRECTS:
+            raise ValueError(f"Exceeded max {MAX_REMOTE_REDIRECTS} HTTP redirects for {req.full_url}")
+        return joined, count
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        joined, count = self._check_and_prepare(req, newurl)
+        new_req = super().redirect_request(req, fp, code, msg, headers, joined)
+        if new_req is None:
+            return None
+        setattr(new_req, "_redirect_count", count)
+        old_host = (urllib.parse.urlsplit(req.full_url).hostname or "").lower().rstrip(".")
+        new_host = (urllib.parse.urlsplit(new_req.full_url).hostname or "").lower().rstrip(".")
+        if old_host != new_host:
+            for hdr_dict in (new_req.headers, new_req.unredirected_hdrs):
+                for hk in [k for k in hdr_dict if k.lower() == "authorization"]:
+                    del hdr_dict[hk]
+        return new_req
+
+    def http_error_302(self, req: urllib.request.Request, fp: Any, code: int, msg: str, headers: Any) -> Any:
+        if "location" in headers:
+            raw_loc = headers["location"]
+        elif "uri" in headers:
+            raw_loc = headers["uri"]
+        else:
+            return None
+        joined, _ = self._check_and_prepare(req, raw_loc)
+        new_req = self.redirect_request(req, fp, code, msg, headers, joined)
+        if new_req is None:
+            return None
+        if hasattr(req, "redirect_dict"):
+            visited = new_req.redirect_dict = req.redirect_dict
+            if visited.get(joined, 0) >= self.max_repeats:
+                raise ValueError(f"Redirect loop detected for {joined}")
+        else:
+            visited = new_req.redirect_dict = req.redirect_dict = {}
+        visited[joined] = visited.get(joined, 0) + 1
+        try:
+            fp.read(4096)
+        except Exception:
+            pass
+        fp.close()
+        return self.parent.open(new_req, timeout=req.timeout)
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
+def _build_hf_opener() -> urllib.request.OpenerDirector:
+    opener = urllib.request.OpenerDirector()
+    for handler in (
+        urllib.request.UnknownHandler(),
+        urllib.request.HTTPSHandler(),
+        urllib.request.HTTPDefaultErrorHandler(),
+        _ValidatingHTTPRedirectHandler(),
+        urllib.request.HTTPErrorProcessor(),
+    ):
+        opener.add_handler(handler)
+    return opener
+
+
+def _get_hf_auth_header(url: str) -> dict[str, str]:
+    parsed = urllib.parse.urlsplit(url)
+    host_low = (parsed.hostname or "").lower().rstrip(".")
+    if not (
+        host_low in ("huggingface.co", "hf.co")
+        or host_low.endswith((".huggingface.co", ".hf.co"))
+    ):
+        return {}
+    token = (os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or "").strip()
+    if not token:
+        return {}
+    if re.search(r"[\x00-\x1f\x7f]", token):
+        raise ValueError("Invalid control characters in HF_TOKEN / HUGGING_FACE_HUB_TOKEN")
+    return {"Authorization": f"Bearer {token}"}
+
+
+def _open_hf_request(req: urllib.request.Request, *, timeout: float) -> Any:
+    _validate_https_url_for_ssrf(req.full_url, resolve_dns=False, allow_query=True)
+    urlopen_fn = urllib.request.urlopen
+    if getattr(urlopen_fn, "__module__", None) != "urllib.request":
+        return urlopen_fn(req, timeout=timeout)
+    _validate_https_url_for_ssrf(req.full_url, resolve_dns=True, allow_query=True)
+    return _build_hf_opener().open(req, timeout=timeout)
+
+
 def _parse_hf_uri(hf_uri: str) -> dict[str, str]:
-    """Parse hf://org/repo[/file], hf://org/repo@rev[/file], or HuggingFace/HTTP URLs."""
-    raw = str(hf_uri).strip()
+    """Parse hf://org/repo[/file], hf://org/repo@rev[/file], or HTTPS HuggingFace URLs."""
+    raw_in = str(hf_uri)
+    if re.search(r"[\x00-\x1f\x7f]", raw_in):
+        raise ValueError("HF URI must not contain ASCII control characters")
+    raw = raw_in.strip()
     if not raw:
         raise ValueError("Empty HF URI")
+    if "?" in raw or "#" in raw or "\\" in raw:
+        raise ValueError(f"HF URI must not contain '?', '#', or '\\': {hf_uri!r}")
+    if ".." in raw or ".." in urllib.parse.unquote(raw):
+        raise ValueError(f"HF URI must not contain '..' path traversal: {hf_uri!r}")
 
     if raw.startswith("hf://"):
-        body = raw[len("hf://") :]
-        if "?" in body:
-            body, _query = body.split("?", 1)
-        body = body.strip("/")
+        body = raw[len("hf://") :].strip("/")
         parts = [p for p in body.split("/") if p]
         if len(parts) < 2:
             raise ValueError(f"Invalid hf:// URI (expected hf://<org>/<repo>[/<path>]): {hf_uri!r}")
+        for seg in parts:
+            dec = urllib.parse.unquote(seg)
+            if seg in (".", "..") or dec in (".", "..") or "/" in dec or "\\" in dec:
+                raise ValueError(f"Unsafe path segment in hf:// URI: {hf_uri!r}")
         org = parts[0]
         repo_part = parts[1]
+        if "@" in org or ":" in org:
+            raise ValueError(f"Credentials or port syntax not allowed in hf:// org: {hf_uri!r}")
         if "@" in repo_part:
+            if repo_part.count("@") > 1:
+                raise ValueError(f"Invalid @rev syntax in hf:// URI: {hf_uri!r}")
             repo, rev = repo_part.split("@", 1)
         else:
             repo, rev = repo_part, "main"
-        if not org or not repo:
-            raise ValueError(f"Invalid hf:// URI (missing org or repo): {hf_uri!r}")
+        if not org or not repo or not rev or ":" in repo or ":" in rev:
+            raise ValueError(f"Invalid hf:// URI (missing org/repo/rev): {hf_uri!r}")
         subpath = "/".join(parts[2:])
         base_resolve = f"https://huggingface.co/{org}/{repo}/resolve/{rev}"
         return {
@@ -1503,11 +1748,10 @@ def _parse_hf_uri(hf_uri: str) -> dict[str, str]:
             "is_hf": "1",
         }
 
-    parsed = urllib.parse.urlsplit(raw)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
-        raise ValueError(f"Unsupported HF URI or URL (expected hf:// or http(s)://): {hf_uri!r}")
-
-    host_low = parsed.netloc.lower()
+    parsed = _validate_https_url_for_ssrf(raw, resolve_dns=False, allow_query=False)
+    host_low = (parsed.hostname or "").lower().rstrip(".")
+    netloc_host = f"[{host_low}]" if ":" in host_low else host_low
+    netloc_out = f"{netloc_host}:{parsed.port}" if parsed.port else netloc_host
     path_parts = [p for p in parsed.path.split("/") if p]
     if host_low in ("huggingface.co", "www.huggingface.co", "hf.co", "www.hf.co"):
         if len(path_parts) < 2:
@@ -1519,7 +1763,7 @@ def _parse_hf_uri(hf_uri: str) -> dict[str, str]:
         else:
             rev = "main"
             subpath = "/".join(path_parts[2:])
-        base_resolve = f"{parsed.scheme}://{parsed.netloc}/{org}/{repo}/resolve/{rev}"
+        base_resolve = f"https://{netloc_out}/{org}/{repo}/resolve/{rev}"
         return {
             "org": org,
             "repo": repo,
@@ -1531,16 +1775,16 @@ def _parse_hf_uri(hf_uri: str) -> dict[str, str]:
         }
 
     clean_path = parsed.path.rstrip("/")
-    base_url = f"{parsed.scheme}://{parsed.netloc}{clean_path}"
+    base_url = f"https://{netloc_out}{clean_path}"
     filename = path_parts[-1] if path_parts else ""
-    repo_guess = path_parts[-2] if (filename == "config.json" and len(path_parts) >= 2) else (filename or parsed.netloc)
+    repo_guess = path_parts[-2] if (filename == "config.json" and len(path_parts) >= 2) else (filename or netloc_out)
     return {
         "org": "",
         "repo": repo_guess,
         "rev": "main",
         "subpath": filename,
         "base_resolve": base_url.rsplit("/", 1)[0] if filename == "config.json" else base_url,
-        "resolve_url": raw,
+        "resolve_url": base_url,
         "is_hf": "",
     }
 
@@ -1559,22 +1803,24 @@ def _parse_content_range_total(header_val: str | None) -> int | None:
 
 
 def _default_range_fetcher(url: str, start: int, end: int) -> tuple[bytes, int | None]:
-    req = urllib.request.Request(
-        url,
-        headers={
-            "Range": f"bytes={int(start)}-{int(end)}",
-            "Accept-Encoding": "identity",
-            "User-Agent": "rooflab/0.2",
-        },
-        method="GET",
-    )
+    headers = {
+        "Range": f"bytes={int(start)}-{int(end)}",
+        "Accept-Encoding": "identity",
+        "User-Agent": "rooflab/0.3",
+    }
+    headers.update(_get_hf_auth_header(url))
+    req = urllib.request.Request(url, headers=headers, method="GET")
     max_len = max(1, int(end) - int(start) + 1)
-    with urllib.request.urlopen(req, timeout=_HF_HTTP_TIMEOUT_S) as resp:
+    with _open_hf_request(req, timeout=_HF_HTTP_TIMEOUT_S) as resp:
+        status = getattr(resp, "status", 200)
+        cr_header = resp.headers.get("Content-Range")
+        if int(start) > 0 and status == 200 and not cr_header:
+            raise ValueError(f"Remote server ignored Range request at offset {start}: {url}")
         data = resp.read(max_len)
-        total = _parse_content_range_total(resp.headers.get("Content-Range"))
+        total = _parse_content_range_total(cr_header)
         if total is None:
             cl = resp.headers.get("Content-Length") or resp.headers.get("X-Linked-Size")
-            if cl and getattr(resp, "status", 200) == 200:
+            if cl and status == 200:
                 try:
                     total = int(cl)
                 except ValueError:
@@ -1583,13 +1829,11 @@ def _default_range_fetcher(url: str, start: int, end: int) -> tuple[bytes, int |
 
 
 def _default_head_content_length(url: str) -> int | None:
-    req = urllib.request.Request(
-        url,
-        headers={"Accept-Encoding": "identity", "User-Agent": "rooflab/0.2"},
-        method="HEAD",
-    )
+    headers = {"Accept-Encoding": "identity", "User-Agent": "rooflab/0.3"}
+    headers.update(_get_hf_auth_header(url))
+    req = urllib.request.Request(url, headers=headers, method="HEAD")
     try:
-        with urllib.request.urlopen(req, timeout=_HF_HTTP_TIMEOUT_S) as resp:
+        with _open_hf_request(req, timeout=_HF_HTTP_TIMEOUT_S) as resp:
             for hname in ("X-Linked-Size", "Content-Length"):
                 val = resp.headers.get(hname)
                 if val:
@@ -1599,22 +1843,24 @@ def _default_head_content_length(url: str) -> int | None:
                             return n
                     except ValueError:
                         pass
+    except ValueError:
+        raise
     except Exception:
         pass
     try:
         _, total = _default_range_fetcher(url, 0, 0)
         return total
+    except ValueError:
+        raise
     except Exception:
         return None
 
 
 def _default_http_fetcher(url: str, max_bytes: int) -> bytes:
-    req = urllib.request.Request(
-        url,
-        headers={"Accept-Encoding": "identity", "User-Agent": "rooflab/0.2"},
-        method="GET",
-    )
-    with urllib.request.urlopen(req, timeout=_HF_HTTP_TIMEOUT_S) as resp:
+    headers = {"Accept-Encoding": "identity", "User-Agent": "rooflab/0.3"}
+    headers.update(_get_hf_auth_header(url))
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    with _open_hf_request(req, timeout=_HF_HTTP_TIMEOUT_S) as resp:
         raw = resp.read(max_bytes + 1)
         if len(raw) > max_bytes:
             raise ValueError(f"Remote metadata exceeds {max_bytes}B cap: {url}")
@@ -1686,46 +1932,67 @@ def inspect_remote_hf_gguf(
     if not filename or not filename.lower().endswith(".gguf"):
         raise ValueError(f"Remote GGUF URI must point to a .gguf file: {hf_uri!r}")
 
+    m_shard = _RE_SHARD_GGUF.match(filename)
+    shard_count = int(m_shard.group("total")) if m_shard is not None else 1
+    if shard_count < 1 or shard_count > MAX_REMOTE_SHARD_COUNT:
+        raise ValueError(
+            f"Remote GGUF shard_count={shard_count} outside allowed range [1, {MAX_REMOTE_SHARD_COUNT}]"
+        )
+    if m_shard is not None:
+        shard_idx = int(m_shard.group("idx"))
+        if shard_idx < 1 or shard_idx > shard_count:
+            raise ValueError(f"Invalid remote GGUF shard index {shard_idx} of {shard_count}: {filename!r}")
+
     fetcher = range_fetcher if range_fetcher is not None else _default_range_fetcher
     supports_total_tuple = range_fetcher is None
 
     def _fetch_and_parse(url: str, label: str) -> tuple[dict[str, Any], int | None]:
         nonlocal supports_total_tuple
-        chunk_size = _MAX_REMOTE_GGUF_INITIAL_BYTES
-        prev_len = -1
+        acc = bytearray()
+        next_total = _MAX_REMOTE_GGUF_INITIAL_BYTES
         last_err: Exception | None = None
         remote_total: int | None = None
-        while chunk_size <= _MAX_REMOTE_GGUF_BYTES:
-            buf, r_tot, has_tuple = _invoke_range_fetcher(fetcher, url, 0, chunk_size - 1)
+        while next_total <= _MAX_REMOTE_GGUF_BYTES:
+            start = len(acc)
+            target_end = min(_MAX_REMOTE_GGUF_BYTES, next_total) - 1
+            if remote_total is not None:
+                target_end = min(target_end, remote_total - 1)
+            if target_end < start:
+                break
+            chunk, r_tot, has_tuple = _invoke_range_fetcher(fetcher, url, start, target_end)
             if has_tuple:
                 supports_total_tuple = True
             if r_tot is not None:
                 remote_total = r_tot
-            is_last_step = (chunk_size * 2) > _MAX_REMOTE_GGUF_BYTES
+            if not chunk:
+                if last_err is None:
+                    last_err = EOFError(f"Empty response at byte offset {start} for {url}")
+                break
+            acc.extend(chunk)
+            is_last_step = (next_total * 2) > _MAX_REMOTE_GGUF_BYTES or (
+                remote_total is not None and len(acc) >= remote_total
+            )
             try:
                 parsed = _parse_gguf_stream(
-                    io.BytesIO(buf),
-                    total_len=len(buf),
+                    io.BytesIO(acc),
+                    total_len=len(acc),
                     source_label=label,
-                    file_bytes=remote_total if remote_total is not None else len(buf),
+                    file_bytes=remote_total if remote_total is not None else len(acc),
                     allow_partial_header=is_last_step,
                     remote_total_bytes=remote_total,
                 )
                 return parsed, remote_total
             except EOFError as exc:
                 last_err = exc
-                if len(buf) == prev_len or len(buf) < chunk_size:
+                if len(acc) < (target_end + 1):
                     break
-                if remote_total is not None and len(buf) >= remote_total:
+                if remote_total is not None and len(acc) >= remote_total:
                     break
-                prev_len = len(buf)
-                chunk_size *= 2
+                next_total *= 2
         assert last_err is not None
         raise last_err
 
     parsed_main, main_remote_total = _fetch_and_parse(resolve_url, filename)
-    m_shard = _RE_SHARD_GGUF.match(filename)
-    shard_count = int(m_shard.group("total")) if m_shard is not None else 1
     default_stem = m_shard.group("base") if m_shard is not None else filename[:-5]
 
     if m_shard is not None and shard_count > 1:
@@ -1747,6 +2014,8 @@ def inspect_remote_hf_gguf(
                         parsed_main["meta"][k] = v
                 if main_remote_total is None and s1_tot is not None:
                     main_remote_total = s1_tot
+            except ValueError:
+                raise
             except Exception:
                 pass
 
@@ -1758,6 +2027,8 @@ def inspect_remote_hf_gguf(
             if head_fetcher is not None:
                 try:
                     slen = head_fetcher(s_url)
+                except ValueError:
+                    raise
                 except Exception:
                     slen = None
             elif range_fetcher is None:
@@ -1769,6 +2040,8 @@ def inspect_remote_hf_gguf(
                     try:
                         _, s_tot, _ = _invoke_range_fetcher(fetcher, s_url, 0, 0)
                         slen = s_tot
+                    except ValueError:
+                        raise
                     except Exception:
                         slen = None
             if slen is None or int(slen) <= 0:
@@ -1895,12 +2168,16 @@ def inspect_remote_hf_safetensors(
     )
 
     index_data: dict[str, Any] | None = None
+    idx_raw: Any = None
     try:
         idx_raw = _invoke_http_fetcher(fetcher, index_url, _MAX_REMOTE_INDEX_BYTES)
-        if idx_raw:
-            index_data = _decode_json_payload(idx_raw, source=index_url)
     except (FileNotFoundError, KeyError, urllib.error.HTTPError, urllib.error.URLError):
-        index_data = None
+        idx_raw = None
+    if idx_raw:
+        try:
+            index_data = _decode_json_payload(idx_raw, source=index_url)
+        except (json.JSONDecodeError, UnicodeDecodeError, ValueError, TypeError):
+            index_data = None
 
     text_cfg = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else {}
     vis_cfg = cfg.get("vision_config") if isinstance(cfg.get("vision_config"), dict) else {}
@@ -2020,6 +2297,10 @@ def inspect_remote_hf_safetensors(
 
     weight_map = index_data.get("weight_map") if (index_data and isinstance(index_data.get("weight_map"), dict)) else {}
     shard_count = max(1, len({str(v) for v in weight_map.values() if v})) if weight_map else 1
+    if shard_count > MAX_REMOTE_SHARD_COUNT:
+        raise ValueError(
+            f"Remote safetensors shard_count={shard_count} exceeds maximum allowed {MAX_REMOTE_SHARD_COUNT}"
+        )
 
     index_total_size = 0
     if index_data and isinstance(index_data.get("metadata"), dict):
@@ -2081,8 +2362,8 @@ def inspect_remote_hf_safetensors(
         exp_mib = 0.0
 
     emb_frac = min(0.25, emb_params / float(max(1, total_params_est))) if has_explicit_vocab else 0.05
-    emb_mib = round(min(max(0.0, total_mib - exp_mib), total_mib * emb_frac), 2)
-    shared_mib = round(max(1.0, total_mib - emb_mib - exp_mib), 2)
+    emb_mib = round(min(max(0.0, total_mib - exp_mib - proj_mib), total_mib * emb_frac), 2)
+    shared_mib = round(max(1.0, total_mib - emb_mib - exp_mib - proj_mib), 2)
     gamma = float(_EMPIRICAL_MRC_GAMMA.get(arch_low, 0.31))
 
     return FitModelSpec(
@@ -2120,8 +2401,9 @@ def inspect_remote_hf_model(
     head_fetcher: Callable[[str], int | None] | None = None,
 ) -> FitModelSpec:
     """Inspect either a remote GGUF file URI or a remote safetensors/vLLM/SGLang/MLX repo URI."""
-    clean_no_q = str(hf_uri).strip().split("?", 1)[0].split("#", 1)[0].lower()
-    if clean_no_q.endswith(".gguf"):
+    info = _parse_hf_uri(hf_uri)
+    target_path = (info["subpath"] or urllib.parse.urlsplit(info["resolve_url"]).path).lower()
+    if target_path.endswith(".gguf"):
         return inspect_remote_hf_gguf(hf_uri, range_fetcher=range_fetcher, head_fetcher=head_fetcher)
     return inspect_remote_hf_safetensors(hf_uri, http_fetcher=http_fetcher)
 
@@ -2532,6 +2814,7 @@ def _short_mode(mode: str) -> str:
 
 def _clean_ascii(text: str) -> str:
     s = text.replace("\u2014", "-").replace("\u2013", "-").replace("\t", " ")
+    s = re.sub(r"[\x00-\x1f\x7f]+", " ", s)
     return s.encode("ascii", errors="replace").decode("ascii")
 
 

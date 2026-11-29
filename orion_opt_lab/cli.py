@@ -14,14 +14,20 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import textwrap
 from pathlib import Path
 from typing import Any
 
+from . import __version__
+from .card import _atomic_write_text
+
 # Kept patchable at module level for existing unit tests while avoiding eager imports.
 run_hw_probe: Any = None
 sample_telemetry: Any = None
+
+_CTRL_KEEP_NL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+")
 
 
 def cmd_inspect(args: argparse.Namespace) -> int:
@@ -35,21 +41,29 @@ def cmd_inspect(args: argparse.Namespace) -> int:
     data = report_to_dict(rep)
     md = report_to_markdown(rep)
     if args.json:
-        Path(args.json).write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        _atomic_write_text(args.json, json.dumps(data, indent=2, ensure_ascii=False) + "\n", mode=0o644)
     if args.md:
-        Path(args.md).write_text(md, encoding="utf-8")
+        _atomic_write_text(args.md, md, mode=0o644)
     if not args.quiet:
         print(md)
     return 0
 
 
-def _clean_cli_ascii(text: str) -> str:
-    s = str(text).replace("\u2014", "-").replace("\u2013", "-").replace("\t", " ")
+def _clean_cli_ascii(text: Any) -> str:
+    s = (
+        str(text if text is not None else "")
+        .replace("\r\n", "\n")
+        .replace("\r", " ")
+        .replace("\u2014", "-")
+        .replace("\u2013", "-")
+        .replace("\t", " ")
+    )
+    s = _CTRL_KEEP_NL_RE.sub(" ", s)
     return s.encode("ascii", errors="replace").decode("ascii")
 
 
 def _wrap_78(text: str, *, indent: str = "  ", sub_indent: str = "    ") -> list[str]:
-    cleaned = _clean_cli_ascii(text)
+    cleaned = _clean_cli_ascii(text).replace("\n", " ")
     wrapped = textwrap.wrap(
         cleaned,
         width=78,
@@ -67,14 +81,14 @@ def _render_engines_list_ascii(engines_payload: list[dict[str, Any]], *, max_wid
     bar = "+" + "-" * (w - 2) + "+"
 
     def _row(txt: str) -> str:
-        c = _clean_cli_ascii(txt)
+        c = _clean_cli_ascii(txt).replace("\n", " ")
         if len(c) > inner:
             c = c[: inner - 3] + "..."
         return f"| {c:<{inner}} |"
 
     lines = [
         bar,
-        _row("ROOFLAB AVAILABLE INFERENCE ENGINES (v4.0)"),
+        _row(f"ROOFLAB AVAILABLE INFERENCE ENGINES (v{__version__})"),
         bar,
         _row(f"{'Engine':<12} {'Status':<11} {'Backends':<22} {'Binary/Endpoint':<24}"),
         bar,
@@ -111,13 +125,9 @@ def cmd_probe(args: argparse.Namespace) -> int:
         payload = {"schema_version": "4.0.0", "engines": engines_payload}
         rendered = json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False)
         if out_arg:
-            op = Path(out_arg)
-            op.parent.mkdir(parents=True, exist_ok=True)
-            op.write_text(rendered + "\n", encoding="utf-8")
+            _atomic_write_text(out_arg, rendered + "\n", mode=0o644)
         if json_arg and json_arg != "__STDOUT__":
-            jp = Path(json_arg)
-            jp.parent.mkdir(parents=True, exist_ok=True)
-            jp.write_text(rendered + "\n", encoding="utf-8")
+            _atomic_write_text(json_arg, rendered + "\n", mode=0o644)
         if json_arg:
             print(rendered)
         else:
@@ -160,9 +170,11 @@ def cmd_probe(args: argparse.Namespace) -> int:
             report["tier_b"]["requested_engine"] = adapter.name
             report["tier_b"]["supports_kernel_probe"] = adapter.capabilities().supports_kernel_probe
         if resolved_out:
-            rp = Path(resolved_out)
-            rp.parent.mkdir(parents=True, exist_ok=True)
-            rp.write_text(json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False) + "\n", encoding="utf-8")
+            _atomic_write_text(
+                resolved_out,
+                json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+                mode=0o644,
+            )
         if json_arg:
             print(json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False))
         else:
@@ -181,13 +193,9 @@ def cmd_probe(args: argparse.Namespace) -> int:
         out["detected_host"] = detect_host_hardware(bench_mem=bool(args.bench_mem and not args.detect_only))
     text = json.dumps(out, indent=2, ensure_ascii=False)
     if out_arg:
-        op = Path(out_arg)
-        op.parent.mkdir(parents=True, exist_ok=True)
-        op.write_text(text + "\n", encoding="utf-8")
+        _atomic_write_text(out_arg, text + "\n", mode=0o644)
     if json_arg and json_arg != "__STDOUT__":
-        jp = Path(json_arg)
-        jp.parent.mkdir(parents=True, exist_ok=True)
-        jp.write_text(text + "\n", encoding="utf-8")
+        _atomic_write_text(json_arg, text + "\n", mode=0o644)
     print(text)
     return 0
 
@@ -206,7 +214,7 @@ def cmd_predict(args: argparse.Namespace) -> int:
 
     payload = {"model_name": report.get("model_name"), "predictions": results}
     if args.json:
-        Path(args.json).write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        _atomic_write_text(args.json, json.dumps(payload, indent=2, ensure_ascii=False) + "\n", mode=0o644)
 
     # Compact comparison table
     print(f"# Roofline Prediction: {report.get('model_name')}")
@@ -275,7 +283,7 @@ def cmd_ledger(args: argparse.Namespace) -> int:
     if args.ledger_cmd == "export-md":
         md = export_ledger_markdown(args.path)
         if args.out:
-            Path(args.out).write_text(md, encoding="utf-8")
+            _atomic_write_text(args.out, md, mode=0o644)
         else:
             print(md)
         return 0
@@ -670,7 +678,7 @@ def cmd_test_shard(args: argparse.Namespace) -> int:
     )
     payload = sharded_report_to_dict(rep)
     if args.json:
-        Path(args.json).write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        _atomic_write_text(args.json, json.dumps(payload, indent=2), mode=0o644)
     print(json.dumps(payload, indent=2))
     return 0 if rep.all_passed else 1
 
@@ -720,7 +728,7 @@ def cmd_gate(args: argparse.Namespace) -> int:
         use_nvml_capi=not bool(getattr(args, "no_nvml_capi", False)),
     )
     if args.json:
-        Path(args.json).write_text(json.dumps(rep, indent=2, allow_nan=False), encoding="utf-8")
+        _atomic_write_text(args.json, json.dumps(rep, indent=2, allow_nan=False), mode=0o644)
     if args.md and rep.get("markdown"):
         print(rep["markdown"])
     else:
@@ -915,7 +923,7 @@ def cmd_vn_plan(args: argparse.Namespace) -> int:
         )
         rendered_json = json.dumps(payload, indent=2, ensure_ascii=False)
         if args.out:
-            Path(args.out).write_text(rendered_json + "\n", encoding="utf-8")
+            _atomic_write_text(args.out, rendered_json + "\n", mode=0o644)
         if args.json:
             print(rendered_json)
             return 0
@@ -977,9 +985,7 @@ def cmd_hw_probe(args: argparse.Namespace) -> int:
 
     rendered_json = json.dumps(data, indent=2, ensure_ascii=False)
     if args.out:
-        out_p = Path(args.out)
-        out_p.parent.mkdir(parents=True, exist_ok=True)
-        out_p.write_text(rendered_json + "\n", encoding="utf-8")
+        _atomic_write_text(args.out, rendered_json + "\n", mode=0o644)
 
     if args.json:
         print(rendered_json)
@@ -1001,7 +1007,7 @@ def cmd_bubble_trace(args: argparse.Namespace) -> int:
     payload = bubble_report_to_dict(rep)
     rendered = json.dumps(payload, indent=2, ensure_ascii=False)
     if args.out:
-        Path(args.out).write_text(rendered + "\n", encoding="utf-8")
+        _atomic_write_text(args.out, rendered + "\n", mode=0o644)
     if args.json:
         print(rendered)
     else:
@@ -1167,9 +1173,7 @@ def cmd_diagnose(args: argparse.Namespace) -> int:
 
     payload = json.dumps(report, indent=2, allow_nan=False)
     if args.out:
-        out_p = Path(args.out)
-        out_p.parent.mkdir(parents=True, exist_ok=True)
-        out_p.write_text(payload + "\n", encoding="utf-8")
+        _atomic_write_text(args.out, payload + "\n", mode=0o644)
     if args.json:
         print(payload)
     else:
@@ -1219,9 +1223,7 @@ def cmd_optimize(args: argparse.Namespace) -> int:
 
     payload = json.dumps(plan, indent=2, allow_nan=False)
     if args.out:
-        out_p = Path(args.out)
-        out_p.parent.mkdir(parents=True, exist_ok=True)
-        out_p.write_text(payload + "\n", encoding="utf-8")
+        _atomic_write_text(args.out, payload + "\n", mode=0o644)
     if args.json:
         print(payload)
     else:
@@ -1272,10 +1274,12 @@ def _render_autopilot_engine_ascii(engine_info: dict[str, Any], *, max_width: in
 
 
 def cmd_autopilot(args: argparse.Namespace) -> int:
-    if not args.model and not args.workload:
-        print("ERROR: provide either --model <model.gguf> or --workload <preset_key>", file=sys.stderr)
+    hf_arg = getattr(args, "hf", None)
+    if not args.model and not args.workload and not hf_arg:
+        print("ERROR: provide --model <model.gguf>, --hf <hf://...>, or --workload <preset_key>", file=sys.stderr)
         return 2
     engine_pref = str(getattr(args, "engine", "auto") or "auto").strip().lower()
+    orion_fork = bool(getattr(args, "orion_fork", False))
     json_flag = bool(getattr(args, "json", False))
     quiet_flag = bool(getattr(args, "quiet", False))
     out_dir_str = str(getattr(args, "out_dir", "."))
@@ -1287,9 +1291,11 @@ def cmd_autopilot(args: argparse.Namespace) -> int:
         plan_only = not run_ab if run_ab else bool(getattr(args, "plan_only", True))
         summary = run_autopilot(
             model_path=args.model,
+            hf_uri=hf_arg,
             workload_preset=args.workload,
             drafter_path=getattr(args, "drafter", None),
             llama_server_bin=getattr(args, "llama_server", None),
+            orion_fork=orion_fork,
             profile=str(getattr(args, "profile", "auto")),
             silicon_json_path=getattr(args, "silicon_json", None),
             ctx_override=getattr(args, "ctx", None),
@@ -1309,7 +1315,8 @@ def cmd_autopilot(args: argparse.Namespace) -> int:
         st1 = summary.get("stage1_plan") or {}
         ms = st1.get("model_summary") or {}
         knobs = st1.get("selected_knobs") or {}
-        model_arg = str(args.model) if args.model else str(ms.get("name") or args.workload or "model")
+        model_arg = str(ms.get("path") or args.model or hf_arg or ms.get("name") or args.workload or "model")
+        is_gguf = model_arg.lower().endswith(".gguf")
         model_desc: dict[str, Any] = {
             "model_path": model_arg,
             "model_name": ms.get("name") or model_arg,
@@ -1317,12 +1324,13 @@ def cmd_autopilot(args: argparse.Namespace) -> int:
             "architecture": ms.get("arch") or "",
             "is_sparse_moe": bool(ms.get("is_sparse_moe", False)),
             "native_ctx": int(knobs.get("ctx_size") or 32768),
-            "source_format": "gguf" if (args.model and str(args.model).lower().endswith(".gguf")) else "",
+            "source_format": "gguf" if is_gguf else "",
         }
         adapter, einfo = recommend_engine_for_model(
             model_desc,
             preferred_engine=engine_pref,
             topology_class=str(st0.get("topology_class") or ""),
+            orion_fork=orion_fork,
         )
         plan_payload = dict(summary)
         if getattr(args, "drafter", None):
@@ -1330,15 +1338,16 @@ def cmd_autopilot(args: argparse.Namespace) -> int:
                 **summary,
                 "stage1_plan": {
                     **st1,
-                    "selected_knobs": {**knobs, "drafter": str(args.drafter)},
+                    "selected_knobs": {**knobs, "drafter": str(Path(str(args.drafter)).resolve())},
                 },
             }
         supported_knobs, unsupported_knobs = adapter.validate_knobs(plan_payload)
-        launch_cmd = adapter.render_launch_cmd(model_desc, plan_payload)
-        config_snippet = adapter.render_config_snippet(model_desc, plan_payload)
+        launch_cmd = adapter.render_launch_cmd(model_desc, plan_payload, orion_fork=orion_fork)
+        config_snippet = adapter.render_config_snippet(model_desc, plan_payload, orion_fork=orion_fork)
 
         out_path = Path(out_dir_str)
-        out_path.mkdir(parents=True, exist_ok=True)
+        if out_path.is_symlink():
+            raise OSError(f"Refusing symlink output directory: {out_path}")
         cfg_ext = {
             "ollama": "Modelfile",
             "llamacpp": "engine_llamacpp.ini",
@@ -1348,23 +1357,19 @@ def cmd_autopilot(args: argparse.Namespace) -> int:
             "openai-http": "engine_openai_http.conf",
         }.get(adapter.name, f"engine_{adapter.name}.conf")
         cfg_file = out_path / cfg_ext
-        cfg_file.write_text(_clean_cli_ascii(config_snippet), encoding="utf-8")
+        _atomic_write_text(cfg_file, _clean_cli_ascii(config_snippet), mode=0o644)
 
         launch_file = out_path / f"engine_launch_{adapter.name}.sh"
-        launch_script = "#!/usr/bin/env bash\nset -euo pipefail\n" + _clean_cli_ascii(launch_cmd) + "\n"
-        launch_file.write_text(launch_script, encoding="utf-8")
-        try:
-            os.chmod(launch_file, 0o755)
-        except OSError:
-            pass
+        launch_script = "#!/usr/bin/env bash\nset -euo pipefail\n" + _clean_cli_ascii(launch_cmd).replace("\n", " ") + "\n"
+        _atomic_write_text(launch_file, launch_script, mode=0o755)
 
         engine_block: dict[str, Any] = {
             "requested_engine": engine_pref,
             "engine": adapter.name,
             "display_name": einfo.display_name,
             "available": bool(einfo.available),
-            "orion_fork": bool(einfo.orion_fork),
-            "launch_cmd": _clean_cli_ascii(launch_cmd),
+            "orion_fork": bool(orion_fork or einfo.orion_fork),
+            "launch_cmd": _clean_cli_ascii(launch_cmd).replace("\n", " "),
             "config_snippet": _clean_cli_ascii(config_snippet),
             "config_file": cfg_file.name,
             "launch_script": launch_file.name,
@@ -1378,7 +1383,7 @@ def cmd_autopilot(args: argparse.Namespace) -> int:
 
         summary_file = out_path / "autopilot_summary.json"
         summary_for_disk = {k: v for k, v in summary.items() if k != "glass_box_ascii"}
-        summary_file.write_text(json.dumps(summary_for_disk, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+        _atomic_write_text(summary_file, json.dumps(summary_for_disk, indent=2, allow_nan=False) + "\n", mode=0o644)
 
         if not quiet_flag:
             if json_flag:
@@ -1420,6 +1425,7 @@ def _envelope_from_detected(det: dict[str, Any]) -> Any:
         graph_vram_floor_mib=floor_mib,
         runtime_overhead_mib=overhead_mib,
         description=str(hw_prof.description or ""),
+        provenance=str(det.get("provenance") or "PRIOR"),
     )
 
 
@@ -1530,9 +1536,7 @@ def cmd_fit(args: argparse.Namespace) -> int:
         return 2
 
     if getattr(args, "out", None):
-        out_p = Path(args.out)
-        out_p.parent.mkdir(parents=True, exist_ok=True)
-        out_p.write_text(fit_matrix_to_json(report), encoding="utf-8")
+        _atomic_write_text(args.out, fit_matrix_to_json(report), mode=0o644)
     if getattr(args, "json", False):
         print(fit_matrix_to_json(report), end="")
     else:
@@ -1560,15 +1564,14 @@ def cmd_bench_api(args: argparse.Namespace) -> int:
             warmup=int(getattr(args, "warmup", 1)),
             max_tokens=int(getattr(args, "max_tokens", 128)),
             poll_memory=not bool(getattr(args, "no_mem_poll", False)),
+            cache_mode=str(getattr(args, "cache_mode", "cold")),
         )
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
 
     if getattr(args, "out", None):
-        out_p = Path(args.out)
-        out_p.parent.mkdir(parents=True, exist_ok=True)
-        out_p.write_text(api_bench_to_json(report), encoding="utf-8")
+        _atomic_write_text(args.out, api_bench_to_json(report), mode=0o644)
     if getattr(args, "json", False):
         print(api_bench_to_json(report), end="")
     else:
@@ -1586,9 +1589,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         return 2
 
     if getattr(args, "out", None):
-        out_p = Path(args.out)
-        out_p.parent.mkdir(parents=True, exist_ok=True)
-        out_p.write_text(doctor_to_json(report), encoding="utf-8")
+        _atomic_write_text(args.out, doctor_to_json(report), mode=0o644)
     if getattr(args, "json", False):
         print(doctor_to_json(report), end="")
     else:
@@ -1626,11 +1627,10 @@ def cmd_compare(args: argparse.Namespace) -> int:
 
     if getattr(args, "out", None):
         out_p = Path(args.out)
-        out_p.parent.mkdir(parents=True, exist_ok=True)
         if getattr(args, "md", False) and str(out_p).lower().endswith(".md") and not getattr(args, "json", False):
-            out_p.write_text(render_compare_markdown(report), encoding="utf-8")
+            _atomic_write_text(out_p, render_compare_markdown(report), mode=0o644)
         else:
-            out_p.write_text(compare_to_json(report), encoding="utf-8")
+            _atomic_write_text(out_p, compare_to_json(report), mode=0o644)
 
     if getattr(args, "json", False):
         print(compare_to_json(report), end="")
@@ -1638,7 +1638,7 @@ def cmd_compare(args: argparse.Namespace) -> int:
         print(render_compare_markdown(report), end="")
     else:
         print(render_compare_ascii(report), end="")
-    return 0
+    return 2 if report.get("void") is True else 0
 
 
 def cmd_card(args: argparse.Namespace) -> int:
@@ -1660,13 +1660,292 @@ def cmd_card(args: argparse.Namespace) -> int:
     return 0
 
 
+def _resolve_xray_silicon_roofs(profile_arg: str | None) -> Any:
+    """Resolve L1 SiliconRoofs from a profile JSON path, preset name, or 'auto' discovery."""
+    from .layer_model import _FALLBACK_SILICON_PROFILES, load_silicon_roofs
+
+    if not profile_arg:
+        return load_silicon_roofs(None, fallback_preset="orion-p52")
+    raw_p = str(profile_arg).strip()
+    low = raw_p.lower()
+    if low == "auto":
+        from .roofline_probe import detect_host_silicon
+
+        det = detect_host_silicon()
+        return load_silicon_roofs(det["silicon_profile"])
+
+    alias_map = {
+        "p52": "orion-p52",
+        "orion-p52": "orion-p52",
+        "rtx3090": "rtx3090",
+        "rtx-3090": "rtx3090",
+        "strix-halo": "strix-halo",
+        "strix-halo-128g": "strix-halo",
+        "apple": "m4max",
+        "apple-silicon-uma": "m4max",
+        "m4max": "m4max",
+    }
+    p = Path(raw_p)
+    if p.is_file():
+        return load_silicon_roofs(p)
+    if low in alias_map and alias_map[low] in _FALLBACK_SILICON_PROFILES:
+        return load_silicon_roofs(None, fallback_preset=alias_map[low])
+
+    from .roofline_probe import BUILTIN_PROFILES, detect_host_silicon
+
+    if raw_p in BUILTIN_PROFILES:
+        det = detect_host_silicon(profile_override=raw_p)
+        return load_silicon_roofs(det["silicon_profile"])
+    raise FileNotFoundError(f"Silicon profile not found: {profile_arg}")
+
+
+def cmd_live(args: argparse.Namespace) -> int:
+    from .live_monitor import (
+        DEFAULT_ENDPOINT_URL,
+        DEFAULT_INTERVAL_S,
+        DEFAULT_WEB_HOST,
+        DEFAULT_WEB_PORT,
+        DemoTelemetrySimulator,
+        LiveTelemetryCollector,
+        run_live_cli,
+        run_live_tui,
+        run_live_web,
+        validate_bind_host,
+        validate_bind_port,
+        validate_endpoint_url,
+    )
+
+    profile_arg = getattr(args, "profile", None)
+    if not profile_arg:
+        return int(run_live_cli(args))
+
+    try:
+        rf = _resolve_xray_silicon_roofs(str(profile_arg))
+        endpoint = validate_endpoint_url(str(getattr(args, "url", DEFAULT_ENDPOINT_URL)))
+        interval_s = float(getattr(args, "interval", DEFAULT_INTERVAL_S))
+        if interval_s <= 0.0:
+            raise ValueError(f"--interval must be > 0, got {interval_s!r}")
+        host = validate_bind_host(str(getattr(args, "host", DEFAULT_WEB_HOST)))
+        port = validate_bind_port(int(getattr(args, "port", DEFAULT_WEB_PORT)), allow_ephemeral=False)
+    except (OSError, ValueError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    if bool(getattr(args, "demo", False)):
+        sampler: Any = DemoTelemetrySimulator(endpoint_url=endpoint, interval_s=interval_s)
+    else:
+        roof_override = getattr(args, "roof", None)
+        sampler = LiveTelemetryCollector(
+            endpoint_url=endpoint,
+            target_pid=getattr(args, "pid", None),
+            roof_tok_s=roof_override,
+            ddr4_roof_gbps=max(1.0, float(rf.ram_gbps)),
+        )
+    try:
+        if bool(getattr(args, "web", False)):
+            return int(
+                run_live_web(
+                    sampler,
+                    host=host,
+                    port=port,
+                    interval_s=interval_s,
+                    open_browser=bool(getattr(args, "open_browser", False)),
+                )
+            )
+        return int(
+            run_live_tui(
+                sampler,
+                interval_s=interval_s,
+                once=bool(getattr(args, "once", False)),
+                json_stream=bool(getattr(args, "json_stream", False)),
+                no_color=bool(getattr(args, "no_color", False)),
+                width=int(getattr(args, "width", 72)),
+            )
+        )
+    finally:
+        if hasattr(sampler, "close"):
+            sampler.close()
+
+
+def _parse_measured_ops_arg(raw: str | None) -> dict[str, float] | None:
+    if not raw:
+        return None
+    s = str(raw).strip()
+    if not s:
+        return None
+    p = Path(s)
+    if p.exists():
+        if not p.is_file():
+            raise ValueError(f"Expected JSON file for --measured-ops-json: {raw}")
+        obj = json.loads(p.read_text(encoding="utf-8"))
+    elif s.startswith("{"):
+        obj = json.loads(s)
+    else:
+        raise FileNotFoundError(f"Measured ops JSON file not found: {raw}")
+    if not isinstance(obj, dict):
+        raise ValueError("--measured-ops-json must decode to a JSON object")
+    out: dict[str, float] = {}
+    for k, v in obj.items():
+        if v is None or isinstance(v, bool):
+            continue
+        out[str(k)] = float(v)
+    return out or None
+
+
+def cmd_layer_xray(args: argparse.Namespace) -> int:
+    from dataclasses import asdict
+
+    from .layer_model import (
+        BUILTIN_PRESETS,
+        analyze_layer_xray,
+        render_xray_html,
+        render_xray_terminal,
+        xray_to_json,
+    )
+
+    try:
+        demo = bool(getattr(args, "demo", False))
+        preset_arg = getattr(args, "preset", None)
+        model_arg = getattr(args, "model", None)
+        profile_arg = getattr(args, "profile", None)
+        ctx_len = getattr(args, "context_len", None)
+        n_slots = getattr(args, "n_slots", None)
+        prompt_len = int(getattr(args, "prompt_len", 512) or 512)
+        ngl_ovr = getattr(args, "ngl", None)
+        mc_ovr = getattr(args, "moe_cache_mib", None)
+        measured_tps = getattr(args, "measured_tps", None)
+        measured_ops = _parse_measured_ops_arg(getattr(args, "measured_ops_json", None))
+        use_cg = not bool(getattr(args, "no_cuda_graph", False))
+
+        if model_arg and (preset_arg or demo):
+            raise ValueError("Specify either --model or --preset/--demo, not both")
+
+        if demo or preset_arg:
+            key = str(preset_arg or "gemma4-26b-mtp").strip().lower()
+            if key not in BUILTIN_PRESETS:
+                avail = ", ".join(sorted(BUILTIN_PRESETS))
+                raise ValueError(f"Unknown preset {key!r}; available: {avail}")
+            preset = BUILTIN_PRESETS[key]
+            model_d = dict(preset["model"])
+            if ctx_len is not None:
+                model_d["context_len"] = max(1, int(ctx_len))
+            if ngl_ovr is not None:
+                model_d["ngl"] = max(0, int(ngl_ovr))
+            if mc_ovr is not None:
+                model_d["moe_cache_mib"] = max(0.0, float(mc_ovr))
+            roofs_src: Any = _resolve_xray_silicon_roofs(profile_arg) if profile_arg else preset["silicon"]
+            eff_tps = preset.get("measured_tok_s") if measured_tps is None else float(measured_tps)
+            preset_id = key
+        elif model_arg:
+            ms = str(model_arg).strip()
+            roofs_src = _resolve_xray_silicon_roofs(profile_arg)
+            eff_tps = float(measured_tps) if measured_tps is not None else None
+            if ms.startswith("hf://") or "huggingface.co/" in ms.lower():
+                from .model_fit import inspect_remote_hf_model
+
+                spec = inspect_remote_hf_model(ms)
+                model_d = asdict(spec)
+                model_d["is_sparse_moe"] = bool(spec.is_sparse_moe)
+                model_d["context_len"] = int(ctx_len) if ctx_len is not None else min(32768, int(spec.native_ctx or 8192))
+                preset_id = str(spec.model_name)
+            else:
+                mp = Path(ms)
+                if not mp.is_file():
+                    raise FileNotFoundError(f"Model GGUF not found: {ms}")
+                from .optimize import read_gguf_model_geometry
+
+                geom = read_gguf_model_geometry(mp, ctx_override=ctx_len)
+                wl = geom.workload
+                model_d = {
+                    "name": wl.model_name,
+                    "n_layers": wl.n_layers,
+                    "n_embd": wl.d_model,
+                    "n_head": max(1, wl.d_model // 128),
+                    "kv_elems_per_layer_per_token": wl.kv_elems_per_layer_per_token,
+                    "n_expert": wl.expert_count,
+                    "n_expert_used": wl.experts_active,
+                    "is_moe": wl.is_sparse_moe,
+                    "n_ssm_layers": wl.n_recurrent_layers,
+                    "n_kv_layers": wl.n_kv_layers,
+                    "n_swa_layers": wl.n_swa_layers,
+                    "sliding_window": wl.sliding_window,
+                    "quant": wl.weight_dtype,
+                    "context_len": int(ctx_len) if ctx_len is not None else int(wl.ctx_size),
+                    "total_weight_mib": wl.total_weight_mib,
+                    "shared_weight_mib": wl.shared_weight_mib,
+                    "expert_weight_mib": wl.expert_weight_mib,
+                    "embed_lm_head_mib": wl.token_embd_mib,
+                    "mrc_gamma": wl.routing_correlation_gamma,
+                }
+                preset_id = mp.name
+            if ngl_ovr is not None:
+                model_d["ngl"] = max(0, int(ngl_ovr))
+            if mc_ovr is not None:
+                model_d["moe_cache_mib"] = max(0.0, float(mc_ovr))
+        else:
+            print(
+                "ERROR: provide --demo, --preset <name>, or --model <path.gguf|hf://...>",
+                file=sys.stderr,
+            )
+            return 2
+
+        report = analyze_layer_xray(
+            model_d,
+            roofs_src,
+            preset_id=preset_id,
+            n_slots=int(n_slots) if n_slots is not None else None,
+            prompt_len=prompt_len,
+            measured_tok_s=eff_tps,
+            measured_ops_ms=measured_ops,
+            measured_ddr4_gbps=getattr(args, "measured_ddr4_gbps", None),
+            measured_pcie_gbps=getattr(args, "measured_pcie_gbps", None),
+            measured_gpu_idle_ms=getattr(args, "measured_gpu_idle_ms", None),
+            measured_moe_hit_rate=getattr(args, "measured_moe_hit_rate", None),
+            measured_joules_per_tok=getattr(args, "measured_j_per_tok", None),
+            use_cuda_graph=use_cg,
+        )
+
+        if getattr(args, "html", None):
+            _atomic_write_text(args.html, render_xray_html(report), mode=0o644)
+
+        if getattr(args, "json", False):
+            print(xray_to_json(report), end="")
+        else:
+            width = int(getattr(args, "width", 74) or 74)
+            print(render_xray_terminal(report, width=width), end="")
+    except (OSError, ValueError, KeyError, json.JSONDecodeError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    return 0
+
+
+def _resolve_prog_name() -> str:
+    """Resolve dynamic CLI program name from sys.argv[0] (defaulting to 'rooflab')."""
+    argv0 = sys.argv[0] if sys.argv else ""
+    if argv0:
+        p = Path(argv0)
+        stem = p.stem.lower()
+        parts_low = [part.lower() for part in p.parts]
+        if stem.startswith("rooflab") or "rooflab" in parts_low:
+            return "rooflab"
+        if stem.startswith("orion-opt-lab") or "orion_opt_lab" in parts_low:
+            return "orion-opt-lab"
+    return "rooflab"
+
+
 def build_parser() -> argparse.ArgumentParser:
     from .doe_tuner import PRESET_FACTOR_SPACES
-    from .perf_gate import DEFAULT_VRAM_POLL_INTERVAL_MS, MIN_WARMUP_TOKENS_T2_FLOOR
     from .roofline_probe import BUILTIN_PROFILES
     from .vn_framework import REFERENCE_WORKLOADS, VN_PROFILES
 
-    p = argparse.ArgumentParser(prog="orion-opt-lab", description="Portable Multi-Hardware Roofline & GGUF WSP Lab")
+    default_vram_poll_ms = 500
+    min_warmup_tokens_t2_floor = 128
+
+    p = argparse.ArgumentParser(
+        prog=_resolve_prog_name(),
+        description="Portable Multi-Hardware Roofline & GGUF WSP Lab",
+    )
+    p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     pi = sub.add_parser("inspect", help="Read-only GGUF Weight-Space forensic inspection")
@@ -1697,6 +1976,7 @@ def build_parser() -> argparse.ArgumentParser:
     pp.add_argument("--test-backend-ops", dest="test_backend_ops", help="Path to test-backend-ops binary or build dir")
     pp.add_argument(
         "--llama-bench",
+        "--compare-llama-bench",
         action="append",
         dest="llama_bench",
         help="Path to llama-bench binary or build dir (repeatable for backend A/B)",
@@ -1828,7 +2108,7 @@ def build_parser() -> argparse.ArgumentParser:
     pfr.add_argument(
         "--sample-interval-ms",
         type=int,
-        default=DEFAULT_VRAM_POLL_INTERVAL_MS,
+        default=default_vram_poll_ms,
         help="Observer-safe telemetry/VRAM poll interval in ms (default: 500)",
     )
     pfr.add_argument("--model-gib", type=float, help="Optional model weight size in GiB for page-cache headroom preflight")
@@ -1839,8 +2119,8 @@ def build_parser() -> argparse.ArgumentParser:
     pff.add_argument("--tier", choices=["tier1", "tier2"], default="tier1")
     pff.add_argument("--ctx", type=int, default=32768)
     pff.add_argument("--pairs", type=int, help="Override A/B pair count (default: 4)")
-    pff.add_argument("--warmup-tokens", type=int, default=MIN_WARMUP_TOKENS_T2_FLOOR)
-    pff.add_argument("--vram-poll-ms", type=int, default=DEFAULT_VRAM_POLL_INTERVAL_MS)
+    pff.add_argument("--warmup-tokens", type=int, default=min_warmup_tokens_t2_floor)
+    pff.add_argument("--vram-poll-ms", type=int, default=default_vram_poll_ms)
     pff.add_argument("--vendor-temp", type=float, help="Override vendor sampling probe temperature")
     pff.add_argument("--vendor-top-k", type=int, help="Override vendor sampling probe top_k")
     pff.add_argument("--vendor-seed", type=int, help="Override vendor sampling probe seed")
@@ -1950,7 +2230,7 @@ def build_parser() -> argparse.ArgumentParser:
     pg.add_argument(
         "--warmup-tokens",
         type=int,
-        default=MIN_WARMUP_TOKENS_T2_FLOOR,
+        default=min_warmup_tokens_t2_floor,
         help="Warmup token floor recorded in gate report (clamped >= 128)",
     )
     pg.add_argument("--model-gib", type=float, help="Optional model size in GiB for page-cache headroom check")
@@ -2221,14 +2501,21 @@ def build_parser() -> argparse.ArgumentParser:
         "autopilot",
         help="1-Command Cross-Hardware Autonomous Optimizer (Discovery -> Physics Plan -> Optional Sweep/AB -> Artifacts)",
     )
-    pau.add_argument("--model", help="Path to target .gguf model (read-only GGUF geometry parse)")
+    pau.add_argument("--model", help="Path to target .gguf model or hf:// URI (read-only geometry parse)")
+    pau.add_argument("--hf", help="Optional remote hf:// or HuggingFace URI (.gguf or safetensors repo)")
     pau.add_argument(
         "--workload",
         choices=sorted(REFERENCE_WORKLOADS.keys()),
-        help="Optional built-in reference workload preset if --model is omitted",
+        help="Optional built-in reference workload preset if --model and --hf are omitted",
     )
     pau.add_argument("--drafter", help="Optional path to drafter .gguf model for speculative decoding")
     pau.add_argument("--llama-server", help="Optional path to llama-server binary (used in --run-ab & run_optimized.sh)")
+    pau.add_argument(
+        "--orion-fork",
+        action="store_true",
+        default=False,
+        help="Emit Orion llama.cpp fork flags (--moe-cache-mib, --spec-type, --spec-draft-n-max)",
+    )
     pau.add_argument(
         "--profile",
         default="auto",
@@ -2306,6 +2593,12 @@ def build_parser() -> argparse.ArgumentParser:
     pba.add_argument("--max-tokens", type=int, default=128, help="Max output tokens per request (default: 128)")
     pba.add_argument("--rounds", type=int, default=1, help="Timed rounds per concurrency level (default: 1)")
     pba.add_argument("--warmup", type=int, default=1, help="Warmup requests before sweep (default: 1)")
+    pba.add_argument(
+        "--cache-mode",
+        choices=["cold", "warm"],
+        default="cold",
+        help="Prompt prefix cache mode: cold (unique per-run salt) or warm (exact prompt reuse) (default: cold)",
+    )
     pba.add_argument("--no-mem-poll", action="store_true", help="Disable background NVML/AMD sysfs memory polling")
     pba.add_argument("--json", action="store_true", help="Print strict finite JSON report to stdout")
     pba.add_argument("--out", help="Optional path to save strict finite JSON report")
@@ -2341,6 +2634,53 @@ def build_parser() -> argparse.ArgumentParser:
     pcard.add_argument("--title", help="Optional custom scorecard title")
     pcard.add_argument("--theme", choices=["light", "dark"], default="light", help="Color theme (default: light)")
     pcard.set_defaults(func=cmd_card)
+
+    plive = sub.add_parser(
+        "live",
+        help="Realtime Physical Limits Visualizer (ANSI terminal TUI & --web offline SSE dashboard)",
+    )
+    plive.add_argument("--url", "--endpoint", dest="url", default="http://127.0.0.1:8081", help="Inference engine base URL (default: http://127.0.0.1:8081)")
+    plive.add_argument("--web", action="store_true", help="Launch offline single-file HTML5/Canvas/SSE dashboard on 127.0.0.1")
+    plive.add_argument("--host", default="127.0.0.1", help="Web server bind address for --web (default: 127.0.0.1)")
+    plive.add_argument("--port", type=int, default=8765, help="Web server port for --web (default: 8765)")
+    plive.add_argument("--interval", type=float, default=0.5, help="Telemetry sampling interval in seconds (default: 0.5)")
+    plive.add_argument("--profile", default=None, help="Optional silicon_profile_v4.json path or profile name for DDR4/roof normalization")
+    plive.add_argument("--demo", action="store_true", help="Run deterministic Orion P52 gemma4-26b-mtp telemetry simulator")
+    plive.add_argument("--once", action="store_true", help="Print one frame and exit without clearing screen")
+    plive.add_argument("--json-stream", "--json", dest="json_stream", action="store_true", help="Emit NDJSON LiveFrame stream lines")
+    plive.add_argument("--no-color", action="store_true", help="Disable ANSI color escape sequences in terminal TUI")
+    plive.add_argument("--pid", type=int, default=None, help="Optional server PID for /proc/<pid>/status VmRSS/VmSwap tracking")
+    plive.add_argument("--roof", type=float, default=None, help="Optional physical decode roof (tok/s) override")
+    plive.add_argument("--width", type=int, default=72, help="TUI width in columns (default: 72)")
+    plive.add_argument("--open", dest="open_browser", action="store_true", help="Attempt to open browser when running --web")
+    plive.set_defaults(func=cmd_live)
+
+    def _add_xray_parser(cmd_name: str, desc: str) -> None:
+        px = sub.add_parser(cmd_name, help=desc)
+        px.add_argument("--demo", action="store_true", help="Run built-in gemma4-26b-mtp 5-layer physical demo")
+        px.add_argument("--preset", default=None, help="Built-in 5-layer preset (e.g. gemma4-26b-mtp, gemma4-e2b-mtp, lfm3-1.7b-dflash, rtx3090-llama3-8b, m4max-qwen-32b)")
+        px.add_argument("--model", default=None, help="Path to local .gguf or remote hf:// URI (via model_fit)")
+        px.add_argument("--profile", default=None, help="Silicon profile JSON path or name (auto, p52, rtx3090, strix-halo, apple, m4max)")
+        px.add_argument("--context-len", type=int, default=None, help="Override context length for KV cache & crossover analysis")
+        px.add_argument("--n-slots", type=int, default=None, help="Override concurrent serving slots")
+        px.add_argument("--prompt-len", type=int, default=512, help="Prompt length for 2D prefill roofline (default: 512)")
+        px.add_argument("--ngl", type=int, default=None, help="Override GPU layer count (-ngl)")
+        px.add_argument("--moe-cache-mib", type=float, default=None, help="Override GPU MoE expert hot-cache size in MiB")
+        px.add_argument("--no-cuda-graph", action="store_true", help="Model launch overhead without CUDA Graph replay")
+        px.add_argument("--measured-tps", type=float, default=None, help="Observed end-to-end decode throughput (tok/s) for residual attribution")
+        px.add_argument("--measured-ops-json", default=None, help="Path or JSON string mapping per-op buckets (attn_kv, moe_cpu, topk, ...)")
+        px.add_argument("--measured-ddr4-gbps", type=float, default=None, help="Measured host DDR4 bandwidth (GB/s)")
+        px.add_argument("--measured-pcie-gbps", type=float, default=None, help="Measured PCIe transfer bandwidth (GB/s)")
+        px.add_argument("--measured-gpu-idle-ms", type=float, default=None, help="Measured GPU idle gap / launch latency (ms/tok)")
+        px.add_argument("--measured-moe-hit-rate", type=float, default=None, help="Measured MoE cache hit ratio [0..1]")
+        px.add_argument("--measured-j-per-tok", type=float, default=None, help="Measured RAPL energy per token (J/tok)")
+        px.add_argument("--width", type=int, default=74, help="Terminal output box width (default: 74)")
+        px.add_argument("--html", default=None, help="Write standalone dark-mode HTML+SVG X-Ray report to path")
+        px.add_argument("--json", action="store_true", help="Print strict finite JSON X-Ray report to stdout")
+        px.set_defaults(func=cmd_layer_xray)
+
+    _add_xray_parser("explain", "5-Layer Physical Model explanation for a model, preset, or --demo")
+    _add_xray_parser("xray", "5-Layer Physical X-Ray + measured residual attribution & offline HTML+SVG export")
 
     return p
 

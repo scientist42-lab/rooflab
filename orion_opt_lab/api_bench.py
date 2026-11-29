@@ -20,8 +20,12 @@ from __future__ import annotations
 
 import concurrent.futures
 import http.client
+import ipaddress
 import json
 import math
+import os
+import re
+import socket
 import statistics
 import threading
 import time
@@ -31,6 +35,17 @@ from pathlib import Path
 from typing import Any, Sequence
 
 API_BENCH_SCHEMA_VERSION = "1.0.0"
+
+_MAX_JSON_READ_BYTES = 2 * 1024 * 1024
+_MAX_ERR_READ_BYTES = 4096
+_MAX_SSE_BYTES = 16 * 1024 * 1024
+_MAX_SSE_LINE_BYTES = 65536
+_MAX_CONCURRENCY = 256
+_MAX_ROUNDS = 100
+_MAX_WARMUP = 32
+_MAX_TOKENS_CAP = 16384
+_BURST_DELTA_MS = 2.0
+_CARD_DIR_RE = re.compile(r"card[0-9]+")
 
 DEFAULT_BENCH_PROMPTS: tuple[str, ...] = (
     "Explain how memory bandwidth limits single-stream transformer decoding and summarize three mitigation techniques in concise bullet points.",
@@ -61,6 +76,10 @@ class StreamSample:
     itl_ms_samples: list[float] = field(default_factory=list)
     token_source: str = "usage.completion_tokens"
     error: str = ""
+    step_cycle_ms_samples: list[float] = field(default_factory=list)
+    speculative_burst_detected: bool = False
+    server_predicted_ms_per_tok: float | None = None
+    server_prompt_ms_per_tok: float | None = None
 
 
 @dataclass
@@ -80,6 +99,31 @@ class ConcurrencyLevelSummary:
     per_stream_decode_tps: float
     aggregate_tps: float
     scaling_vs_c1: float | None = None
+    itl_p99_ms: float = 0.0
+    step_cycle_p50_ms: float = 0.0
+    step_cycle_p95_ms: float = 0.0
+    speculative_burst_detected: bool = False
+    server_predicted_ms_per_tok: float | None = None
+
+
+def coalesce_step_cycles_ms(itl_ms: Sequence[float], burst_threshold_ms: float = _BURST_DELTA_MS) -> list[float]:
+    """Coalesce consecutive <2.0 ms speculative-burst chunk deltas into verify step-cycle latencies."""
+    if not itl_ms:
+        return []
+    cycles: list[float] = []
+    acc = 0.0
+    for raw_dt in itl_ms:
+        dt = max(0.0, float(raw_dt))
+        acc += dt
+        if dt >= burst_threshold_ms:
+            cycles.append(round(acc, 3))
+            acc = 0.0
+    if acc > 0.0:
+        if cycles:
+            cycles[-1] = round(cycles[-1] + acc, 3)
+        else:
+            cycles.append(round(acc, 3))
+    return cycles
 
 
 def _percentile(values: Sequence[float], pct: float) -> float:
@@ -113,7 +157,9 @@ def read_amd_sysfs_memory_mib(drm_sysfs_root: str | Path = "/sys/class/drm") -> 
     if not root.is_dir():
         return None
     mib = 1024.0 * 1024.0
-    for card in sorted(root.glob("card*")):
+    for card in sorted(root.iterdir()):
+        if not card.is_dir() or not _CARD_DIR_RE.fullmatch(card.name):
+            continue
         dev = card / "device"
         v_used_p = dev / "mem_info_vram_used"
         g_used_p = dev / "mem_info_gtt_used"
@@ -134,8 +180,13 @@ def read_amd_sysfs_memory_mib(drm_sysfs_root: str | Path = "/sys/class/drm") -> 
         g_tot = _read_mib(dev / "mem_info_gtt_total")
         if v_used is None and g_used is None:
             continue
-        used_eff = (v_used or 0.0) + (g_used or 0.0) if (g_tot is not None and (v_tot or 0.0) < g_tot) else (v_used or g_used or 0.0)
-        tot_eff = max(v_tot or 0.0, g_tot or 0.0)
+        is_unified = g_tot is not None and (v_tot or 0.0) < g_tot
+        if is_unified:
+            used_eff = (v_used or 0.0) + (g_used or 0.0)
+            tot_eff = (v_tot or 0.0) + (g_tot or 0.0)
+        else:
+            used_eff = v_used if v_used is not None else (g_used or 0.0)
+            tot_eff = v_tot if v_tot is not None else (g_tot or 0.0)
         free_eff = max(0.0, tot_eff - used_eff) if tot_eff > 0.0 else 0.0
         return {
             "vram_used_mib": float(v_used or 0.0),
@@ -231,18 +282,76 @@ class _MemorySampler:
         }
 
 
+def _is_loopback_host(host: str) -> bool:
+    h = host.strip().lower().rstrip(".")
+    if h in ("localhost", "localhost.localdomain"):
+        return True
+    try:
+        ip = ipaddress.ip_address(h)
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        return bool(ip.ipv4_mapped.is_loopback)
+    return bool(ip.is_loopback)
+
+
 def _parse_endpoint(url: str) -> tuple[str, str, int, str]:
-    raw = url.strip().rstrip("/")
-    if not raw.startswith(("http://", "https://")):
+    raw_input = str(url)
+    if re.search(r"[\x00-\x1f\x7f]", raw_input):
+        raise ValueError("Endpoint URL must not contain ASCII control characters")
+    raw = raw_input.strip().rstrip("/")
+    if not raw:
+        raise ValueError("Endpoint URL must not be empty")
+    if "://" in raw:
+        scheme_part = raw.split("://", 1)[0].lower()
+        if scheme_part not in ("http", "https"):
+            raise ValueError(f"Unsupported endpoint URL scheme {scheme_part!r}; expected http:// or https://")
+    elif re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:(?!\d+(?:/|$))", raw):
+        raise ValueError(f"Unsupported endpoint URL scheme in {url!r}; expected http:// or https://")
+    else:
         raw = "http://" + raw
+
     parsed = urllib.parse.urlparse(raw)
     scheme = parsed.scheme.lower()
-    host = parsed.hostname or "127.0.0.1"
-    port = parsed.port or (443 if scheme == "https" else 80)
+    if scheme not in ("http", "https"):
+        raise ValueError(f"Unsupported endpoint URL scheme {scheme!r}")
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise ValueError("Endpoint URL must not contain embedded user credentials")
+    host = parsed.hostname
+    if not host or not host.strip() or any(ch.isspace() for ch in host):
+        raise ValueError(f"Endpoint URL requires a valid non-empty hostname: {url!r}")
+    try:
+        raw_port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"Invalid port in endpoint URL {url!r}: {exc}") from exc
+    if raw_port is not None:
+        if raw_port < 1 or raw_port > 65535:
+            raise ValueError(f"Endpoint port out of range [1, 65535]: {raw_port}")
+        port = raw_port
+    else:
+        port = 443 if scheme == "https" else 80
     base_path = parsed.path.rstrip("/")
     if base_path.endswith("/chat/completions"):
         base_path = base_path[: -len("/chat/completions")]
     return scheme, host, port, base_path
+
+
+def _validate_api_key(
+    scheme: str,
+    host: str,
+    api_key: str | None,
+    *,
+    allow_insecure_http: bool = False,
+) -> None:
+    if api_key is None:
+        return
+    if re.search(r"[\x00-\x1f\x7f]", api_key):
+        raise ValueError("api_key must not contain ASCII control characters (CR/LF/NUL)")
+    if api_key and scheme == "http" and not _is_loopback_host(host) and not allow_insecure_http:
+        raise ValueError(
+            f"Refusing to send api_key over cleartext http:// to non-loopback host {host!r}; "
+            "use https:// or pass allow_insecure_http=True"
+        )
 
 
 def _make_connection(scheme: str, host: str, port: int, timeout: float) -> http.client.HTTPConnection:
@@ -251,16 +360,105 @@ def _make_connection(scheme: str, host: str, port: int, timeout: float) -> http.
     return http.client.HTTPConnection(host, port, timeout=timeout)
 
 
-def _auto_detect_model(url: str, api_key: str | None, timeout: float = 10.0) -> str:
+class _KeepAliveClient:
+    """Single-worker persistent HTTP/HTTPS Keep-Alive connection with safe 1-retry reconnect."""
+
+    def __init__(self, scheme: str, host: str, port: int, timeout: float) -> None:
+        self.scheme = scheme
+        self.host = host
+        self.port = port
+        self.timeout = timeout
+        self._conn: http.client.HTTPConnection | None = None
+        self.connect_count: int = 0
+        self.request_count: int = 0
+
+    def ensure_conn(self) -> http.client.HTTPConnection:
+        if self._conn is None:
+            conn = _make_connection(self.scheme, self.host, self.port, self.timeout)
+            try:
+                conn.connect()
+            except Exception:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                raise
+            if getattr(conn, "sock", None) is not None:
+                try:
+                    conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except OSError:
+                    pass
+            self._conn = conn
+            self.connect_count += 1
+        elif getattr(self._conn, "sock", None) is not None:
+            try:
+                self._conn.sock.settimeout(self.timeout)
+            except OSError:
+                pass
+        return self._conn
+
+    def request_and_getresponse(
+        self,
+        method: str,
+        path: str,
+        *,
+        body: bytes | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> tuple[http.client.HTTPConnection, http.client.HTTPResponse]:
+        req_headers = dict(headers or {})
+        req_headers.setdefault("Connection", "keep-alive")
+        transient = (
+            http.client.RemoteDisconnected,
+            http.client.BadStatusLine,
+            http.client.CannotSendRequest,
+            BrokenPipeError,
+            ConnectionResetError,
+        )
+        for attempt in range(2):
+            conn = self.ensure_conn()
+            try:
+                conn.request(method, path, body=body, headers=req_headers)
+                resp = conn.getresponse()
+                self.request_count += 1
+                return conn, resp
+            except transient:
+                self.close()
+                if attempt == 1:
+                    raise
+        raise RuntimeError("unreachable")  # pragma: no cover
+
+    def close(self) -> None:
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+            self._conn = None
+
+
+def _auto_detect_model(
+    url: str,
+    api_key: str | None,
+    timeout: float = 10.0,
+    *,
+    allow_insecure_http: bool = False,
+    client: _KeepAliveClient | None = None,
+) -> str:
     scheme, host, port, base_path = _parse_endpoint(url)
-    headers = {"Accept": "application/json"}
+    _validate_api_key(scheme, host, api_key, allow_insecure_http=allow_insecure_http)
+    headers = {"Accept": "application/json", "Connection": "keep-alive"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
-    conn = _make_connection(scheme, host, port, timeout)
+    own_client = client is None
+    ka = client if client is not None else _KeepAliveClient(scheme, host, port, timeout)
     try:
-        conn.request("GET", f"{base_path}/models", headers=headers)
-        resp = conn.getresponse()
-        body = resp.read()
+        _conn, resp = ka.request_and_getresponse("GET", f"{base_path}/models", headers=headers)
+        body = resp.read(_MAX_JSON_READ_BYTES + 1)
+        if len(body) > _MAX_JSON_READ_BYTES:
+            ka.close()
+            return "default"
+        if getattr(resp, "will_close", True) or not resp.isclosed():
+            ka.close()
         if resp.status == 200:
             data = json.loads(body.decode("utf-8")).get("data")
             if isinstance(data, list) and data:
@@ -268,9 +466,10 @@ def _auto_detect_model(url: str, api_key: str | None, timeout: float = 10.0) -> 
                 if isinstance(mid, str) and mid.strip():
                     return mid.strip()
     except Exception:
-        pass
+        ka.close()
     finally:
-        conn.close()
+        if own_client:
+            ka.close()
     return "default"
 
 
@@ -287,8 +486,11 @@ def _run_one_sse_request(
     timeout: float,
     api_key: str | None,
     include_stream_options: bool = True,
+    allow_insecure_http: bool = False,
+    client: _KeepAliveClient | None = None,
 ) -> StreamSample:
     scheme, host, port, base_path = _parse_endpoint(url)
+    _validate_api_key(scheme, host, api_key, allow_insecure_http=allow_insecure_http)
     payload: dict[str, Any] = {
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
@@ -303,24 +505,49 @@ def _run_one_sse_request(
     headers = {
         "Content-Type": "application/json",
         "Accept": "text/event-stream, application/json",
+        "Connection": "keep-alive",
     }
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
 
     body_bytes = json.dumps(payload).encode("utf-8")
-    conn = _make_connection(scheme, host, port, timeout)
+    own_client = client is None
+    ka = client if client is not None else _KeepAliveClient(scheme, host, port, timeout)
 
     t0 = time.perf_counter()
+    deadline = t0 + max(0.05, float(timeout))
     chunk_times: list[float] = []
     usage_completion_tokens: int | None = None
     timings_predicted_n: int | None = None
+    server_predicted_ms_per_tok: float | None = None
+    server_prompt_ms_per_tok: float | None = None
+
+    def _capture_timings(timings_obj: Any) -> None:
+        nonlocal timings_predicted_n, server_predicted_ms_per_tok, server_prompt_ms_per_tok
+        if not isinstance(timings_obj, dict):
+            return
+        pn = timings_obj.get("predicted_n")
+        if isinstance(pn, int) and not isinstance(pn, bool):
+            timings_predicted_n = int(pn)
+        pms = timings_obj.get("predicted_per_token_ms")
+        if isinstance(pms, (int, float)) and not isinstance(pms, bool) and math.isfinite(float(pms)):
+            server_predicted_ms_per_tok = float(pms)
+        prms = timings_obj.get("prompt_per_token_ms")
+        if isinstance(prms, (int, float)) and not isinstance(prms, bool) and math.isfinite(float(prms)):
+            server_prompt_ms_per_tok = float(prms)
 
     try:
-        conn.request("POST", f"{base_path}/chat/completions", body=body_bytes, headers=headers)
-        resp = conn.getresponse()
+        conn, resp = ka.request_and_getresponse(
+            "POST",
+            f"{base_path}/chat/completions",
+            body=body_bytes,
+            headers=headers,
+        )
         if resp.status == 400 and include_stream_options:
-            resp.read()
-            conn.close()
+            resp.read(_MAX_ERR_READ_BYTES)
+            if getattr(resp, "will_close", True) or not resp.isclosed():
+                ka.close()
+            rem_timeout = max(0.05, deadline - time.perf_counter())
             return _run_one_sse_request(
                 url=url,
                 model=model,
@@ -330,12 +557,16 @@ def _run_one_sse_request(
                 max_tokens=max_tokens,
                 temperature=temperature,
                 seed=seed,
-                timeout=timeout,
+                timeout=rem_timeout,
                 api_key=api_key,
                 include_stream_options=False,
+                allow_insecure_http=allow_insecure_http,
+                client=ka,
             )
         if resp.status != 200:
-            err_msg = resp.read().decode("utf-8", errors="replace")[:300]
+            err_msg = resp.read(_MAX_ERR_READ_BYTES).decode("utf-8", errors="replace")[:300]
+            if getattr(resp, "will_close", True) or not resp.isclosed():
+                ka.close()
             return StreamSample(
                 ok=False,
                 concurrency=concurrency,
@@ -349,26 +580,50 @@ def _run_one_sse_request(
 
         ctype = (resp.getheader("Content-Type") or "").lower()
         if "application/json" in ctype and "event-stream" not in ctype:
-            raw_json = json.loads(resp.read().decode("utf-8"))
+            raw_bytes = resp.read(_MAX_JSON_READ_BYTES + 1)
+            if len(raw_bytes) > _MAX_JSON_READ_BYTES:
+                raise ValueError(f"JSON response exceeded {_MAX_JSON_READ_BYTES}B cap")
+            raw_json = json.loads(raw_bytes.decode("utf-8"))
             t_end = time.perf_counter()
             chunk_times.append(t_end)
             usage = raw_json.get("usage") or {}
             if isinstance(usage.get("completion_tokens"), int):
                 usage_completion_tokens = int(usage["completion_tokens"])
-            timings = raw_json.get("timings") or {}
-            if isinstance(timings.get("predicted_n"), int):
-                timings_predicted_n = int(timings["predicted_n"])
+            _capture_timings(raw_json.get("timings"))
+            if getattr(resp, "will_close", True) or not resp.isclosed():
+                ka.close()
         else:
+            total_bytes = 0
+            events_seen = 0
+            max_events = max(1024, int(max_tokens) * 16)
+            saw_done = False
             while True:
-                raw_line = resp.readline()
+                remaining = deadline - time.perf_counter()
+                if remaining <= 0.0:
+                    raise TimeoutError(f"SSE stream exceeded overall wall-clock deadline ({timeout}s)")
+                if getattr(conn, "sock", None) is not None:
+                    try:
+                        conn.sock.settimeout(remaining)
+                    except OSError:
+                        pass
+                raw_line = resp.readline(_MAX_SSE_LINE_BYTES)
                 if not raw_line:
                     break
+                total_bytes += len(raw_line)
+                if total_bytes > _MAX_SSE_BYTES:
+                    raise ValueError(f"SSE stream exceeded {_MAX_SSE_BYTES}B cap")
+                if len(raw_line) >= _MAX_SSE_LINE_BYTES and not raw_line.endswith(b"\n"):
+                    raise ValueError(f"SSE line exceeded {_MAX_SSE_LINE_BYTES}B cap")
                 line = raw_line.decode("utf-8", errors="replace").strip()
                 if not line or not line.startswith("data:"):
                     continue
                 data_str = line[5:].strip()
                 if data_str == "[DONE]":
+                    saw_done = True
                     break
+                events_seen += 1
+                if events_seen > max_events:
+                    raise ValueError(f"SSE event count exceeded cap ({max_events})")
                 try:
                     ev = json.loads(data_str)
                 except json.JSONDecodeError:
@@ -387,11 +642,34 @@ def _run_one_sse_request(
                 if isinstance(usage, dict) and isinstance(usage.get("completion_tokens"), int):
                     usage_completion_tokens = int(usage["completion_tokens"])
 
-                timings = ev.get("timings")
-                if isinstance(timings, dict) and isinstance(timings.get("predicted_n"), int):
-                    timings_predicted_n = int(timings["predicted_n"])
+                _capture_timings(ev.get("timings"))
             t_end = time.perf_counter()
+            if getattr(resp, "will_close", True):
+                ka.close()
+            elif saw_done and not resp.isclosed():
+                while not resp.isclosed():
+                    rem = deadline - time.perf_counter()
+                    if rem <= 0.0:
+                        ka.close()
+                        break
+                    if getattr(conn, "sock", None) is not None:
+                        try:
+                            conn.sock.settimeout(min(0.25, rem))
+                        except OSError:
+                            pass
+                    tail_chunk = resp.read(4096)
+                    if not tail_chunk:
+                        break
+                    total_bytes += len(tail_chunk)
+                    if total_bytes > _MAX_SSE_BYTES:
+                        ka.close()
+                        break
+                if not resp.isclosed():
+                    ka.close()
+            elif not resp.isclosed():
+                ka.close()
     except Exception as exc:
+        ka.close()
         return StreamSample(
             ok=False,
             concurrency=concurrency,
@@ -403,7 +681,8 @@ def _run_one_sse_request(
             error=f"{type(exc).__name__}: {exc}",
         )
     finally:
-        conn.close()
+        if own_client:
+            ka.close()
 
     wall_s = max(t_end - t0, 1e-9)
     t_first = chunk_times[0] if chunk_times else t_end
@@ -434,6 +713,10 @@ def _run_one_sse_request(
     else:
         decode_tps = 0.0
 
+    step_cycles = coalesce_step_cycles_ms(itl_ms)
+    fast_frac = (sum(1 for dt in itl_ms if dt < _BURST_DELTA_MS) / float(len(itl_ms))) if itl_ms else 0.0
+    spec_burst = bool(itl_ms and fast_frac >= 0.25 and decode_tps < 300.0)
+
     return StreamSample(
         ok=True,
         concurrency=concurrency,
@@ -444,6 +727,14 @@ def _run_one_sse_request(
         decode_tps=round(decode_tps, 3),
         itl_ms_samples=[round(x, 3) for x in itl_ms],
         token_source=token_source,
+        step_cycle_ms_samples=step_cycles,
+        speculative_burst_detected=spec_burst,
+        server_predicted_ms_per_tok=round(server_predicted_ms_per_tok, 3)
+        if server_predicted_ms_per_tok is not None
+        else None,
+        server_prompt_ms_per_tok=round(server_prompt_ms_per_tok, 3)
+        if server_prompt_ms_per_tok is not None
+        else None,
     )
 
 
@@ -480,9 +771,17 @@ def classify_roofline_verdict(
         if len(ordered) >= 2 and c_lo.ttft_p50_ms > 0.0
         else None
     )
+    use_step_cycle = bool(c_lo.speculative_burst_detected and c_lo.step_cycle_p50_ms > 0.0)
+    effective_lo_p50 = c_lo.step_cycle_p50_ms if use_step_cycle else c_lo.itl_p50_ms
+    effective_lo_p95 = c_lo.step_cycle_p95_ms if use_step_cycle else c_lo.itl_p95_ms
+    effective_hi_p95 = (
+        c_hi.step_cycle_p95_ms
+        if (c_hi.speculative_burst_detected and c_hi.step_cycle_p95_ms > 0.0)
+        else c_hi.itl_p95_ms
+    )
     itl_jitter = (
-        round(c_lo.itl_p95_ms / max(1e-6, c_lo.itl_p50_ms), 3)
-        if c_lo.itl_p50_ms > 0.0
+        round(effective_lo_p95 / max(1e-6, effective_lo_p50), 3)
+        if effective_lo_p50 > 0.0
         else 1.0
     )
 
@@ -504,7 +803,7 @@ def classify_roofline_verdict(
         and c_hi.concurrency > c_lo.concurrency
         and (
             (scaling_ratio is not None and scaling_ratio < 0.85)
-            or (ttft_ratio is not None and ttft_ratio > 4.0 and c_hi.itl_p95_ms > 1.8 * max(1.0, c_lo.itl_p95_ms))
+            or (ttft_ratio is not None and ttft_ratio > 4.0 and effective_hi_p95 > 1.8 * max(1.0, effective_lo_p95))
         )
     ):
         return {
@@ -521,10 +820,11 @@ def classify_roofline_verdict(
 
     # 2. Dispatch / host-overhead bound (severe ITL tail spikes or host launch floor)
     if itl_jitter > 2.2 and (scaling_ratio is None or scaling_ratio < 1.35):
+        metric_lbl = "step-cycle" if use_step_cycle else "ITL"
         return {
             "verdict": "DISPATCH_OR_HOST_BOUND",
             "reason": (
-                f"High C={c_lo.concurrency} ITL tail jitter (p95/p50={itl_jitter:.2f}x) "
+                f"High C={c_lo.concurrency} {metric_lbl} tail jitter (p95/p50={itl_jitter:.2f}x) "
                 "indicates host scheduling, sampling, or kernel launch overhead."
             ),
             "scaling_ratio": scaling_ratio,
@@ -574,6 +874,18 @@ def classify_roofline_verdict(
     }
 
 
+def _bound_int(name: str, val: Any, lo: int, hi: int) -> int:
+    if isinstance(val, bool):
+        raise ValueError(f"{name} must be an integer in [{lo}, {hi}], got bool")
+    try:
+        iv = int(val)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be an integer in [{lo}, {hi}], got {val!r}") from exc
+    if iv < lo or iv > hi:
+        raise ValueError(f"{name}={iv} out of bounds [{lo}, {hi}]")
+    return iv
+
+
 def run_api_bench(
     url: str = "http://127.0.0.1:8081/v1",
     *,
@@ -592,14 +904,45 @@ def run_api_bench(
     device_index: int = 0,
     drm_sysfs_root: str | Path = "/sys/class/drm",
     graph_vram_floor_mib: float = 144.0,
+    allow_insecure_http: bool = False,
+    cache_mode: str = "cold",
 ) -> dict[str, Any]:
     """Run an OpenAI-compatible SSE concurrency sweep with live memory polling and Roofline verdict."""
+    scheme, host, port, _base_path = _parse_endpoint(url)
+    _validate_api_key(scheme, host, api_key, allow_insecure_http=allow_insecure_http)
+
+    cache_mode_norm = str(cache_mode).strip().lower()
+    if cache_mode_norm not in ("cold", "warm"):
+        raise ValueError(f"cache_mode must be 'cold' or 'warm', got {cache_mode!r}")
+
+    rounds_i = _bound_int("rounds", rounds, 1, _MAX_ROUNDS)
+    warmup_i = _bound_int("warmup", warmup, 0, _MAX_WARMUP)
+    max_tokens_i = _bound_int("max_tokens", max_tokens, 1, _MAX_TOKENS_CAP)
+    timeout_f = float(timeout)
+    if not math.isfinite(timeout_f) or timeout_f <= 0.0:
+        raise ValueError(f"timeout must be a positive finite float, got {timeout!r}")
+
+    conc_vals = [_bound_int("concurrency", c, 1, _MAX_CONCURRENCY) for c in concurrency]
+    if not conc_vals:
+        raise ValueError("concurrency must contain at least one level in [1, 256]")
+    levels_clean = sorted(set(conc_vals))
+
     norm_url = url.strip().rstrip("/")
-    resolved_model = model or _auto_detect_model(norm_url, api_key=api_key, timeout=min(15.0, timeout))
+    shared_client = _KeepAliveClient(scheme, host, port, timeout_f)
+    resolved_model = model or _auto_detect_model(
+        norm_url,
+        api_key=api_key,
+        timeout=min(15.0, timeout_f),
+        allow_insecure_http=allow_insecure_http,
+        client=shared_client,
+    )
     prompt_list = list(prompts) if prompts else list(DEFAULT_BENCH_PROMPTS)
-    levels_clean = sorted({max(1, int(c)) for c in concurrency})
-    if not levels_clean:
-        levels_clean = [1]
+    run_salt = os.urandom(4).hex()
+
+    def _format_prompt(base_prompt: str, tag: str) -> str:
+        if cache_mode_norm == "cold":
+            return f"[bench-run={run_salt}-{tag}] {base_prompt}"
+        return base_prompt
 
     sampler = _MemorySampler(
         enabled=poll_memory,
@@ -610,61 +953,106 @@ def run_api_bench(
     sampler.start()
 
     level_summaries: list[ConcurrencyLevelSummary] = []
+    prefix_cache_contaminated = False
+    diagnostics: list[str] = []
     try:
-        for w in range(max(0, int(warmup))):
+        for w in range(warmup_i):
             _ = _run_one_sse_request(
                 url=norm_url,
                 model=resolved_model,
-                prompt=prompt_list[w % len(prompt_list)],
+                prompt=_format_prompt(prompt_list[w % len(prompt_list)], f"w{w}"),
                 concurrency=1,
                 request_idx=w,
-                max_tokens=min(32, max_tokens),
+                max_tokens=min(32, max_tokens_i),
                 temperature=temperature,
                 seed=seed + w,
-                timeout=timeout,
+                timeout=timeout_f,
                 api_key=api_key,
+                allow_insecure_http=allow_insecure_http,
+                client=shared_client,
             )
 
         c1_agg_tps: float | None = None
         for conc in levels_clean:
             samples_for_c: list[StreamSample] = []
+            round_ttfts: list[list[float]] = []
+            slot_clients = [shared_client] + [
+                _KeepAliveClient(scheme, host, port, timeout_f) for _ in range(max(0, conc - 1))
+            ]
             t_level_start = time.perf_counter()
-            for r_idx in range(max(1, int(rounds))):
-                barrier = threading.Barrier(conc)
+            try:
+                for r_idx in range(rounds_i):
+                    barrier = threading.Barrier(conc)
 
-                def _worker(slot: int, rnd: int = r_idx) -> StreamSample:
-                    try:
-                        barrier.wait(timeout=10.0)
-                    except threading.BrokenBarrierError:
-                        pass
-                    req_id = rnd * conc + slot
-                    return _run_one_sse_request(
-                        url=norm_url,
-                        model=resolved_model,
-                        prompt=prompt_list[req_id % len(prompt_list)],
-                        concurrency=conc,
-                        request_idx=req_id,
-                        max_tokens=max_tokens,
-                        temperature=temperature,
-                        seed=seed + req_id,
-                        timeout=timeout,
-                        api_key=api_key,
-                    )
+                    def _worker(slot: int, rnd: int = r_idx) -> StreamSample:
+                        try:
+                            barrier.wait(timeout=10.0)
+                        except threading.BrokenBarrierError:
+                            pass
+                        req_id = rnd * conc + slot
+                        return _run_one_sse_request(
+                            url=norm_url,
+                            model=resolved_model,
+                            prompt=_format_prompt(
+                                prompt_list[req_id % len(prompt_list)],
+                                f"c{conc}-r{rnd}-i{req_id}",
+                            ),
+                            concurrency=conc,
+                            request_idx=req_id,
+                            max_tokens=max_tokens_i,
+                            temperature=temperature,
+                            seed=seed + req_id,
+                            timeout=timeout_f,
+                            api_key=api_key,
+                            allow_insecure_http=allow_insecure_http,
+                            client=slot_clients[slot],
+                        )
 
-                with concurrent.futures.ThreadPoolExecutor(max_workers=conc) as pool:
-                    futs = [pool.submit(_worker, s) for s in range(conc)]
-                    for fut in futs:
-                        samples_for_c.append(fut.result())
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=conc) as pool:
+                        futs = [pool.submit(_worker, s) for s in range(conc)]
+                        round_samples = [fut.result() for fut in futs]
+                    samples_for_c.extend(round_samples)
+                    round_ttfts.append([s.ttft_ms for s in round_samples if s.ok])
+            finally:
+                for extra_client in slot_clients[1:]:
+                    extra_client.close()
             level_wall_s = max(time.perf_counter() - t_level_start, 1e-9)
+
+            if cache_mode_norm == "cold" and rounds_i >= 2:
+                per_round_p50 = [_percentile(vals, 50.0) for vals in round_ttfts if vals]
+                if len(per_round_p50) >= 2 and per_round_p50[0] >= 20.0:
+                    r1_p50 = per_round_p50[0]
+                    if any(rk < 0.60 * r1_p50 for rk in per_round_p50[1:]):
+                        prefix_cache_contaminated = True
 
             ok_samples = [s for s in samples_for_c if s.ok]
             ttfts = [s.ttft_ms for s in ok_samples]
             all_itls = [x for s in ok_samples for x in s.itl_ms_samples]
+            all_step_cycles = [
+                x
+                for s in ok_samples
+                for x in (s.step_cycle_ms_samples or coalesce_step_cycles_ms(s.itl_ms_samples))
+            ]
             stream_tps = [s.decode_tps for s in ok_samples]
+            mean_stream_tps = statistics.mean(stream_tps) if stream_tps else 0.0
             tot_toks = sum(s.output_tokens for s in ok_samples)
             agg_tps = round(float(tot_toks) / level_wall_s, 2) if ok_samples else 0.0
             if c1_agg_tps is None and ok_samples and agg_tps > 0.0:
                 c1_agg_tps = agg_tps
+
+            fast_frac = (
+                sum(1 for dt in all_itls if dt < _BURST_DELTA_MS) / float(len(all_itls))
+                if all_itls
+                else 0.0
+            )
+            spec_burst_lvl = bool(
+                any(s.speculative_burst_detected for s in ok_samples)
+                or (all_itls and fast_frac >= 0.25 and mean_stream_tps < 300.0)
+            )
+            srv_pred_vals = [
+                s.server_predicted_ms_per_tok for s in ok_samples if s.server_predicted_ms_per_tok is not None
+            ]
+            srv_pred_mean = round(statistics.mean(srv_pred_vals), 3) if srv_pred_vals else None
 
             scale = round(agg_tps / c1_agg_tps, 3) if (c1_agg_tps and c1_agg_tps > 0.0 and ok_samples) else None
             level_summaries.append(
@@ -679,13 +1067,22 @@ def run_api_bench(
                     ttft_p95_ms=round(_percentile(ttfts, 95.0), 2),
                     itl_p50_ms=round(_percentile(all_itls, 50.0), 2),
                     itl_p95_ms=round(_percentile(all_itls, 95.0), 2),
-                    per_stream_decode_tps=round(statistics.mean(stream_tps), 2) if stream_tps else 0.0,
+                    per_stream_decode_tps=round(mean_stream_tps, 2),
                     aggregate_tps=agg_tps,
                     scaling_vs_c1=scale,
+                    itl_p99_ms=round(_percentile(all_itls, 99.0), 2),
+                    step_cycle_p50_ms=round(_percentile(all_step_cycles, 50.0), 2),
+                    step_cycle_p95_ms=round(_percentile(all_step_cycles, 95.0), 2),
+                    speculative_burst_detected=spec_burst_lvl,
+                    server_predicted_ms_per_tok=srv_pred_mean,
                 )
             )
     finally:
+        shared_client.close()
         mem_stats = sampler.stop()
+
+    if prefix_cache_contaminated:
+        diagnostics.append("PREFIX_CACHE_CONTAMINATED")
 
     verdict = classify_roofline_verdict(
         level_summaries,
@@ -698,9 +1095,12 @@ def run_api_bench(
         "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "url": norm_url,
         "model": resolved_model,
-        "max_tokens": int(max_tokens),
-        "rounds": int(rounds),
-        "warmup": int(warmup),
+        "cache_mode": cache_mode_norm,
+        "prefix_cache_contaminated": prefix_cache_contaminated,
+        "diagnostics": diagnostics,
+        "max_tokens": max_tokens_i,
+        "rounds": rounds_i,
+        "warmup": warmup_i,
         "memory": mem_stats,
         "roofline_verdict": verdict,
         "levels": [asdict(lv) for lv in level_summaries],
@@ -709,6 +1109,7 @@ def run_api_bench(
 
 def _clean_ascii(text: str) -> str:
     s = text.replace("\u2014", "-").replace("\u2013", "-").replace("\t", " ")
+    s = re.sub(r"[\x00-\x1f\x7f]+", " ", s)
     return s.encode("ascii", errors="replace").decode("ascii")
 
 
@@ -726,11 +1127,13 @@ def render_api_bench_table(report: dict[str, Any], *, max_width: int = 78) -> st
 
     mem = report.get("memory") or {}
     verd = report.get("roofline_verdict") or {}
+    cache_mode_s = str(report.get("cache_mode") or "cold")
+    diags = list(report.get("diagnostics") or [])
 
     lines: list[str] = [
         bar,
         _box_row(f"ORION API BENCH | {report.get('model', 'unknown')}"),
-        _box_row(f"Endpoint: {report.get('url', '')}  (max_tokens={report.get('max_tokens', 0)})"),
+        _box_row(f"Endpoint: {report.get('url', '')} (tok={report.get('max_tokens', 0)}, cache={cache_mode_s})"),
         bar,
         _box_row(f"{'Conc':>4} {'OK':>5} {'TTFT p50/95ms':>14} {'ITL p50/95ms':>13} {'Stream':>8} {'Agg t/s':>8} {'Scale':>6}"),
         bar,
@@ -738,7 +1141,10 @@ def render_api_bench_table(report: dict[str, Any], *, max_width: int = 78) -> st
     for lv in report.get("levels") or []:
         ok_s = f"{lv['requests_ok']}/{lv['requests_total']}"
         ttft_s = f"{float(lv['ttft_p50_ms']):.0f}/{float(lv['ttft_p95_ms']):.0f}"
-        itl_s = f"{float(lv['itl_p50_ms']):.1f}/{float(lv['itl_p95_ms']):.1f}"
+        if lv.get("speculative_burst_detected") and float(lv.get("step_cycle_p50_ms") or 0.0) > 0.0:
+            itl_s = f"{float(lv['step_cycle_p50_ms']):.1f}/{float(lv['step_cycle_p95_ms']):.1f}"
+        else:
+            itl_s = f"{float(lv['itl_p50_ms']):.1f}/{float(lv['itl_p95_ms']):.1f}"
         st_s = f"{float(lv['per_stream_decode_tps']):.1f}"
         ag_s = f"{float(lv['aggregate_tps']):.1f}"
         sc_s = f"{float(lv['scaling_vs_c1']):.2f}x" if lv.get("scaling_vs_c1") is not None else "-"
@@ -751,6 +1157,8 @@ def render_api_bench_table(report: dict[str, Any], *, max_width: int = 78) -> st
     mf = f"{mem['min_free_vram_mib']:.0f} MiB" if mem.get("min_free_vram_mib") is not None else "n/a"
     pg = f" GTT={mem['peak_gtt_mib']:.0f} MiB" if mem.get("peak_gtt_mib") is not None else ""
     lines.append(_box_row(f"Memory ({mem.get('poller_source', 'n/a')}): PeakVRAM={pv} MinFree={mf}{pg}"))
+    if diags:
+        lines.append(_box_row(f"Diagnostics: {', '.join(str(d) for d in diags)}"))
     lines.append(_box_row(f"Roofline Verdict: {verd.get('verdict', 'UNKNOWN')}"))
     reason = str(verd.get("reason") or "")
     if reason:

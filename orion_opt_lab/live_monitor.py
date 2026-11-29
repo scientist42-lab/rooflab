@@ -1,0 +1,3614 @@
+"""Realtime Physical Limits Visualizer (`rooflab live` and `rooflab live --web`).
+
+Pure Python stdlib implementation (zero numpy, zero aiohttp/flask/rich/curses,
+Python 3.10+, cross-platform Linux/macOS/Windows, zero sudo, zero em/en-dashes).
+
+Provides:
+- LinuxPmuSampler: zero-sudo ctypes perf_event_open(2) reader for x86_64 Linux
+  uncore_imc DDR4 bandwidth and Intel RAPL CPU+DRAM power/energy counters.
+- NvmlSampler: zero-fork ctypes libnvidia-ml.so.1 telemetry + PCIe throughput
+  with safe nvidia-smi CSV fallback and mobile Pascal 0 mW power sanitization.
+- Linux /proc sampler: /proc/stat CPU %, /proc/meminfo RAM & swap,
+  /proc/<pid>/status VmRSS/VmSwap (SWAP_THRASH_ALARM), and /proc/<pid>/schedstat
+  CPU run vs OS wait-queue contention.
+- Engine live samplers: Prometheus (/metrics incl. llama.cpp, orion_layer_op_ms,
+  orion_moe_cache_*, vLLM, SGLang), llama.cpp /slots, and Ollama /api/ps.
+- DemoTelemetrySimulator: deterministic Orion P52 gemma4-26b-mtp simulator.
+- Renderer 1: 72-column ANSI terminal TUI (`render_tui_frame` / `run_live_tui`).
+- Renderer 2: Offline single-file HTML5/Canvas/SSE dashboard bound to 127.0.0.1.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import html
+import http.server
+import json
+import math
+import os
+import platform
+import re
+import socket
+import socketserver
+import struct
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import webbrowser
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Mapping, Sequence
+
+DEFAULT_ENDPOINT_URL: str = "http://127.0.0.1:8081"
+DEFAULT_WEB_HOST: str = "127.0.0.1"
+DEFAULT_WEB_PORT: int = 8765
+DEFAULT_INTERVAL_S: float = 1.0
+MAX_SAMPLER_TIMEOUT_S: float = 1.0
+MAX_HISTORY_POINTS: int = 60
+
+# Reference Orion P52 silicon limits used for live % normalization when profile is unknown.
+DEFAULT_HOST_DDR4_ROOF_GBPS: float = 36.71
+DEFAULT_PCIE_GEN3_X16_GBPS: float = 13.03
+
+SPARKLINE_CHARS: str = "▁▂▃▄▅▆▇█"
+
+VALID_SOURCE_MODES: frozenset[str] = frozenset({"live", "demo"})
+VALID_ENGINES: frozenset[str] = frozenset({"llamacpp", "vllm", "sglang", "ollama", "unknown"})
+VALID_LATENCY_SOURCES: frozenset[str] = frozenset({"measured_ops", "modeled", "estimated"})
+
+BOTTLENECK_CODES: tuple[str, ...] = (
+    "SWAP_THRASH_ALARM",
+    "THERMAL_THROTTLE",
+    "VRAM_PRESSURE",
+    "KV_CACHE_PRESSURE",
+    "DDR4_MOE_LIMIT",
+    "VRAM_BW_LIMIT",
+    "PCIE_LIMIT",
+    "LAUNCH_OVERHEAD",
+    "IDLE",
+    "BALANCED",
+)
+
+# NVML clock throttle bitmask constants (matches cuda/nvml.h)
+_NVML_REASON_SW_POWER_CAP = 0x04
+_NVML_REASON_HW_SLOWDOWN = 0x08
+_NVML_REASON_SW_THERMAL = 0x20
+_NVML_REASON_HW_THERMAL = 0x40
+_NVML_REASON_HW_POWER_BRAKE = 0x80
+_NVML_THERMAL_MASK = (
+    _NVML_REASON_HW_SLOWDOWN
+    | _NVML_REASON_SW_THERMAL
+    | _NVML_REASON_HW_THERMAL
+    | _NVML_REASON_HW_POWER_BRAKE
+)
+
+# Linux x86_64 perf_event_open(2) syscall number and flags
+_SYS_PERF_EVENT_OPEN_X86_64: int = 298
+_PERF_FLAG_FD_CLOEXEC: int = 8
+
+_PROM_LINE_RE = re.compile(
+    r"^([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{([^}]*)\})?\s+"
+    r"([-+]?(?:[0-9]*\.?[0-9]+(?:[eE][-+]?[0-9]+)?|nan|inf|NaN|Inf|NAN|INF))"
+    r"(?:\s+[-+]?[0-9]+)?\s*$"
+)
+_PROM_LABEL_RE = re.compile(r'([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*"((?:\\.|[^"\\])*)"')
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+_SECURITY_HEADERS: tuple[tuple[str, str], ...] = (
+    ("X-Content-Type-Options", "nosniff"),
+    (
+        "Content-Security-Policy",
+        "default-src 'none'; "
+        "script-src 'unsafe-inline'; "
+        "style-src 'unsafe-inline'; "
+        "img-src 'self' data:; "
+        "connect-src 'self'; "
+        "base-uri 'none'; "
+        "form-action 'none'; "
+        "frame-ancestors 'none'",
+    ),
+    ("X-Frame-Options", "DENY"),
+    ("Referrer-Policy", "no-referrer"),
+)
+
+# Module-level fallback CPU and schedstat tick caches keyed by resolved proc path.
+_PROC_CPU_PREV: dict[str, tuple[int, int]] = {}
+_PROC_SCHED_PREV: dict[str, tuple[int, int]] = {}
+_PROC_STATE_LOCK = threading.Lock()
+
+
+def _finite(val: Any, default: float = 0.0) -> float:
+    """Convert numeric input to a finite float, replacing NaN/Inf/None with default."""
+    if val is None or isinstance(val, bool):
+        return float(default)
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return float(default)
+    return f if math.isfinite(f) else float(default)
+
+
+def _opt_finite(val: Any) -> float | None:
+    """Convert optional numeric input to finite float or None."""
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _clamp(val: float, lo: float, hi: float) -> float:
+    return max(lo, min(hi, val))
+
+
+def _ascii_no_dashes(text: Any) -> str:
+    """Replace em/en-dashes with plain ASCII hyphens."""
+    return str(text).replace("\u2014", "-").replace("\u2013", "-")
+
+
+def _sanitize_json_obj(obj: Any) -> Any:
+    """Recursively ensure all floats are finite before JSON serialization."""
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else 0.0
+    if isinstance(obj, dict):
+        return {str(k): _sanitize_json_obj(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_json_obj(v) for v in obj]
+    return obj
+
+
+def _percentile(values: Sequence[float], pct: float) -> float | None:
+    """Linear-interpolated percentile over finite numeric sequence."""
+    clean = sorted(float(v) for v in values if math.isfinite(float(v)) and float(v) > 0.0)
+    if not clean:
+        return None
+    if len(clean) == 1:
+        return round(clean[0], 2)
+    rank = _clamp(pct / 100.0, 0.0, 1.0) * (len(clean) - 1)
+    lo = int(math.floor(rank))
+    hi = min(len(clean) - 1, lo + 1)
+    frac = rank - lo
+    return round(clean[lo] + (clean[hi] - clean[lo]) * frac, 2)
+
+
+# ---------------------------------------------------------------------------
+# 1. URL & Bind Validation
+# ---------------------------------------------------------------------------
+
+
+def parse_endpoint_url(url: str) -> tuple[str, str, int, str]:
+    """Validate an http/https endpoint URL and return (scheme, host, port, base_path)."""
+    if not isinstance(url, str):
+        raise ValueError("Endpoint URL must be a string")
+    if _CONTROL_CHAR_RE.search(url):
+        raise ValueError("Endpoint URL must not contain control characters")
+    raw = url.strip()
+    if not raw:
+        raise ValueError("Endpoint URL must not be empty")
+    if any(ch.isspace() for ch in raw):
+        raise ValueError("Endpoint URL must not contain whitespace")
+
+    parsed = urllib.parse.urlparse(raw)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https"):
+        raise ValueError(
+            f"Unsupported endpoint URL scheme {parsed.scheme!r}; only http:// and https:// are allowed"
+        )
+    if not parsed.netloc:
+        raise ValueError(f"Endpoint URL missing host: {url!r}")
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise ValueError("Endpoint URL must not contain embedded user credentials")
+    if parsed.query or parsed.fragment:
+        raise ValueError("Endpoint URL must not contain query parameters or fragments")
+
+    host = parsed.hostname
+    if not host or any(ch.isspace() for ch in host):
+        raise ValueError(f"Endpoint URL requires a valid hostname: {url!r}")
+    try:
+        raw_port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"Invalid port in endpoint URL {url!r}: {exc}") from exc
+
+    if raw_port is not None:
+        if raw_port < 1 or raw_port > 65535:
+            raise ValueError(f"Endpoint port out of range [1, 65535]: {raw_port}")
+        port = raw_port
+    else:
+        port = 443 if scheme == "https" else 80
+
+    base_path = parsed.path.rstrip("/")
+    return scheme, host, port, base_path
+
+
+def validate_endpoint_url(url: str) -> str:
+    """Validate and normalize an http/https endpoint URL without trailing slash."""
+    scheme, host, port, base_path = parse_endpoint_url(url)
+    host_fmt = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    is_default_port = (scheme == "http" and port == 80) or (scheme == "https" and port == 443)
+    netloc = host_fmt if is_default_port else f"{host_fmt}:{port}"
+    return f"{scheme}://{netloc}{base_path}"
+
+
+def _build_probe_url(base_url: str, route: str) -> str:
+    """Join an endpoint base URL with a health/metrics route safely."""
+    scheme, host, port, base_path = parse_endpoint_url(base_url)
+    root_path = base_path
+    for suffix in ("/v1/chat/completions", "/chat/completions", "/v1"):
+        if root_path.endswith(suffix):
+            root_path = root_path[: -len(suffix)]
+            break
+    host_fmt = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    rel = route if route.startswith("/") else f"/{route}"
+    return f"{scheme}://{host_fmt}:{port}{root_path}{rel}"
+
+
+def validate_bind_host(host: str) -> str:
+    """Validate web bind host string (defaults strictly to 127.0.0.1)."""
+    if not isinstance(host, str):
+        raise ValueError("Bind host must be a string")
+    cleaned = host.strip()
+    if not cleaned or _CONTROL_CHAR_RE.search(cleaned) or any(ch.isspace() for ch in cleaned):
+        raise ValueError(f"Invalid bind host: {host!r}")
+    return cleaned
+
+
+def validate_bind_port(port: int, *, allow_ephemeral: bool = True) -> int:
+    """Validate TCP port number for the local web dashboard."""
+    if isinstance(port, bool) or not isinstance(port, int):
+        raise ValueError(f"Port must be an integer, got {port!r}")
+    lo = 0 if allow_ephemeral else 1
+    if port < lo or port > 65535:
+        raise ValueError(f"Port out of range [{lo}, 65535]: {port}")
+    return port
+
+
+# ---------------------------------------------------------------------------
+# 2. Telemetry Dataclasses
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class BusLimits:
+    """Live physical memory, interconnect, thermal, power, and swap utilization."""
+
+    vram_bw_pct: float = 0.0
+    ram_bw_pct: float = 0.0
+    pcie_bw_pct: float = 0.0
+    vram_used_mib: float = 0.0
+    vram_total_mib: float = 0.0
+    ram_used_mib: float = 0.0
+    ram_total_mib: float = 0.0
+    swap_used_kb: int = 0
+    gpu_util_pct: float = 0.0
+    cpu_util_pct: float = 0.0
+    temp_c: float = 0.0
+    power_w: float | None = None
+    power_limit_w: float | None = None
+    thermal_throttled: bool = False
+    throttle_reasons: str = "None"
+    measured_ddr4_gbps: float | None = None
+    measured_pcie_gbps: float | None = None
+    cpu_pkg_w: float | None = None
+    dram_w: float | None = None
+    cpu_sched_wait_pct: float | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return _sanitize_json_obj(asdict(self))
+
+
+@dataclass
+class LatencyComponent:
+    """Single bucket in the 5-layer decode latency decomposition."""
+
+    label: str
+    ms: float
+    pct: float
+    layer: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return _sanitize_json_obj(asdict(self))
+
+
+@dataclass
+class LatencyBreakdown:
+    """5-layer latency attribution covering L3 MoE CPU through Residual."""
+
+    total_ms: float = 0.0
+    source: str = "estimated"
+    components: list[dict[str, Any]] = field(default_factory=list)
+    explained_pct: float = 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return _sanitize_json_obj(asdict(self))
+
+
+@dataclass
+class LiveFrame:
+    """Single JSON-serializable snapshot consumed by TUI and Web SSE renderers."""
+
+    timestamp: float
+    elapsed_s: float
+    source_mode: str
+    endpoint_url: str
+    engine_detected: str
+    active_model: str
+    requests_running: int
+    kv_cache_pct: float
+    tok_s_decode: float
+    tok_s_prompt: float
+    roof_tok_s: float
+    roof_pct: float
+    bus_limits: BusLimits
+    latency_breakdown: LatencyBreakdown
+    bottleneck_code: str
+    bottleneck_summary: str
+    next_win_hint: str
+    history_tok_s: list[float] = field(default_factory=list)
+    itl_p50_ms: float | None = None
+    itl_p95_ms: float | None = None
+    itl_p99_ms: float | None = None
+    joules_per_tok: float | None = None
+    tok_s_per_watt: float | None = None
+    gpu_idle_ms: float | None = None
+    moe_cache_hit_pct: float | None = None
+    moe_unique_experts_per_step: float | None = None
+    sensor_badges: dict[str, str] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        data = asdict(self)
+        data["history_tok_s"] = [round(_finite(x, 0.0), 3) for x in self.history_tok_s[-MAX_HISTORY_POINTS:]]
+        return _sanitize_json_obj(data)
+
+    def to_json(self) -> str:
+        return json.dumps(self.to_dict(), allow_nan=False)
+
+
+# ---------------------------------------------------------------------------
+# 3. Hardware Live Samplers: Linux PMU (IMC + RAPL), NVML, nvidia-smi, /proc
+# ---------------------------------------------------------------------------
+
+
+class _PerfEventAttr(ctypes.Structure):
+    """ABI-compatible Linux struct perf_event_attr (128 bytes)."""
+
+    _fields_ = [
+        ("type", ctypes.c_uint32),
+        ("size", ctypes.c_uint32),
+        ("config", ctypes.c_uint64),
+        ("reserved", ctypes.c_uint64 * 14),
+    ]
+
+
+@dataclass
+class _PmuEventHandle:
+    kind: str  # "imc_read", "imc_write", "rapl_pkg", "rapl_ram"
+    fd: int
+    scale: float
+    unit: str
+    prev_raw: int | None = None
+
+
+def _parse_cpumask(raw: str) -> list[int]:
+    """Parse Linux sysfs cpumask list/ranges (e.g. '0', '0,1', '0-3') into CPU IDs."""
+    cpus: list[int] = []
+    for tok in raw.strip().split(","):
+        part = tok.strip()
+        if not part:
+            continue
+        if "-" in part:
+            bounds = part.split("-", 1)
+            try:
+                lo, hi = int(bounds[0]), int(bounds[1])
+            except ValueError:
+                continue
+            for cpu_id in range(lo, min(hi, lo + 64) + 1):
+                cpus.append(cpu_id)
+        else:
+            try:
+                cpus.append(int(part))
+            except ValueError:
+                continue
+    return cpus or [0]
+
+
+def _parse_pmu_format_bits(pmu_dir: Path) -> dict[str, tuple[int, int]]:
+    """Read sysfs PMU format/* bitfields like 'config:0-7'."""
+    fmt_dir = pmu_dir / "format"
+    mapping: dict[str, tuple[int, int]] = {}
+    if not fmt_dir.is_dir():
+        return {"event": (0, 7)}
+    for item in sorted(fmt_dir.iterdir()):
+        try:
+            txt = item.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            continue
+        if not txt.startswith("config:"):
+            continue
+        spec = txt.split(":", 1)[1].strip()
+        if "-" in spec:
+            lo_s, hi_s = spec.split("-", 1)
+            try:
+                mapping[item.name] = (int(lo_s), int(hi_s))
+            except ValueError:
+                continue
+        else:
+            try:
+                bit = int(spec)
+                mapping[item.name] = (bit, bit)
+            except ValueError:
+                continue
+    return mapping or {"event": (0, 7)}
+
+
+def _parse_pmu_event_config(pmu_dir: Path, event_name: str) -> tuple[int, float, str] | None:
+    """Parse sysfs events/<event>, .scale, and .unit into (config_u64, scale, unit)."""
+    evt_path = pmu_dir / "events" / event_name
+    if not evt_path.is_file():
+        return None
+    try:
+        raw_evt = evt_path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return None
+    fmt = _parse_pmu_format_bits(pmu_dir)
+    config = 0
+    for term in raw_evt.split(","):
+        t = term.strip()
+        if "=" not in t:
+            continue
+        k, v = t.split("=", 1)
+        key = k.strip()
+        try:
+            val = int(v.strip(), 0)
+        except ValueError:
+            continue
+        lo, hi = fmt.get(key, (0, 7))
+        width = max(1, hi - lo + 1)
+        mask = (1 << width) - 1
+        config |= (val & mask) << lo
+
+    scale = 1.0
+    scale_path = pmu_dir / "events" / f"{event_name}.scale"
+    if scale_path.is_file():
+        try:
+            parsed_scale = float(scale_path.read_text(encoding="utf-8", errors="replace").strip())
+            if math.isfinite(parsed_scale) and parsed_scale > 0.0:
+                scale = parsed_scale
+        except (OSError, ValueError):
+            scale = 1.0
+
+    unit = ""
+    unit_path = pmu_dir / "events" / f"{event_name}.unit"
+    if unit_path.is_file():
+        try:
+            unit = unit_path.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            unit = ""
+    return config, scale, unit
+
+
+def _bytes_multiplier_for_unit(unit: str) -> float:
+    u = unit.strip().lower()
+    if u == "mib":
+        return 1024.0 * 1024.0
+    if u == "kib":
+        return 1024.0
+    if u == "gib":
+        return 1024.0 * 1024.0 * 1024.0
+    if u == "mb":
+        return 1_000_000.0
+    if u == "kb":
+        return 1_000.0
+    if u == "gb":
+        return 1_000_000_000.0
+    return 1.0
+
+
+def _joules_multiplier_for_unit(unit: str) -> float:
+    u = unit.strip().lower()
+    if u == "mj":
+        return 1e-3
+    if u == "uj":
+        return 1e-6
+    if u == "nj":
+        return 1e-9
+    return 1.0
+
+
+class LinuxPmuSampler:
+    """Zero-sudo ctypes perf_event_open(2) sampler for Linux x86_64 IMC DDR4 & RAPL."""
+
+    def __init__(
+        self,
+        *,
+        sys_pmu_root: str | Path = "/sys/bus/event_source/devices",
+        syscall_fn: Callable[..., int] | None = None,
+        read_fd_fn: Callable[[int, int], bytes] | None = None,
+        close_fd_fn: Callable[[int], None] | None = None,
+        monotonic_fn: Callable[[], float] | None = None,
+    ) -> None:
+        self.sys_pmu_root = Path(sys_pmu_root)
+        self._custom_io = syscall_fn is not None
+        self._syscall_fn = syscall_fn
+        self._read_fd = read_fd_fn or os.read
+        self._close_fd = close_fd_fn or os.close
+        self._monotonic = monotonic_fn or time.monotonic
+        self._handles: list[_PmuEventHandle] = []
+        self._prev_ts: float | None = None
+        self.imc_available = False
+        self.rapl_available = False
+
+    def __enter__(self) -> LinuxPmuSampler:
+        self.open()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        _ = (exc_type, exc, tb)
+        self.close()
+
+    def _default_syscall(self) -> Callable[..., int] | None:
+        if sys.platform != "linux":
+            return None
+        if platform.machine().lower() not in ("x86_64", "amd64"):
+            return None
+        try:
+            libc = ctypes.CDLL("libc.so.6", use_errno=True)
+            sc = libc.syscall
+            sc.restype = ctypes.c_long
+            return sc
+        except OSError:
+            return None
+
+    def _open_perf_fd(self, pmu_type: int, config: int, cpu: int) -> int | None:
+        sc = self._syscall_fn or self._default_syscall()
+        if sc is None:
+            return None
+        attr = _PerfEventAttr()
+        attr.type = int(pmu_type)
+        attr.size = ctypes.sizeof(_PerfEventAttr)
+        attr.config = int(config)
+        try:
+            fd = int(
+                sc(
+                    ctypes.c_long(_SYS_PERF_EVENT_OPEN_X86_64),
+                    ctypes.byref(attr),
+                    ctypes.c_int(-1),
+                    ctypes.c_int(int(cpu)),
+                    ctypes.c_int(-1),
+                    ctypes.c_ulong(_PERF_FLAG_FD_CLOEXEC),
+                )
+            )
+        except (OSError, TypeError, ValueError, ctypes.ArgumentError):
+            return None
+        if fd < 0:
+            return None
+        return fd
+
+    def _read_u64(self, fd: int) -> int | None:
+        try:
+            raw = self._read_fd(fd, 8)
+            if len(raw) != 8:
+                return None
+            return int(struct.unpack("Q", raw)[0])
+        except (OSError, struct.error, ValueError):
+            return None
+
+    def _open_pmu_event(self, pmu_dir: Path, event_names: Sequence[str], kind: str) -> bool:
+        type_path = pmu_dir / "type"
+        if not type_path.is_file():
+            return False
+        try:
+            pmu_type = int(type_path.read_text(encoding="utf-8", errors="replace").strip())
+        except (OSError, ValueError):
+            return False
+
+        parsed = None
+        for ename in event_names:
+            parsed = _parse_pmu_event_config(pmu_dir, ename)
+            if parsed is not None:
+                break
+        if parsed is None:
+            return False
+        config, scale, unit = parsed
+
+        cpumask_path = pmu_dir / "cpumask"
+        cpus = [0]
+        if cpumask_path.is_file():
+            try:
+                cpus = _parse_cpumask(cpumask_path.read_text(encoding="utf-8", errors="replace"))
+            except OSError:
+                cpus = [0]
+
+        opened_any = False
+        for cpu in cpus:
+            fd = self._open_perf_fd(pmu_type, config, cpu)
+            if fd is None:
+                continue
+            val = self._read_u64(fd)
+            if val is None:
+                try:
+                    self._close_fd(fd)
+                except OSError as exc:
+                    _ = exc
+                continue
+            self._handles.append(
+                _PmuEventHandle(
+                    kind=kind,
+                    fd=fd,
+                    scale=scale,
+                    unit=unit,
+                    prev_raw=val,
+                )
+            )
+            opened_any = True
+        return opened_any
+
+    def open(self) -> bool:
+        """Open uncore_imc and RAPL power PMU file descriptors without sudo."""
+        self.close()
+        if not self.sys_pmu_root.is_dir():
+            return False
+        if not self._custom_io and (
+            sys.platform != "linux" or platform.machine().lower() not in ("x86_64", "amd64")
+        ):
+            return False
+
+        # 1. Discover uncore_imc or uncore_imc_0..N memory controller PMUs
+        imc_dirs: list[Path] = []
+        single_imc = self.sys_pmu_root / "uncore_imc"
+        if single_imc.is_dir():
+            imc_dirs.append(single_imc)
+        else:
+            for cand in sorted(self.sys_pmu_root.glob("uncore_imc_*")):
+                if cand.is_dir():
+                    imc_dirs.append(cand)
+
+        imc_ok = False
+        for imc_dir in imc_dirs:
+            r_ok = self._open_pmu_event(imc_dir, ("data_reads", "cas_count_read"), "imc_read")
+            w_ok = self._open_pmu_event(imc_dir, ("data_writes", "cas_count_write"), "imc_write")
+            imc_ok = imc_ok or r_ok or w_ok
+
+        # 2. Discover RAPL power PMU (energy-pkg + energy-ram)
+        rapl_dir = self.sys_pmu_root / "power"
+        rapl_ok = False
+        if rapl_dir.is_dir():
+            pkg_ok = self._open_pmu_event(rapl_dir, ("energy-pkg",), "rapl_pkg")
+            ram_ok = self._open_pmu_event(rapl_dir, ("energy-ram",), "rapl_ram")
+            rapl_ok = pkg_ok or ram_ok
+
+        self.imc_available = imc_ok
+        self.rapl_available = rapl_ok
+        self._prev_ts = self._monotonic()
+        return bool(self._handles)
+
+    def sample(self) -> dict[str, Any]:
+        """Read counter deltas since last call and compute GB/s and Watts."""
+        out: dict[str, Any] = {
+            "imc_available": self.imc_available,
+            "rapl_available": self.rapl_available,
+            "measured_ddr4_gbps": None,
+            "measured_ddr4_read_gbps": None,
+            "measured_ddr4_write_gbps": None,
+            "cpu_pkg_w": None,
+            "dram_w": None,
+        }
+        if not self._handles:
+            return out
+
+        now_ts = self._monotonic()
+        dt_s = (now_ts - self._prev_ts) if self._prev_ts is not None else 0.0
+        self._prev_ts = now_ts
+
+        imc_read_bytes = 0.0
+        imc_write_bytes = 0.0
+        saw_imc_read = False
+        saw_imc_write = False
+        rapl_pkg_j = 0.0
+        rapl_ram_j = 0.0
+        saw_pkg = False
+        saw_ram = False
+
+        for h in self._handles:
+            cur = self._read_u64(h.fd)
+            if cur is None:
+                continue
+            prev = h.prev_raw
+            h.prev_raw = cur
+            if prev is None or dt_s <= 0.0 or cur < prev:
+                continue
+            delta_raw = float(cur - prev) * h.scale
+            if h.kind == "imc_read":
+                imc_read_bytes += delta_raw * _bytes_multiplier_for_unit(h.unit)
+                saw_imc_read = True
+            elif h.kind == "imc_write":
+                imc_write_bytes += delta_raw * _bytes_multiplier_for_unit(h.unit)
+                saw_imc_write = True
+            elif h.kind == "rapl_pkg":
+                rapl_pkg_j += delta_raw * _joules_multiplier_for_unit(h.unit)
+                saw_pkg = True
+            elif h.kind == "rapl_ram":
+                rapl_ram_j += delta_raw * _joules_multiplier_for_unit(h.unit)
+                saw_ram = True
+
+        if dt_s <= 0.0:
+            return out
+
+        if saw_imc_read or saw_imc_write:
+            r_gbps = imc_read_bytes / (1e9 * dt_s)
+            w_gbps = imc_write_bytes / (1e9 * dt_s)
+            out["measured_ddr4_read_gbps"] = round(r_gbps, 3) if saw_imc_read else None
+            out["measured_ddr4_write_gbps"] = round(w_gbps, 3) if saw_imc_write else None
+            out["measured_ddr4_gbps"] = round(r_gbps + w_gbps, 3)
+
+        if saw_pkg:
+            out["cpu_pkg_w"] = round(rapl_pkg_j / dt_s, 2)
+        if saw_ram:
+            out["dram_w"] = round(rapl_ram_j / dt_s, 2)
+        return out
+
+    def close(self) -> None:
+        """Close all open perf_event file descriptors."""
+        handles = self._handles
+        self._handles = []
+        self.imc_available = False
+        self.rapl_available = False
+        self._prev_ts = None
+        for h in handles:
+            try:
+                self._close_fd(h.fd)
+            except OSError:
+                continue
+
+
+def _parse_nvidia_float(token: str) -> float | None:
+    s = token.strip()
+    if not s or s.upper() in ("N/A", "[N/A]", "[NOT SUPPORTED]", "NOT SUPPORTED", "ERR!"):
+        return None
+    try:
+        v = float(s)
+    except ValueError:
+        return None
+    return v if math.isfinite(v) else None
+
+
+def parse_throttle_reasons(raw: str | int) -> tuple[bool, str]:
+    """Decode nvidia-smi or NVML clock throttle reason bitmask or text."""
+    if isinstance(raw, int):
+        mask = raw
+        if mask <= 0 or mask == 0x01:
+            return False, "None"
+        names: list[str] = []
+        if mask & _NVML_REASON_SW_POWER_CAP:
+            names.append("SW_POWER_CAP")
+        if mask & _NVML_REASON_HW_SLOWDOWN:
+            names.append("HW_SLOWDOWN")
+        if mask & _NVML_REASON_SW_THERMAL:
+            names.append("SW_THERMAL")
+        if mask & _NVML_REASON_HW_THERMAL:
+            names.append("HW_THERMAL")
+        if mask & _NVML_REASON_HW_POWER_BRAKE:
+            names.append("HW_POWER_BRAKE")
+        return bool(mask & _NVML_THERMAL_MASK), (", ".join(names) if names else hex(mask))
+
+    cleaned = _ascii_no_dashes(raw).strip()
+    if not cleaned or cleaned.lower() in ("none", "not active", "[n/a]", "[not supported]", "n/a"):
+        return False, "None"
+
+    if cleaned.lower().startswith("0x"):
+        try:
+            mask = int(cleaned, 16)
+        except ValueError:
+            return False, cleaned
+        return parse_throttle_reasons(mask)
+
+    low = cleaned.lower()
+    throttled = any(
+        kw in low
+        for kw in (
+            "thermal",
+            "hw_slowdown",
+            "hw slowdown",
+            "power_brake",
+            "power brake",
+        )
+    )
+    return throttled, cleaned
+
+
+def parse_nvidia_smi_csv(text: str, *, gpu_index: int = 0) -> dict[str, Any]:
+    """Parse CSV output from nvidia-smi --query-gpu=... --format=csv,noheader,nounits."""
+    result: dict[str, Any] = {
+        "available": False,
+        "gpu_count": 0,
+        "name": "",
+        "gpu_util_pct": 0.0,
+        "vram_bw_pct": 0.0,
+        "vram_used_mib": 0.0,
+        "vram_total_mib": 0.0,
+        "temp_c": 0.0,
+        "power_w": None,
+        "power_limit_w": None,
+        "thermal_throttled": False,
+        "throttle_reasons": "None",
+    }
+    lines = [ln.strip() for ln in str(text).splitlines() if ln.strip()]
+    if not lines:
+        return result
+    result["gpu_count"] = len(lines)
+    idx = gpu_index if 0 <= gpu_index < len(lines) else 0
+    parts = [p.strip() for p in lines[idx].split(",")]
+    if len(parts) < 9:
+        return result
+
+    name = _ascii_no_dashes(parts[0])
+    gpu_util = _parse_nvidia_float(parts[1])
+    mem_util = _parse_nvidia_float(parts[2])
+    vram_used = _parse_nvidia_float(parts[3])
+    vram_total = _parse_nvidia_float(parts[4])
+    temp_c = _parse_nvidia_float(parts[5])
+    power_w = _parse_nvidia_float(parts[6])
+    power_lim = _parse_nvidia_float(parts[7])
+    reason_raw = ",".join(parts[8:]).strip()
+    throttled, reason_label = parse_throttle_reasons(reason_raw)
+
+    clean_power_w = round(power_w, 2) if (power_w is not None and power_w > 0.0) else None
+    clean_power_lim = round(power_lim, 2) if (power_lim is not None and power_lim > 0.0) else None
+
+    result.update(
+        {
+            "available": True,
+            "name": name,
+            "gpu_util_pct": _clamp(gpu_util or 0.0, 0.0, 100.0),
+            "vram_bw_pct": _clamp(mem_util or 0.0, 0.0, 100.0),
+            "vram_used_mib": max(0.0, vram_used or 0.0),
+            "vram_total_mib": max(0.0, vram_total or 0.0),
+            "temp_c": max(0.0, temp_c or 0.0),
+            "power_w": clean_power_w,
+            "power_limit_w": clean_power_lim,
+            "thermal_throttled": throttled,
+            "throttle_reasons": reason_label,
+        }
+    )
+    return result
+
+
+class _NvmlUtilization(ctypes.Structure):
+    _fields_ = [("gpu", ctypes.c_uint), ("memory", ctypes.c_uint)]
+
+
+class _NvmlMemoryV1(ctypes.Structure):
+    _fields_ = [("total", ctypes.c_ulonglong), ("free", ctypes.c_ulonglong), ("used", ctypes.c_ulonglong)]
+
+
+class _NvmlMemoryV2(ctypes.Structure):
+    _fields_ = [
+        ("version", ctypes.c_uint),
+        ("total", ctypes.c_ulonglong),
+        ("reserved", ctypes.c_ulonglong),
+        ("free", ctypes.c_ulonglong),
+        ("used", ctypes.c_ulonglong),
+    ]
+
+
+class NvmlSampler:
+    """Zero-fork ctypes libnvidia-ml.so.1 sampler with safe nvidia-smi fallback."""
+
+    def __init__(
+        self,
+        device_index: int = 0,
+        *,
+        lib_loader: Callable[[str], Any] | None = None,
+        cmd_runner: Callable[..., Any] | None = None,
+    ) -> None:
+        self.device_index = int(device_index)
+        self._lib_loader = lib_loader or ctypes.CDLL
+        self._cmd_runner = cmd_runner
+        self._lib: Any = None
+        self._handle: Any = None
+        self._initialized = False
+        self.available = False
+
+    def __enter__(self) -> NvmlSampler:
+        self.open()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        _ = (exc_type, exc, tb)
+        self.close()
+
+    def open(self) -> bool:
+        self.close()
+        candidates = (
+            ("nvml.dll", "libnvidia-ml.so.1", "libnvidia-ml.so")
+            if sys.platform == "win32"
+            else ("libnvidia-ml.so.1", "libnvidia-ml.so")
+        )
+        lib: Any = None
+        for candidate in candidates:
+            try:
+                lib = self._lib_loader(candidate)
+                if lib is not None:
+                    break
+            except (OSError, RuntimeError):
+                lib = None
+        if lib is None:
+            return False
+
+        try:
+            init_fn = getattr(lib, "nvmlInit_v2", None) or getattr(lib, "nvmlInit", None)
+            if init_fn is None or init_fn() != 0:
+                return False
+            self._lib = lib
+            self._initialized = True
+            get_h = getattr(lib, "nvmlDeviceGetHandleByIndex_v2", None) or getattr(
+                lib, "nvmlDeviceGetHandleByIndex", None
+            )
+            if get_h is None:
+                self.close()
+                return False
+            handle = ctypes.c_void_p()
+            if get_h(ctypes.c_uint(self.device_index), ctypes.byref(handle)) != 0:
+                self.close()
+                return False
+            self._handle = handle
+            self.available = True
+            return True
+        except (OSError, AttributeError, ValueError, TypeError, ctypes.ArgumentError):
+            self.close()
+            return False
+
+    def sample(self, *, fallback_smi: bool = True, timeout: float = MAX_SAMPLER_TIMEOUT_S) -> dict[str, Any]:
+        """Sample live NVML metrics including PCIe throughput and safe power sanitization."""
+        out: dict[str, Any] = {
+            "available": False,
+            "source": "unavailable",
+            "name": "",
+            "gpu_util_pct": 0.0,
+            "vram_bw_pct": 0.0,
+            "vram_used_mib": 0.0,
+            "vram_total_mib": 0.0,
+            "temp_c": 0.0,
+            "power_w": None,
+            "power_limit_w": None,
+            "thermal_throttled": False,
+            "throttle_reasons": "None",
+            "pcie_tx_kbps": None,
+            "pcie_rx_kbps": None,
+            "measured_pcie_gbps": None,
+        }
+        if self.available and self._lib is not None and self._handle is not None:
+            out["available"] = True
+            out["source"] = "nvml"
+            try:
+                name_fn = getattr(self._lib, "nvmlDeviceGetName", None)
+                if name_fn is not None:
+                    buf = ctypes.create_string_buffer(96)
+                    if name_fn(self._handle, buf, ctypes.c_uint(96)) == 0:
+                        out["name"] = _ascii_no_dashes(buf.value.decode("utf-8", errors="replace").strip())
+
+                util_fn = getattr(self._lib, "nvmlDeviceGetUtilizationRates", None)
+                if util_fn is not None:
+                    ut = _NvmlUtilization()
+                    if util_fn(self._handle, ctypes.byref(ut)) == 0:
+                        out["gpu_util_pct"] = _clamp(float(ut.gpu), 0.0, 100.0)
+                        out["vram_bw_pct"] = _clamp(float(ut.memory), 0.0, 100.0)
+
+                mib = 1024.0 * 1024.0
+                mem_done = False
+                mem2_fn = getattr(self._lib, "nvmlDeviceGetMemoryInfo_v2", None)
+                if mem2_fn is not None:
+                    m2 = _NvmlMemoryV2()
+                    m2.version = (2 << 24) | ctypes.sizeof(_NvmlMemoryV2)
+                    if mem2_fn(self._handle, ctypes.byref(m2)) == 0:
+                        out["vram_used_mib"] = round(float(m2.used) / mib, 1)
+                        out["vram_total_mib"] = round(float(m2.total) / mib, 1)
+                        mem_done = True
+                if not mem_done:
+                    mem1_fn = getattr(self._lib, "nvmlDeviceGetMemoryInfo", None)
+                    if mem1_fn is not None:
+                        m1 = _NvmlMemoryV1()
+                        if mem1_fn(self._handle, ctypes.byref(m1)) == 0:
+                            out["vram_used_mib"] = round(float(m1.used) / mib, 1)
+                            out["vram_total_mib"] = round(float(m1.total) / mib, 1)
+
+                uval = ctypes.c_uint(0)
+                tmp_fn = getattr(self._lib, "nvmlDeviceGetTemperature", None)
+                if tmp_fn is not None and tmp_fn(self._handle, ctypes.c_int(0), ctypes.byref(uval)) == 0:
+                    out["temp_c"] = float(uval.value)
+
+                # Mobile Pascal (e.g. Quadro P1000 Mobile) returns power_mw == 0 or non-zero rc -> None!
+                pwr_fn = getattr(self._lib, "nvmlDeviceGetPowerUsage", None)
+                if pwr_fn is not None:
+                    pval = ctypes.c_uint(0)
+                    if pwr_fn(self._handle, ctypes.byref(pval)) == 0 and int(pval.value) > 0:
+                        out["power_w"] = round(float(pval.value) / 1000.0, 2)
+
+                plim_fn = getattr(self._lib, "nvmlDeviceGetPowerManagementLimit", None)
+                if plim_fn is not None:
+                    lval = ctypes.c_uint(0)
+                    if plim_fn(self._handle, ctypes.byref(lval)) == 0 and int(lval.value) > 0:
+                        out["power_limit_w"] = round(float(lval.value) / 1000.0, 2)
+
+                rsn_fn = getattr(self._lib, "nvmlDeviceGetCurrentClocksEventReasons", None) or getattr(
+                    self._lib, "nvmlDeviceGetCurrentClocksThrottleReasons", None
+                )
+                if rsn_fn is not None:
+                    ull = ctypes.c_ulonglong(0)
+                    if rsn_fn(self._handle, ctypes.byref(ull)) == 0:
+                        throttled, reason_txt = parse_throttle_reasons(int(ull.value))
+                        out["thermal_throttled"] = throttled
+                        out["throttle_reasons"] = reason_txt
+
+                pcie_fn = getattr(self._lib, "nvmlDeviceGetPcieThroughput", None)
+                if pcie_fn is not None:
+                    tx_val = ctypes.c_uint(0)
+                    rx_val = ctypes.c_uint(0)
+                    got_tx = pcie_fn(self._handle, ctypes.c_int(0), ctypes.byref(tx_val)) == 0
+                    got_rx = pcie_fn(self._handle, ctypes.c_int(1), ctypes.byref(rx_val)) == 0
+                    if got_tx:
+                        out["pcie_tx_kbps"] = int(tx_val.value)
+                    if got_rx:
+                        out["pcie_rx_kbps"] = int(rx_val.value)
+                    if got_tx or got_rx:
+                        tot_kbps = float(out["pcie_tx_kbps"] or 0) + float(out["pcie_rx_kbps"] or 0)
+                        out["measured_pcie_gbps"] = round(tot_kbps * 1024.0 / 1e9, 4)
+            except (OSError, AttributeError, ValueError, TypeError, ctypes.ArgumentError):
+                return out
+            return out
+
+        if fallback_smi:
+            smi = sample_nvidia_gpu(
+                self.device_index,
+                timeout=timeout,
+                cmd_runner=self._cmd_runner,
+                enable_nvml_pcie=False,
+            )
+            if smi.get("available"):
+                smi["source"] = "nvidia-smi"
+                smi.setdefault("measured_pcie_gbps", None)
+                return smi
+        return out
+
+    def close(self) -> None:
+        if self._initialized and self._lib is not None:
+            shut_fn = getattr(self._lib, "nvmlShutdown", None)
+            if shut_fn is not None:
+                try:
+                    shut_fn()
+                except (OSError, AttributeError, ValueError, TypeError, ctypes.ArgumentError) as exc:
+                    _ = exc
+        self._initialized = False
+        self.available = False
+        self._handle = None
+        self._lib = None
+
+
+def sample_nvml_pcie_kbps(
+    device_index: int = 0,
+    *,
+    lib_loader: Callable[[str], Any] | None = None,
+) -> dict[str, int | None]:
+    """Lightweight ctypes NVML helper returning PCIe TX/RX KB/s."""
+    sampler = NvmlSampler(device_index=device_index, lib_loader=lib_loader)
+    if not sampler.open():
+        return {"pcie_tx_kbps": None, "pcie_rx_kbps": None}
+    try:
+        snap = sampler.sample(fallback_smi=False)
+        return {
+            "pcie_tx_kbps": snap.get("pcie_tx_kbps"),
+            "pcie_rx_kbps": snap.get("pcie_rx_kbps"),
+        }
+    finally:
+        sampler.close()
+
+
+def sample_nvidia_gpu(
+    gpu_index: int = 0,
+    *,
+    timeout: float = MAX_SAMPLER_TIMEOUT_S,
+    cmd_runner: Callable[..., Any] | None = None,
+    enable_nvml_pcie: bool = True,
+    nvml_loader: Callable[[str], Any] | None = None,
+) -> dict[str, Any]:
+    """Query live GPU metrics via nvidia-smi (<= 1.0s) plus optional NVML PCIe throughput."""
+    bounded_timeout = _clamp(_finite(timeout, MAX_SAMPLER_TIMEOUT_S), 0.1, MAX_SAMPLER_TIMEOUT_S)
+    cmd = [
+        "nvidia-smi",
+        "--query-gpu=name,utilization.gpu,utilization.memory,memory.used,memory.total,"
+        "temperature.gpu,power.draw,power.limit,clocks_throttle_reasons.active",
+        "--format=csv,noheader,nounits",
+    ]
+    runner = cmd_runner or subprocess.run
+    parsed: dict[str, Any] = {
+        "available": False,
+        "gpu_count": 0,
+        "name": "",
+        "gpu_util_pct": 0.0,
+        "vram_bw_pct": 0.0,
+        "vram_used_mib": 0.0,
+        "vram_total_mib": 0.0,
+        "temp_c": 0.0,
+        "power_w": None,
+        "power_limit_w": None,
+        "thermal_throttled": False,
+        "throttle_reasons": "None",
+        "pcie_tx_kbps": None,
+        "pcie_rx_kbps": None,
+        "measured_pcie_gbps": None,
+    }
+    try:
+        proc = runner(cmd, capture_output=True, text=True, timeout=bounded_timeout, check=False)
+        if getattr(proc, "returncode", 1) == 0 and getattr(proc, "stdout", ""):
+            parsed.update(parse_nvidia_smi_csv(proc.stdout, gpu_index=gpu_index))
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return parsed
+
+    if parsed["available"] and enable_nvml_pcie:
+        pcie = sample_nvml_pcie_kbps(gpu_index, lib_loader=nvml_loader)
+        tx = pcie.get("pcie_tx_kbps")
+        rx = pcie.get("pcie_rx_kbps")
+        parsed["pcie_tx_kbps"] = tx
+        parsed["pcie_rx_kbps"] = rx
+        if tx is not None or rx is not None:
+            parsed["measured_pcie_gbps"] = round((float(tx or 0) + float(rx or 0)) * 1024.0 / 1e9, 4)
+    return parsed
+
+
+def _parse_proc_stat_cpu_line(stat_text: str) -> tuple[int, int] | None:
+    """Return (active_ticks, total_ticks) from first aggregate `cpu ` line in /proc/stat."""
+    for line in stat_text.splitlines():
+        if line.startswith("cpu "):
+            tokens = line.split()[1:]
+            if len(tokens) < 4:
+                return None
+            try:
+                nums = [int(tok) for tok in tokens]
+            except ValueError:
+                return None
+            user, nice, system, idle = nums[0], nums[1], nums[2], nums[3]
+            iowait = nums[4] if len(nums) > 4 else 0
+            irq = nums[5] if len(nums) > 5 else 0
+            softirq = nums[6] if len(nums) > 6 else 0
+            steal = nums[7] if len(nums) > 7 else 0
+            idle_all = idle + iowait
+            non_idle = user + nice + system + irq + softirq + steal
+            return non_idle, idle_all + non_idle
+    return None
+
+
+def _parse_proc_meminfo(meminfo_text: str) -> dict[str, int]:
+    """Parse /proc/meminfo key-value pairs in kB."""
+    vals: dict[str, int] = {}
+    for line in meminfo_text.splitlines():
+        if ":" not in line:
+            continue
+        key, rest = line.split(":", 1)
+        parts = rest.strip().split()
+        if not parts:
+            continue
+        try:
+            vals[key.strip()] = int(parts[0])
+        except ValueError:
+            continue
+    return vals
+
+
+def _parse_proc_pid_status(status_text: str) -> tuple[int | None, int | None]:
+    """Extract (VmRSS_kb, VmSwap_kb) from /proc/<pid>/status text."""
+    vm_rss: int | None = None
+    vm_swap: int | None = None
+    for line in status_text.splitlines():
+        if line.startswith("VmRSS:"):
+            parts = line.split(":", 1)[1].strip().split()
+            if parts:
+                try:
+                    vm_rss = int(parts[0])
+                except ValueError:
+                    vm_rss = None
+        elif line.startswith("VmSwap:"):
+            parts = line.split(":", 1)[1].strip().split()
+            if parts:
+                try:
+                    vm_swap = int(parts[0])
+                except ValueError:
+                    vm_swap = None
+    return vm_rss, vm_swap
+
+
+def _parse_proc_schedstat(schedstat_text: str) -> tuple[int, int] | None:
+    """Parse /proc/<pid>/schedstat (run_ns, wait_ns, pcount) -> (run_ns, wait_ns)."""
+    parts = schedstat_text.strip().split()
+    if len(parts) < 2:
+        return None
+    try:
+        return int(parts[0]), int(parts[1])
+    except ValueError:
+        return None
+
+
+def _find_target_pid_proc(proc_dir: Path) -> tuple[int | None, str]:
+    """Scan /proc/[0-9]*/comm for llama-server (zero shell-out)."""
+    if not proc_dir.is_dir():
+        return None, ""
+    best_pid: int | None = None
+    best_comm = ""
+    best_rss = -1
+    try:
+        entries = list(proc_dir.iterdir())
+    except OSError:
+        return None, ""
+    for entry in entries:
+        name = entry.name
+        if not name.isdigit():
+            continue
+        try:
+            comm = (entry / "comm").read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            continue
+        if comm != "llama-server":
+            continue
+        pid = int(name)
+        rss_kb = 0
+        try:
+            status_txt = (entry / "status").read_text(encoding="utf-8", errors="replace")
+            rss_parsed, _ = _parse_proc_pid_status(status_txt)
+            rss_kb = rss_parsed or 0
+        except OSError:
+            rss_kb = 0
+        if best_pid is None or rss_kb > best_rss:
+            best_pid = pid
+            best_comm = comm
+            best_rss = rss_kb
+    return best_pid, best_comm
+
+
+def _fallback_host_memory_mib() -> tuple[float, float]:
+    """Best-effort non-Linux host total/used RAM in MiB without shelling out."""
+    if sys.platform == "win32":
+        class _MemStatusEx(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", ctypes.c_uint32),
+                ("dwMemoryLoad", ctypes.c_uint32),
+                ("ullTotalPhys", ctypes.c_uint64),
+                ("ullAvailPhys", ctypes.c_uint64),
+                ("ullTotalPageFile", ctypes.c_uint64),
+                ("ullAvailPageFile", ctypes.c_uint64),
+                ("ullTotalVirtual", ctypes.c_uint64),
+                ("ullAvailVirtual", ctypes.c_uint64),
+                ("ullAvailExtendedVirtual", ctypes.c_uint64),
+            ]
+
+        try:
+            st = _MemStatusEx()
+            st.dwLength = ctypes.sizeof(_MemStatusEx)
+            windll = getattr(ctypes, "windll", None)
+            if windll is not None and windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+                mib = 1024.0 * 1024.0
+                tot = float(st.ullTotalPhys) / mib
+                used = max(0.0, float(st.ullTotalPhys - st.ullAvailPhys) / mib)
+                return round(tot, 1), round(used, 1)
+        except (OSError, AttributeError, ValueError):
+            return 0.0, 0.0
+    try:
+        pages = os.sysconf("SC_PHYS_PAGES")
+        page_sz = os.sysconf("SC_PAGE_SIZE")
+        if pages > 0 and page_sz > 0:
+            tot_mib = float(pages * page_sz) / (1024.0 * 1024.0)
+            return round(tot_mib, 1), 0.0
+    except (OSError, ValueError, AttributeError):
+        return 0.0, 0.0
+    return 0.0, 0.0
+
+
+def sample_host_linux(
+    target_pid: int | None = None,
+    *,
+    proc_root: str | Path = "/proc",
+    cpu_state: dict[str, tuple[int, int]] | None = None,
+    sched_state: dict[str, tuple[int, int]] | None = None,
+) -> dict[str, Any]:
+    """Sample CPU % (/proc/stat), RAM/swap (/proc/meminfo), VmRSS/VmSwap, and schedstat."""
+    proc_dir = Path(proc_root)
+    out: dict[str, Any] = {
+        "available": False,
+        "cpu_util_pct": 0.0,
+        "ram_used_mib": 0.0,
+        "ram_total_mib": 0.0,
+        "system_swap_total_kb": 0,
+        "system_swap_used_kb": 0,
+        "target_pid": target_pid,
+        "target_comm": "",
+        "vm_rss_kb": None,
+        "vm_swap_kb": None,
+        "swap_thrash_alarm": False,
+        "cpu_sched_wait_pct": None,
+    }
+
+    if not proc_dir.is_dir():
+        tot_mib, used_mib = _fallback_host_memory_mib()
+        out["ram_total_mib"] = tot_mib
+        out["ram_used_mib"] = used_mib
+        return out
+
+    state_key = str(proc_dir.resolve()) if proc_dir.exists() else str(proc_dir)
+
+    stat_path = proc_dir / "stat"
+    if stat_path.is_file():
+        try:
+            ticks = _parse_proc_stat_cpu_line(stat_path.read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            ticks = None
+        if ticks is not None:
+            out["available"] = True
+            active_now, total_now = ticks
+            if cpu_state is not None:
+                prev = cpu_state.get(state_key)
+                cpu_state[state_key] = (active_now, total_now)
+            else:
+                with _PROC_STATE_LOCK:
+                    prev = _PROC_CPU_PREV.get(state_key)
+                    _PROC_CPU_PREV[state_key] = (active_now, total_now)
+            if prev is not None:
+                d_active = active_now - prev[0]
+                d_total = total_now - prev[1]
+                if d_total > 0 and d_active >= 0:
+                    out["cpu_util_pct"] = round(_clamp(100.0 * d_active / d_total, 0.0, 100.0), 1)
+
+    meminfo_path = proc_dir / "meminfo"
+    if meminfo_path.is_file():
+        try:
+            minfo = _parse_proc_meminfo(meminfo_path.read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            minfo = {}
+        if minfo:
+            out["available"] = True
+            mem_tot_kb = max(0, minfo.get("MemTotal", 0))
+            if "MemAvailable" in minfo:
+                mem_avail_kb = max(0, minfo["MemAvailable"])
+            else:
+                mem_avail_kb = max(
+                    0,
+                    minfo.get("MemFree", 0) + minfo.get("Buffers", 0) + minfo.get("Cached", 0),
+                )
+            ram_used_kb = max(0, mem_tot_kb - mem_avail_kb)
+            out["ram_total_mib"] = round(mem_tot_kb / 1024.0, 1)
+            out["ram_used_mib"] = round(ram_used_kb / 1024.0, 1)
+            sw_tot_kb = max(0, minfo.get("SwapTotal", 0))
+            sw_free_kb = max(0, minfo.get("SwapFree", 0))
+            out["system_swap_total_kb"] = sw_tot_kb
+            out["system_swap_used_kb"] = max(0, sw_tot_kb - sw_free_kb)
+
+    resolved_pid = target_pid
+    if resolved_pid is None:
+        resolved_pid, found_comm = _find_target_pid_proc(proc_dir)
+        out["target_pid"] = resolved_pid
+        out["target_comm"] = found_comm
+    else:
+        comm_path = proc_dir / str(resolved_pid) / "comm"
+        if comm_path.is_file():
+            try:
+                out["target_comm"] = comm_path.read_text(encoding="utf-8", errors="replace").strip()
+            except OSError:
+                out["target_comm"] = ""
+
+    if resolved_pid is not None:
+        pid_dir = proc_dir / str(resolved_pid)
+        status_path = pid_dir / "status"
+        if status_path.is_file():
+            try:
+                vm_rss, vm_swap = _parse_proc_pid_status(
+                    status_path.read_text(encoding="utf-8", errors="replace")
+                )
+            except OSError:
+                vm_rss, vm_swap = None, None
+            out["vm_rss_kb"] = vm_rss
+            out["vm_swap_kb"] = vm_swap
+            if vm_swap is not None and vm_swap > 0:
+                out["swap_thrash_alarm"] = True
+
+        sched_path = pid_dir / "schedstat"
+        if sched_path.is_file():
+            try:
+                sched_now = _parse_proc_schedstat(
+                    sched_path.read_text(encoding="utf-8", errors="replace")
+                )
+            except OSError:
+                sched_now = None
+            if sched_now is not None:
+                sched_key = f"{state_key}:{resolved_pid}"
+                if sched_state is not None:
+                    prev_sched = sched_state.get(sched_key)
+                    sched_state[sched_key] = sched_now
+                else:
+                    with _PROC_STATE_LOCK:
+                        prev_sched = _PROC_SCHED_PREV.get(sched_key)
+                        _PROC_SCHED_PREV[sched_key] = sched_now
+                if prev_sched is not None:
+                    d_run = max(0, sched_now[0] - prev_sched[0])
+                    d_wait = max(0, sched_now[1] - prev_sched[1])
+                    d_all = d_run + d_wait
+                    if d_all > 0:
+                        out["cpu_sched_wait_pct"] = round(_clamp(100.0 * d_wait / d_all, 0.0, 100.0), 2)
+
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 4. Engine Live Samplers (strict timeout <= 1.0s)
+# ---------------------------------------------------------------------------
+
+
+def _parse_prom_labels(raw_labels: str) -> dict[str, str]:
+    labels: dict[str, str] = {}
+    if not raw_labels:
+        return labels
+    for m in _PROM_LABEL_RE.finditer(raw_labels):
+        key = m.group(1)
+        val = m.group(2).replace('\\"', '"').replace("\\\\", "\\")
+        labels[key] = val
+    return labels
+
+
+def _normalize_pct_ratio(val: float) -> float:
+    """Convert [0..1] fraction or [0..100] percent safely to [0.0, 100.0]."""
+    if not math.isfinite(val) or val <= 0.0:
+        return 0.0
+    if val <= 1.0:
+        return round(_clamp(val * 100.0, 0.0, 100.0), 2)
+    return round(_clamp(val, 0.0, 100.0), 2)
+
+
+def parse_prometheus_metrics(
+    text: str,
+    *,
+    prev_counters: Mapping[str, float] | None = None,
+    dt_s: float | None = None,
+) -> dict[str, Any]:
+    """Parse Prometheus exposition text for llama.cpp, Orion hooks, vLLM, and SGLang."""
+    engine_votes: dict[str, int] = {"llamacpp": 0, "vllm": 0, "sglang": 0}
+    tok_s_decode: float | None = None
+    tok_s_prompt: float | None = None
+    kv_cache_pct: float | None = None
+    requests_running: int | None = None
+    active_model = ""
+    op_ms: dict[str, float] = {}
+    counters: dict[str, float] = {}
+    moe_cache_hit_pct: float | None = None
+    moe_unique_experts: float | None = None
+    pcie_h2d_bytes_tok: float | None = None
+    pcie_d2h_bytes_tok: float | None = None
+    pcie_transfers_tok: float | None = None
+    itl_p50_ms: float | None = None
+    itl_p95_ms: float | None = None
+    itl_p99_ms: float | None = None
+
+    for line in str(text).splitlines():
+        st = line.strip()
+        if not st or st.startswith("#"):
+            continue
+        m = _PROM_LINE_RE.match(st)
+        if not m:
+            continue
+        metric = m.group(1)
+        raw_labels = m.group(2) or ""
+        val = _finite(m.group(3), 0.0)
+        labels = _parse_prom_labels(raw_labels)
+
+        if not active_model:
+            for mkey in ("model_name", "model", "served_model_name"):
+                if labels.get(mkey):
+                    active_model = _ascii_no_dashes(labels[mkey])
+                    break
+
+        if metric.startswith("llamacpp:"):
+            engine_votes["llamacpp"] += 1
+            if metric == "llamacpp:predicted_tokens_seconds":
+                tok_s_decode = max(0.0, val)
+            elif metric == "llamacpp:prompt_tokens_seconds":
+                tok_s_prompt = max(0.0, val)
+            elif metric == "llamacpp:kv_cache_usage_ratio":
+                kv_cache_pct = round(_clamp(val * 100.0, 0.0, 100.0), 2)
+            elif metric == "llamacpp:requests_processing":
+                requests_running = max(0, int(round(val)))
+            elif metric == "llamacpp:itl_p50_ms":
+                itl_p50_ms = max(0.0, val)
+            elif metric == "llamacpp:itl_p95_ms":
+                itl_p95_ms = max(0.0, val)
+            elif metric == "llamacpp:itl_p99_ms":
+                itl_p99_ms = max(0.0, val)
+            elif metric in (
+                "llamacpp:tokens_predicted_total",
+                "llamacpp:prompt_tokens_total",
+                "llamacpp:tokens_predicted_seconds_total",
+                "llamacpp:prompt_seconds_total",
+            ):
+                counters[metric] = counters.get(metric, 0.0) + max(0.0, val)
+        elif metric == "orion_layer_op_ms":
+            engine_votes["llamacpp"] += 1
+            op_name = (labels.get("op") or "other").strip().lower()
+            op_ms[op_name] = round(op_ms.get(op_name, 0.0) + max(0.0, val), 4)
+        elif metric.startswith("orion_"):
+            engine_votes["llamacpp"] += 1
+            if metric == "orion_moe_cache_hit_ratio":
+                moe_cache_hit_pct = _normalize_pct_ratio(val)
+            elif metric == "orion_moe_unique_experts_per_step":
+                moe_unique_experts = round(max(0.0, val), 3)
+            elif metric == "orion_pcie_h2d_bytes_per_tok":
+                pcie_h2d_bytes_tok = max(0.0, val)
+            elif metric == "orion_pcie_d2h_bytes_per_tok":
+                pcie_d2h_bytes_tok = max(0.0, val)
+            elif metric == "orion_pcie_transfers_per_tok":
+                pcie_transfers_tok = max(0.0, val)
+            elif metric == "orion_itl_p50_ms":
+                itl_p50_ms = round(max(0.0, val), 2)
+            elif metric == "orion_itl_p95_ms":
+                itl_p95_ms = round(max(0.0, val), 2)
+            elif metric == "orion_itl_p99_ms":
+                itl_p99_ms = round(max(0.0, val), 2)
+        elif metric.startswith("vllm:"):
+            engine_votes["vllm"] += 1
+            if metric == "vllm:gpu_cache_usage_perc":
+                kv_cache_pct = _normalize_pct_ratio(val)
+            elif metric == "vllm:num_requests_running":
+                requests_running = (requests_running or 0) + max(0, int(round(val)))
+            elif metric in ("vllm:generation_tokens_total", "vllm:prompt_tokens_total"):
+                counters[metric] = counters.get(metric, 0.0) + max(0.0, val)
+            elif metric == "vllm:avg_generation_throughput_toks_per_s":
+                tok_s_decode = max(0.0, val)
+            elif metric == "vllm:avg_prompt_throughput_toks_per_s":
+                tok_s_prompt = max(0.0, val)
+            elif metric == "vllm:time_per_output_token_seconds":
+                q = labels.get("quantile")
+                if q == "0.5":
+                    itl_p50_ms = round(max(0.0, val) * 1000.0, 2)
+                elif q == "0.95":
+                    itl_p95_ms = round(max(0.0, val) * 1000.0, 2)
+                elif q == "0.99":
+                    itl_p99_ms = round(max(0.0, val) * 1000.0, 2)
+        elif metric.startswith("sglang:"):
+            engine_votes["sglang"] += 1
+            if metric == "sglang:token_usage":
+                kv_cache_pct = _normalize_pct_ratio(val)
+            elif metric == "sglang:num_running_reqs":
+                requests_running = (requests_running or 0) + max(0, int(round(val)))
+            elif metric in ("sglang:gen_throughput", "sglang:decode_throughput"):
+                tok_s_decode = max(0.0, val)
+            elif metric in ("sglang:generation_tokens_total", "sglang:prompt_tokens_total"):
+                counters[metric] = counters.get(metric, 0.0) + max(0.0, val)
+
+    # Rate delta fallback from cumulative token counters when instantaneous gauge is missing or zero.
+    if prev_counters is not None and dt_s is not None and dt_s > 0.0:
+        if tok_s_decode is None or tok_s_decode <= 0.0:
+            for ckey in (
+                "llamacpp:tokens_predicted_total",
+                "vllm:generation_tokens_total",
+                "sglang:generation_tokens_total",
+            ):
+                if ckey in counters and ckey in prev_counters:
+                    delta = counters[ckey] - _finite(prev_counters[ckey], 0.0)
+                    if delta >= 0.0:
+                        tok_s_decode = round(delta / dt_s, 3)
+                        break
+        if tok_s_prompt is None or tok_s_prompt <= 0.0:
+            for pkey in (
+                "llamacpp:prompt_tokens_total",
+                "vllm:prompt_tokens_total",
+                "sglang:prompt_tokens_total",
+            ):
+                if pkey in counters and pkey in prev_counters:
+                    delta = counters[pkey] - _finite(prev_counters[pkey], 0.0)
+                    if delta >= 0.0:
+                        tok_s_prompt = round(delta / dt_s, 3)
+                        break
+
+    engine_detected = "unknown"
+    best_votes = max(engine_votes.values())
+    if best_votes > 0:
+        for eng in ("llamacpp", "vllm", "sglang"):
+            if engine_votes[eng] == best_votes:
+                engine_detected = eng
+                break
+
+    return {
+        "engine_detected": engine_detected,
+        "active_model": active_model,
+        "tok_s_decode": round(tok_s_decode or 0.0, 3),
+        "tok_s_prompt": round(tok_s_prompt or 0.0, 3),
+        "kv_cache_pct": round(kv_cache_pct or 0.0, 2),
+        "requests_running": int(requests_running or 0),
+        "orion_layer_op_ms": op_ms,
+        "counters": counters,
+        "moe_cache_hit_pct": moe_cache_hit_pct,
+        "moe_unique_experts_per_step": moe_unique_experts,
+        "pcie_h2d_bytes_per_tok": pcie_h2d_bytes_tok,
+        "pcie_d2h_bytes_per_tok": pcie_d2h_bytes_tok,
+        "pcie_transfers_per_tok": pcie_transfers_tok,
+        "itl_p50_ms": itl_p50_ms,
+        "itl_p95_ms": itl_p95_ms,
+        "itl_p99_ms": itl_p99_ms,
+    }
+
+
+def _http_get_text(url: str, *, timeout: float = MAX_SAMPLER_TIMEOUT_S) -> str | None:
+    """Bounded HTTP(S) GET returning UTF-8 text or None on failure."""
+    normalized = validate_endpoint_url(url)
+    bounded = _clamp(_finite(timeout, MAX_SAMPLER_TIMEOUT_S), 0.1, MAX_SAMPLER_TIMEOUT_S)
+    req = urllib.request.Request(normalized, headers={"Accept": "application/json, text/plain"})
+    try:
+        with urllib.request.urlopen(req, timeout=bounded) as resp:
+            status = getattr(resp, "status", 200)
+            if int(status) >= 400:
+                return None
+            return resp.read(2 * 1024 * 1024).decode("utf-8", errors="replace")
+    except (urllib.error.URLError, urllib.error.HTTPError, OSError, TimeoutError, ValueError):
+        return None
+
+
+def sample_llamacpp_slots(
+    base_url: str,
+    *,
+    timeout: float = MAX_SAMPLER_TIMEOUT_S,
+    http_get: Callable[[str, float], str | None] | None = None,
+) -> dict[str, Any]:
+    """Query llama.cpp /slots JSON endpoint for active slots, n_ctx, and model name."""
+    out: dict[str, Any] = {
+        "available": False,
+        "slots_total": 0,
+        "slots_processing": 0,
+        "n_ctx": 0,
+        "model": "",
+    }
+    target = _build_probe_url(base_url, "/slots")
+    getter = http_get or (lambda u, t: _http_get_text(u, timeout=t))
+    bounded = _clamp(_finite(timeout, MAX_SAMPLER_TIMEOUT_S), 0.1, MAX_SAMPLER_TIMEOUT_S)
+    raw = getter(target, bounded)
+    if not raw:
+        return out
+    try:
+        payload = json.loads(raw)
+    except (json.JSONDecodeError, ValueError):
+        return out
+    if not isinstance(payload, list):
+        return out
+
+    processing = 0
+    max_ctx = 0
+    model_name = ""
+    for item in payload:
+        if not isinstance(item, dict):
+            continue
+        is_proc = bool(item.get("is_processing")) or int(_finite(item.get("state"), 0.0)) != 0
+        if is_proc:
+            processing += 1
+        n_ctx = int(_finite(item.get("n_ctx"), 0.0))
+        if n_ctx > max_ctx:
+            max_ctx = n_ctx
+        if not model_name and item.get("model"):
+            model_name = _ascii_no_dashes(item["model"])
+
+    out.update(
+        {
+            "available": True,
+            "slots_total": len(payload),
+            "slots_processing": processing,
+            "n_ctx": max_ctx,
+            "model": model_name,
+        }
+    )
+    return out
+
+
+def sample_ollama_ps(
+    base_url: str,
+    *,
+    timeout: float = MAX_SAMPLER_TIMEOUT_S,
+    http_get: Callable[[str, float], str | None] | None = None,
+) -> dict[str, Any]:
+    """Query Ollama /api/ps JSON endpoint for active model and VRAM allocation."""
+    out: dict[str, Any] = {
+        "available": False,
+        "active_model": "",
+        "size_mib": 0.0,
+        "size_vram_mib": 0.0,
+        "models": [],
+    }
+    target = _build_probe_url(base_url, "/api/ps")
+    getter = http_get or (lambda u, t: _http_get_text(u, timeout=t))
+    bounded = _clamp(_finite(timeout, MAX_SAMPLER_TIMEOUT_S), 0.1, MAX_SAMPLER_TIMEOUT_S)
+    raw = getter(target, bounded)
+    if not raw:
+        return out
+    try:
+        payload = json.loads(raw)
+    except (json.JSONDecodeError, ValueError):
+        return out
+    if not isinstance(payload, dict) or not isinstance(payload.get("models"), list):
+        return out
+
+    mib = 1024.0 * 1024.0
+    models_out: list[dict[str, Any]] = []
+    tot_bytes = 0.0
+    vram_bytes = 0.0
+    active_model = ""
+    for entry in payload["models"]:
+        if not isinstance(entry, dict):
+            continue
+        name = _ascii_no_dashes(entry.get("name") or entry.get("model") or "")
+        sz = max(0.0, _finite(entry.get("size"), 0.0))
+        sz_vram = max(0.0, _finite(entry.get("size_vram"), 0.0))
+        tot_bytes += sz
+        vram_bytes += sz_vram
+        if not active_model and name:
+            active_model = name
+        models_out.append(
+            {
+                "name": name,
+                "size_mib": round(sz / mib, 1),
+                "size_vram_mib": round(sz_vram / mib, 1),
+            }
+        )
+
+    out.update(
+        {
+            "available": True,
+            "active_model": active_model,
+            "size_mib": round(tot_bytes / mib, 1),
+            "size_vram_mib": round(vram_bytes / mib, 1),
+            "models": models_out,
+        }
+    )
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 5. Latency Decomposition & Bottleneck Classification
+# ---------------------------------------------------------------------------
+
+
+def build_latency_breakdown(
+    *,
+    tok_s_decode: float,
+    orion_layer_op_ms: Mapping[str, float] | None = None,
+    ram_bw_pct: float = 0.0,
+    vram_bw_pct: float = 0.0,
+    pcie_bw_pct: float = 0.0,
+) -> LatencyBreakdown:
+    """Construct the 5-layer decode latency breakdown (measured ops or modeled/estimated)."""
+    op_map = {str(k).lower(): max(0.0, _finite(v, 0.0)) for k, v in (orion_layer_op_ms or {}).items()}
+    step_ms = (1000.0 / tok_s_decode) if tok_s_decode > 0.05 else 0.0
+
+    if op_map and sum(op_map.values()) > 0.0:
+        moe_cpu = op_map.get("moe_cpu", 0.0)
+        attn_kv = (
+            op_map.get("attn_kv", 0.0)
+            + op_map.get("dense_gpu", 0.0)
+            + op_map.get("ssm", 0.0)
+            + op_map.get("moe_gpu", 0.0)
+        )
+        launch = (
+            op_map.get("pcie_copy", 0.0)
+            + op_map.get("topk", 0.0)
+            + op_map.get("gpu_idle", 0.0)
+        )
+        spec = op_map.get("draft_verify", 0.0)
+        known = moe_cpu + attn_kv + launch + spec
+        ops_sum = known + op_map.get("other", 0.0)
+        total_ms = max(step_ms, ops_sum)
+        residual = max(0.0, op_map.get("other", 0.0) + max(0.0, total_ms - ops_sum))
+        source = "measured_ops"
+    elif step_ms > 0.0:
+        total_ms = step_ms
+        ram_w = max(0.05, ram_bw_pct) if ram_bw_pct > 25.0 else 0.15
+        vram_w = max(0.15, vram_bw_pct)
+        pcie_w = max(0.08, pcie_bw_pct * 0.5)
+        w_sum = ram_w + vram_w + pcie_w
+        explained_frac = 0.88
+        moe_cpu = total_ms * explained_frac * (ram_w / w_sum) * 0.85
+        attn_kv = total_ms * explained_frac * (vram_w / w_sum) * 0.85
+        launch = total_ms * explained_frac * (pcie_w / w_sum + 0.12)
+        spec = max(0.0, total_ms * explained_frac - (moe_cpu + attn_kv + launch))
+        residual = max(0.0, total_ms - (moe_cpu + attn_kv + launch + spec))
+        source = "estimated"
+    else:
+        total_ms = 0.0
+        moe_cpu = attn_kv = launch = spec = residual = 0.0
+        source = "estimated"
+
+    raw_rows = (
+        ("L3 MoE CPU", moe_cpu, "L3"),
+        ("L3 Attn+KV", attn_kv, "L3"),
+        ("L4 Kernel/Launch", launch, "L4"),
+        ("L5 Spec", spec, "L5"),
+        ("Residual", residual, "Residual"),
+    )
+    components: list[dict[str, Any]] = []
+    for label, ms_val, layer in raw_rows:
+        pct = round(100.0 * ms_val / total_ms, 1) if total_ms > 0.0 else 0.0
+        components.append(
+            LatencyComponent(
+                label=label,
+                ms=round(ms_val, 3),
+                pct=pct,
+                layer=layer,
+            ).to_dict()
+        )
+    explained_ms = moe_cpu + attn_kv + launch + spec
+    explained_pct = round(_clamp(100.0 * explained_ms / total_ms, 0.0, 100.0), 1) if total_ms > 0.0 else 0.0
+    return LatencyBreakdown(
+        total_ms=round(total_ms, 3),
+        source=source,
+        components=components,
+        explained_pct=explained_pct,
+    )
+
+
+def classify_bottleneck(
+    *,
+    bus_limits: BusLimits,
+    latency_breakdown: LatencyBreakdown,
+    kv_cache_pct: float,
+    requests_running: int,
+    tok_s_decode: float,
+    roof_tok_s: float,
+    roof_pct: float,
+) -> tuple[str, str, str]:
+    """Return (bottleneck_code, bottleneck_summary, next_win_hint) in strict priority order."""
+    if bus_limits.swap_used_kb > 0:
+        return (
+            "SWAP_THRASH_ALARM",
+            f"VmSwap is {bus_limits.swap_used_kb} kB (> 0 kB safety ceiling); paging stall active",
+            "Lower context (-c), enable KV quantization (-ctk q8_0), or offload fewer layers to keep VmSwap == 0 kB.",
+        )
+
+    if bus_limits.thermal_throttled:
+        return (
+            "THERMAL_THROTTLE",
+            f"GPU thermal/HW throttling at {bus_limits.temp_c:.0f}C ({bus_limits.throttle_reasons})",
+            "Improve cooling airflow, set performance fan mode, or reduce sustained power/batch load.",
+        )
+
+    if bus_limits.vram_total_mib > 0.0:
+        vram_free = bus_limits.vram_total_mib - bus_limits.vram_used_mib
+        vram_pct = 100.0 * bus_limits.vram_used_mib / bus_limits.vram_total_mib
+        if vram_pct >= 94.0 or vram_free < 160.0:
+            return (
+                "VRAM_PRESSURE",
+                f"VRAM pressure critical: {bus_limits.vram_used_mib:.0f}/{bus_limits.vram_total_mib:.0f} MiB "
+                f"({vram_pct:.1f}%, {max(0.0, vram_free):.0f} MiB free)",
+                "Keep >= 160 MiB VRAM headroom for CUDA Graph capture by lowering GPU MoE cache or -ngl.",
+            )
+
+    if kv_cache_pct >= 85.0:
+        return (
+            "KV_CACHE_PRESSURE",
+            f"KV cache saturation at {kv_cache_pct:.1f}% (slot eviction / context stall risk)",
+            "Quantize KV cache (-ctk q8_0 -ctv q8_0), enable unified KV, or raise context budget.",
+        )
+
+    if requests_running == 0 and tok_s_decode < 0.2:
+        return (
+            "IDLE",
+            "Engine idle (0 active decode requests)",
+            "Send a chat prompt or run `rooflab bench-api` to measure live physical roof attainment.",
+        )
+
+    if (
+        bus_limits.ram_bw_pct >= 75.0
+        and bus_limits.ram_bw_pct >= bus_limits.vram_bw_pct
+        and bus_limits.ram_bw_pct >= bus_limits.pcie_bw_pct
+    ):
+        return (
+            "DDR4_MOE_LIMIT",
+            f"Host DDR4 bandwidth near limit ({bus_limits.ram_bw_pct:.1f}% util, "
+            f"{tok_s_decode:.1f}/{roof_tok_s:.1f} t/s)",
+            "Expand VRAM MoE admission cache (ORION_W4=1) or quantize CPU-routed experts to Q4_0.",
+        )
+
+    if bus_limits.vram_bw_pct >= 75.0 and bus_limits.vram_bw_pct >= bus_limits.ram_bw_pct:
+        return (
+            "VRAM_BW_LIMIT",
+            f"GPU VRAM memory bandwidth bound ({bus_limits.vram_bw_pct:.1f}% util, "
+            f"{roof_pct:.1f}% of roof)",
+            "Enable speculative decoding (MTP / n-gram suffix) or tighter weight/KV quantization.",
+        )
+
+    if bus_limits.pcie_bw_pct >= 65.0:
+        return (
+            "PCIE_LIMIT",
+            f"PCIe H2D/D2H interconnect saturated ({bus_limits.pcie_bw_pct:.1f}% util)",
+            "Pin frequent MoE experts in VRAM and increase W4 admission margin to stop PCIe thrash.",
+        )
+
+    launch_pct = 0.0
+    for comp in latency_breakdown.components:
+        if comp.get("label") == "L4 Kernel/Launch":
+            launch_pct = _finite(comp.get("pct"), 0.0)
+            break
+    if launch_pct >= 25.0 or (
+        tok_s_decode > 0.0
+        and roof_tok_s > 0.0
+        and roof_pct < 55.0
+        and bus_limits.vram_bw_pct < 50.0
+        and bus_limits.ram_bw_pct < 50.0
+    ):
+        return (
+            "LAUNCH_OVERHEAD",
+            f"Host-gap / kernel launch overhead limiting throughput (L4={launch_pct:.1f}%)",
+            "Enable CUDA Graph replay (ORION_W3_GRAPH=1) and fused attention/MoE kernels.",
+        )
+
+    return (
+        "BALANCED",
+        f"Balanced execution at {roof_pct:.1f}% of {roof_tok_s:.1f} t/s physical roof",
+        "Hardware headroom healthy; run `rooflab autopilot` to probe higher speculative k.",
+    )
+
+
+# ---------------------------------------------------------------------------
+# 6. Demo Simulator & Live Telemetry Collector
+# ---------------------------------------------------------------------------
+
+
+class DemoTelemetrySimulator:
+    """Deterministic time-varying simulator modeled on Orion P52 gemma4-26b-mtp."""
+
+    def __init__(
+        self,
+        *,
+        endpoint_url: str = DEFAULT_ENDPOINT_URL,
+        interval_s: float = DEFAULT_INTERVAL_S,
+        base_timestamp: float | None = None,
+    ) -> None:
+        self.endpoint_url = validate_endpoint_url(endpoint_url)
+        self.interval_s = _clamp(_finite(interval_s, DEFAULT_INTERVAL_S), 0.1, 60.0)
+        self._base_ts = _finite(base_timestamp, 1732888800.0) if base_timestamp is not None else time.time()
+        self._step = 0
+        self._history: list[float] = []
+        self._itl_history: list[float] = []
+
+    def next_frame(self) -> LiveFrame:
+        step = self._step
+        self._step += 1
+        elapsed_s = round(step * self.interval_s, 2)
+        t = elapsed_s
+
+        roof_tok_s = 33.4
+        decode_tps = round(
+            28.8 + 1.35 * math.sin(t * 0.45) + 0.55 * math.sin(t * 1.05),
+            2,
+        )
+        prompt_tps = round(148.0 + 7.5 * math.sin(t * 0.3), 1)
+        roof_pct = round(100.0 * decode_tps / roof_tok_s, 1)
+
+        self._history.append(decode_tps)
+        if len(self._history) > MAX_HISTORY_POINTS:
+            self._history = self._history[-MAX_HISTORY_POINTS:]
+
+        step_ms = round(1000.0 / decode_tps, 2)
+        self._itl_history.append(step_ms)
+        if len(self._itl_history) > MAX_HISTORY_POINTS:
+            self._itl_history = self._itl_history[-MAX_HISTORY_POINTS:]
+
+        ram_bw_pct = round(_clamp(89.0 + 3.2 * math.sin(t * 0.35), 40.0, 99.0), 1)
+        vram_bw_pct = round(_clamp(62.0 + 3.8 * math.sin(t * 0.40), 30.0, 95.0), 1)
+        pcie_bw_pct = round(_clamp(18.0 + 4.2 * math.sin(t * 0.60), 4.0, 45.0), 1)
+        kv_cache_pct = round(_clamp(34.0 + 4.5 * math.sin(t * 0.25), 10.0, 80.0), 1)
+
+        measured_ddr4_gbps = round(DEFAULT_HOST_DDR4_ROOF_GBPS * (ram_bw_pct / 100.0), 2)
+        measured_pcie_gbps = round(DEFAULT_PCIE_GEN3_X16_GBPS * (pcie_bw_pct / 100.0), 2)
+        cpu_pkg_w = round(26.4 + 1.8 * math.sin(t * 0.3), 2)
+        dram_w = round(2.8 + 0.3 * math.sin(t * 0.35), 2)
+        total_w = cpu_pkg_w + dram_w
+
+        bus = BusLimits(
+            vram_bw_pct=vram_bw_pct,
+            ram_bw_pct=ram_bw_pct,
+            pcie_bw_pct=pcie_bw_pct,
+            vram_used_mib=round(3680.0 + 24.0 * math.sin(t * 0.2), 1),
+            vram_total_mib=4031.0,
+            ram_used_mib=round(18420.0 + 48.0 * math.sin(t * 0.15), 1),
+            ram_total_mib=31836.0,
+            swap_used_kb=0,
+            gpu_util_pct=round(_clamp(74.0 + 4.0 * math.sin(t * 0.4), 30.0, 99.0), 1),
+            cpu_util_pct=round(_clamp(82.0 + 3.5 * math.sin(t * 0.35), 20.0, 99.0), 1),
+            temp_c=round(71.0 + 2.0 * math.sin(t * 0.18), 1),
+            power_w=None,
+            power_limit_w=None,
+            thermal_throttled=False,
+            throttle_reasons="None",
+            measured_ddr4_gbps=measured_ddr4_gbps,
+            measured_pcie_gbps=measured_pcie_gbps,
+            cpu_pkg_w=cpu_pkg_w,
+            dram_w=dram_w,
+            cpu_sched_wait_pct=round(_clamp(1.4 + 0.5 * math.sin(t * 0.5), 0.1, 8.0), 2),
+        )
+
+        total_ms = round(1000.0 / decode_tps, 3)
+        shares = (
+            ("L3 MoE CPU", 0.58, "L3"),
+            ("L3 Attn+KV", 0.21, "L3"),
+            ("L4 Kernel/Launch", 0.09, "L4"),
+            ("L5 Spec", 0.07, "L5"),
+            ("Residual", 0.05, "Residual"),
+        )
+        components = [
+            LatencyComponent(
+                label=label,
+                ms=round(total_ms * frac, 3),
+                pct=round(frac * 100.0, 1),
+                layer=layer,
+            ).to_dict()
+            for label, frac, layer in shares
+        ]
+        breakdown = LatencyBreakdown(
+            total_ms=total_ms,
+            source="modeled",
+            components=components,
+            explained_pct=95.0,
+        )
+
+        b_code, b_summary, next_hint = classify_bottleneck(
+            bus_limits=bus,
+            latency_breakdown=breakdown,
+            kv_cache_pct=kv_cache_pct,
+            requests_running=1,
+            tok_s_decode=decode_tps,
+            roof_tok_s=roof_tok_s,
+            roof_pct=roof_pct,
+        )
+        if b_code == "DDR4_MOE_LIMIT":
+            next_hint = (
+                "Tune W4 MoE admission margin or quantize CPU-routed experts (Q4_0) "
+                "to bridge 28.8 -> 33.4 t/s physical roof."
+            )
+
+        itl_p50 = _percentile(self._itl_history, 50.0) or step_ms
+        itl_p95 = round(max(itl_p50 * 1.07, _percentile(self._itl_history, 95.0) or step_ms), 2)
+        itl_p99 = round(max(itl_p95 * 1.04, _percentile(self._itl_history, 99.0) or step_ms), 2)
+
+        return LiveFrame(
+            timestamp=round(self._base_ts + elapsed_s, 3),
+            elapsed_s=elapsed_s,
+            source_mode="demo",
+            endpoint_url=self.endpoint_url,
+            engine_detected="llamacpp",
+            active_model="gemma4-26b-a4b-q4km-mtp",
+            requests_running=1,
+            kv_cache_pct=kv_cache_pct,
+            tok_s_decode=decode_tps,
+            tok_s_prompt=prompt_tps,
+            roof_tok_s=roof_tok_s,
+            roof_pct=roof_pct,
+            bus_limits=bus,
+            latency_breakdown=breakdown,
+            bottleneck_code=b_code,
+            bottleneck_summary=b_summary,
+            next_win_hint=next_hint,
+            history_tok_s=list(self._history),
+            itl_p50_ms=itl_p50,
+            itl_p95_ms=itl_p95,
+            itl_p99_ms=itl_p99,
+            joules_per_tok=round(total_w / decode_tps, 3),
+            tok_s_per_watt=round(decode_tps / total_w, 3),
+            gpu_idle_ms=round(total_ms * 0.04, 2),
+            moe_cache_hit_pct=round(_clamp(84.5 + 2.5 * math.cos(t * 0.3), 50.0, 99.0), 1),
+            moe_unique_experts_per_step=round(4.6 + 0.3 * math.sin(t * 0.4), 2),
+            sensor_badges={
+                "ddr4": "IMC",
+                "power": "RAPL",
+                "pcie": "NVML",
+                "ops": "MODELED",
+            },
+        )
+
+
+class LiveTelemetryCollector:
+    """Delta-aware collector combining Linux PMU, NVML, /proc, and engine /metrics."""
+
+    def __init__(
+        self,
+        *,
+        endpoint_url: str = DEFAULT_ENDPOINT_URL,
+        target_pid: int | None = None,
+        roof_tok_s: float | None = None,
+        ddr4_roof_gbps: float = DEFAULT_HOST_DDR4_ROOF_GBPS,
+        timeout_s: float = MAX_SAMPLER_TIMEOUT_S,
+        gpu_index: int = 0,
+        proc_root: str | Path = "/proc",
+        http_get: Callable[[str, float], str | None] | None = None,
+        gpu_sampler: Callable[[], dict[str, Any]] | None = None,
+        host_sampler: Callable[[int | None], dict[str, Any]] | None = None,
+        pmu_sampler: LinuxPmuSampler | None = None,
+        nvml_sampler: NvmlSampler | None = None,
+        enable_pmu: bool = True,
+    ) -> None:
+        self.endpoint_url = validate_endpoint_url(endpoint_url)
+        self.target_pid = target_pid
+        self.roof_override = _finite(roof_tok_s, 0.0) if roof_tok_s is not None else None
+        self.ddr4_roof_gbps = max(1.0, _finite(ddr4_roof_gbps, DEFAULT_HOST_DDR4_ROOF_GBPS))
+        self.timeout_s = _clamp(_finite(timeout_s, MAX_SAMPLER_TIMEOUT_S), 0.1, MAX_SAMPLER_TIMEOUT_S)
+        self.gpu_index = int(gpu_index)
+        self.proc_root = Path(proc_root)
+        self._http_get = http_get or (lambda u, t: _http_get_text(u, timeout=t))
+        self._gpu_sampler = gpu_sampler
+        self._host_sampler = host_sampler
+        self._cpu_state: dict[str, tuple[int, int]] = {}
+        self._sched_state: dict[str, tuple[int, int]] = {}
+        self._prev_counters: dict[str, float] | None = None
+        self._prev_mono: float | None = None
+        self._start_mono = time.monotonic()
+        self._history: list[float] = []
+        self._itl_history: list[float] = []
+
+        self._pmu = pmu_sampler
+        self._owns_pmu = False
+        if self._pmu is None and enable_pmu and gpu_sampler is None and host_sampler is None:
+            cand = LinuxPmuSampler()
+            if cand.open():
+                self._pmu = cand
+                self._owns_pmu = True
+
+        self._nvml = nvml_sampler
+        self._owns_nvml = False
+        if self._nvml is None and gpu_sampler is None:
+            nv = NvmlSampler(device_index=self.gpu_index)
+            if nv.open():
+                self._nvml = nv
+                self._owns_nvml = True
+
+    def close(self) -> None:
+        if self._owns_pmu and self._pmu is not None:
+            self._pmu.close()
+            self._pmu = None
+        if self._owns_nvml and self._nvml is not None:
+            self._nvml.close()
+            self._nvml = None
+
+    def __enter__(self) -> LiveTelemetryCollector:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        _ = (exc_type, exc, tb)
+        self.close()
+
+    def _infer_roof_tok_s(
+        self,
+        *,
+        gpu_name: str,
+        tok_s_decode: float,
+        vram_bw_pct: float,
+        ram_bw_pct: float,
+    ) -> float:
+        if self.roof_override is not None and self.roof_override > 0.0:
+            return round(self.roof_override, 2)
+        if "p1000" in gpu_name.lower():
+            return 33.4
+        if tok_s_decode > 0.0:
+            dominant_bw = max(vram_bw_pct, ram_bw_pct)
+            if dominant_bw >= 15.0:
+                return round(max(tok_s_decode, tok_s_decode / (dominant_bw / 100.0)), 2)
+            return round(tok_s_decode * 1.25, 2)
+        return 0.0
+
+    def next_frame(self) -> LiveFrame:
+        now_wall = time.time()
+        now_mono = time.monotonic()
+        elapsed_s = round(max(0.0, now_mono - self._start_mono), 2)
+        dt_s = (now_mono - self._prev_mono) if self._prev_mono is not None else None
+
+        # 1. Hardware probes (NVML / nvidia-smi, Linux PMU IMC+RAPL, /proc host)
+        if self._gpu_sampler is not None:
+            gpu = self._gpu_sampler()
+        elif self._nvml is not None:
+            gpu = self._nvml.sample(fallback_smi=True, timeout=self.timeout_s)
+        else:
+            gpu = sample_nvidia_gpu(self.gpu_index, timeout=self.timeout_s)
+
+        pmu = self._pmu.sample() if self._pmu is not None else {}
+
+        host = (
+            self._host_sampler(self.target_pid)
+            if self._host_sampler is not None
+            else sample_host_linux(
+                self.target_pid,
+                proc_root=self.proc_root,
+                cpu_state=self._cpu_state,
+                sched_state=self._sched_state,
+            )
+        )
+
+        # 2. Engine probes (/metrics, /slots, /api/ps)
+        metrics_raw = self._http_get(_build_probe_url(self.endpoint_url, "/metrics"), self.timeout_s)
+        prom: dict[str, Any] = (
+            parse_prometheus_metrics(metrics_raw, prev_counters=self._prev_counters, dt_s=dt_s)
+            if metrics_raw
+            else {
+                "engine_detected": "unknown",
+                "active_model": "",
+                "tok_s_decode": 0.0,
+                "tok_s_prompt": 0.0,
+                "kv_cache_pct": 0.0,
+                "requests_running": 0,
+                "orion_layer_op_ms": {},
+                "counters": {},
+                "moe_cache_hit_pct": None,
+                "moe_unique_experts_per_step": None,
+                "itl_p50_ms": None,
+                "itl_p95_ms": None,
+                "itl_p99_ms": None,
+            }
+        )
+        if prom.get("counters"):
+            self._prev_counters = dict(prom["counters"])
+        self._prev_mono = now_mono
+
+        engine = str(prom.get("engine_detected") or "unknown")
+        active_model = str(prom.get("active_model") or "")
+        reqs = int(prom.get("requests_running") or 0)
+
+        if engine in ("llamacpp", "unknown"):
+            slots = sample_llamacpp_slots(
+                self.endpoint_url,
+                timeout=self.timeout_s,
+                http_get=self._http_get,
+            )
+            if slots.get("available"):
+                engine = "llamacpp"
+                if reqs == 0:
+                    reqs = int(slots.get("slots_processing") or 0)
+                if not active_model and slots.get("model"):
+                    active_model = str(slots["model"])
+
+        ollama_vram_mib = 0.0
+        if engine == "unknown" or not active_model:
+            ops = sample_ollama_ps(
+                self.endpoint_url,
+                timeout=self.timeout_s,
+                http_get=self._http_get,
+            )
+            if ops.get("available"):
+                if engine == "unknown":
+                    engine = "ollama"
+                if not active_model and ops.get("active_model"):
+                    active_model = str(ops["active_model"])
+                ollama_vram_mib = _finite(ops.get("size_vram_mib"), 0.0)
+
+        tok_s_decode = _finite(prom.get("tok_s_decode"), 0.0)
+        tok_s_prompt = _finite(prom.get("tok_s_prompt"), 0.0)
+        kv_cache_pct = _finite(prom.get("kv_cache_pct"), 0.0)
+        op_ms = dict(prom.get("orion_layer_op_ms") or {})
+
+        self._history.append(round(tok_s_decode, 2))
+        if len(self._history) > MAX_HISTORY_POINTS:
+            self._history = self._history[-MAX_HISTORY_POINTS:]
+
+        if tok_s_decode > 0.05:
+            self._itl_history.append(round(1000.0 / tok_s_decode, 2))
+            if len(self._itl_history) > MAX_HISTORY_POINTS:
+                self._itl_history = self._itl_history[-MAX_HISTORY_POINTS:]
+
+        itl_p50 = _opt_finite(prom.get("itl_p50_ms")) or _percentile(self._itl_history, 50.0)
+        itl_p95 = _opt_finite(prom.get("itl_p95_ms")) or _percentile(self._itl_history, 95.0)
+        itl_p99 = _opt_finite(prom.get("itl_p99_ms")) or _percentile(self._itl_history, 99.0)
+
+        # 3. Bus utilization & sensor badge synthesis
+        vram_bw_pct = _clamp(_finite(gpu.get("vram_bw_pct"), 0.0), 0.0, 100.0)
+        gpu_util_pct = _clamp(_finite(gpu.get("gpu_util_pct"), 0.0), 0.0, 100.0)
+        cpu_util_pct = _clamp(_finite(host.get("cpu_util_pct"), 0.0), 0.0, 100.0)
+
+        measured_pcie_gbps = _opt_finite(gpu.get("measured_pcie_gbps"))
+        pcie_tx = gpu.get("pcie_tx_kbps")
+        pcie_rx = gpu.get("pcie_rx_kbps")
+        if measured_pcie_gbps is None and (pcie_tx is not None or pcie_rx is not None):
+            tot_kbps = max(0.0, _finite(pcie_tx, 0.0)) + max(0.0, _finite(pcie_rx, 0.0))
+            measured_pcie_gbps = round(tot_kbps * 1024.0 / 1e9, 4)
+
+        pcie_badge = "EST"
+        pcie_bw_pct = 0.0
+        if measured_pcie_gbps is not None:
+            pcie_bw_pct = round(_clamp(100.0 * measured_pcie_gbps / DEFAULT_PCIE_GEN3_X16_GBPS, 0.0, 100.0), 1)
+            pcie_badge = "NVML"
+        elif (
+            prom.get("pcie_h2d_bytes_per_tok") is not None
+            or prom.get("pcie_d2h_bytes_per_tok") is not None
+        ) and tok_s_decode > 0.0:
+            bytes_tok = max(0.0, _finite(prom.get("pcie_h2d_bytes_per_tok"), 0.0)) + max(
+                0.0, _finite(prom.get("pcie_d2h_bytes_per_tok"), 0.0)
+            )
+            measured_pcie_gbps = round(bytes_tok * tok_s_decode / 1e9, 4)
+            pcie_bw_pct = round(_clamp(100.0 * measured_pcie_gbps / DEFAULT_PCIE_GEN3_X16_GBPS, 0.0, 100.0), 1)
+            pcie_badge = "OP-HOOK"
+        elif op_ms.get("pcie_copy", 0.0) > 0.0 and tok_s_decode > 0.0:
+            step_ms = 1000.0 / tok_s_decode
+            pcie_bw_pct = round(_clamp(100.0 * op_ms["pcie_copy"] / max(step_ms, 0.1), 0.0, 100.0), 1)
+            pcie_badge = "OP-HOOK"
+
+        measured_ddr4_gbps = _opt_finite(pmu.get("measured_ddr4_gbps"))
+        ddr4_badge = "EST"
+        ram_bw_pct = 0.0
+        if measured_ddr4_gbps is not None:
+            ram_bw_pct = round(_clamp(100.0 * measured_ddr4_gbps / self.ddr4_roof_gbps, 0.0, 100.0), 1)
+            ddr4_badge = "IMC"
+        elif op_ms.get("moe_cpu", 0.0) > 0.0 and tok_s_decode > 0.0:
+            step_ms = 1000.0 / tok_s_decode
+            share = _clamp(op_ms["moe_cpu"] / max(step_ms, 0.1), 0.0, 1.0)
+            ram_bw_pct = round(_clamp(share * max(cpu_util_pct, 60.0), 0.0, 100.0), 1)
+        elif tok_s_decode > 0.0 and cpu_util_pct > 10.0:
+            ram_bw_pct = round(_clamp(cpu_util_pct * 0.9, 0.0, 100.0), 1)
+
+        cpu_pkg_w = _opt_finite(pmu.get("cpu_pkg_w"))
+        dram_w = _opt_finite(pmu.get("dram_w"))
+        gpu_power_w = _opt_finite(gpu.get("power_w"))
+        if gpu_power_w is not None and gpu_power_w <= 0.0:
+            gpu_power_w = None
+        gpu_power_lim = _opt_finite(gpu.get("power_limit_w"))
+        if gpu_power_lim is not None and gpu_power_lim <= 0.0:
+            gpu_power_lim = None
+
+        power_parts = [p for p in (cpu_pkg_w, dram_w, gpu_power_w) if p is not None and p > 0.0]
+        total_w = sum(power_parts) if power_parts else None
+        joules_per_tok = (
+            round(total_w / tok_s_decode, 3)
+            if (total_w is not None and total_w > 0.0 and tok_s_decode > 0.05)
+            else None
+        )
+        tok_s_per_watt = (
+            round(tok_s_decode / total_w, 3)
+            if (total_w is not None and total_w > 0.0 and tok_s_decode > 0.05)
+            else None
+        )
+
+        if cpu_pkg_w is not None or dram_w is not None:
+            power_badge = "RAPL"
+        elif gpu_power_w is not None:
+            power_badge = "NVML"
+        else:
+            power_badge = "N/A"
+
+        vm_swap_kb = host.get("vm_swap_kb")
+        swap_used_kb = max(0, int(vm_swap_kb)) if vm_swap_kb is not None else 0
+
+        vram_used_mib = max(0.0, _finite(gpu.get("vram_used_mib"), 0.0))
+        if vram_used_mib <= 0.0 and ollama_vram_mib > 0.0:
+            vram_used_mib = ollama_vram_mib
+
+        bus = BusLimits(
+            vram_bw_pct=round(vram_bw_pct, 1),
+            ram_bw_pct=round(ram_bw_pct, 1),
+            pcie_bw_pct=round(pcie_bw_pct, 1),
+            vram_used_mib=round(vram_used_mib, 1),
+            vram_total_mib=round(max(0.0, _finite(gpu.get("vram_total_mib"), 0.0)), 1),
+            ram_used_mib=round(max(0.0, _finite(host.get("ram_used_mib"), 0.0)), 1),
+            ram_total_mib=round(max(0.0, _finite(host.get("ram_total_mib"), 0.0)), 1),
+            swap_used_kb=swap_used_kb,
+            gpu_util_pct=round(gpu_util_pct, 1),
+            cpu_util_pct=round(cpu_util_pct, 1),
+            temp_c=round(max(0.0, _finite(gpu.get("temp_c"), 0.0)), 1),
+            power_w=gpu_power_w,
+            power_limit_w=gpu_power_lim,
+            thermal_throttled=bool(gpu.get("thermal_throttled", False)),
+            throttle_reasons=_ascii_no_dashes(gpu.get("throttle_reasons") or "None"),
+            measured_ddr4_gbps=measured_ddr4_gbps,
+            measured_pcie_gbps=measured_pcie_gbps,
+            cpu_pkg_w=cpu_pkg_w,
+            dram_w=dram_w,
+            cpu_sched_wait_pct=_opt_finite(host.get("cpu_sched_wait_pct")),
+        )
+
+        roof_tok_s = self._infer_roof_tok_s(
+            gpu_name=str(gpu.get("name") or ""),
+            tok_s_decode=tok_s_decode,
+            vram_bw_pct=bus.vram_bw_pct,
+            ram_bw_pct=bus.ram_bw_pct,
+        )
+        roof_pct = round(100.0 * tok_s_decode / roof_tok_s, 1) if roof_tok_s > 0.0 else 0.0
+
+        breakdown = build_latency_breakdown(
+            tok_s_decode=tok_s_decode,
+            orion_layer_op_ms=op_ms,
+            ram_bw_pct=bus.ram_bw_pct,
+            vram_bw_pct=bus.vram_bw_pct,
+            pcie_bw_pct=bus.pcie_bw_pct,
+        )
+        ops_badge = "CUDA-EV" if "gpu_idle" in op_ms else ("OP-HOOK" if breakdown.source == "measured_ops" else "EST")
+
+        b_code, b_summary, next_hint = classify_bottleneck(
+            bus_limits=bus,
+            latency_breakdown=breakdown,
+            kv_cache_pct=kv_cache_pct,
+            requests_running=reqs,
+            tok_s_decode=tok_s_decode,
+            roof_tok_s=roof_tok_s,
+            roof_pct=roof_pct,
+        )
+
+        return LiveFrame(
+            timestamp=round(now_wall, 3),
+            elapsed_s=elapsed_s,
+            source_mode="live",
+            endpoint_url=self.endpoint_url,
+            engine_detected=engine,
+            active_model=active_model or "unknown",
+            requests_running=reqs,
+            kv_cache_pct=round(kv_cache_pct, 1),
+            tok_s_decode=round(tok_s_decode, 2),
+            tok_s_prompt=round(tok_s_prompt, 1),
+            roof_tok_s=roof_tok_s,
+            roof_pct=roof_pct,
+            bus_limits=bus,
+            latency_breakdown=breakdown,
+            bottleneck_code=b_code,
+            bottleneck_summary=b_summary,
+            next_win_hint=next_hint,
+            history_tok_s=list(self._history),
+            itl_p50_ms=itl_p50,
+            itl_p95_ms=itl_p95,
+            itl_p99_ms=itl_p99,
+            joules_per_tok=joules_per_tok,
+            tok_s_per_watt=tok_s_per_watt,
+            gpu_idle_ms=_opt_finite(op_ms.get("gpu_idle")),
+            moe_cache_hit_pct=_opt_finite(prom.get("moe_cache_hit_pct")),
+            moe_unique_experts_per_step=_opt_finite(prom.get("moe_unique_experts_per_step")),
+            sensor_badges={
+                "ddr4": ddr4_badge,
+                "power": power_badge,
+                "pcie": pcie_badge,
+                "ops": ops_badge,
+            },
+        )
+
+
+# ---------------------------------------------------------------------------
+# 7. Renderer 1: Zero-Dependency ANSI Terminal TUI
+# ---------------------------------------------------------------------------
+
+
+def _visible_len(text: str) -> int:
+    return len(_ANSI_RE.sub("", text))
+
+
+def _truncate_plain(text: str, max_len: int) -> str:
+    clean = _ascii_no_dashes(text)
+    if max_len <= 0:
+        return ""
+    if len(clean) <= max_len:
+        return clean
+    if max_len <= 3:
+        return clean[:max_len]
+    return clean[: max_len - 3] + "..."
+
+
+def _wrap_plain(text: str, width: int) -> list[str]:
+    clean = " ".join(_ascii_no_dashes(text).split())
+    if not clean or width <= 4:
+        return [clean[:max(0, width)]]
+    out: list[str] = []
+    cur = ""
+    for word in clean.split(" "):
+        cand = word if not cur else f"{cur} {word}"
+        if len(cand) <= width:
+            cur = cand
+        else:
+            if cur:
+                out.append(cur)
+            while len(word) > width:
+                out.append(word[:width])
+                word = word[width:]
+            cur = word
+    if cur:
+        out.append(cur)
+    return out or [""]
+
+
+def _render_bar(pct: float, width: int = 10) -> str:
+    filled = int(round(_clamp(pct, 0.0, 100.0) * width / 100.0))
+    filled = max(0, min(width, filled))
+    return "█" * filled + "░" * (width - filled)
+
+
+def _render_sparkline(values: Sequence[float], *, max_points: int = 24, roof: float = 0.0) -> str:
+    if not values:
+        return "-" * min(12, max_points)
+    pts = [_finite(v, 0.0) for v in values[-max_points:]]
+    hi = max([roof, *pts, 1.0])
+    lo = 0.0
+    span = max(hi - lo, 1e-6)
+    chars: list[str] = []
+    for val in pts:
+        idx = int(round((_clamp(val, lo, hi) - lo) / span * (len(SPARKLINE_CHARS) - 1)))
+        chars.append(SPARKLINE_CHARS[max(0, min(len(SPARKLINE_CHARS) - 1, idx))])
+    return "".join(chars)
+
+
+def _ansi(text: str, code: str, *, color: bool) -> str:
+    if not color or not code:
+        return text
+    return f"\x1b[{code}m{text}\x1b[0m"
+
+
+def _frame_to_mapping(frame: LiveFrame | Mapping[str, Any]) -> dict[str, Any]:
+    if isinstance(frame, LiveFrame):
+        return frame.to_dict()
+    return dict(frame)
+
+
+def render_tui_frame(
+    frame: LiveFrame | Mapping[str, Any],
+    width: int = 72,
+    *,
+    color: bool = True,
+) -> str:
+    """Render a clean <=72-column Unicode box TUI frame (zero em/en-dashes)."""
+    box_w = max(60, min(74, int(width)))
+    inner = box_w - 4
+    data = _frame_to_mapping(frame)
+    bus = dict(data.get("bus_limits") or {})
+    lat = dict(data.get("latency_breakdown") or {})
+    badges = dict(data.get("sensor_badges") or {})
+    hist = list(data.get("history_tok_s") or [])
+
+    def _box_line(plain_text: str, ansi_code: str = "") -> str:
+        clipped = _truncate_plain(plain_text, inner)
+        pad = " " * max(0, inner - len(clipped))
+        styled = _ansi(clipped, ansi_code, color=color) + pad
+        return f"│ {styled} │"
+
+    def _wrapped_box_lines(prefix: str, body_text: str, ansi_code: str = "") -> list[str]:
+        indent = " " * len(prefix)
+        avail = max(16, inner - len(prefix))
+        chunks = _wrap_plain(body_text, avail)
+        return [_box_line(f"{prefix if idx == 0 else indent}{chunk}", ansi_code) for idx, chunk in enumerate(chunks)]
+
+    def _sep(left: str = "├", right: str = "┤") -> str:
+        return f"{left}{'─' * (box_w - 2)}{right}"
+
+    src_mode = str(data.get("source_mode") or "live").upper()
+    engine = str(data.get("engine_detected") or "unknown")
+    model = str(data.get("active_model") or "unknown")
+    elapsed_s = _finite(data.get("elapsed_s"), 0.0)
+    decode_tps = _finite(data.get("tok_s_decode"), 0.0)
+    prompt_tps = _finite(data.get("tok_s_prompt"), 0.0)
+    roof_tps = _finite(data.get("roof_tok_s"), 0.0)
+    roof_pct = _finite(data.get("roof_pct"), 0.0)
+    reqs = int(_finite(data.get("requests_running"), 0.0))
+    kv_pct = _finite(data.get("kv_cache_pct"), 0.0)
+
+    b_code = str(data.get("bottleneck_code") or "BALANCED")
+    b_summary = str(data.get("bottleneck_summary") or "")
+    next_win = str(data.get("next_win_hint") or "")
+
+    b_color = "32;1"
+    if b_code in ("SWAP_THRASH_ALARM", "THERMAL_THROTTLE", "VRAM_PRESSURE"):
+        b_color = "31;1"
+    elif b_code not in ("BALANCED", "IDLE"):
+        b_color = "33;1"
+
+    spark = _render_sparkline(hist, max_points=min(22, max(10, inner - 42)), roof=roof_tps)
+    hist_max = max(hist) if hist else 0.0
+
+    vram_bw = _finite(bus.get("vram_bw_pct"), 0.0)
+    ram_bw = _finite(bus.get("ram_bw_pct"), 0.0)
+    pcie_bw = _finite(bus.get("pcie_bw_pct"), 0.0)
+    vram_u = _finite(bus.get("vram_used_mib"), 0.0)
+    vram_t = _finite(bus.get("vram_total_mib"), 0.0)
+    ram_u_gib = _finite(bus.get("ram_used_mib"), 0.0) / 1024.0
+    ram_t_gib = _finite(bus.get("ram_total_mib"), 0.0) / 1024.0
+    swap_kb = int(_finite(bus.get("swap_used_kb"), 0.0))
+    gpu_u = _finite(bus.get("gpu_util_pct"), 0.0)
+    cpu_u = _finite(bus.get("cpu_util_pct"), 0.0)
+    temp_c = _finite(bus.get("temp_c"), 0.0)
+    throttled = bool(bus.get("thermal_throttled", False))
+
+    ddr4_gbps = _opt_finite(bus.get("measured_ddr4_gbps"))
+    pcie_gbps = _opt_finite(bus.get("measured_pcie_gbps"))
+    cpu_pkg_w = _opt_finite(bus.get("cpu_pkg_w"))
+    dram_w = _opt_finite(bus.get("dram_w"))
+    gpu_pw = _opt_finite(bus.get("power_w"))
+    sched_wait = _opt_finite(bus.get("cpu_sched_wait_pct"))
+
+    ddr4_tag = f"[{badges.get('ddr4', 'EST')}]"
+    pcie_tag = f"[{badges.get('pcie', 'EST')}]"
+    pwr_tag = f"[{badges.get('power', 'N/A')}]"
+
+    ddr4_detail = f"{ddr4_gbps:.1f}GB/s" if ddr4_gbps is not None else f"{ram_u_gib:.1f}/{ram_t_gib:.1f}G"
+    pcie_detail = f"{pcie_gbps:.2f}GB/s" if pcie_gbps is not None else f"Swap:{swap_kb}kB"
+    swap_tag = f"{swap_kb}kB ALARM!" if swap_kb > 0 else "0kB OK"
+    therm_tag = "THROTTLED" if throttled else "OK"
+
+    if cpu_pkg_w is not None or dram_w is not None:
+        rapl_tot = (cpu_pkg_w or 0.0) + (dram_w or 0.0)
+        pwr_str = f"{rapl_tot:.1f}W"
+    elif gpu_pw is not None:
+        pwr_str = f"{gpu_pw:.0f}W"
+    else:
+        pwr_str = "N/A"
+
+    itl50 = _opt_finite(data.get("itl_p50_ms"))
+    itl95 = _opt_finite(data.get("itl_p95_ms"))
+    itl99 = _opt_finite(data.get("itl_p99_ms"))
+    j_tok = _opt_finite(data.get("joules_per_tok"))
+    ts_w = _opt_finite(data.get("tok_s_per_watt"))
+    moe_hit = _opt_finite(data.get("moe_cache_hit_pct"))
+    moe_e = _opt_finite(data.get("moe_unique_experts_per_step"))
+
+    itl_str = (
+        f"ITL p50/95/99:{itl50:.1f}/{itl95:.1f}/{itl99:.1f}ms"
+        if (itl50 is not None and itl95 is not None and itl99 is not None)
+        else "ITL: --"
+    )
+    energy_str = (
+        f"{j_tok:.2f}J/tok {ts_w:.2f}t/s/W"
+        if (j_tok is not None and ts_w is not None)
+        else "Energy: N/A"
+    )
+
+    lat_src = str(lat.get("source") or "estimated").upper()
+    lat_ms = _finite(lat.get("total_ms"), 0.0)
+    fit_pct = _finite(lat.get("explained_pct"), 0.0)
+
+    lines: list[str] = [
+        _sep("╭", "╮"),
+        _box_line(f"ROOFLAB LIVE [{src_mode}] | {engine} | {model} | t={elapsed_s:.0f}s", "36;1"),
+        _box_line(
+            f"Decode: {decode_tps:.1f} t/s | Roof: {roof_tps:.1f} t/s ({roof_pct:.1f}%) "
+            f"| PP: {prompt_tps:.0f} t/s",
+            "1",
+        ),
+        _box_line(f"Reqs:{reqs} KV:{kv_pct:.0f}% | Curve:{spark} (pk {hist_max:.1f})"),
+        _box_line(f"{itl_str} | {energy_str}"),
+        _sep(),
+        _box_line(
+            f"VRAM BW [{_render_bar(vram_bw, 10)}] {vram_bw:5.1f}% | "
+            f"VRAM {vram_u:.0f}/{vram_t:.0f}M"
+        ),
+        _box_line(
+            f"DDR4 BW [{_render_bar(ram_bw, 10)}] {ram_bw:5.1f}% {ddr4_tag:<5} {ddr4_detail}"
+        ),
+        _box_line(
+            f"PCIe BW [{_render_bar(pcie_bw, 10)}] {pcie_bw:5.1f}% {pcie_tag:<6} {pcie_detail}"
+        ),
+        _box_line(
+            f"Swap: {swap_tag} | GPU:{gpu_u:3.0f}% CPU:{cpu_u:3.0f}% "
+            + (f"Wait:{sched_wait:.1f}% " if sched_wait is not None else "")
+            + f"| {temp_c:.0f}C {pwr_tag} {pwr_str} [{therm_tag}]",
+            "31;1" if (swap_kb > 0 or throttled) else "",
+        ),
+    ]
+
+    if moe_hit is not None or moe_e is not None:
+        hit_s = f"{moe_hit:.1f}%" if moe_hit is not None else "N/A"
+        e_s = f"{moe_e:.2f}" if moe_e is not None else "N/A"
+        lines.append(_box_line(f"MoE Cache Hit: {hit_s} | Active Unique Experts/Step: {e_s}"))
+
+    ops_badge_raw = str(badges.get("ops", "EST"))
+    ops_extra = f" [{ops_badge_raw}]" if ops_badge_raw in ("CUDA-EV", "OP-HOOK") else ""
+
+    lines.extend(
+        [
+            _sep(),
+            _box_line(f"5-Layer Latency: {lat_ms:.2f}ms [{lat_src}]{ops_extra} | Fit:{fit_pct:.1f}%", "36"),
+        ]
+    )
+
+    for comp in list(lat.get("components") or [])[:5]:
+        lbl = str(comp.get("label") or "")
+        cms = _finite(comp.get("ms"), 0.0)
+        cpct = _finite(comp.get("pct"), 0.0)
+        lines.append(_box_line(f"  {lbl:<16} [{_render_bar(cpct, 12)}] {cms:6.2f} ms ({cpct:4.1f}%)"))
+
+    lines.append(_sep())
+    lines.extend(_wrapped_box_lines(f"BOTTLENECK [{b_code}]: ", b_summary, b_color))
+    lines.extend(_wrapped_box_lines("Next Win: ", next_win, "33"))
+    lines.append(_sep("╰", "╯"))
+    return "\n".join(lines) + "\n"
+
+
+def run_live_tui(
+    sampler: DemoTelemetrySimulator | LiveTelemetryCollector,
+    *,
+    interval_s: float = DEFAULT_INTERVAL_S,
+    once: bool = False,
+    json_stream: bool = False,
+    no_color: bool = False,
+    width: int = 72,
+    max_frames: int | None = None,
+    stream: Any = None,
+) -> int:
+    """Run the terminal TUI or NDJSON loop with clean TTY cursor restore."""
+    out = stream if stream is not None else sys.stdout
+    use_color = (not no_color) and (not os.environ.get("NO_COLOR")) and bool(getattr(out, "isatty", lambda: False)())
+    is_tty = bool(getattr(out, "isatty", lambda: False)()) and not json_stream and not once
+    bounded_interval = _clamp(_finite(interval_s, DEFAULT_INTERVAL_S), 0.1, 60.0)
+
+    count = 0
+    if is_tty:
+        out.write("\x1b[?25l")
+        out.flush()
+    try:
+        while True:
+            frame = sampler.next_frame()
+            count += 1
+            if json_stream:
+                out.write(frame.to_json() + "\n")
+                out.flush()
+            elif once or not is_tty:
+                out.write(render_tui_frame(frame, width=width, color=use_color))
+                out.flush()
+            else:
+                out.write("\x1b[H\x1b[J")
+                out.write(render_tui_frame(frame, width=width, color=use_color))
+                out.flush()
+
+            if once or (max_frames is not None and count >= max_frames):
+                break
+            time.sleep(bounded_interval)
+    except KeyboardInterrupt:
+        return 0
+    finally:
+        if is_tty:
+            out.write("\x1b[?25h\x1b[0m\n")
+            out.flush()
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# 8. Renderer 2: Offline Single-File HTML5/Canvas/SSE Web Dashboard
+# ---------------------------------------------------------------------------
+
+
+def build_web_dashboard_html(title: str = "rooflab live - Physical Limits Visualizer") -> str:
+    """Return a complete self-contained offline dark-mode HTML5/CSS/JS/Canvas dashboard."""
+    safe_title = html.escape(_ascii_no_dashes(title))
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>{safe_title}</title>
+<style>
+  :root {{
+    --bg: #0b1117;
+    --panel: #121b24;
+    --panel-alt: #16222e;
+    --border: #243447;
+    --text: #e6edf3;
+    --muted: #8b9bb0;
+    --green: #009e73;
+    --amber: #e69f00;
+    --red: #f85149;
+    --blue: #56b4e9;
+    --purple: #cc79a7;
+    --teal: #39d0c0;
+  }}
+  * {{ box-sizing: border-box; }}
+  body {{
+    margin: 0;
+    padding: 18px;
+    background: var(--bg);
+    color: var(--text);
+    font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    line-height: 1.4;
+  }}
+  .wrap {{ max-width: 1240px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }}
+  .topbar {{
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 12px; padding: 12px 16px; background: var(--panel);
+    border: 1px solid var(--border); border-radius: 10px;
+  }}
+  .brand {{ display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }}
+  .brand h1 {{ margin: 0; font-size: 18px; letter-spacing: 0.3px; }}
+  .pill {{
+    display: inline-flex; align-items: center; gap: 6px; padding: 3px 9px;
+    border-radius: 999px; font-size: 11px; font-weight: 600;
+    background: var(--panel-alt); border: 1px solid var(--border); color: var(--text);
+  }}
+  .pill-demo {{ border-color: var(--blue); color: var(--blue); }}
+  .pill-live {{ border-color: var(--green); color: var(--green); }}
+  .sensor-real {{ border-color: var(--green); color: #3fe0b0; }}
+  .sensor-est {{ border-color: var(--muted); color: var(--muted); }}
+  .controls {{ display: flex; align-items: center; gap: 10px; }}
+  .status-dot {{
+    width: 9px; height: 9px; border-radius: 50%; background: var(--amber); display: inline-block;
+  }}
+  .status-dot.ok {{ background: var(--green); }}
+  .status-dot.err {{ background: var(--red); }}
+  button {{
+    background: var(--panel-alt); color: var(--text); border: 1px solid var(--border);
+    border-radius: 7px; padding: 6px 12px; font-size: 13px; font-weight: 600; cursor: pointer;
+  }}
+  button:hover {{ border-color: var(--blue); }}
+  .kpi-grid {{
+    display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 12px;
+  }}
+  @media (max-width: 1080px) {{ .kpi-grid {{ grid-template-columns: repeat(3, minmax(0, 1fr)); }} }}
+  @media (max-width: 640px) {{ .kpi-grid {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }} }}
+  .card {{
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: 10px; padding: 14px;
+  }}
+  .kpi-label {{ font-size: 11px; text-transform: uppercase; letter-spacing: 0.6px; color: var(--muted); }}
+  .kpi-val {{ font-size: 24px; font-weight: 700; margin-top: 4px; font-variant-numeric: tabular-nums; }}
+  .kpi-sub {{ font-size: 12px; color: var(--muted); margin-top: 3px; font-variant-numeric: tabular-nums; }}
+  .badge {{
+    display: inline-block; margin-top: 6px; padding: 4px 10px; border-radius: 6px;
+    font-size: 12px; font-weight: 700; letter-spacing: 0.3px;
+  }}
+  .badge-green {{ background: rgba(0, 158, 115, 0.18); color: #3fe0b0; border: 1px solid var(--green); }}
+  .badge-amber {{ background: rgba(230, 159, 0, 0.18); color: #ffc145; border: 1px solid var(--amber); }}
+  .badge-red {{ background: rgba(248, 81, 73, 0.2); color: #ff7b72; border: 1px solid var(--red); }}
+  .main-grid {{ display: grid; grid-template-columns: 1.55fr 1fr; gap: 14px; }}
+  @media (max-width: 960px) {{ .main-grid {{ grid-template-columns: 1fr; }} }}
+  .section-head {{
+    display: flex; align-items: center; justify-content: space-between;
+    margin-bottom: 10px; gap: 8px; flex-wrap: wrap;
+  }}
+  .section-title {{ font-size: 14px; font-weight: 700; margin: 0; }}
+  canvas {{ width: 100%; height: 220px; display: block; border-radius: 8px; background: #0d151e; }}
+  .gauges {{ display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }}
+  @media (max-width: 640px) {{ .gauges {{ grid-template-columns: 1fr; }} }}
+  .gauge {{
+    background: var(--panel-alt); border: 1px solid var(--border);
+    border-radius: 8px; padding: 10px;
+  }}
+  .gauge-top {{ display: flex; justify-content: space-between; font-size: 12px; margin-bottom: 6px; gap: 6px; }}
+  .gauge-name {{ font-weight: 600; display: flex; align-items: center; gap: 6px; }}
+  .gauge-val {{ color: var(--muted); font-variant-numeric: tabular-nums; }}
+  .track {{ height: 9px; border-radius: 999px; background: #0a1016; overflow: hidden; }}
+  .fill {{
+    height: 100%; width: 0%; border-radius: 999px; background: var(--blue);
+    transition: width 240ms ease, background-color 240ms ease;
+  }}
+  .stacked-bar {{
+    height: 24px; border-radius: 7px; overflow: hidden; display: flex;
+    background: #0a1016; border: 1px solid var(--border); margin: 10px 0 12px 0;
+  }}
+  .seg {{ height: 100%; transition: width 240ms ease; }}
+  .lat-list {{ display: flex; flex-direction: column; gap: 6px; }}
+  .lat-row {{
+    display: flex; justify-content: space-between; align-items: center;
+    font-size: 12px; font-variant-numeric: tabular-nums;
+  }}
+  .lat-left {{ display: flex; align-items: center; gap: 8px; }}
+  .swatch {{ width: 10px; height: 10px; border-radius: 2px; display: inline-block; }}
+  .advisor {{
+    display: flex; flex-direction: column; gap: 8px; height: 100%; justify-content: space-between;
+  }}
+  .advisor-summary {{ font-size: 13px; color: var(--text); margin: 0; }}
+  .advisor-hint {{
+    font-size: 13px; padding: 10px 12px; border-radius: 8px;
+    background: rgba(86, 180, 233, 0.1); border: 1px solid rgba(86, 180, 233, 0.35);
+    color: #b7e2fa; margin: 0;
+  }}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="topbar">
+    <div class="brand">
+      <h1>rooflab live</h1>
+      <span id="modeBadge" class="pill pill-demo">DEMO</span>
+      <span id="engineBadge" class="pill">engine: unknown</span>
+      <span id="modelBadge" class="pill">model: unknown</span>
+    </div>
+    <div class="controls">
+      <span class="pill"><span id="connDot" class="status-dot"></span><span id="connText">Connecting</span></span>
+      <button id="toggleBtn" type="button">Pause</button>
+    </div>
+  </div>
+
+  <div class="kpi-grid">
+    <div class="card">
+      <div class="kpi-label">Live Decode</div>
+      <div id="kpiDecode" class="kpi-val">0.0 t/s</div>
+      <div id="kpiPrompt" class="kpi-sub">Prompt: 0.0 t/s | Reqs: 0</div>
+    </div>
+    <div class="card">
+      <div class="kpi-label">Physical Roof</div>
+      <div id="kpiRoof" class="kpi-val">0.0 t/s</div>
+      <div id="kpiRoofPctSub" class="kpi-sub">Attainment: 0.0% | KV: 0.0%</div>
+    </div>
+    <div class="card">
+      <div class="kpi-label">ITL p50 / p95 / p99</div>
+      <div id="kpiItl" class="kpi-val">-- ms</div>
+      <div id="kpiItlSub" class="kpi-sub">Elapsed: 0.0s</div>
+    </div>
+    <div class="card">
+      <div class="kpi-label">Energy &amp; Eff</div>
+      <div id="kpiEnergy" class="kpi-val">N/A</div>
+      <div id="kpiPowerBadgeRow" class="kpi-sub">RAPL / NVML</div>
+    </div>
+    <div class="card">
+      <div class="kpi-label">Active Bottleneck</div>
+      <div id="kpiBottleneckBadge" class="badge badge-green">BALANCED</div>
+    </div>
+    <div class="card">
+      <div class="kpi-label">VmSwap Alarm</div>
+      <div id="kpiSwapBadge" class="badge badge-green">0 kB OK</div>
+      <div id="kpiThermSub" class="kpi-sub">Thermal: OK</div>
+    </div>
+  </div>
+
+  <div class="main-grid">
+    <div class="card">
+      <div class="section-head">
+        <h2 class="section-title">Live Decode tok/s vs Physical Roof</h2>
+        <span id="chartPeakLabel" class="kpi-sub">Roof: 0.0 t/s</span>
+      </div>
+      <canvas id="tpsChart" width="680" height="220"></canvas>
+    </div>
+
+    <div class="card advisor">
+      <div>
+        <div class="section-head">
+          <h2 class="section-title">Next-Win Advisor</h2>
+          <span id="advisorCode" class="pill">BALANCED</span>
+        </div>
+        <p id="advisorSummary" class="advisor-summary">Waiting for telemetry stream...</p>
+        <p id="advisorMoe" class="kpi-sub" style="margin-top:8px;">MoE Cache: N/A | Sched Wait: N/A</p>
+      </div>
+      <p id="advisorHint" class="advisor-hint">Hint will appear once live frames arrive.</p>
+    </div>
+  </div>
+
+  <div class="main-grid">
+    <div class="card">
+      <div class="section-head">
+        <h2 class="section-title">Live Bus Limit Gauges</h2>
+        <span class="kpi-sub">Direct hardware counters + /proc</span>
+      </div>
+      <div class="gauges">
+        <div class="gauge">
+          <div class="gauge-top"><span class="gauge-name">GDDR5 / VRAM BW</span><span id="gVramBwVal" class="gauge-val">0.0%</span></div>
+          <div class="track"><div id="gVramBwBar" class="fill"></div></div>
+        </div>
+        <div class="gauge">
+          <div class="gauge-top"><span class="gauge-name">DDR4 / RAM BW <span id="bDdr4" class="pill sensor-est">EST</span></span><span id="gRamBwVal" class="gauge-val">0.0%</span></div>
+          <div class="track"><div id="gRamBwBar" class="fill"></div></div>
+        </div>
+        <div class="gauge">
+          <div class="gauge-top"><span class="gauge-name">PCIe Link BW <span id="bPcie" class="pill sensor-est">EST</span></span><span id="gPcieBwVal" class="gauge-val">0.0%</span></div>
+          <div class="track"><div id="gPcieBwBar" class="fill"></div></div>
+        </div>
+        <div class="gauge">
+          <div class="gauge-top"><span class="gauge-name">VRAM Capacity</span><span id="gVramCapVal" class="gauge-val">0 / 0 MiB</span></div>
+          <div class="track"><div id="gVramCapBar" class="fill"></div></div>
+        </div>
+        <div class="gauge">
+          <div class="gauge-top"><span class="gauge-name">Host Swap (VmSwap)</span><span id="gSwapVal" class="gauge-val">0 kB</span></div>
+          <div class="track"><div id="gSwapBar" class="fill"></div></div>
+        </div>
+        <div class="gauge">
+          <div class="gauge-top"><span class="gauge-name">Power / Thermal <span id="bPower" class="pill sensor-est">N/A</span></span><span id="gThermVal" class="gauge-val">0C | N/A</span></div>
+          <div class="track"><div id="gThermBar" class="fill"></div></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="section-head">
+        <h2 class="section-title">5-Layer Latency Breakdown</h2>
+        <div>
+          <span id="latSourceBadge" class="pill">MODELED</span>
+          <span id="latOpsSensorBadge" class="pill sensor-est">EST</span>
+          <span id="latFitBadge" class="pill">Model Fit: 0.0%</span>
+        </div>
+      </div>
+      <div id="latSummaryMs" class="kpi-sub">Total: 0.00 ms/tok</div>
+      <div id="latStackedBar" class="stacked-bar"></div>
+      <div id="latLegend" class="lat-list"></div>
+    </div>
+  </div>
+</div>
+
+<script>
+(function() {{
+  const LAYER_COLORS = ["#e69f00", "#56b4e9", "#cc79a7", "#009e73", "#6e7681"];
+  const RED_CODES = new Set(["SWAP_THRASH_ALARM", "THERMAL_THROTTLE", "VRAM_PRESSURE"]);
+  const GREEN_CODES = new Set(["BALANCED", "IDLE"]);
+  const REAL_BADGES = new Set(["IMC", "RAPL", "NVML", "CUDA-EV", "OP-HOOK"]);
+
+  let paused = false;
+  let source = null;
+  let lastFrame = null;
+
+  const $ = (id) => document.getElementById(id);
+
+  function setConn(state, text) {{
+    const dot = $("connDot");
+    dot.className = "status-dot" + (state === "ok" ? " ok" : state === "err" ? " err" : "");
+    $("connText").textContent = text;
+  }}
+
+  function setSensorBadge(elId, tag) {{
+    const el = $(elId);
+    if (!el) return;
+    const lbl = tag || "EST";
+    el.textContent = lbl;
+    el.className = "pill " + (REAL_BADGES.has(lbl) ? "sensor-real" : "sensor-est");
+  }}
+
+  function barColor(pct, forceRed) {{
+    if (forceRed || pct >= 90) return "var(--red)";
+    if (pct >= 75) return "var(--amber)";
+    return "var(--green)";
+  }}
+
+  function setGauge(barId, valId, pct, labelText, forceRed) {{
+    const clamped = Math.max(0, Math.min(100, Number(pct) || 0));
+    const bar = $(barId);
+    bar.style.width = clamped.toFixed(1) + "%";
+    bar.style.backgroundColor = barColor(clamped, forceRed);
+    $(valId).textContent = labelText;
+  }}
+
+  function drawChart(history, roof) {{
+    const canvas = $("tpsChart");
+    if (!canvas) return;
+    const dpr = window.devicePixelRatio || 1;
+    const cssW = canvas.clientWidth || 680;
+    const cssH = canvas.clientHeight || 220;
+    if (canvas.width !== Math.round(cssW * dpr) || canvas.height !== Math.round(cssH * dpr)) {{
+      canvas.width = Math.round(cssW * dpr);
+      canvas.height = Math.round(cssH * dpr);
+    }}
+    const ctx = canvas.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, cssW, cssH);
+
+    const padL = 44, padR = 14, padT = 18, padB = 26;
+    const plotW = Math.max(20, cssW - padL - padR);
+    const plotH = Math.max(20, cssH - padT - padB);
+    const pts = Array.isArray(history) ? history.map((v) => Number(v) || 0) : [];
+    const roofVal = Math.max(0, Number(roof) || 0);
+    const maxY = Math.max(roofVal * 1.12, ...pts, 10.0);
+
+    const yFor = (val) => padT + plotH - (Math.max(0, Math.min(maxY, val)) / maxY) * plotH;
+
+    ctx.strokeStyle = "#1e2c3b";
+    ctx.lineWidth = 1;
+    ctx.font = "11px ui-monospace, monospace";
+    ctx.fillStyle = "#8b9bb0";
+    for (let i = 0; i <= 4; i++) {{
+      const frac = i / 4;
+      const y = padT + frac * plotH;
+      const val = maxY * (1 - frac);
+      ctx.beginPath();
+      ctx.moveTo(padL, y);
+      ctx.lineTo(padL + plotW, y);
+      ctx.stroke();
+      ctx.fillText(val.toFixed(0), 6, y + 4);
+    }}
+
+    if (roofVal > 0) {{
+      const ry = yFor(roofVal);
+      ctx.save();
+      ctx.setLineDash([6, 5]);
+      ctx.strokeStyle = "#e69f00";
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.moveTo(padL, ry);
+      ctx.lineTo(padL + plotW, ry);
+      ctx.stroke();
+      ctx.restore();
+      ctx.fillStyle = "#ffc145";
+      ctx.fillText("Roof " + roofVal.toFixed(1) + " t/s", padL + 6, Math.max(12, ry - 5));
+    }}
+
+    if (pts.length > 0) {{
+      ctx.strokeStyle = "#56b4e9";
+      ctx.lineWidth = 2.2;
+      ctx.beginPath();
+      pts.forEach((v, idx) => {{
+        const x = pts.length === 1 ? padL + plotW : padL + (idx / (pts.length - 1)) * plotW;
+        const y = yFor(v);
+        if (idx === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }});
+      ctx.stroke();
+
+      const lastX = padL + plotW;
+      const lastY = yFor(pts[pts.length - 1]);
+      ctx.fillStyle = "#39d0c0";
+      ctx.beginPath();
+      ctx.arc(lastX, lastY, 4, 0, Math.PI * 2);
+      ctx.fill();
+    }}
+  }}
+
+  function renderFrame(frame) {{
+    if (!frame) return;
+    lastFrame = frame;
+    const bus = frame.bus_limits || {{}};
+    const lat = frame.latency_breakdown || {{}};
+    const badges = frame.sensor_badges || {{}};
+
+    const isDemo = frame.source_mode === "demo";
+    const modeBadge = $("modeBadge");
+    modeBadge.textContent = isDemo ? "DEMO" : "LIVE";
+    modeBadge.className = "pill " + (isDemo ? "pill-demo" : "pill-live");
+    $("engineBadge").textContent = "engine: " + (frame.engine_detected || "unknown");
+    $("modelBadge").textContent = "model: " + (frame.active_model || "unknown");
+
+    $("kpiDecode").textContent = (Number(frame.tok_s_decode) || 0).toFixed(1) + " t/s";
+    $("kpiPrompt").textContent =
+      "Prompt: " + (Number(frame.tok_s_prompt) || 0).toFixed(1) + " t/s | Reqs: " + (frame.requests_running || 0);
+    $("kpiRoof").textContent = (Number(frame.roof_tok_s) || 0).toFixed(1) + " t/s";
+    $("kpiRoofPctSub").textContent =
+      "Roof: " + (Number(frame.roof_pct) || 0).toFixed(1) + "% | KV: " + (Number(frame.kv_cache_pct) || 0).toFixed(1) + "%";
+
+    if (frame.itl_p50_ms != null && frame.itl_p95_ms != null && frame.itl_p99_ms != null) {{
+      $("kpiItl").textContent = Number(frame.itl_p50_ms).toFixed(1) + " ms";
+      $("kpiItlSub").textContent =
+        "p95: " + Number(frame.itl_p95_ms).toFixed(1) + " | p99: " + Number(frame.itl_p99_ms).toFixed(1) + " ms";
+    }} else {{
+      $("kpiItl").textContent = "-- ms";
+      $("kpiItlSub").textContent = "Elapsed: " + (Number(frame.elapsed_s) || 0).toFixed(1) + "s";
+    }}
+
+    if (frame.joules_per_tok != null && frame.tok_s_per_watt != null) {{
+      $("kpiEnergy").textContent = Number(frame.joules_per_tok).toFixed(2) + " J/tok";
+      $("kpiPowerBadgeRow").textContent =
+        Number(frame.tok_s_per_watt).toFixed(2) + " tok/s/W [" + (badges.power || "RAPL") + "]";
+    }} else {{
+      $("kpiEnergy").textContent = "N/A";
+      $("kpiPowerBadgeRow").textContent = "Sensor: " + (badges.power || "N/A");
+    }}
+
+    $("chartPeakLabel").textContent = "Roof: " + (Number(frame.roof_tok_s) || 0).toFixed(1) + " t/s";
+
+    const code = frame.bottleneck_code || "BALANCED";
+    const bBadge = $("kpiBottleneckBadge");
+    bBadge.textContent = code;
+    bBadge.className = "badge " + (RED_CODES.has(code) ? "badge-red" : GREEN_CODES.has(code) ? "badge-green" : "badge-amber");
+
+    const swapKb = Number(bus.swap_used_kb) || 0;
+    const sBadge = $("kpiSwapBadge");
+    sBadge.textContent = swapKb > 0 ? ("ALARM: " + swapKb + " kB") : "0 kB OK";
+    sBadge.className = "badge " + (swapKb > 0 ? "badge-red" : "badge-green");
+    $("kpiThermSub").textContent = bus.thermal_throttled ? ("THROTTLED (" + (bus.throttle_reasons || "") + ")") : "Thermal: OK";
+
+    $("advisorCode").textContent = code;
+    $("advisorSummary").textContent = frame.bottleneck_summary || "";
+    const moeTxt = frame.moe_cache_hit_pct != null ? (Number(frame.moe_cache_hit_pct).toFixed(1) + "%") : "N/A";
+    const eTxt = frame.moe_unique_experts_per_step != null ? Number(frame.moe_unique_experts_per_step).toFixed(2) : "N/A";
+    const waitTxt = bus.cpu_sched_wait_pct != null ? (Number(bus.cpu_sched_wait_pct).toFixed(1) + "%") : "N/A";
+    $("advisorMoe").textContent = "MoE Hit: " + moeTxt + " | E_uniq: " + eTxt + " | OS Wait: " + waitTxt;
+    $("advisorHint").textContent = "Next Win: " + (frame.next_win_hint || "");
+
+    setSensorBadge("bDdr4", badges.ddr4 || "EST");
+    setSensorBadge("bPcie", badges.pcie || "EST");
+    setSensorBadge("bPower", badges.power || "N/A");
+    setSensorBadge("latOpsSensorBadge", badges.ops || "EST");
+
+    const vramU = Number(bus.vram_used_mib) || 0;
+    const vramT = Number(bus.vram_total_mib) || 0;
+    const vramCapPct = vramT > 0 ? (100.0 * vramU / vramT) : 0;
+    const tempC = Number(bus.temp_c) || 0;
+    const hasRapl = bus.cpu_pkg_w != null || bus.dram_w != null;
+    const raplW = (Number(bus.cpu_pkg_w) || 0) + (Number(bus.dram_w) || 0);
+    const gpuW = bus.power_w != null ? Number(bus.power_w) : null;
+    const pwrLim = bus.power_limit_w != null ? Number(bus.power_limit_w) : 0;
+    const pwrLabel = hasRapl ? (raplW.toFixed(1) + "W RAPL") : (gpuW != null ? (gpuW.toFixed(0) + "/" + pwrLim.toFixed(0) + "W") : "N/A");
+    const thermPct = pwrLim > 0 && gpuW != null ? Math.max(tempC, 100.0 * gpuW / pwrLim) : tempC;
+
+    const ddr4Label = (Number(bus.ram_bw_pct) || 0).toFixed(1) + "%" + (bus.measured_ddr4_gbps != null ? (" (" + Number(bus.measured_ddr4_gbps).toFixed(1) + " GB/s)") : "");
+    const pcieLabel = (Number(bus.pcie_bw_pct) || 0).toFixed(1) + "%" + (bus.measured_pcie_gbps != null ? (" (" + Number(bus.measured_pcie_gbps).toFixed(2) + " GB/s)") : "");
+
+    setGauge("gVramBwBar", "gVramBwVal", bus.vram_bw_pct, (Number(bus.vram_bw_pct) || 0).toFixed(1) + "%", false);
+    setGauge("gRamBwBar", "gRamBwVal", bus.ram_bw_pct, ddr4Label, false);
+    setGauge("gPcieBwBar", "gPcieBwVal", bus.pcie_bw_pct, pcieLabel, false);
+    setGauge("gVramCapBar", "gVramCapVal", vramCapPct, vramU.toFixed(0) + " / " + vramT.toFixed(0) + " MiB", vramCapPct >= 94);
+    setGauge("gSwapBar", "gSwapVal", swapKb > 0 ? 100 : 0, swapKb + " kB", swapKb > 0);
+    setGauge("gThermBar", "gThermVal", thermPct, tempC.toFixed(0) + "C | " + pwrLabel, Boolean(bus.thermal_throttled));
+
+    const srcMap = {{ measured_ops: "MEASURED PER-OP", modeled: "MODELED", estimated: "ESTIMATED" }};
+    $("latSourceBadge").textContent = srcMap[lat.source] || String(lat.source || "MODELED").toUpperCase();
+    $("latFitBadge").textContent = "Model Fit: " + (Number(lat.explained_pct) || 0).toFixed(1) + "%";
+    const idleTxt = frame.gpu_idle_ms != null ? (" | GPU Idle: " + Number(frame.gpu_idle_ms).toFixed(2) + " ms") : "";
+    $("latSummaryMs").textContent = "Total: " + (Number(lat.total_ms) || 0).toFixed(2) + " ms/tok" + idleTxt;
+
+    const barEl = $("latStackedBar");
+    const legEl = $("latLegend");
+    barEl.replaceChildren();
+    legEl.replaceChildren();
+    const comps = Array.isArray(lat.components) ? lat.components : [];
+    comps.forEach((comp, idx) => {{
+      const cColor = LAYER_COLORS[idx % LAYER_COLORS.length];
+      const pct = Math.max(0, Number(comp.pct) || 0);
+      const ms = Math.max(0, Number(comp.ms) || 0);
+
+      const seg = document.createElement("div");
+      seg.className = "seg";
+      seg.style.width = pct.toFixed(1) + "%";
+      seg.style.backgroundColor = cColor;
+      seg.title = (comp.label || "") + ": " + ms.toFixed(2) + " ms (" + pct.toFixed(1) + "%)";
+      barEl.appendChild(seg);
+
+      const row = document.createElement("div");
+      row.className = "lat-row";
+      const left = document.createElement("span");
+      left.className = "lat-left";
+      const sw = document.createElement("span");
+      sw.className = "swatch";
+      sw.style.backgroundColor = cColor;
+      const lbl = document.createElement("span");
+      lbl.textContent = comp.label || "";
+      left.appendChild(sw);
+      left.appendChild(lbl);
+
+      const right = document.createElement("span");
+      right.textContent = ms.toFixed(2) + " ms (" + pct.toFixed(1) + "%)";
+      row.appendChild(left);
+      row.appendChild(right);
+      legEl.appendChild(row);
+    }});
+
+    drawChart(frame.history_tok_s, frame.roof_tok_s);
+  }}
+
+  function connectStream() {{
+    if (source) {{
+      source.close();
+      source = null;
+    }}
+    if (paused) {{
+      setConn("idle", "Paused");
+      return;
+    }}
+    setConn("idle", "Connecting");
+    source = new EventSource("/api/stream");
+    source.onopen = () => setConn("ok", "Live SSE");
+    source.onmessage = (ev) => {{
+      if (paused) return;
+      try {{
+        const parsed = JSON.parse(ev.data);
+        setConn("ok", "Live SSE");
+        renderFrame(parsed);
+      }} catch (_err) {{
+        setConn("err", "Bad frame");
+      }}
+    }};
+    source.onerror = () => {{
+      if (!paused) setConn("err", "Reconnecting");
+    }};
+  }}
+
+  $("toggleBtn").addEventListener("click", () => {{
+    paused = !paused;
+    $("toggleBtn").textContent = paused ? "Resume" : "Pause";
+    connectStream();
+  }});
+
+  window.addEventListener("resize", () => {{
+    if (lastFrame) drawChart(lastFrame.history_tok_s, lastFrame.roof_tok_s);
+  }});
+
+  fetch("/api/frame")
+    .then((r) => r.ok ? r.json() : null)
+    .then((data) => {{ if (data) renderFrame(data); }})
+    .catch(() => {{}});
+
+  connectStream();
+}})();
+</script>
+</body>
+</html>
+"""
+
+
+class LiveWebServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    """Threaded HTTP server for the offline dashboard, JSON frame, and SSE stream."""
+
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        RequestHandlerClass: type[http.server.BaseHTTPRequestHandler],
+        *,
+        sampler: DemoTelemetrySimulator | LiveTelemetryCollector,
+        interval_s: float = DEFAULT_INTERVAL_S,
+        dashboard_html: str | None = None,
+    ) -> None:
+        if ":" in server_address[0] and server_address[0] != "0.0.0.0":
+            self.address_family = socket.AF_INET6
+        self.sampler = sampler
+        self.interval_s = _clamp(_finite(interval_s, DEFAULT_INTERVAL_S), 0.1, 60.0)
+        self.dashboard_html = dashboard_html or build_web_dashboard_html()
+        self.stop_event = threading.Event()
+        self._sampler_lock = threading.Lock()
+        self._latest_frame: LiveFrame = sampler.next_frame()
+        super().__init__(server_address, RequestHandlerClass)
+
+    def sample_frame(self) -> LiveFrame:
+        with self._sampler_lock:
+            self._latest_frame = self.sampler.next_frame()
+            return self._latest_frame
+
+    def latest_frame(self) -> LiveFrame:
+        with self._sampler_lock:
+            return self._latest_frame
+
+    def shutdown_live(self) -> None:
+        self.stop_event.set()
+        self.shutdown()
+        self.server_close()
+
+
+class _LiveRequestHandler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, format: str, *args: Any) -> None:
+        _ = (format, args)
+
+    def _send_security_headers(self) -> None:
+        for hdr, val in _SECURITY_HEADERS:
+            self.send_header(hdr, val)
+
+    def _write_bytes(self, status: int, content_type: str, body: bytes, extra: Sequence[tuple[str, str]] = ()) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self._send_security_headers()
+        for hdr, val in extra:
+            self.send_header(hdr, val)
+        self.end_headers()
+        self.wfile.write(body)
+        self.wfile.flush()
+
+    def do_GET(self) -> None:
+        srv = self.server
+        assert isinstance(srv, LiveWebServer)
+        path = urllib.parse.urlparse(self.path).path
+
+        if path in ("/", "/index.html"):
+            body = srv.dashboard_html.encode("utf-8")
+            self._write_bytes(
+                200,
+                "text/html; charset=utf-8",
+                body,
+                extra=(("Cache-Control", "no-store"),),
+            )
+            return
+
+        if path == "/api/frame":
+            frame = srv.sample_frame()
+            body = frame.to_json().encode("utf-8")
+            self._write_bytes(
+                200,
+                "application/json; charset=utf-8",
+                body,
+                extra=(("Cache-Control", "no-store"),),
+            )
+            return
+
+        if path == "/api/stream":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache, no-store")
+            self.send_header("Connection", "keep-alive")
+            self.send_header("X-Accel-Buffering", "no")
+            self._send_security_headers()
+            self.end_headers()
+            try:
+                first = True
+                while not srv.stop_event.is_set():
+                    frame = srv.latest_frame() if first else srv.sample_frame()
+                    first = False
+                    payload = f"data: {frame.to_json()}\n\n".encode("utf-8")
+                    self.wfile.write(payload)
+                    self.wfile.flush()
+                    if srv.stop_event.wait(srv.interval_s):
+                        break
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                return
+            return
+
+        err_body = json.dumps({"error": "Not found", "path": path}).encode("utf-8")
+        self._write_bytes(404, "application/json; charset=utf-8", err_body)
+
+
+def create_live_web_server(
+    sampler: DemoTelemetrySimulator | LiveTelemetryCollector,
+    *,
+    host: str = DEFAULT_WEB_HOST,
+    port: int = DEFAULT_WEB_PORT,
+    interval_s: float = DEFAULT_INTERVAL_S,
+) -> LiveWebServer:
+    """Create a bound LiveWebServer (supports port=0 for ephemeral test binding)."""
+    clean_host = validate_bind_host(host)
+    clean_port = validate_bind_port(port, allow_ephemeral=True)
+    return LiveWebServer(
+        (clean_host, clean_port),
+        _LiveRequestHandler,
+        sampler=sampler,
+        interval_s=interval_s,
+    )
+
+
+def run_live_web(
+    sampler: DemoTelemetrySimulator | LiveTelemetryCollector,
+    *,
+    host: str = DEFAULT_WEB_HOST,
+    port: int = DEFAULT_WEB_PORT,
+    interval_s: float = DEFAULT_INTERVAL_S,
+    open_browser: bool = False,
+    stream: Any = None,
+) -> int:
+    """Start the offline dashboard HTTP/SSE server until KeyboardInterrupt."""
+    out = stream if stream is not None else sys.stdout
+    srv = create_live_web_server(sampler, host=host, port=port, interval_s=interval_s)
+    actual_host, actual_port = srv.server_address[0], srv.server_address[1]
+    url_host = f"[{actual_host}]" if ":" in str(actual_host) else str(actual_host)
+    dash_url = f"http://{url_host}:{actual_port}/"
+    mode_lbl = "DEMO" if isinstance(sampler, DemoTelemetrySimulator) else "LIVE"
+    out.write(f"rooflab live --web [{mode_lbl}] listening on {dash_url} (Ctrl+C to stop)\n")
+    out.flush()
+    if open_browser:
+        try:
+            webbrowser.open(dash_url)
+        except OSError as exc:
+            _ = exc
+    try:
+        srv.serve_forever(poll_interval=0.25)
+    except KeyboardInterrupt:
+        _ = "stopped"
+    finally:
+        srv.shutdown_live()
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# 9. CLI Integration Entrypoints (`main_live`, `run_live_cli`)
+# ---------------------------------------------------------------------------
+
+
+def build_live_parser(parser: argparse.ArgumentParser | None = None) -> argparse.ArgumentParser:
+    """Configure an ArgumentParser for `rooflab live`."""
+    ap = parser or argparse.ArgumentParser(
+        prog="rooflab live",
+        description="Realtime Physical Limits Visualizer (Terminal TUI & Offline Web SSE Dashboard).",
+    )
+    ap.add_argument(
+        "--url",
+        "--endpoint",
+        dest="url",
+        default=DEFAULT_ENDPOINT_URL,
+        help=f"Inference engine http/https base URL (default: {DEFAULT_ENDPOINT_URL})",
+    )
+    ap.add_argument(
+        "--demo",
+        action="store_true",
+        help="Run deterministic Orion P52 gemma4-26b-mtp telemetry simulator (no hardware/server needed)",
+    )
+    ap.add_argument(
+        "--web",
+        action="store_true",
+        help="Start offline dark-mode HTML5/Canvas/SSE dashboard server",
+    )
+    ap.add_argument(
+        "--host",
+        default=DEFAULT_WEB_HOST,
+        help=f"Web server bind address for --web (default: {DEFAULT_WEB_HOST})",
+    )
+    ap.add_argument(
+        "--port",
+        type=int,
+        default=DEFAULT_WEB_PORT,
+        help=f"Web server port for --web (default: {DEFAULT_WEB_PORT})",
+    )
+    ap.add_argument(
+        "--interval",
+        type=float,
+        default=DEFAULT_INTERVAL_S,
+        help=f"Telemetry sampling interval in seconds (default: {DEFAULT_INTERVAL_S})",
+    )
+    ap.add_argument(
+        "--once",
+        action="store_true",
+        help="Print one frame without clearing screen and exit",
+    )
+    ap.add_argument(
+        "--json-stream",
+        "--json",
+        dest="json_stream",
+        action="store_true",
+        help="Emit NDJSON LiveFrame stream lines instead of ANSI TUI",
+    )
+    ap.add_argument(
+        "--no-color",
+        action="store_true",
+        help="Disable ANSI color escape sequences in terminal TUI",
+    )
+    ap.add_argument(
+        "--pid",
+        type=int,
+        default=None,
+        help="Optional inference server PID for /proc/<pid>/status VmRSS/VmSwap tracking",
+    )
+    ap.add_argument(
+        "--roof",
+        type=float,
+        default=None,
+        help="Optional physical decode roof (tok/s) override",
+    )
+    ap.add_argument(
+        "--width",
+        type=int,
+        default=72,
+        help="TUI width in columns (default: 72)",
+    )
+    ap.add_argument(
+        "--open",
+        dest="open_browser",
+        action="store_true",
+        help="Attempt to open the default web browser when running with --web",
+    )
+    return ap
+
+
+def run_live_cli(args: argparse.Namespace) -> int:
+    """Execute `rooflab live` from parsed CLI arguments."""
+    try:
+        endpoint = validate_endpoint_url(str(getattr(args, "url", DEFAULT_ENDPOINT_URL)))
+        interval_s = float(getattr(args, "interval", DEFAULT_INTERVAL_S))
+        if not math.isfinite(interval_s) or interval_s <= 0.0:
+            raise ValueError(f"--interval must be > 0, got {interval_s!r}")
+        host = validate_bind_host(str(getattr(args, "host", DEFAULT_WEB_HOST)))
+        port = validate_bind_port(int(getattr(args, "port", DEFAULT_WEB_PORT)), allow_ephemeral=False)
+    except (OSError, ValueError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    demo = bool(getattr(args, "demo", False))
+    if demo:
+        sampler: DemoTelemetrySimulator | LiveTelemetryCollector = DemoTelemetrySimulator(
+            endpoint_url=endpoint,
+            interval_s=interval_s,
+        )
+    else:
+        sampler = LiveTelemetryCollector(
+            endpoint_url=endpoint,
+            target_pid=getattr(args, "pid", None),
+            roof_tok_s=getattr(args, "roof", None),
+        )
+
+    try:
+        if bool(getattr(args, "web", False)):
+            return run_live_web(
+                sampler,
+                host=host,
+                port=port,
+                interval_s=interval_s,
+                open_browser=bool(getattr(args, "open_browser", False)),
+            )
+
+        return run_live_tui(
+            sampler,
+            interval_s=interval_s,
+            once=bool(getattr(args, "once", False)),
+            json_stream=bool(getattr(args, "json_stream", False)),
+            no_color=bool(getattr(args, "no_color", False)),
+            width=int(getattr(args, "width", 72)),
+        )
+    finally:
+        if isinstance(sampler, LiveTelemetryCollector):
+            sampler.close()
+
+
+def main_live(argv: Sequence[str] | None = None) -> int:
+    """Programmatic entrypoint for `rooflab live`."""
+    parser = build_live_parser()
+    args = parser.parse_args(list(argv) if argv is not None else None)
+    return run_live_cli(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main_live())

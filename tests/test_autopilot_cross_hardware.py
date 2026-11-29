@@ -350,20 +350,21 @@ class TestAutopilotCrossHardware(unittest.TestCase):
                 self.assertEqual(validate_silicon_profile(sil_loaded), [], msg=prof)
                 _ = json.dumps(json.loads((out_dir / "autopilot_summary.json").read_text(encoding="utf-8")), allow_nan=False)
 
-                # run_optimized.sh executable bit
-                mode = os.stat(out_dir / "run_optimized.sh").st_mode
-                self.assertTrue(bool(mode & stat.S_IXUSR), msg=f"not executable: {prof}")
+                # run_optimized.sh executable bit (POSIX)
+                if os.name != "nt":
+                    mode = os.stat(out_dir / "run_optimized.sh").st_mode
+                    self.assertTrue(bool(mode & stat.S_IXUSR), msg=f"not executable: {prof}")
 
                 # 3 Pareto candidates: speed, long_ctx, multi_slot
                 tiers = [c["tier"] for c in summary["stage1_plan"]["pareto_candidates"]]
                 self.assertEqual(tiers, ["speed", "long_ctx", "multi_slot"], msg=prof)
 
-                # Hardware-specific assertions
+                # Hardware-specific assertions (stock llama-server by default)
                 knobs = summary["stage1_plan"]["selected_knobs"]
                 flags = summary["stage1_plan"]["recommended_flags"]
                 if prof == "p52":
                     self.assertEqual(knobs["placement"], "hybrid_moe_cache")
-                    self.assertIn("--moe-cache-mib", flags)
+                    self.assertNotIn("--moe-cache-mib", flags)
                 elif prof == "rtx3090":
                     self.assertEqual(knobs["placement"], "full_gpu")
                     self.assertIn("-ngl", flags)
@@ -745,7 +746,9 @@ class TestAutopilotCrossHardware(unittest.TestCase):
             self.assertIn("json", cmd_on)
             self.assertIn("2048", cmd_on[cmd_on.index("-ub") + 1 : cmd_on.index("-ub") + 2])
             self.assertIn("f16", cmd_on[cmd_on.index("-ctk") + 1 : cmd_on.index("-ctk") + 2])
-            self.assertIn("none", cmd_on[cmd_on.index("-lm") + 1 : cmd_on.index("-lm") + 2])
+            self.assertIn("0", cmd_on[cmd_on.index("-mmp") + 1 : cmd_on.index("-mmp") + 2])
+            self.assertIn("1", cmd_on[cmd_on.index("-fa") + 1 : cmd_on.index("-fa") + 2])
+            self.assertNotIn("-lm", cmd_on)
 
             # 3) Missing sibling llama-bench without override errors/skips cleanly instead of running llama-server
             no_bench_srv = root / "only_srv_dir" / "llama-server"
@@ -987,6 +990,222 @@ class TestAutopilotCrossHardware(unittest.TestCase):
             self.assertFalse(ev_data["promoted_to_elite"])
             self.assertIn("--stages-passed", ev_data["audit_warning"])
             self.assertIn("--stages-passed", err_ev.getvalue())
+
+    def test_autopilot_missing_local_model_hf_routing_full_path_and_fork_flags(self) -> None:
+        from orion_opt_lab.autopilot import _build_run_script
+        from orion_opt_lab.model_fit import FitModelSpec
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 1) Non-existent local model raises FileNotFoundError (NO silent qwen36 substitution)
+            with self.assertRaises(FileNotFoundError):
+                run_autopilot(
+                    model_path=root / "missing_model.gguf",
+                    profile="rtx3090",
+                    plan_only=True,
+                    out_dir=root / "missing_out",
+                    quiet=True,
+                )
+
+            # 2) Full resolved path preserved in llama-bench, run_optimized.sh, autopilot_preset.ini
+            (root / "sub").mkdir(parents=True, exist_ok=True)
+            dense_gguf = _write_synthetic_gguf(root / "sub" / "my-model.gguf", model_name="My-Model", n_layers=32)
+            draft_gguf = _write_synthetic_gguf(root / "sub" / "my-draft.gguf", model_name="My-Draft", n_layers=4)
+            srv_dir = root / "bin"
+            srv_dir.mkdir(parents=True, exist_ok=True)
+            srv_bin = srv_dir / "llama-server"
+            bench_bin = srv_dir / "llama-bench"
+            srv_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            bench_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+
+            captured_ab: dict[str, Any] = {}
+
+            def _fake_ab(**kwargs: Any) -> dict[str, Any]:
+                captured_ab.update(kwargs)
+                return {
+                    "pairs_executed": 3,
+                    "gate_passed": True,
+                    "off_values": [100.0, 100.1, 100.2],
+                    "on_values": [125.0, 125.1, 125.2],
+                    "pair_order": ["AB", "BA", "AB"],
+                    "peak_vram_mib": 12000.0,
+                    "max_swap_delta_kb": 0,
+                    "parity_status": "BIT_EXACT",
+                    "stats": {"stat_verdict": "STAT_WIN", "pct_delta": 25.0, "ci_low_pct": 24.0, "ci_high_pct": 26.0},
+                }
+
+            sum_stock = run_autopilot(
+                model_path=dense_gguf,
+                drafter_path=draft_gguf,
+                llama_server_bin=str(srv_bin),
+                orion_fork=False,
+                profile="rtx3090",
+                plan_only=False,
+                run_ab=True,
+                ab_runner=_fake_ab,
+                out_dir=root / "stock_out",
+                quiet=True,
+            )
+            resolved_model = str(dense_gguf.resolve())
+            resolved_draft = str(draft_gguf.resolve())
+            flags_stock = sum_stock["stage1_plan"]["recommended_flags"]
+            self.assertEqual(flags_stock[flags_stock.index("-m") + 1], resolved_model)
+            self.assertEqual(flags_stock[flags_stock.index("-md") + 1], resolved_draft)
+            self.assertIn("--draft-max", flags_stock)
+            self.assertNotIn("--spec-draft-n-max", flags_stock)
+            self.assertNotIn("--spec-type", flags_stock)
+            self.assertNotIn("--moe-cache-mib", flags_stock)
+
+            cmd_off = captured_ab["cmd_off"]
+            cmd_on = captured_ab["cmd_on"]
+            self.assertEqual(cmd_off[cmd_off.index("-m") + 1], resolved_model)
+            self.assertEqual(cmd_on[cmd_on.index("-m") + 1], resolved_model)
+            self.assertIn("-mmp", cmd_on)
+            self.assertIn("-fa", cmd_on)
+
+            sh_txt = (root / "stock_out" / "run_optimized.sh").read_text(encoding="utf-8")
+            ini_txt = (root / "stock_out" / "autopilot_preset.ini").read_text(encoding="utf-8")
+            self.assertIn("DEFAULT_LLAMA_SERVER=", sh_txt)
+            self.assertIn('LLAMA_SERVER="${LLAMA_SERVER:-${DEFAULT_LLAMA_SERVER}}"', sh_txt)
+            self.assertIn(resolved_model, sh_txt)
+            self.assertIn(f"model = {resolved_model}", ini_txt)
+            self.assertIn(f"model-draft = {resolved_draft}", ini_txt)
+            self.assertNotIn("moe-cache-mib =", ini_txt)
+
+            # 3) orion_fork=True enables fork-only flags (--moe-cache-mib, --spec-type/--spec-draft-n-max)
+            sum_fork = run_autopilot(
+                workload_preset="qwen36-35b-a3b",
+                drafter_path=draft_gguf,
+                profile="p52",
+                orion_fork=True,
+                plan_only=True,
+                out_dir=root / "fork_p52",
+                quiet=True,
+            )
+            fork_flags = sum_fork["stage1_plan"]["recommended_flags"]
+            self.assertIn("--moe-cache-mib", fork_flags)
+            self.assertIn("--spec-draft-n-max", fork_flags)
+            self.assertNotIn("--draft-max", fork_flags)
+            self.assertIn("moe-cache-mib =", (root / "fork_p52" / "autopilot_preset.ini").read_text(encoding="utf-8"))
+
+            # Also verify self-draft (no -md) gates --spec-type draft-dflash2 + --spec-draft-n-max behind orion_fork
+            fake_opt = {
+                "stage1_static_config": {"placement": "full_gpu", "kv_dtype": "q8_0", "ubatch": 1024, "moe_cache_mib": 0},
+                "model_summary": {"draft_kind": "draft-dflash2"},
+                "stage2_online_policy": {"table": [{"k_star": 5}]},
+            }
+            fake_geom = SimpleNamespace(
+                workload=SimpleNamespace(is_sparse_moe=False, n_layers=32, total_weight_mib=4000.0, token_embd_mib=100.0)
+            )
+            f_stock, _, _, _ = _build_candidate_flags_and_why(
+                opt_report=fake_opt, geom=fake_geom, ctx_size=8192, slots=1,
+                topology_class="discrete_cuda", gpu_arch="sm_86", phys_cores=8, usable_gpu_mib=23000.0,
+                model_arg="/abs/m.gguf", drafter_arg=None, backend_recs=[], orion_fork=False,
+            )
+            self.assertIn("--draft-max", f_stock)
+            self.assertNotIn("--spec-type", f_stock)
+            self.assertNotIn("--spec-draft-n-max", f_stock)
+
+            f_fork, _, _, _ = _build_candidate_flags_and_why(
+                opt_report=fake_opt, geom=fake_geom, ctx_size=8192, slots=1,
+                topology_class="discrete_cuda", gpu_arch="sm_86", phys_cores=8, usable_gpu_mib=23000.0,
+                model_arg="/abs/m.gguf", drafter_arg=None, backend_recs=[], orion_fork=True,
+            )
+            self.assertIn("--spec-type", f_fork)
+            self.assertIn("draft-dflash2", f_fork)
+            self.assertIn("--spec-draft-n-max", f_fork)
+            self.assertNotIn("--draft-max", f_fork)
+
+            # 4) hf:// URI routes via inspect_remote_hf_model cleanly
+            seen_hf: list[str] = []
+            hf_spec = FitModelSpec(
+                model_name="Remote-Qwen-14B",
+                quant="Q4_K_M",
+                params_b=14.0,
+                total_weight_mib=8200.0,
+                shared_weight_mib=8000.0,
+                token_embd_mib=200.0,
+                n_layers=40,
+                n_kv_layers=40,
+                kv_elems_per_layer_per_token=1024,
+                d_model=5120,
+                native_ctx=32768,
+                source="hf://org/Remote-Qwen-14B/model.gguf",
+            )
+
+            def _fake_inspect(uri: str) -> FitModelSpec:
+                seen_hf.append(uri)
+                return hf_spec
+
+            sum_hf = run_autopilot(
+                model_path="hf://org/Remote-Qwen-14B/model.gguf",
+                profile="rtx3090",
+                plan_only=True,
+                hf_inspect_fn=_fake_inspect,
+                out_dir=root / "hf_out",
+                quiet=True,
+            )
+            self.assertEqual(seen_hf, ["hf://org/Remote-Qwen-14B/model.gguf"])
+            self.assertEqual(sum_hf["stage1_plan"]["model_summary"]["source"], "hf_remote")
+            self.assertEqual(sum_hf["stage1_plan"]["model_summary"]["path"], "hf://org/Remote-Qwen-14B/model.gguf")
+
+            # 5) Shell injection defense & unsafe env key rejection
+            script_safe = _build_run_script(
+                llama_server_bin="llama-server; rm -rf /\n#injected\x1b[31m",
+                flags=["-m", "model.gguf"],
+                env_vars={"GOOD_KEY_1": "val\x1b[31m\nok"},
+                profile_name="rtx3090\n#bad",
+                topology_class="discrete_cuda",
+            )
+            self.assertNotIn("\x1b", script_safe)
+            self.assertNotIn("\n#injected", script_safe)
+            self.assertIn("DEFAULT_LLAMA_SERVER='", script_safe)
+            self.assertEqual(script_safe.count("rm -rf /"), 1)
+            with self.assertRaises(ValueError):
+                _build_run_script(
+                    llama_server_bin="llama-server",
+                    flags=["-m", "x"],
+                    env_vars={"BAD;KEY": "1"},
+                    profile_name="rtx3090",
+                    topology_class="discrete_cuda",
+                )
+
+            # 6) MemoryWatch records telemetry_errors, traces child PID swap, & rejects symlinks
+            mock_proc = root / "mock_proc"
+            (mock_proc / "1000").mkdir(parents=True)
+            (mock_proc / "1000" / "status").write_text("Name:\tparent\nPPid:\t1\nVmSwap:\t0 kB\n", encoding="utf-8")
+            (mock_proc / "2000").mkdir(parents=True)
+            (mock_proc / "2000" / "status").write_text("Name:\tchild\nPPid:\t1000\nVmSwap:\t4096 kB\n", encoding="utf-8")
+
+            def _boom_nvml() -> float | None:
+                raise RuntimeError("nvml_probe_boom")
+
+            mw = MemoryWatch(pid=1000, proc_root=mock_proc, drm_root=root / "nodrm", nvml_sampler=_boom_nvml)
+            snap = mw.sample_once()
+            self.assertEqual(snap["vm_swap_kb"], 4096)
+            ws = mw.summary()
+            self.assertGreaterEqual(ws["telemetry_error_count"], 1)
+            self.assertTrue(any("nvml_probe_boom" in e for e in ws["telemetry_errors"]))
+
+            # Symlink rejection on autopilot summary write
+            sym_dir = root / "sym_out"
+            sym_dir.mkdir()
+            real_target = root / "victim.json"
+            real_target.write_text("keep", encoding="utf-8")
+            try:
+                (sym_dir / "autopilot_summary.json").symlink_to(real_target)
+            except (OSError, NotImplementedError):
+                pass
+            else:
+                with self.assertRaises(OSError):
+                    run_autopilot(
+                        workload_preset="qwen36-35b-a3b",
+                        profile="rtx3090",
+                        plan_only=True,
+                        out_dir=sym_dir,
+                        quiet=True,
+                    )
+                self.assertEqual(real_target.read_text(encoding="utf-8"), "keep")
 
 
 if __name__ == "__main__":

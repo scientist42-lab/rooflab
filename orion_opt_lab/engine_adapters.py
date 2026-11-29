@@ -19,9 +19,11 @@ import importlib.util
 import json
 import os
 import platform
+import re
 import shlex
 import shutil
 import subprocess
+import sys
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping, Protocol, Sequence, runtime_checkable
@@ -346,8 +348,160 @@ def _extract_plan_knobs(plan: Mapping[str, Any] | None) -> dict[str, Any]:
     return out
 
 
+_ENV_KEY_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_LLAMACPP_VALID_KV_DTYPES: frozenset[str] = frozenset({"f16", "bf16", "q8_0", "q4_0"})
+_SM_ARCH_RE = re.compile(r"sm_(\d{2,3})\b", re.IGNORECASE)
+_PROFILE_CC_MAP: dict[str, tuple[int, int]] = {
+    "p52": (6, 1),
+    "orion-p52": (6, 1),
+    "orion-p52-p1000": (6, 1),
+    "rtx3090": (8, 6),
+    "rtx-3090": (8, 6),
+    "rtx-3090-discrete": (8, 6),
+    "a100": (8, 0),
+    "colab-a100": (8, 0),
+    "l4": (8, 9),
+    "l40": (8, 9),
+    "l40s": (8, 9),
+    "rtx4090": (8, 9),
+    "h100": (9, 0),
+    "h200": (9, 0),
+    "b200": (10, 0),
+}
+_GPU_CC_META_KEYS: frozenset[str] = frozenset(
+    {
+        "gpu_arch",
+        "cc",
+        "gpu_cc",
+        "compute_capability",
+        "cc_major",
+        "cc_minor",
+        "gpu_cc_major",
+        "gpu_cc_minor",
+    }
+)
+
+
+def _validate_env_key(key: Any) -> str:
+    ks = str(key)
+    if not _ENV_KEY_RE.fullmatch(ks):
+        raise ValueError(f"Invalid environment variable key {key!r}: must match [A-Za-z_][A-Za-z0-9_]*")
+    return ks
+
+
+def _validate_no_ctrl(val: Any, *, field: str = "value") -> str:
+    s = str(val)
+    if re.search(r"[\r\n\x00]", s):
+        raise ValueError(f"Disallowed control characters (CR/LF/NUL) in {field}: {val!r}")
+    return s
+
+
+def _strip_ctrl_comment(val: Any) -> str:
+    return re.sub(r"[\x00-\x1f\x7f]+", " ", str(val)).strip()
+
+
+def _yaml_quote(val: Any) -> str:
+    return json.dumps(_validate_no_ctrl(val, field="YAML value"), ensure_ascii=True)
+
+
+def _format_modelfile_from(val: Any) -> str:
+    s = _validate_no_ctrl(val, field="Modelfile FROM")
+    if any(ch.isspace() or ch in ('"', "'", "\\", "#") for ch in s):
+        escaped = s.replace("\\", "\\\\").replace('"', '\\"')
+        return f'"{escaped}"'
+    return s
+
+
+def _validate_all_env_vars(knobs: Mapping[str, Any]) -> None:
+    for k, v in knobs.items():
+        ks = str(k)
+        if ks.upper().startswith("ORION_"):
+            _validate_env_key(ks)
+            if v is not None:
+                _validate_no_ctrl(v, field=ks)
+    env_map = knobs.get("env_vars")
+    if isinstance(env_map, Mapping):
+        for ek, ev in env_map.items():
+            eks = _validate_env_key(ek)
+            if ev is not None:
+                _validate_no_ctrl(ev, field=f"env_vars[{eks}]")
+
+
+def _parse_cc_value(val: Any) -> tuple[int, int] | None:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, (tuple, list)) and len(val) >= 2:
+        try:
+            return int(val[0]), int(val[1])
+        except (TypeError, ValueError):
+            return None
+    if isinstance(val, (int, float)):
+        s = f"{float(val):.2f}".rstrip("0").rstrip(".")
+        if "." in s:
+            maj_s, min_s = s.split(".", 1)
+            return int(maj_s), int(min_s[0])
+        iv = int(val)
+        if iv >= 10:
+            ds = str(iv)
+            return int(ds[:-1]), int(ds[-1])
+        return iv, 0
+    if isinstance(val, str):
+        s = val.strip().lower()
+        if not s:
+            return None
+        m = _SM_ARCH_RE.search(s)
+        if m:
+            ds = m.group(1)
+            return int(ds[:-1]), int(ds[-1])
+        if s in _PROFILE_CC_MAP:
+            return _PROFILE_CC_MAP[s]
+        m_dot = re.fullmatch(r"(\d+)\.(\d+)", s)
+        if m_dot:
+            return int(m_dot.group(1)), int(m_dot.group(2))
+        if s.startswith(("gfx", "apple", "cpu")):
+            return (0, 0)
+    return None
+
+
+def _extract_gpu_cc(
+    knobs: Mapping[str, Any] | None = None,
+    m: Mapping[str, Any] | None = None,
+    info: EngineInfo | None = None,
+) -> tuple[int, int] | None:
+    sources: list[Mapping[str, Any]] = []
+    if knobs:
+        sources.append(knobs)
+        for nested in ("stage0_hardware", "hardware"):
+            sub = knobs.get(nested)
+            if isinstance(sub, Mapping):
+                sources.append(sub)
+    if m:
+        sources.append(m)
+    if info is not None and isinstance(info.details, Mapping):
+        sources.append(info.details)
+
+    for src in sources:
+        maj = src.get("cc_major") if src.get("cc_major") is not None else src.get("gpu_cc_major")
+        if maj is not None and not isinstance(maj, bool):
+            try:
+                maj_i = int(maj)
+                mn = src.get("cc_minor") if src.get("cc_minor") is not None else src.get("gpu_cc_minor")
+                min_i = int(mn) if (mn is not None and not isinstance(mn, bool)) else 0
+                if maj_i > 0:
+                    return (maj_i, min_i)
+            except (TypeError, ValueError):
+                pass
+        for key in ("gpu_cc", "cc", "compute_capability", "gpu_arch", "arch", "profile_id", "profile_name", "profile"):
+            if key in src:
+                parsed = _parse_cc_value(src.get(key))
+                if parsed is not None:
+                    return parsed
+    return None
+
+
 def _collect_orion_env_keys(knobs: Mapping[str, Any]) -> dict[str, Any]:
-    """Collect any ORION_* keys passed at top level or inside env_vars."""
+    """Collect and validate any ORION_* keys passed at top level or inside env_vars."""
+    _validate_all_env_vars(knobs)
     found: dict[str, Any] = {}
     for k, v in knobs.items():
         ks = str(k)
@@ -607,11 +761,26 @@ class LlamaCppAdapter:
             if k == "env_vars" and isinstance(v, Mapping):
                 clean_env: dict[str, Any] = {}
                 for ek, ev in v.items():
-                    if str(ek).upper().startswith("ORION_"):
+                    eks = _validate_env_key(ek)
+                    if ev is not None:
+                        _validate_no_ctrl(ev, field=f"env_vars[{eks}]")
+                    if eks.upper().startswith("ORION_"):
                         continue
-                    clean_env[str(ek)] = ev
+                    clean_env[eks] = ev
                 if clean_env:
                     supported["env_vars"] = clean_env
+                continue
+            if kl in ("kv_dtype", "kv_type", "cache_type_k", "cache_type_v"):
+                if v is None:
+                    unsupported[k] = f"llama.cpp {k} expects one of {sorted(_LLAMACPP_VALID_KV_DTYPES)}, got None."
+                    continue
+                kvd = str(v).strip().lower()
+                if kvd not in _LLAMACPP_VALID_KV_DTYPES:
+                    unsupported[k] = (
+                        f"llama.cpp {k} expects one of {sorted(_LLAMACPP_VALID_KV_DTYPES)}, got {v!r}."
+                    )
+                    continue
+                supported[k] = kvd
                 continue
             if kl in ("moe_cache_mib", "--moe-cache-mib"):
                 if fork_flag:
@@ -653,20 +822,23 @@ class LlamaCppAdapter:
         fork_flag = self.default_orion_fork if orion_fork is None else bool(orion_fork)
 
         ctx = int(valid.get("ctx_size") or valid.get("c") or m.get("native_ctx") or 8192)
-        kv_dtype = str(valid.get("kv_dtype") or valid.get("cache_type_k") or "q8_0")
+        kv_k = str(valid.get("cache_type_k") or valid.get("kv_dtype") or valid.get("kv_type") or "q8_0").lower()
+        kv_v = str(valid.get("cache_type_v") or valid.get("kv_dtype") or valid.get("kv_type") or kv_k).lower()
         ubatch = int(valid.get("ubatch") or 512)
         threads = int(valid.get("threads") or 4)
         placement = str(valid.get("placement") or "full_gpu")
         ngl = valid.get("ngl") if valid.get("ngl") is not None else valid.get("n_gpu_layers")
         if ngl is None:
             ngl = 0 if placement == "cpu_only" else 99
+        model_arg = _validate_no_ctrl(m["model_arg"], field="model")
+        host_val = _validate_no_ctrl(valid.get("host") or host, field="host")
 
         argv = [
             "llama-server",
             "-m",
-            str(m["model_arg"]),
+            model_arg,
             "--host",
-            str(valid.get("host") or host),
+            host_val,
             "--port",
             str(int(valid.get("port") or port)),
             "-fit",
@@ -678,10 +850,13 @@ class LlamaCppAdapter:
         ]
         if valid.get("flash_attn", True):
             argv.extend(["-fa", "on"])
-        argv.extend(["-ctk", kv_dtype, "-ctv", kv_dtype, "-ub", str(ubatch), "-t", str(threads)])
+        argv.extend(["-ctk", kv_k, "-ctv", kv_v, "-ub", str(ubatch), "-t", str(threads)])
 
         if placement == "hybrid_moe_cache" or valid.get("override_tensor") or valid.get("ot"):
-            ot_val = str(valid.get("override_tensor") or valid.get("ot") or r"\.ffn_.*_exps=CPU")
+            ot_val = _validate_no_ctrl(
+                valid.get("override_tensor") or valid.get("ot") or r"\.ffn_.*_exps=CPU",
+                field="override_tensor",
+            )
             argv.extend(["-ot", ot_val])
             if fork_flag and int(valid.get("moe_cache_mib") or 0) >= 64:
                 argv.extend(["--moe-cache-mib", str(int(valid["moe_cache_mib"]))])
@@ -702,9 +877,9 @@ class LlamaCppAdapter:
         drafter = valid.get("drafter") or valid.get("draft_model")
         k_draft = int(valid.get("spec_draft_n_max") or valid.get("draft_max") or 0)
         if drafter and k_draft > 0:
-            argv.extend(["-md", str(drafter), "-ngld", "99", "--draft-max", str(k_draft)])
+            argv.extend(["-md", _validate_no_ctrl(drafter, field="drafter"), "-ngld", "99", "--draft-max", str(k_draft)])
         elif k_draft > 0 and valid.get("spec_type"):
-            argv.extend(["--spec-type", str(valid["spec_type"]), "--draft-max", str(k_draft)])
+            argv.extend(["--spec-type", _validate_no_ctrl(valid["spec_type"], field="spec_type"), "--draft-max", str(k_draft)])
         return argv
 
     def render_launch_cmd(
@@ -723,11 +898,13 @@ class LlamaCppAdapter:
         env_prefix: list[str] = []
         env_map = valid.get("env_vars") if isinstance(valid.get("env_vars"), Mapping) else {}
         for ek, ev in sorted(env_map.items()):
-            env_prefix.append(f"{ek}={shlex.quote(str(ev))}")
+            eks = _validate_env_key(ek)
+            env_prefix.append(f"{eks}={shlex.quote(_validate_no_ctrl(ev, field=eks))}")
         if fork_flag:
             for ek, ev in sorted(valid.items()):
                 if str(ek).upper().startswith("ORION_") and ek not in env_map:
-                    env_prefix.append(f"{ek}={shlex.quote(str(ev))}")
+                    eks = _validate_env_key(ek)
+                    env_prefix.append(f"{eks}={shlex.quote(_validate_no_ctrl(ev, field=eks))}")
         cmd_str = " ".join(shlex.quote(tok) for tok in argv)
         return f"{' '.join(env_prefix)} {cmd_str}".strip() if env_prefix else cmd_str
 
@@ -746,29 +923,36 @@ class LlamaCppAdapter:
         valid, unsupported = self.validate_knobs(knobs, orion_fork=fork_flag)
         section = _safe_preset_name(str(m["model_name"]))
         ctx = int(valid.get("ctx_size") or valid.get("c") or m.get("native_ctx") or 8192)
-        kv_dtype = str(valid.get("kv_dtype") or valid.get("cache_type_k") or "q8_0")
+        kv_k = str(valid.get("cache_type_k") or valid.get("kv_dtype") or valid.get("kv_type") or "q8_0").lower()
+        kv_v = str(valid.get("cache_type_v") or valid.get("kv_dtype") or valid.get("kv_type") or kv_k).lower()
         ubatch = int(valid.get("ubatch") or 512)
         threads = int(valid.get("threads") or 4)
         placement = str(valid.get("placement") or "full_gpu")
         ngl = valid.get("ngl") if valid.get("ngl") is not None else (0 if placement == "cpu_only" else 99)
+        model_arg = _validate_no_ctrl(m["model_arg"], field="model")
+        host_val = _validate_no_ctrl(valid.get("host") or host, field="host")
 
         lines = [
             f"# llama.cpp ({'Orion fork' if fork_flag else 'stock'}) models.ini snippet",
             f"[{section}]",
-            f"model = {m['model_arg']}",
-            f"host = {valid.get('host') or host}",
+            f"model = {model_arg}",
+            f"host = {host_val}",
             f"port = {int(valid.get('port') or port)}",
             f"ctx-size = {ctx}",
             f"n-gpu-layers = {int(ngl)}",
             f"ubatch-size = {ubatch}",
             f"threads = {threads}",
             f"flash-attn = {'on' if valid.get('flash_attn', True) else 'off'}",
-            f"cache-type-k = {kv_dtype}",
-            f"cache-type-v = {kv_dtype}",
+            f"cache-type-k = {kv_k}",
+            f"cache-type-v = {kv_v}",
             "fit = off",
         ]
         if placement == "hybrid_moe_cache" or valid.get("override_tensor"):
-            lines.append(f"override-tensor = {valid.get('override_tensor') or r'\.ffn_.*_exps=CPU'}")
+            ot_val = _validate_no_ctrl(
+                valid.get("override_tensor") or r"\.ffn_.*_exps=CPU",
+                field="override_tensor",
+            )
+            lines.append(f"override-tensor = {ot_val}")
             if fork_flag and int(valid.get("moe_cache_mib") or 0) >= 64:
                 lines.append(f"moe-cache-mib = {int(valid['moe_cache_mib'])}")
         if valid.get("no_mmap") or str(valid.get("load_mode") or "") == "none":
@@ -778,7 +962,10 @@ class LlamaCppAdapter:
             lines.append("kv-unified = true")
             lines.append("cont-batching = true")
         if unsupported:
-            lines.append("# Rejected unsupported knobs: " + ", ".join(sorted(unsupported)))
+            lines.append(
+                "# Rejected unsupported knobs: "
+                + ", ".join(_strip_ctrl_comment(k) for k in sorted(unsupported))
+            )
         return "\n".join(lines) + "\n"
 
 
@@ -801,7 +988,10 @@ class VllmAdapter:
         vllm_bin = which("vllm")
         avail = bool(vllm_bin)
         if not avail and which_fn is None:
-            avail = importlib.util.find_spec("vllm") is not None
+            try:
+                avail = importlib.util.find_spec("vllm") is not None
+            except (ImportError, ValueError):
+                avail = False
         ver: str | None = None
         if vllm_bin and (cmd_runner is not None or Path(vllm_bin).is_file()):
             rc, out, err = _run_cmd_capture([vllm_bin, "--version"], cmd_runner=cmd_runner)
@@ -908,10 +1098,11 @@ class VllmAdapter:
             "placement",
             "flash_attn",
             "threads",
-        }
+        } | _GPU_CC_META_KEYS
+        gpu_cc = _extract_gpu_cc(knobs, {}, info=info)
         for k, v in knobs.items():
             kl = str(k).lower()
-            if str(k).upper().startswith("ORION_") or k == "env_vars":
+            if str(k).upper().startswith("ORION_") or k == "env_vars" or kl in ("stage0_hardware", "hardware"):
                 continue
             if kl in _ORION_FORK_ONLY_KNOBS:
                 unsupported[k] = f"vLLM does not support Orion fork-only knob {k}."
@@ -920,9 +1111,39 @@ class VllmAdapter:
                 unsupported[k] = f"{k} is not a native vLLM serve knob."
                 continue
             if kl == "kv_cache_dtype":
-                kv_s = str(v).lower()
+                kv_s = str(v).strip().lower()
                 if kv_s not in valid_kv:
                     unsupported[k] = f"vLLM --kv-cache-dtype expects one of {sorted(valid_kv)}, got {v!r}."
+                    continue
+                if kv_s != "auto" and gpu_cc is not None and gpu_cc < (8, 9):
+                    unsupported[k] = (
+                        f"vLLM FP8 KV cache ({kv_s}) requires cc >= 8.9 (Ada/Hopper); "
+                        f"falling back to 'auto' on sm_{gpu_cc[0]}{gpu_cc[1]}."
+                    )
+                    continue
+            if kl == "speculative_config" and v is not None:
+                if isinstance(v, Mapping):
+                    try:
+                        json.dumps(dict(v), allow_nan=False)
+                    except (TypeError, ValueError) as exc:
+                        unsupported[k] = f"Invalid vLLM speculative_config mapping: {exc}"
+                        continue
+                elif isinstance(v, str):
+                    s_spec = v.strip()
+                    if s_spec:
+                        try:
+                            parsed_spec = json.loads(s_spec)
+                            if not isinstance(parsed_spec, dict):
+                                unsupported[k] = "vLLM speculative_config JSON string must decode to an object."
+                                continue
+                            json.dumps(parsed_spec, allow_nan=False)
+                        except (json.JSONDecodeError, TypeError, ValueError) as exc:
+                            unsupported[k] = f"Invalid vLLM speculative_config JSON: {exc}"
+                            continue
+                else:
+                    unsupported[k] = (
+                        f"vLLM speculative_config must be a mapping or JSON object string, got {type(v).__name__}."
+                    )
                     continue
             if kl == "quantization" and v is not None:
                 qs = str(v).lower()
@@ -944,7 +1165,13 @@ class VllmAdapter:
                 unsupported[k] = f"Unsupported vLLM knob: {k}"
         return supported, unsupported
 
-    def _resolve_quant_and_kv(self, valid: Mapping[str, Any], m: Mapping[str, Any]) -> tuple[str | None, str, str | None]:
+    def _resolve_quant_and_kv(
+        self,
+        valid: Mapping[str, Any],
+        m: Mapping[str, Any],
+        *,
+        hardware_ctx: Mapping[str, Any] | None = None,
+    ) -> tuple[str | None, str, str | None]:
         quant = valid.get("quantization")
         if quant is None:
             mq = str(m.get("quant") or "").lower()
@@ -961,25 +1188,33 @@ class VllmAdapter:
         elif str(quant).lower() == "none":
             quant = None
 
-        kv_raw = str(valid.get("kv_cache_dtype") or valid.get("kv_dtype") or "auto").lower()
-        if kv_raw in ("q8_0", "fp8", "fp8_e4m3", "fp8_e5m2"):
-            kv_cache_dtype = "fp8" if kv_raw == "q8_0" else kv_raw
+        gpu_cc = _extract_gpu_cc(hardware_ctx or valid, m)
+        kv_raw = str(valid.get("kv_cache_dtype") or valid.get("kv_dtype") or "auto").strip().lower()
+        if kv_raw in ("fp8", "fp8_e4m3", "fp8_e5m2"):
+            if gpu_cc is not None and gpu_cc < (8, 9):
+                kv_cache_dtype = "auto"
+            else:
+                kv_cache_dtype = kv_raw
+        elif kv_raw == "q8_0":
+            kv_cache_dtype = "fp8" if (gpu_cc is not None and gpu_cc >= (8, 9)) else "auto"
         else:
             kv_cache_dtype = "auto"
 
         spec_cfg = valid.get("speculative_config")
         spec_json: str | None = None
         if isinstance(spec_cfg, Mapping):
-            spec_json = json.dumps(dict(spec_cfg), separators=(",", ":"), sort_keys=True)
+            spec_json = json.dumps(dict(spec_cfg), separators=(",", ":"), sort_keys=True, allow_nan=False)
         elif isinstance(spec_cfg, str) and spec_cfg.strip():
-            spec_json = spec_cfg.strip()
+            parsed_spec = json.loads(spec_cfg.strip())
+            spec_json = json.dumps(parsed_spec, separators=(",", ":"), sort_keys=True, allow_nan=False)
         elif valid.get("drafter") or valid.get("draft_model"):
-            draft_m = str(valid.get("drafter") or valid.get("draft_model"))
+            draft_m = _validate_no_ctrl(valid.get("drafter") or valid.get("draft_model"), field="drafter")
             k_spec = max(1, int(valid.get("spec_draft_n_max") or 5))
             spec_json = json.dumps(
                 {"model": draft_m, "num_speculative_tokens": k_spec},
                 separators=(",", ":"),
                 sort_keys=True,
+                allow_nan=False,
             )
         return (str(quant) if quant else None), kv_cache_dtype, spec_json
 
@@ -993,9 +1228,11 @@ class VllmAdapter:
         orion_fork: bool | None = None,
     ) -> list[str]:
         m = _extract_model_meta(model)
-        valid, _ = self.validate_knobs(plan or {})
-        model_id = _strip_hf_prefix(m)
-        quant, kv_dtype, spec_json = self._resolve_quant_and_kv(valid, m)
+        knobs = _extract_plan_knobs(plan)
+        valid, _ = self.validate_knobs(knobs)
+        model_id = _validate_no_ctrl(_strip_hf_prefix(m), field="model")
+        host_val = _validate_no_ctrl(valid.get("host") or host, field="host")
+        quant, kv_dtype, spec_json = self._resolve_quant_and_kv(valid, m, hardware_ctx=knobs)
         gpu_util = float(valid.get("gpu_memory_utilization") or 0.90)
         max_len = int(valid.get("max_model_len") or valid.get("ctx_size") or m.get("native_ctx") or 8192)
         tp = int(valid.get("tensor_parallel_size") or valid.get("tp") or 1)
@@ -1006,7 +1243,7 @@ class VllmAdapter:
             "serve",
             model_id,
             "--host",
-            str(valid.get("host") or host),
+            host_val,
             "--port",
             str(int(valid.get("port") or port)),
         ]
@@ -1054,27 +1291,32 @@ class VllmAdapter:
         orion_fork: bool | None = None,
     ) -> str:
         m = _extract_model_meta(model)
-        valid, unsupported = self.validate_knobs(plan or {})
-        model_id = _strip_hf_prefix(m)
-        quant, kv_dtype, spec_json = self._resolve_quant_and_kv(valid, m)
+        knobs = _extract_plan_knobs(plan)
+        valid, unsupported = self.validate_knobs(knobs)
+        model_id = _validate_no_ctrl(_strip_hf_prefix(m), field="model")
+        host_val = _validate_no_ctrl(valid.get("host") or host, field="host")
+        quant, kv_dtype, spec_json = self._resolve_quant_and_kv(valid, m, hardware_ctx=knobs)
         gpu_util = float(valid.get("gpu_memory_utilization") or 0.90)
         max_len = int(valid.get("max_model_len") or valid.get("ctx_size") or m.get("native_ctx") or 8192)
         lines = [
             "# vLLM serve config YAML (PagedAttention + Marlin)",
-            f"model: {model_id}",
-            f"host: {valid.get('host') or host}",
+            f"model: {_yaml_quote(model_id)}",
+            f"host: {_yaml_quote(host_val)}",
             f"port: {int(valid.get('port') or port)}",
             f"gpu-memory-utilization: {gpu_util:.2f}",
             f"max-model-len: {max_len}",
-            f"kv-cache-dtype: {kv_dtype}",
+            f"kv-cache-dtype: {_yaml_quote(kv_dtype)}",
             f"enable-prefix-caching: {'true' if valid.get('enable_prefix_caching', True) else 'false'}",
         ]
         if quant:
-            lines.append(f"quantization: {quant}")
+            lines.append(f"quantization: {_yaml_quote(quant)}")
         if spec_json:
-            lines.append(f"speculative-config: {spec_json}")
+            lines.append(f"speculative-config: {_yaml_quote(spec_json)}")
         if unsupported:
-            lines.append("# Rejected unsupported knobs: " + ", ".join(sorted(unsupported)))
+            lines.append(
+                "# Rejected unsupported knobs: "
+                + ", ".join(_strip_ctrl_comment(k) for k in sorted(unsupported))
+            )
         return "\n".join(lines) + "\n"
 
 
@@ -1096,14 +1338,30 @@ class SglangAdapter:
         which = which_fn or shutil.which
         sglang_bin = which("sglang")
         avail = bool(sglang_bin)
+        has_mod_spec = False
         if not avail and which_fn is None:
-            avail = importlib.util.find_spec("sglang") is not None
+            try:
+                has_mod_spec = importlib.util.find_spec("sglang") is not None
+            except (ImportError, ValueError):
+                has_mod_spec = False
+            avail = has_mod_spec
         ver: str | None = None
-        if avail and cmd_runner is not None:
-            rc, out, err = _run_cmd_capture(["python3", "-m", "sglang.launch_server", "--help"], cmd_runner=cmd_runner)
-            lines = (out or err).strip().splitlines()
-            if rc == 0 and lines:
-                ver = "sglang.launch_server"
+        if avail:
+            if cmd_runner is not None:
+                rc, out, err = _run_cmd_capture(["python3", "-m", "sglang.launch_server", "--help"], cmd_runner=cmd_runner)
+                lines = (out or err).strip().splitlines()
+                if rc == 0 and lines:
+                    ver = "sglang.launch_server"
+            elif sglang_bin and Path(sglang_bin).is_file():
+                rc, out, err = _run_cmd_capture([sglang_bin, "--version"])
+                lines = (out or err).strip().splitlines()
+                if rc == 0 and lines:
+                    ver = lines[-1][:120]
+            elif which_fn is None and has_mod_spec:
+                rc, out, err = _run_cmd_capture([sys.executable, "-m", "sglang.launch_server", "--help"])
+                lines = (out or err).strip().splitlines()
+                if rc == 0 and lines:
+                    ver = "sglang.launch_server"
         backends: list[str] = []
         if which("nvidia-smi") or which("nvcc"):
             backends.append("cuda")
@@ -1191,10 +1449,11 @@ class SglangAdapter:
             "model_summary",
             "placement",
             "threads",
-        }
+        } | _GPU_CC_META_KEYS
+        gpu_cc = _extract_gpu_cc(knobs, {}, info=info)
         for k, v in knobs.items():
             kl = str(k).lower()
-            if str(k).upper().startswith("ORION_") or k == "env_vars":
+            if str(k).upper().startswith("ORION_") or k == "env_vars" or kl in ("stage0_hardware", "hardware"):
                 continue
             if kl in _ORION_FORK_ONLY_KNOBS:
                 unsupported[k] = f"SGLang does not support Orion fork-only knob {k}."
@@ -1202,9 +1461,17 @@ class SglangAdapter:
             if kl in ("no_mmap", "load_mode", "ngl", "n_gpu_layers", "override_tensor", "ot", "kv_bits", "num_gpu", "speculative_config"):
                 unsupported[k] = f"{k} is not a native SGLang launch_server knob."
                 continue
-            if kl == "kv_cache_dtype" and str(v).lower() not in valid_kv:
-                unsupported[k] = f"SGLang --kv-cache-dtype expects {sorted(valid_kv)}, got {v!r}."
-                continue
+            if kl == "kv_cache_dtype":
+                kv_s = str(v).strip().lower()
+                if kv_s not in valid_kv:
+                    unsupported[k] = f"SGLang --kv-cache-dtype expects {sorted(valid_kv)}, got {v!r}."
+                    continue
+                if kv_s != "auto" and gpu_cc is not None and gpu_cc < (8, 9):
+                    unsupported[k] = (
+                        f"SGLang FP8 KV cache ({kv_s}) requires cc >= 8.9 (Ada/Hopper); "
+                        f"falling back to 'auto' on sm_{gpu_cc[0]}{gpu_cc[1]}."
+                    )
+                    continue
             if kl == "speculative_algorithm" and v is not None and str(v).lower() not in valid_spec:
                 unsupported[k] = f"SGLang --speculative-algorithm expects {sorted(valid_spec)}, got {v!r}."
                 continue
@@ -1214,14 +1481,23 @@ class SglangAdapter:
                 unsupported[k] = f"Unsupported SGLang knob: {k}"
         return supported, unsupported
 
-    def _resolve_params(self, valid: Mapping[str, Any], m: Mapping[str, Any]) -> dict[str, Any]:
+    def _resolve_params(
+        self,
+        valid: Mapping[str, Any],
+        m: Mapping[str, Any],
+        *,
+        hardware_ctx: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
         mem_frac = float(valid.get("mem_fraction_static") or valid.get("gpu_memory_utilization") or 0.88)
         ctx_len = int(valid.get("context_length") or valid.get("ctx_size") or m.get("native_ctx") or 8192)
-        kv_raw = str(valid.get("kv_cache_dtype") or valid.get("kv_dtype") or "auto").lower()
-        if kv_raw in ("q8_0", "fp8", "fp8_e5m2"):
-            kv_dtype = "fp8_e5m2"
+        gpu_cc = _extract_gpu_cc(hardware_ctx or valid, m)
+        kv_raw = str(valid.get("kv_cache_dtype") or valid.get("kv_dtype") or "auto").strip().lower()
+        if kv_raw in ("fp8", "fp8_e5m2"):
+            kv_dtype = "auto" if (gpu_cc is not None and gpu_cc < (8, 9)) else "fp8_e5m2"
         elif kv_raw == "fp8_e4m3":
-            kv_dtype = "fp8_e4m3"
+            kv_dtype = "auto" if (gpu_cc is not None and gpu_cc < (8, 9)) else "fp8_e4m3"
+        elif kv_raw == "q8_0":
+            kv_dtype = "fp8_e5m2" if (gpu_cc is not None and gpu_cc >= (8, 9)) else "auto"
         else:
             kv_dtype = "auto"
         spec_alg = valid.get("speculative_algorithm")
@@ -1232,10 +1508,10 @@ class SglangAdapter:
             "mem_fraction_static": mem_frac,
             "context_length": ctx_len,
             "kv_cache_dtype": kv_dtype,
-            "speculative_algorithm": str(spec_alg).upper() if spec_alg else None,
-            "draft_path": str(draft_p) if draft_p else None,
+            "speculative_algorithm": _validate_no_ctrl(str(spec_alg).upper(), field="speculative_algorithm") if spec_alg else None,
+            "draft_path": _validate_no_ctrl(draft_p, field="draft_path") if draft_p else None,
             "spec_steps": int(valid.get("speculative_num_steps") or valid.get("spec_draft_n_max") or 0),
-            "quantization": valid.get("quantization"),
+            "quantization": _validate_no_ctrl(valid["quantization"], field="quantization") if valid.get("quantization") else None,
             "tp": int(valid.get("tp") or valid.get("tensor_parallel_size") or 1),
             "disable_radix": bool(valid.get("disable_radix_cache", False)),
         }
@@ -1250,16 +1526,19 @@ class SglangAdapter:
         orion_fork: bool | None = None,
     ) -> list[str]:
         m = _extract_model_meta(model)
-        valid, _ = self.validate_knobs(plan or {})
-        p = self._resolve_params(valid, m)
+        knobs = _extract_plan_knobs(plan)
+        valid, _ = self.validate_knobs(knobs)
+        p = self._resolve_params(valid, m, hardware_ctx=knobs)
+        model_path = _validate_no_ctrl(_strip_hf_prefix(m), field="model")
+        host_val = _validate_no_ctrl(valid.get("host") or host, field="host")
         argv = [
             "python3",
             "-m",
             "sglang.launch_server",
             "--model-path",
-            _strip_hf_prefix(m),
+            model_path,
             "--host",
-            str(valid.get("host") or host),
+            host_val,
             "--port",
             str(int(valid.get("port") or port)),
             "--mem-fraction-static",
@@ -1305,13 +1584,14 @@ class SglangAdapter:
         orion_fork: bool | None = None,
     ) -> str:
         m = _extract_model_meta(model)
-        valid, unsupported = self.validate_knobs(plan or {})
-        p = self._resolve_params(valid, m)
+        knobs = _extract_plan_knobs(plan)
+        valid, _unsupported = self.validate_knobs(knobs)
+        p = self._resolve_params(valid, m, hardware_ctx=knobs)
         cfg = {
             "engine": "sglang",
             "radix_attention": not p["disable_radix"],
-            "model_path": _strip_hf_prefix(m),
-            "host": str(valid.get("host") or host),
+            "model_path": _validate_no_ctrl(_strip_hf_prefix(m), field="model"),
+            "host": _validate_no_ctrl(valid.get("host") or host, field="host"),
             "port": int(valid.get("port") or port),
             "mem_fraction_static": round(p["mem_fraction_static"], 2),
             "context_length": p["context_length"],
@@ -1321,10 +1601,7 @@ class SglangAdapter:
             cfg["speculative_algorithm"] = p["speculative_algorithm"]
         if p["draft_path"]:
             cfg["speculative_draft_model_path"] = p["draft_path"]
-        out = "# SGLang RadixAttention configuration\n" + json.dumps(cfg, indent=2) + "\n"
-        if unsupported:
-            out += "# Rejected unsupported knobs: " + ", ".join(sorted(unsupported)) + "\n"
-        return out
+        return json.dumps(cfg, indent=2, allow_nan=False) + "\n"
 
 
 class OllamaAdapter:
@@ -1510,7 +1787,10 @@ class OllamaAdapter:
         if p["num_parallel"] > 1:
             env_parts.append(f"OLLAMA_NUM_PARALLEL={p['num_parallel']}")
         env_prefix = " ".join(env_parts)
-        return f"{env_prefix} ollama create {shlex.quote(preset)} -f Modelfile && {env_prefix} ollama run {shlex.quote(preset)}"
+        return (
+            f"# Daemon env (apply to ollama serve process): {env_prefix} ollama serve\n"
+            f"ollama create {shlex.quote(preset)} -f Modelfile && ollama run {shlex.quote(preset)}"
+        )
 
     def render_config_snippet(
         self,
@@ -1524,21 +1804,32 @@ class OllamaAdapter:
         m = _extract_model_meta(model)
         valid, unsupported = self.validate_knobs(plan or {})
         p = self._resolve_env_and_params(valid, m)
+        from_arg = _format_modelfile_from(m["model_arg"])
+        env_parts = [
+            f"OLLAMA_FLASH_ATTENTION={p['flash_attn']}",
+            f"OLLAMA_KV_CACHE_TYPE={p['kv_type']}",
+        ]
+        if p["num_parallel"] > 1:
+            env_parts.append(f"OLLAMA_NUM_PARALLEL={p['num_parallel']}")
         lines = [
             "# Ollama Modelfile generated by rooflab",
-            f"FROM {m['model_arg']}",
+            f"FROM {from_arg}",
             f"PARAMETER num_ctx {p['num_ctx']}",
             f"PARAMETER num_gpu {p['num_gpu']}",
             f"PARAMETER num_thread {p['num_thread']}",
             "",
-            "# Server environment variables:",
+            "# Server daemon environment variables (set for 'ollama serve', not 'ollama run'):",
             f"# OLLAMA_FLASH_ATTENTION={p['flash_attn']}",
             f"# OLLAMA_KV_CACHE_TYPE={p['kv_type']}",
         ]
         if p["num_parallel"] > 1:
             lines.append(f"# OLLAMA_NUM_PARALLEL={p['num_parallel']}")
+        lines.append(f"# Daemon command: {' '.join(env_parts)} ollama serve")
         if unsupported:
-            lines.append("# Rejected unsupported knobs: " + ", ".join(sorted(unsupported)))
+            lines.append(
+                "# Rejected unsupported knobs: "
+                + ", ".join(_strip_ctrl_comment(k) for k in sorted(unsupported))
+            )
         return "\n".join(lines) + "\n"
 
 
@@ -1559,27 +1850,31 @@ class MlxAdapter:
     ) -> EngineInfo:
         which = which_fn or shutil.which
         sys_name = (system_name or platform.system()).strip().lower()
-        mlx_bin = which("mlx_lm.server") or which("mlx_lm")
-        avail = bool(mlx_bin)
-        if not avail and which_fn is None:
-            avail = importlib.util.find_spec("mlx_lm") is not None
+        is_macos = sys_name == "darwin"
+        mlx_bin = which("mlx_lm.server") or which("mlx_lm") if is_macos else None
+        avail = bool(mlx_bin) if is_macos else False
+        if is_macos and not avail and which_fn is None:
+            try:
+                avail = importlib.util.find_spec("mlx_lm") is not None
+            except (ImportError, ValueError):
+                avail = False
 
         wired_mb: int | None = None
-        if sys_name == "darwin":
+        if is_macos:
             rc, out, _ = _run_cmd_capture(["sysctl", "-n", "iogpu.wired_limit_mb"], cmd_runner=cmd_runner)
             if rc == 0 and out.strip().isdigit():
                 wired_mb = int(out.strip())
 
-        backends = ("metal",) if sys_name == "darwin" else ()
+        backends = ("metal",) if is_macos else ()
         return EngineInfo(
             name=self.name,
             display_name=self.display_name,
-            available=bool(avail and (sys_name == "darwin" or mlx_bin is not None)),
-            binary_path=mlx_bin or ("python3 -m mlx_lm.server" if avail else None),
+            available=bool(avail and is_macos),
+            binary_path=(mlx_bin or "python3 -m mlx_lm.server") if (avail and is_macos) else None,
             version=None,
             backends=backends,
             orion_fork=False,
-            details={"wired_limit_mb": wired_mb, "metal_uma": sys_name == "darwin"},
+            details={"wired_limit_mb": wired_mb, "metal_uma": is_macos},
         )
 
     def capabilities(
@@ -1699,12 +1994,14 @@ class MlxAdapter:
         m = _extract_model_meta(model)
         valid, _ = self.validate_knobs(plan or {})
         opts = self._resolve_mlx_opts(valid, m)
+        model_id = _validate_no_ctrl(_strip_hf_prefix(m), field="model")
+        host_val = _validate_no_ctrl(valid.get("host") or host, field="host")
         argv = [
             "mlx_lm.server",
             "--model",
-            _strip_hf_prefix(m),
+            model_id,
             "--host",
-            str(valid.get("host") or host),
+            host_val,
             "--port",
             str(int(valid.get("port") or port)),
             "--max-tokens",
@@ -1713,7 +2010,7 @@ class MlxAdapter:
         if opts["kv_bits"] is not None:
             argv.extend(["--kv-bits", str(opts["kv_bits"]), "--kv-group-size", str(opts["kv_group_size"])])
         if opts["draft_model"]:
-            argv.extend(["--draft-model", opts["draft_model"]])
+            argv.extend(["--draft-model", _validate_no_ctrl(opts["draft_model"], field="draft_model")])
             if opts["num_draft_tokens"] > 0:
                 argv.extend(["--num-draft-tokens", str(opts["num_draft_tokens"])])
         return argv
@@ -1742,6 +2039,8 @@ class MlxAdapter:
         m = _extract_model_meta(model)
         valid, unsupported = self.validate_knobs(plan or {})
         opts = self._resolve_mlx_opts(valid, m)
+        model_id = _validate_no_ctrl(_strip_hf_prefix(m), field="model")
+        host_val = _validate_no_ctrl(valid.get("host") or host, field="host")
         wired_note = (
             f"sudo sysctl iogpu.wired_limit_mb={opts['wired_limit_mb']}"
             if opts["wired_limit_mb"] is not None
@@ -1749,9 +2048,9 @@ class MlxAdapter:
         )
         lines = [
             "# MLX-LM Apple Silicon Metal UMA configuration",
-            f"# Wired-memory awareness: {wired_note}",
-            f"model: {_strip_hf_prefix(m)}",
-            f"host: {valid.get('host') or host}",
+            f"# Wired-memory awareness: {_strip_ctrl_comment(wired_note)}",
+            f"model: {_yaml_quote(model_id)}",
+            f"host: {_yaml_quote(host_val)}",
             f"port: {int(valid.get('port') or port)}",
             f"max_tokens: {opts['max_tokens']}",
         ]
@@ -1759,9 +2058,12 @@ class MlxAdapter:
             lines.append(f"kv_bits: {opts['kv_bits']}")
             lines.append(f"kv_group_size: {opts['kv_group_size']}")
         if opts["draft_model"]:
-            lines.append(f"draft_model: {opts['draft_model']}")
+            lines.append(f"draft_model: {_yaml_quote(opts['draft_model'])}")
         if unsupported:
-            lines.append("# Rejected unsupported knobs: " + ", ".join(sorted(unsupported)))
+            lines.append(
+                "# Rejected unsupported knobs: "
+                + ", ".join(_strip_ctrl_comment(k) for k in sorted(unsupported))
+            )
         return "\n".join(lines) + "\n"
 
 
@@ -1882,24 +2184,27 @@ class OpenAIHttpAdapter:
     ) -> str:
         m = _extract_model_meta(model)
         valid, _ = self.validate_knobs(plan or {})
-        eff_host = str(valid.get("host") or host)
+        eff_host = _validate_no_ctrl(valid.get("host") or host, field="host")
         eff_port = int(valid.get("port") or port)
-        base_url = str(valid.get("base_url") or valid.get("url") or f"http://{eff_host}:{eff_port}/v1")
+        base_url = _validate_no_ctrl(valid.get("base_url") or valid.get("url") or f"http://{eff_host}:{eff_port}/v1", field="base_url")
         max_tokens = int(valid.get("max_tokens") or 128)
-        conc = str(valid.get("concurrency") or "1,2,4")
-        model_id = _strip_hf_prefix(m)
+        conc = _validate_no_ctrl(valid.get("concurrency") or "1,2,4", field="concurrency")
+        model_id = _validate_no_ctrl(_strip_hf_prefix(m), field="model")
         hint = str(valid.get("backend_hint") or "generic").lower()
         if hint in ("tabbyapi", "exllamav3", "exl3"):
-            tpl = f"# Launch TabbyAPI / ExLlamaV3 server on {base_url} (config.yml)"
+            tpl = f"# Launch TabbyAPI / ExLlamaV3 server on {_strip_ctrl_comment(base_url)} (config.yml)"
         elif hint in ("openvino", "ovms"):
-            tpl = f"# Launch OpenVINO GenAI / OVMS OpenAI server on {base_url}"
+            tpl = f"# Launch OpenVINO GenAI / OVMS OpenAI server on {_strip_ctrl_comment(base_url)}"
         elif hint in ("tensorrt-llm", "trt-llm", "trtllm"):
-            tpl = f"# Launch: trtllm-serve {shlex.quote(model_id)} --host {shlex.quote(eff_host)} --port {eff_port}"
+            tpl = f"# Launch: trtllm-serve {shlex.quote(model_id)} --host {shlex.quote(eff_host)} --port {shlex.quote(str(eff_port))}"
         else:
-            tpl = f"# Launch target OpenAI-compatible server (TabbyAPI/ExLlamaV3, OpenVINO, TensorRT-LLM) on {base_url}"
+            tpl = (
+                "# Launch target OpenAI-compatible server (TabbyAPI/ExLlamaV3, OpenVINO, TensorRT-LLM) on "
+                + _strip_ctrl_comment(base_url)
+            )
         verify_cmd = (
             f"rooflab bench-api --url {shlex.quote(base_url)} --model {shlex.quote(model_id)} "
-            f"--concurrency {shlex.quote(conc)} --max-tokens {max_tokens}"
+            f"--concurrency {shlex.quote(conc)} --max-tokens {shlex.quote(str(max_tokens))}"
         )
         return f"{tpl}\n{verify_cmd}"
 
@@ -1914,26 +2219,32 @@ class OpenAIHttpAdapter:
     ) -> str:
         m = _extract_model_meta(model)
         valid, unsupported = self.validate_knobs(plan or {})
-        eff_host = str(valid.get("host") or host)
+        eff_host = _validate_no_ctrl(valid.get("host") or host, field="host")
         eff_port = int(valid.get("port") or port)
-        base_url = str(valid.get("base_url") or valid.get("url") or f"http://{eff_host}:{eff_port}/v1")
-        model_id = _strip_hf_prefix(m)
+        base_url = _validate_no_ctrl(valid.get("base_url") or valid.get("url") or f"http://{eff_host}:{eff_port}/v1", field="base_url")
+        model_id = _validate_no_ctrl(_strip_hf_prefix(m), field="model")
         max_tokens = int(valid.get("max_tokens") or 128)
         ctx = int(valid.get("ctx_size") or m.get("native_ctx") or 8192)
         lines = [
             "# Universal OpenAI-HTTP launch & verification template",
-            f"endpoint_url: {base_url}",
-            f"model: {model_id}",
+            f"endpoint_url: {_yaml_quote(base_url)}",
+            f"model: {_yaml_quote(model_id)}",
             f"max_seq_len: {ctx}",
             "# Templates by runtime:",
-            f"#   TabbyAPI / ExLlamaV3 : python main.py --config config.yml  # model_name: {model_id}",
-            f"#   OpenVINO GenAI       : ovms --rest_port {eff_port} --source_model {model_id}",
-            f"#   TensorRT-LLM         : trtllm-serve {model_id} --host {eff_host} --port {eff_port}",
+            f"#   TabbyAPI / ExLlamaV3 : python main.py --config config.yml  # model_name: {_strip_ctrl_comment(model_id)}",
+            f"#   OpenVINO GenAI       : ovms --rest_port {shlex.quote(str(eff_port))} --source_model {shlex.quote(model_id)}",
+            f"#   TensorRT-LLM         : trtllm-serve {shlex.quote(model_id)} --host {shlex.quote(eff_host)} --port {shlex.quote(str(eff_port))}",
             "# Verification command:",
-            f"rooflab bench-api --url {base_url} --model {model_id} --concurrency 1,2,4 --max-tokens {max_tokens}",
+            (
+                f"rooflab bench-api --url {shlex.quote(base_url)} --model {shlex.quote(model_id)} "
+                f"--concurrency 1,2,4 --max-tokens {shlex.quote(str(max_tokens))}"
+            ),
         ]
         if unsupported:
-            lines.append("# Server-side only knobs (configure in runtime template): " + ", ".join(sorted(unsupported)))
+            lines.append(
+                "# Server-side only knobs (configure in runtime template): "
+                + ", ".join(_strip_ctrl_comment(k) for k in sorted(unsupported))
+            )
         return "\n".join(lines) + "\n"
 
 

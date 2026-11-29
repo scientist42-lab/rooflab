@@ -31,6 +31,14 @@ except ImportError:  # pragma: no cover - optional dependency
 
 GGUF_MAGIC = b"GGUF"
 
+MAX_KV_COUNT = 65536
+MAX_TENSOR_COUNT = 131072
+MAX_NDIMS = 16
+MAX_KEY_BYTES = 4096
+MAX_STR_BYTES = 1 * 1024 * 1024
+MAX_ARRAY_COUNT = 1_000_000
+MAX_ARRAY_DEPTH = 4
+
 # GGML metadata value types (GGUF v2/v3 spec)
 GGUF_TYPE_UINT8 = 0
 GGUF_TYPE_INT8 = 1
@@ -173,52 +181,94 @@ class ModelInspectionReport:
     tensor_audits: list[TensorAudit]
 
 
-def _read_exact(f: BinaryIO, n: int) -> bytes:
+def _read_exact(f: BinaryIO, n: int, *, total_len: int | None = None) -> bytes:
+    if n < 0:
+        raise ValueError(f"Negative GGUF read size: {n}")
+    if total_len is not None and f.tell() + n > total_len:
+        raise EOFError(f"Truncated GGUF stream (need {n} bytes at {f.tell()}, total={total_len})")
     buf = f.read(n)
     if len(buf) != n:
         raise EOFError(f"Unexpected EOF while reading {n} bytes (got {len(buf)})")
     return buf
 
 
-def _read_string(f: BinaryIO) -> str:
-    (length,) = struct.unpack("<Q", _read_exact(f, 8))
-    raw = _read_exact(f, length)
+def _skip_exact(f: BinaryIO, n: int, *, total_len: int | None = None) -> None:
+    if n < 0:
+        raise ValueError(f"Negative GGUF skip size: {n}")
+    if n == 0:
+        return
+    if total_len is not None and f.tell() + n > total_len:
+        raise EOFError(f"Truncated GGUF stream (seek +{n}B past {total_len}B)")
+    f.seek(n, os.SEEK_CUR)
+
+
+def _read_string(f: BinaryIO, *, max_bytes: int = MAX_STR_BYTES, total_len: int | None = None) -> str:
+    (length,) = struct.unpack("<Q", _read_exact(f, 8, total_len=total_len))
+    if length > max_bytes:
+        raise ValueError(f"GGUF string length {length} exceeds cap {max_bytes}")
+    raw = _read_exact(f, length, total_len=total_len)
     return raw.decode("utf-8", errors="replace")
 
 
-def _read_kv_value(f: BinaryIO, vtype: int, max_array_store: int = 32) -> Any:
+def _read_kv_value(
+    f: BinaryIO,
+    vtype: int,
+    max_array_store: int = 32,
+    *,
+    total_len: int | None = None,
+    depth: int = 0,
+) -> Any:
     if vtype in _SCALAR_FMT:
         fmt, size = _SCALAR_FMT[vtype]
-        return struct.unpack(fmt, _read_exact(f, size))[0]
+        return struct.unpack(fmt, _read_exact(f, size, total_len=total_len))[0]
     if vtype == GGUF_TYPE_STRING:
-        return _read_string(f)
+        return _read_string(f, max_bytes=MAX_STR_BYTES, total_len=total_len)
     if vtype == GGUF_TYPE_ARRAY:
-        elem_type, count = struct.unpack("<IQ", _read_exact(f, 12))
+        if depth >= MAX_ARRAY_DEPTH:
+            raise ValueError(f"GGUF array nesting depth exceeded {MAX_ARRAY_DEPTH}")
+        elem_type, count = struct.unpack("<IQ", _read_exact(f, 12, total_len=total_len))
+        if count > MAX_ARRAY_COUNT:
+            raise ValueError(f"GGUF array count {count} exceeds cap {MAX_ARRAY_COUNT}")
         if elem_type in _SCALAR_FMT:
             fmt, size = _SCALAR_FMT[elem_type]
+            nbytes = count * size
             if count <= max_array_store:
-                raw = _read_exact(f, count * size)
+                raw = _read_exact(f, nbytes, total_len=total_len)
                 return list(struct.unpack("<" + fmt[1] * count, raw))
             # Skip large numeric arrays without allocating megabytes
-            f.seek(count * size, os.SEEK_CUR)
+            _skip_exact(f, nbytes, total_len=total_len)
             return {"_array_skipped": True, "elem_type": elem_type, "count": count}
         if elem_type == GGUF_TYPE_STRING:
+            if total_len is not None and f.tell() + count * 8 > total_len:
+                raise EOFError(f"Truncated GGUF string array of {count} items")
             items: list[str] = []
             for i in range(count):
-                (slen,) = struct.unpack("<Q", _read_exact(f, 8))
+                (slen,) = struct.unpack("<Q", _read_exact(f, 8, total_len=total_len))
+                if slen > MAX_STR_BYTES:
+                    raise ValueError(f"GGUF string element length {slen} exceeds cap {MAX_STR_BYTES}")
                 if i < max_array_store:
-                    items.append(_read_exact(f, slen).decode("utf-8", errors="replace"))
+                    items.append(_read_exact(f, slen, total_len=total_len).decode("utf-8", errors="replace"))
                 else:
-                    f.seek(slen, os.SEEK_CUR)
+                    _skip_exact(f, slen, total_len=total_len)
             if count > max_array_store:
                 return {"_array_skipped": True, "elem_type": "string", "count": count, "head": items[:8]}
             return items
-        items_any = []
-        for i in range(count):
-            val = _read_kv_value(f, elem_type, max_array_store=max_array_store)
-            if i < max_array_store:
-                items_any.append(val)
-        return items_any
+        if elem_type == GGUF_TYPE_ARRAY:
+            if total_len is not None and f.tell() + count * 12 > total_len:
+                raise EOFError(f"Truncated GGUF nested array of {count} items")
+            items_any = []
+            for i in range(count):
+                val = _read_kv_value(
+                    f,
+                    elem_type,
+                    max_array_store=max_array_store,
+                    total_len=total_len,
+                    depth=depth + 1,
+                )
+                if i < max_array_store:
+                    items_any.append(val)
+            return items_any
+        raise ValueError(f"Unsupported GGUF metadata array element type: {elem_type}")
     raise ValueError(f"Unsupported GGUF metadata value type: {vtype}")
 
 
@@ -236,26 +286,34 @@ def compute_tensor_nbytes(dims: list[int], ggml_type_id: int) -> tuple[int, int]
 def parse_gguf_header(path: str | Path) -> tuple[int, dict[str, Any], list[TensorInfo], int]:
     """Parse GGUF v2/v3 header, metadata, tensor directory, and data_offset."""
     p = Path(path)
+    total_len = p.stat().st_size
     with p.open("rb") as f:
-        magic = _read_exact(f, 4)
+        magic = _read_exact(f, 4, total_len=total_len)
         if magic != GGUF_MAGIC:
             raise ValueError(f"Not a GGUF file (magic={magic!r})")
-        version, tensor_count, kv_count = struct.unpack("<IQQ", _read_exact(f, 20))
+        version, tensor_count, kv_count = struct.unpack("<IQQ", _read_exact(f, 20, total_len=total_len))
         if version not in (2, 3):
             raise ValueError(f"Unsupported GGUF version: {version}")
+        if kv_count > MAX_KV_COUNT or tensor_count > MAX_TENSOR_COUNT:
+            raise ValueError(
+                f"GGUF header counts exceed bounds: tensors={tensor_count} (max {MAX_TENSOR_COUNT}), "
+                f"kvs={kv_count} (max {MAX_KV_COUNT})"
+            )
 
         metadata: dict[str, Any] = {}
         for _ in range(kv_count):
-            key = _read_string(f)
-            (vtype,) = struct.unpack("<I", _read_exact(f, 4))
-            metadata[key] = _read_kv_value(f, vtype)
+            key = _read_string(f, max_bytes=MAX_KEY_BYTES, total_len=total_len)
+            (vtype,) = struct.unpack("<I", _read_exact(f, 4, total_len=total_len))
+            metadata[key] = _read_kv_value(f, vtype, total_len=total_len)
 
         tensors: list[TensorInfo] = []
         for _ in range(tensor_count):
-            name = _read_string(f)
-            (n_dims,) = struct.unpack("<I", _read_exact(f, 4))
-            dims = list(struct.unpack("<" + "Q" * n_dims, _read_exact(f, 8 * n_dims)))
-            ggml_type_id, offset = struct.unpack("<IQ", _read_exact(f, 12))
+            name = _read_string(f, max_bytes=MAX_KEY_BYTES, total_len=total_len)
+            (n_dims,) = struct.unpack("<I", _read_exact(f, 4, total_len=total_len))
+            if n_dims > MAX_NDIMS:
+                raise ValueError(f"GGUF tensor ndims={n_dims} exceeds cap {MAX_NDIMS} for {name!r}")
+            dims = list(struct.unpack("<" + "Q" * n_dims, _read_exact(f, 8 * n_dims, total_len=total_len)))
+            ggml_type_id, offset = struct.unpack("<IQ", _read_exact(f, 12, total_len=total_len))
             type_name = GGML_TYPES.get(ggml_type_id, (f"UNKNOWN_{ggml_type_id}", 1, 0))[0]
             n_elements, n_bytes = compute_tensor_nbytes(dims, ggml_type_id)
             tensors.append(
@@ -270,7 +328,15 @@ def parse_gguf_header(path: str | Path) -> tuple[int, dict[str, Any], list[Tenso
                 )
             )
 
-        alignment = int(metadata.get("general.alignment", 32))
+        raw_align = metadata.get("general.alignment", 32)
+        if (
+            isinstance(raw_align, bool)
+            or not isinstance(raw_align, int)
+            or raw_align <= 0
+            or (raw_align & (raw_align - 1)) != 0
+        ):
+            raise ValueError(f"Invalid GGUF general.alignment (expected power-of-two int > 0, got {raw_align!r})")
+        alignment = raw_align
         pos = f.tell()
         rem = pos % alignment
         data_offset = pos if rem == 0 else pos + (alignment - rem)

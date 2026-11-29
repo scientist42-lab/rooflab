@@ -34,9 +34,17 @@ rooflab probe --engine llamacpp --model /path/to/model.gguf --out silicon_profil
 rooflab autopilot --model /path/to/model.gguf --profile auto --engine llamacpp --out-dir ./rooflab_out
 
 # 5. Benchmark any live OpenAI-compatible server, compare runs, and render a pure-SVG scorecard
-rooflab bench-api --url http://127.0.0.1:8081/v1 --concurrency 1,2,4 --out api_run.json
+rooflab bench-api --url http://127.0.0.1:8081/v1 --concurrency 1,2,4 --cache-mode cold --out api_run.json
 rooflab compare run_a.json run_b.json --label-a "Vulkan RADV" --label-b "ROCm HIP"
 rooflab card api_run.json --out scorecard.svg
+
+# 6. Realtime physical limits monitor (ANSI TUI or --web offline SSE dashboard; zero-sudo uncore_imc/RAPL/NVML)
+rooflab live --demo --once
+rooflab live --web --demo --port 8765
+
+# 7. Decompose any model across the 5-Layer Physical Model (L1->L5) + export dark HTML/SVG X-Ray
+rooflab explain --demo
+rooflab xray --demo --measured-tps 28.8 --html xray.html
 ```
 
 ### Real Glass-Box Output (`rooflab autopilot`)
@@ -78,10 +86,11 @@ Every prediction, bottleneck percentage, and chosen flag includes a plain-Englis
 | :--- | :--- | :--- | :--- | :--- |
 | **Zero-Dep Core + Remote `hf://` Sizing** | Pure stdlib `fit` (`GGUF` HTTP-Range `< 2 MiB` + `safetensors` + DeepSeek MLA + VLM `mmproj`) | Static VRAM/RAM calculator + TUI | No catalog sizing matrix | Serving client only |
 | **Hardware Pitfall Scanner (`doctor`)** | AMD `ttm.pages_limit`, NVML `P2` + GDDR6X Field `82` + `BAR1` ReBAR, Apple `iogpu.wired_limit_mb`, swap/governor | Basic hardware detection | Hardware detection | None |
-| **Physics Bottleneck Attribution** | Coupled Logistics + DAG Timing + Instruction Roofline (`% of Silicon Ceiling`, `144/72 MiB` graph cliff, `32 MiB` MALL) | Heuristic fit score | Black-box sweeps | None |
-| **Engine-Native Auto-Calibration** | Tier-B `test-backend-ops` (`CPY`, `MUL_MAT`, `FLASH_ATTN_EXT`) + `llama-bench` `-lm none` vs `mmap` (`MEAS`/`PRIOR` tagged) | None | None | None |
+| **Physics Bottleneck & 5-Layer X-Ray (`explain` / `xray`)** | Coupled `L1 -> L5` Logistics + DAG + Instruction Roofline, `KV` crossover, `ORION_LAYER_PROFILE=1` residual attribution & HTML+SVG export ([LAYER_MODEL.md](docs/LAYER_MODEL.md)) | Heuristic fit score | Black-box sweeps | None |
+| **Realtime Physical Monitor (`live` / `--web`)** | Zero-dep 72-col ANSI TUI & `127.0.0.1` SSE dashboard reading zero-sudo `perf_event_open(2)` `uncore_imc` DDR4 BW, Intel RAPL W/J, NVML PCIe & `VmSwap` alarm | None | Static snapshots | None |
+| **Engine-Native Auto-Calibration** | Tier-B `test-backend-ops` (`CPY`, `MUL_MAT`, `FLASH_ATTN_EXT`) + `llama-bench` `-mmp 0` vs `mmap` (`MEAS`/`PRIOR` tagged) | None | None | None |
 | **Multi-Engine Honest Launchers** | `llamacpp`, `vLLM`, `SGLang`, `Ollama`, `MLX`, `openai-http` (explicitly rejects unsupported knobs) | Advisory only | Multi-engine | Any OpenAI HTTP |
-| **Paired Statistical Gate & `VOID` Safety** | Counterbalanced `AB/BA/BA/AB`, Student-`t` + Hodges-Lehmann, `A/A` determinism check, 20 Hz `MemoryWatch` hard `VOID` veto | None | Quality guard + sweep | Aggregate serving metrics |
+| **Cold/Warm `bench-api` & Quiescence Gate** | Keep-Alive + `TCP_NODELAY`, `--cache-mode cold\|warm` prefix contamination check, burst ITL `p50/p95/p99`, `AB/BA/BA/AB`, Host Quiescence (`VOID_NOISE`), native `perf_event_open(2)`, 20 Hz `VOID` veto | None | Quality guard + sweep | Aggregate HTTP stats |
 | **Zero-Dep SVG Scorecard & Ledger** | `rooflab card` (`880x440` SVG) + `compare` + SHA-256 hash-chained `ledger` | None | Reports | Reports |
 
 ---
@@ -104,8 +113,9 @@ Read the full narrative, all 5 publication figures, terminal scorecards, and Wav
 | Document | Description |
 | :--- | :--- |
 | **[docs/HOW_IT_WORKS.md](docs/HOW_IT_WORKS.md)** | 2-minute explanation of the Logistics + Timing + Workbench physics model and end-to-end `rooflab` pipeline |
+| **[docs/LAYER_MODEL.md](docs/LAYER_MODEL.md)** | 5-Layer Physical System Model & X-Ray (`L1 -> L5`), `KV` crossover, `ORION_LAYER_PROFILE=1` residual attribution, and real P52 kernel case studies |
 | **[docs/HARDWARE_GUIDES.md](docs/HARDWARE_GUIDES.md)** | Copy-paste field playbooks for **AMD Strix Halo (`gfx1151`)**, **NVIDIA RTX 3090 (`sm_86`)**, **Apple Silicon (`M1..M4`)**, and **4-8 GiB hybrid laptops** |
-| **[docs/CLI_REFERENCE.md](docs/CLI_REFERENCE.md)** | Complete command and flag reference (`fit`, `doctor`, `probe`, `autopilot`, `bench-api`, `compare`, `card`, `diagnose`, `optimize`, `inspect`, `stats`, `ledger`, `hw-probe`, `vn-plan`, `export-patches`) |
+| **[docs/CLI_REFERENCE.md](docs/CLI_REFERENCE.md)** | Complete command and flag reference (`fit`, `doctor`, `probe`, `autopilot`, `bench-api`, `compare`, `card`, `live`, `explain`, `xray`, `diagnose`, `optimize`, `inspect`, `stats`, `ledger`, `hw-probe`, `vn-plan`, `export-patches`) |
 | **[docs/ORION_P52_CASE_STUDY.md](docs/ORION_P52_CASE_STUDY.md)** | Complete ThinkPad P52 Wave `0..6B` + Slice `M6` evidence, all 5 publication figures, terminal scorecards, and ledger highlights |
 | **[configs/rtx-3090/](configs/rtx-3090/) & [configs/strix-halo-128g/](configs/strix-halo-128g/)** | Ready-to-run build scripts and `models.ini` templates for RTX 3090 and AMD Strix Halo |
 | **[kits/chandra2_rtx3090/](kits/chandra2_rtx3090/)** | RTX 3090 `Chandra-OCR-2` speculative bundle (`MMFlash E[tau]=5.00` + stock native `MTP`) and 1-click benchmark |

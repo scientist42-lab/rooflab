@@ -20,17 +20,23 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import platform
+import re
 import shutil
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
+resource: Any = None
 try:
-    import resource
-except ImportError:  # pragma: no cover - non-POSIX fallback
-    resource = None  # type: ignore[assignment]
+    import resource as _resource
+
+    resource = _resource
+except ImportError:
+    resource = None
 
 from .roofline_probe import (
     NVML_FI_DEV_MEMORY_TEMP,
@@ -44,6 +50,7 @@ __all__ = [
     "doctor_to_json",
     "render_doctor_ascii",
     "run_doctor",
+    "write_doctor_json",
 ]
 
 DOCTOR_SCHEMA_VERSION = "1.0.0"
@@ -59,6 +66,7 @@ _STATUS_RANK: dict[str, int] = {
 
 def _ascii_clean(text: Any) -> str:
     s = str(text or "").replace("\u2014", "-").replace("\u2013", "-").replace("\t", " ")
+    s = re.sub(r"[\x00-\x1f\x7f]+", " ", s)
     return s.encode("ascii", errors="replace").decode("ascii")
 
 
@@ -195,6 +203,7 @@ def _read_ttm_from_sys(sys_base: Path) -> dict[str, Any]:
     return {
         "present": True,
         "pages_limit_pages": pl_pages,
+        "pages_limit_default": (pl_pages == 0),
         "pages_limit_mib": int((pl_pages * 4096) // (1024 * 1024)) if pl_pages is not None and pl_pages > 0 else None,
         "page_pool_size_pages": pp_pages,
         "page_pool_size_mib": int((pp_pages * 4096) // (1024 * 1024)) if pp_pages is not None and pp_pages >= 0 else None,
@@ -244,6 +253,13 @@ def _query_nvidia_smi_extra(cmd_runner: Callable[..., Any] | None) -> dict[int, 
             idx = row_idx
         ps_raw = cols[1].upper()
         ps_int = _to_int(ps_raw[1:]) if ps_raw.startswith("P") and ps_raw[1:].isdigit() else _to_int(ps_raw)
+        disp_raw = cols[8].strip().lower()
+        if disp_raw in ("enabled", "yes", "true", "1", "active"):
+            disp_active: bool | None = True
+        elif disp_raw in ("disabled", "no", "false", "0", "inactive"):
+            disp_active = False
+        else:
+            disp_active = None
         parsed[idx] = {
             "pstate": ps_int,
             "pstate_label": f"P{ps_int}" if ps_int is not None else None,
@@ -253,7 +269,7 @@ def _query_nvidia_smi_extra(cmd_runner: Callable[..., Any] | None) -> dict[int, 
             "pcie_gen_max": _to_int(cols[5]),
             "pcie_width": _to_int(cols[6]),
             "pcie_width_max": _to_int(cols[7]),
-            "display_active": cols[8].lower() in ("enabled", "yes", "true", "1"),
+            "display_active": disp_active,
         }
     return parsed
 
@@ -274,9 +290,11 @@ def _check_amd_uma(
         if sys_ttm:
             ttm = sys_ttm
 
+    pl_pages = _to_int(ttm.get("pages_limit_pages"))
+    is_default_zero = bool(ttm.get("pages_limit_default")) or (pl_pages == 0)
     pl_mib = _to_int(ttm.get("pages_limit_mib"))
-    if pl_mib is None and _to_int(ttm.get("pages_limit_pages")) is not None:
-        pl_mib = int((_to_int(ttm.get("pages_limit_pages")) or 0) * 4096 // (1024 * 1024))
+    if pl_mib is None and pl_pages is not None and pl_pages > 0:
+        pl_mib = int(pl_pages * 4096 // (1024 * 1024))
 
     pp_mib = _to_int(ttm.get("page_pool_size_mib"))
     if pp_mib is None and _to_int(ttm.get("page_pool_size_pages")) is not None:
@@ -290,9 +308,27 @@ def _check_amd_uma(
         f'(legacy kernel: amdgpu.gttsize={rec_gtt_mib})'
     )
 
-    if pl_mib is not None and ram_total_mib > 0:
+    pool_note = f", page_pool_size={pp_mib} MiB" if pp_mib is not None else ""
+    if is_default_zero:
+        eff_mib = int(ram_total_mib * 0.50) if ram_total_mib > 0 else None
+        cap_s = (
+            f"pages_limit=0 (Linux default 50% RAM = {eff_mib} / {ram_total_mib} MiB){pool_note}"
+            if (eff_mib is not None and ram_total_mib > 0)
+            else f"pages_limit=0 (Linux default 50% RAM cap){pool_note}"
+        )
+        checks.append(
+            _make_check(
+                "amd_ttm_pages_limit",
+                status="WARN",
+                category="amd_uma",
+                title="AMD TTM unified page pool cap (ttm.pages_limit)",
+                measured=cap_s,
+                detail="ttm.pages_limit=0 uses the Linux default 50% RAM cap; set explicit GRUB params to unlock ~85% unified memory.",
+                fix_cmd=grub_fix,
+            )
+        )
+    elif pl_mib is not None and ram_total_mib > 0:
         pct = 100.0 * float(pl_mib) / float(ram_total_mib)
-        pool_note = f", page_pool_size={pp_mib} MiB" if pp_mib is not None else ""
         measured = f"pages_limit={pl_mib} MiB ({pct:.1f}% of {ram_total_mib} MiB RAM){pool_note}"
         if pct < 50.0 or bool(ttm.get("below_half_ram")):
             checks.append(
@@ -1096,6 +1132,7 @@ def run_doctor(
     proc_root: str | Path | None = None,
     sys_root: str | Path | None = None,
     cmd_runner: Callable[..., Any] | None = None,
+    out_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Run zero-root system pitfall checks across AMD UMA, NVIDIA, Apple UMA, and Linux host.
 
@@ -1205,7 +1242,7 @@ def run_doctor(
         if c["status"] in ("WARN", "FAIL") and c["fix_cmd"]
     ]
 
-    return {
+    report = {
         "schema_version": DOCTOR_SCHEMA_VERSION,
         "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "read_only": True,
@@ -1229,31 +1266,35 @@ def run_doctor(
         "checks": checks,
         "recommendations": recommendations,
     }
+    if out_path is not None:
+        write_doctor_json(report, out_path)
+    return report
 
 
 def _wrap_text(text: str, width: int) -> list[str]:
+    w_lim = max(1, int(width))
     clean = _ascii_clean(text)
-    if len(clean) <= width:
+    if len(clean) <= w_lim:
         return [clean]
     words = clean.split(" ")
     lines: list[str] = []
     cur = ""
     for w in words:
-        if not cur:
-            if len(w) <= width:
-                cur = w
-            else:
-                lines.append(w[:width])
-                cur = w[width:]
-        elif len(cur) + 1 + len(w) <= width:
+        if len(w) > w_lim:
+            if cur:
+                lines.append(cur)
+                cur = ""
+            for start in range(0, len(w) - w_lim, w_lim):
+                lines.append(w[start : start + w_lim])
+            rem = len(w) % w_lim
+            cur = w[-(rem or w_lim) :]
+        elif not cur:
+            cur = w
+        elif len(cur) + 1 + len(w) <= w_lim:
             cur = f"{cur} {w}"
         else:
             lines.append(cur)
-            if len(w) <= width:
-                cur = w
-            else:
-                lines.append(w[:width])
-                cur = w[width:]
+            cur = w
     if cur:
         lines.append(cur)
     return lines or [""]
@@ -1326,7 +1367,46 @@ def _assert_finite(obj: Any) -> None:
             _assert_finite(v)
 
 
+def _atomic_write_text(path: str | Path, text: str) -> Path:
+    """Write text atomically via a sibling temp file, refusing symlinks."""
+    target = Path(path)
+    if target.is_symlink():
+        raise OSError(f"Refusing to write through symlink: {target}")
+    for parent in target.parents:
+        if parent.is_symlink() and not parent.is_dir():
+            raise OSError(f"Refusing to write through symlinked parent: {parent}")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if target.is_symlink():
+        raise OSError(f"Refusing to overwrite symlink: {target}")
+    if target.exists() and target.is_dir():
+        raise IsADirectoryError(f"Output path is a directory: {target}")
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(target.parent),
+        prefix=f".{target.name}.",
+        suffix=".tmp",
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, target)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return target
+
+
 def doctor_to_json(report: Mapping[str, Any]) -> str:
     """Serialize doctor report to strict finite JSON (`allow_nan=False`)."""
     _assert_finite(report)
     return json.dumps(report, indent=2, allow_nan=False) + "\n"
+
+
+def write_doctor_json(report: Mapping[str, Any], out_path: str | Path) -> Path:
+    """Serialize and atomically write a doctor report JSON file (refusing symlinks)."""
+    return _atomic_write_text(out_path, doctor_to_json(report))

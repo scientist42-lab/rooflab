@@ -13,11 +13,13 @@ hash-chained integrity verification and hard invariant enforcement:
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import math
 import os
 import re
+import tempfile
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -211,56 +213,100 @@ def append_entry(path: str | Path, entry: LedgerEntry, enforce_invariants: bool 
     """Append a hash-chained entry to the JSONL ledger under an exclusive file lock."""
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
-    existed = p.exists()
+    if p.is_symlink():
+        raise OSError(errno.ELOOP, "Refusing to append ledger through symlink", str(p))
+
+    rec_preview = asdict(entry)
+    if rec_preview.get("metadata") is None:
+        rec_preview["metadata"] = {}
+    else:
+        rec_preview["metadata"] = dict(rec_preview["metadata"])
+    if not rec_preview.get("timestamp_utc"):
+        rec_preview["timestamp_utc"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    if enforce_invariants:
+        errs = check_invariants(rec_preview, require_exempt_reason=True)
+        if errs:
+            raise ValueError("Invariant check failed: " + "; ".join(errs))
+
+    base_flags = os.O_RDWR | os.O_CREAT | os.O_APPEND
+    if hasattr(os, "O_NOFOLLOW"):
+        base_flags |= os.O_NOFOLLOW
+
+    created_here = False
+    try:
+        fd = os.open(str(p), base_flags | os.O_EXCL, 0o644)
+        created_here = True
+    except FileExistsError:
+        fd = os.open(str(p), base_flags, 0o644)
 
     try:
-        with p.open("a+", encoding="utf-8") as f:
-            if fcntl is not None:
-                fcntl.flock(f.fileno(), fcntl.LOCK_EX)
-            try:
-                f.seek(0)
-                existing: list[dict[str, Any]] = []
-                for line in f.read().splitlines():
-                    line = line.strip()
-                    if line:
-                        existing.append(json.loads(line))
-
-                rec = asdict(entry)
-                if rec.get("metadata") is None:
-                    rec["metadata"] = {}
-                else:
-                    rec["metadata"] = dict(rec["metadata"])
-
-                rec["seq"] = len(existing)
-                if not rec.get("timestamp_utc"):
-                    rec["timestamp_utc"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-                rec["prev_hash"] = existing[-1]["entry_hash"] if existing else GENESIS_HASH
-                if not enforce_invariants:
-                    rec["metadata"]["enforcement_bypassed"] = True
-
-                if enforce_invariants:
-                    errs = check_invariants(rec, require_exempt_reason=True)
-                    if errs:
-                        raise ValueError("Invariant check failed: " + "; ".join(errs))
-
-                rec["entry_hash"] = compute_entry_hash(rec)
-                payload = json.dumps(rec, ensure_ascii=False, allow_nan=False) + "\n"
-                f.seek(0, os.SEEK_END)
-                f.write(payload)
-                f.flush()
-                os.fsync(f.fileno())
-                return rec
-            finally:
-                if fcntl is not None:
-                    fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+        f = os.fdopen(fd, "a+", encoding="utf-8")
     except Exception:
-        if not existed and p.exists():
+        os.close(fd)
+        if created_here:
             try:
-                if p.stat().st_size == 0:
-                    p.unlink()
+                p.unlink()
             except OSError:
                 pass
         raise
+
+    with f:
+        if fcntl is not None:
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+        try:
+            f.seek(0)
+            raw_text = f.read()
+            existing: list[dict[str, Any]] = []
+            for lineno, line in enumerate(raw_text.splitlines(), start=1):
+                s = line.strip()
+                if not s:
+                    continue
+                obj = json.loads(s)
+                if not isinstance(obj, dict) or "entry_hash" not in obj:
+                    raise ValueError(
+                        f"Corrupt ledger line {lineno}: expected JSON object with 'entry_hash'"
+                    )
+                existing.append(obj)
+
+            rec = dict(rec_preview)
+            rec["seq"] = len(existing)
+            if existing:
+                last = existing[-1]
+                if not isinstance(last, dict) or "entry_hash" not in last:
+                    raise ValueError("Corrupt ledger tail entry: missing 'entry_hash'")
+                rec["prev_hash"] = last["entry_hash"]
+            else:
+                rec["prev_hash"] = GENESIS_HASH
+            if not enforce_invariants:
+                rec["metadata"]["enforcement_bypassed"] = True
+
+            if enforce_invariants:
+                errs = check_invariants(rec, require_exempt_reason=True)
+                if errs:
+                    raise ValueError("Invariant check failed: " + "; ".join(errs))
+
+            rec["entry_hash"] = compute_entry_hash(rec)
+            payload = json.dumps(rec, ensure_ascii=False, allow_nan=False) + "\n"
+            if raw_text and not raw_text.endswith("\n"):
+                payload = "\n" + payload
+            f.seek(0, os.SEEK_END)
+            f.write(payload)
+            f.flush()
+            os.fsync(f.fileno())
+            return rec
+        except Exception:
+            if created_here:
+                try:
+                    fd_stat = os.fstat(f.fileno())
+                    p_stat = os.lstat(str(p))
+                    if fd_stat.st_size == 0 and p_stat.st_ino == fd_stat.st_ino and p_stat.st_dev == fd_stat.st_dev:
+                        p.unlink()
+                except OSError:
+                    pass
+            raise
+        finally:
+            if fcntl is not None:
+                fcntl.flock(f.fileno(), fcntl.LOCK_UN)
 
 
 def verify_ledger(
@@ -357,82 +403,109 @@ def import_legacy_runs_jsonl(
     """Import legacy orion_cuda_lab runs.jsonl read-only into a fresh hash-chained ledger."""
     src = Path(legacy_path)
     dst = Path(dest_path)
-    if dst.exists():
-        if not force:
-            raise FileExistsError(f"Destination ledger already exists (pass force=True to overwrite): {dst}")
-        dst.unlink()
+    if dst.is_symlink():
+        raise OSError(errno.ELOOP, "Refusing to write ledger through symlink", str(dst))
+    if dst.exists() and not force:
+        raise FileExistsError(f"Destination ledger already exists (pass force=True to overwrite): {dst}")
+    if not src.is_file():
+        raise FileNotFoundError(f"Legacy runs file not found: {src}")
+    if src.resolve() == dst.resolve():
+        raise ValueError(f"Source and destination ledger paths must differ: {src}")
+
+    raw_text = src.read_text(encoding="utf-8")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp_fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.name}.tmp.", dir=str(dst.parent))
+    os.close(tmp_fd)
+    tmp_path = Path(tmp_name)
+
     count = 0
-    for line in src.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line or line.startswith("#"):
-            continue
-        raw = json.loads(line)
-        verdict_raw = str(raw.get("verdict", raw.get("status", "REVERTED"))).upper()
-        is_negated = any(
-            tok in verdict_raw
-            for tok in ("FAIL", "REVERT", "REJECT", "NOT_PASS", "UNPASS", "NO_KEEP", "NOT_KEPT")
-        )
-        if not is_negated and re.search(r"\b(?:KEEP|KEPT|PASS|PASSED)\b", verdict_raw):
-            verdict = "KEPT"
-        elif "DISPROV" in verdict_raw:
-            verdict = "DISPROVEN"
-        else:
-            verdict = "REVERTED"
+    try:
+        for line in raw_text.splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            raw = json.loads(line)
+            if not isinstance(raw, dict):
+                raise ValueError(f"Legacy run line must be a JSON object (got {type(raw).__name__})")
+            verdict_raw = str(raw.get("verdict", raw.get("status", "REVERTED"))).upper()
+            is_negated = any(
+                tok in verdict_raw
+                for tok in ("FAIL", "REVERT", "REJECT", "NOT_PASS", "UNPASS", "NO_KEEP", "NOT_KEPT")
+            )
+            if not is_negated and re.search(r"\b(?:KEEP|KEPT|PASS|PASSED)\b", verdict_raw):
+                verdict = "KEPT"
+            elif "DISPROV" in verdict_raw:
+                verdict = "DISPROVEN"
+            else:
+                verdict = "REVERTED"
 
-        ab_won = 3 if verdict == "KEPT" else 0
-        ab_tot = 3
-        wins_str = str(raw.get("wins", ""))
-        if "/" in wins_str:
-            p_a, p_b = wins_str.split("/", 1)
-            if p_a.strip().isdigit() and p_b.strip().isdigit():
-                ab_won, ab_tot = int(p_a.strip()), int(p_b.strip())
-                if ab_won > ab_tot:
-                    ab_tot = ab_won
+            ab_won = 3 if verdict == "KEPT" else 0
+            ab_tot = 3
+            wins_str = str(raw.get("wins", ""))
+            if "/" in wins_str:
+                p_a, p_b = wins_str.split("/", 1)
+                if p_a.strip().isdigit() and p_b.strip().isdigit():
+                    ab_won, ab_tot = int(p_a.strip()), int(p_b.strip())
+                    if ab_won > ab_tot:
+                        ab_tot = ab_won
 
-        tg_delta = raw.get("tg_delta_pct")
-        pp_delta = raw.get("pp_delta_pct")
-        if tg_delta is None and pp_delta is None and "off_metric" in raw and "on_metric" in raw:
-            off_m = float(raw["off_metric"])
-            on_m = float(raw["on_metric"])
-            if off_m > 0:
-                delta = round(((on_m - off_m) / off_m) * 100.0, 2)
-                if raw.get("unit") == "us":
-                    delta = round(((off_m - on_m) / off_m) * 100.0, 2)
-                if "pp" in str(raw.get("target", "")).lower():
-                    pp_delta = delta
-                else:
-                    tg_delta = delta
+            tg_delta = raw.get("tg_delta_pct")
+            pp_delta = raw.get("pp_delta_pct")
+            if tg_delta is None and pp_delta is None and "off_metric" in raw and "on_metric" in raw:
+                off_m = float(raw["off_metric"])
+                on_m = float(raw["on_metric"])
+                if off_m > 0:
+                    delta = round(((on_m - off_m) / off_m) * 100.0, 2)
+                    if raw.get("unit") == "us":
+                        delta = round(((off_m - on_m) / off_m) * 100.0, 2)
+                    if "pp" in str(raw.get("target", "")).lower():
+                        pp_delta = delta
+                    else:
+                        tg_delta = delta
 
-        target_name = str(raw.get("target", raw.get("model", raw.get("preset", "multi-preset"))))
-        entry = LedgerEntry(
-            seq=count,
-            timestamp_utc=str(raw.get("timestamp", raw.get("ts", datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")))),
-            slice_id=sanitize_dashes(str(raw.get("slice", raw.get("id", f"legacy_{count}")))),
-            hardware_profile="orion-p52",
-            target_model=sanitize_dashes(target_name),
-            hypothesis=sanitize_dashes(str(raw.get("name", raw.get("hypothesis", raw.get("summary", "Imported legacy run"))))),
-            kill_switch=sanitize_dashes(str(raw.get("kill_switch", "legacy"))),
-            verdict=verdict,
-            ab_pairs_won=ab_won,
-            ab_pairs_total=ab_tot,
-            pp_delta_pct=pp_delta,
-            tg_delta_pct=tg_delta,
-            parity_status="BIT_EXACT" if verdict == "KEPT" else "NOT_RUN",
-            kld_delta=raw.get("kld_delta"),
-            peak_vram_mib=int(raw.get("peak_vram_mib", 0)),
-            vram_cap_mib=3900,
-            vm_swap_kb=int(raw.get("vm_swap_kb", 0)),
-            unit_tests_passed=sanitize_dashes(str(raw.get("unit_tests", "legacy"))),
-            notes=sanitize_dashes(str(raw.get("notes", ""))),
-            metadata={
-                "imported_from": str(src),
-                "exempt_ab_pairs": True,
-                "exempt_reason": "legacy_import",
-            },
-        )
-        append_entry(dst, entry, enforce_invariants=True)
-        count += 1
-    return count
+            target_name = str(raw.get("target", raw.get("model", raw.get("preset", "multi-preset"))))
+            entry = LedgerEntry(
+                seq=count,
+                timestamp_utc=str(raw.get("timestamp", raw.get("ts", datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")))),
+                slice_id=sanitize_dashes(str(raw.get("slice", raw.get("id", f"legacy_{count}")))),
+                hardware_profile="orion-p52",
+                target_model=sanitize_dashes(target_name),
+                hypothesis=sanitize_dashes(str(raw.get("name", raw.get("hypothesis", raw.get("summary", "Imported legacy run"))))),
+                kill_switch=sanitize_dashes(str(raw.get("kill_switch", "legacy"))),
+                verdict=verdict,
+                ab_pairs_won=ab_won,
+                ab_pairs_total=ab_tot,
+                pp_delta_pct=pp_delta,
+                tg_delta_pct=tg_delta,
+                parity_status="BIT_EXACT" if verdict == "KEPT" else "NOT_RUN",
+                kld_delta=raw.get("kld_delta"),
+                peak_vram_mib=int(raw.get("peak_vram_mib", 0)),
+                vram_cap_mib=3900,
+                vm_swap_kb=int(raw.get("vm_swap_kb", 0)),
+                unit_tests_passed=sanitize_dashes(str(raw.get("unit_tests", "legacy"))),
+                notes=sanitize_dashes(str(raw.get("notes", ""))),
+                metadata={
+                    "imported_from": str(src),
+                    "exempt_ab_pairs": True,
+                    "exempt_reason": "legacy_import",
+                },
+            )
+            append_entry(tmp_path, entry, enforce_invariants=True)
+            count += 1
+
+        ver = verify_ledger(tmp_path, must_exist=True, min_entries=count)
+        if not ver["ok"]:
+            raise ValueError("Imported ledger failed verification: " + "; ".join(ver["issues"]))
+        if dst.is_symlink():
+            raise OSError(errno.ELOOP, "Refusing to write ledger through symlink", str(dst))
+        os.replace(tmp_path, dst)
+        return count
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
 
 
 def export_ledger_markdown(path: str | Path) -> str:

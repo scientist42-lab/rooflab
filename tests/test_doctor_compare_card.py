@@ -12,12 +12,17 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import re
+import shlex
 import subprocess
 import sys
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
 from unittest import mock
+
+import orion_opt_lab
+import rooflab
 
 from orion_opt_lab.card import (
     CARD_HEIGHT,
@@ -854,8 +859,10 @@ class TestCliDoctorCompareCard(unittest.TestCase):
             tmp_dir = pathlib.Path(tmp)
             a_path = tmp_dir / "a.json"
             b_path = tmp_dir / "b.json"
+            c_void_path = tmp_dir / "c_void.json"
             cmp_json = tmp_dir / "cmp.json"
             cmp_md = tmp_dir / "cmp.md"
+            void_json = tmp_dir / "void.json"
             a_path.write_text(
                 json.dumps({"tg_tps": 41.0, "tg_samples": [41.0, 41.2, 40.9], "vm_swap_kb": 0, "provenance": "MEAS"}),
                 encoding="utf-8",
@@ -864,13 +871,19 @@ class TestCliDoctorCompareCard(unittest.TestCase):
                 json.dumps({"tg_tps": 52.0, "tg_samples": [52.0, 52.3, 51.8], "vm_swap_kb": 0, "provenance": "MEAS"}),
                 encoding="utf-8",
             )
+            c_void_path.write_text(
+                json.dumps({"tg_tps": 80.0, "tg_samples": [80.0, 80.5, 80.2], "vm_swap_kb": 4096, "provenance": "MEAS"}),
+                encoding="utf-8",
+            )
             script = (
                 "import sys\n"
                 "sys.modules['numpy'] = None\n"
                 "from rooflab.cli import main\n"
                 f"rc1 = main(['compare', {str(a_path)!r}, {str(b_path)!r}, '--label-a', 'Vulkan', '--label-b', 'HIP', '--json', '--out', {str(cmp_json)!r}])\n"
                 f"rc2 = main(['compare', {str(a_path)!r}, {str(b_path)!r}, '--md', '--out', {str(cmp_md)!r}])\n"
-                "assert rc1 == 0 and rc2 == 0\n"
+                f"rc3 = main(['compare', {str(a_path)!r}, {str(c_void_path)!r}, '--json', '--out', {str(void_json)!r}])\n"
+                "assert rc1 == 0 and rc2 == 0, f'unexpected rc1={rc1}, rc2={rc2}'\n"
+                "assert rc3 == 2, f'expected VOID exit code 2, got {rc3}'\n"
             )
             env = dict(os.environ)
             env["PYTHONPATH"] = str(REPO_ROOT)
@@ -887,6 +900,10 @@ class TestCliDoctorCompareCard(unittest.TestCase):
             self.assertEqual(rep["winner"], "B")
             self.assertEqual(rep["winner_label"], "HIP")
             self.assertIn("## rooflab Compare:", cmp_md.read_text(encoding="utf-8"))
+            void_rep = json.loads(void_json.read_text(encoding="utf-8"))
+            self.assertTrue(void_rep["void"])
+            self.assertEqual(void_rep["verdict"], "VOID")
+            self.assertIsNone(void_rep["winner"])
 
     def test_cli_card_light_and_dark_svg_without_numpy(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -948,6 +965,345 @@ class TestCliDoctorCompareCard(unittest.TestCase):
             self.assertEqual(root.attrib.get("height"), str(CARD_HEIGHT))
             self.assertIn("CLI Card", svg_txt)
             self.assertIn("99.5 t/s", svg_txt)
+
+
+class TestHardeningRegressionsAndParity(unittest.TestCase):
+    def test_compare_rejects_nan_negative_host_swap_and_untrusted_allow_swap(self) -> None:
+        clean = {"tg_tps": 40.0, "vm_swap_kb": 0, "peak_vram_mib": 3200.0, "provenance": "MEAS"}
+
+        for bad_arm in (
+            {"tg_tps": 90.0, "vm_swap_kb": float("nan")},
+            {"tg_tps": 90.0, "vm_swap_kb": float("inf")},
+            {"tg_tps": 90.0, "vm_swap_kb": -4.0},
+            {"tg_tps": 90.0, "peak_vram_mib": float("nan")},
+            {"tg_tps": 90.0, "peak_vram_mib": -128.0},
+            {"tg_tps": 90.0, "peak_gtt_mib": -1.0},
+        ):
+            rep = compare_runs(clean, bad_arm)
+            self.assertTrue(rep["void"], msg=f"bad telemetry did not VOID: {bad_arm}")
+            self.assertEqual(rep["verdict"], "VOID")
+            self.assertIsNone(rep["winner"])
+
+        # Untrusted JSON allow_swap must NEVER suppress VOID
+        smuggled = {"tg_tps": 99.0, "vm_swap_kb": 2048, "allow_swap": True, "provenance": "MEAS"}
+        rep_untrusted = compare_runs(clean, smuggled)
+        self.assertTrue(rep_untrusted["void"])
+        self.assertEqual(rep_untrusted["verdict"], "VOID")
+
+        # Only explicit parameter allow_swap=True suppresses swap VOID
+        rep_explicit = compare_runs(clean, smuggled, allow_swap=True)
+        self.assertFalse(rep_explicit["void"])
+        self.assertEqual(rep_explicit["winner"], "B")
+
+        # tier_b_probe host_meta["swap_used_mib"] > 0 -> VOID
+        tb_clean = TestCompare()._make_tier_b_probe(backend="CUDA0", tg_samples=[50.0, 50.2], pp_samples=[200.0, 201.0])
+        tb_swap = TestCompare()._make_tier_b_probe(backend="CUDA0", tg_samples=[60.0, 60.2], pp_samples=[250.0, 251.0])
+        tb_swap["host_meta"]["swap_used_mib"] = 64
+        rep_tb = compare_runs(tb_clean, tb_swap)
+        self.assertTrue(rep_tb["void"])
+        self.assertTrue(any("VMSWAP_HOST_ACTIVE" in r for r in rep_tb["void_reasons"]))
+
+        # Unsampled swap on bench-api and fit -> None (never fabricated 0.0)
+        api_no_swap = {
+            "url": "http://127.0.0.1:8081/v1",
+            "memory": {"poller_source": "nvml", "peak_vram_mib": 8000.0},
+            "levels": [{"concurrency": 1, "requests_total": 1, "requests_ok": 1, "per_stream_decode_tps": 55.0}],
+        }
+        fit_arm = {
+            "schema_version": "1.0.0",
+            "hardware": {"name": "Host", "topology": "uma", "provenance": "PRIOR"},
+            "counts": {"FULL_UMA": 1, "OOM": 0},
+            "models": [{"model_name": "M1", "placement_mode": "FULL_UMA", "pred_tg_tps": 60.0, "vram_used_mib": 7000.0}],
+        }
+        rep_noswap = compare_runs(api_no_swap, fit_arm)
+        sw_row = next(m for m in rep_noswap["metrics"] if m["key"] == "vm_swap_kb")
+        self.assertIsNone(sw_row["val_a"])
+        self.assertIsNone(sw_row["val_b"])
+
+        # engine_adapter.engine on autopilot report
+        ap_rep = {
+            "stage0_hardware": {"gpu_name": "RTX 3090", "topology_class": "discrete_cuda", "memory_summary": {"usable_gpu_mib": 23000}},
+            "stage1_plan": {"model_summary": {"name": "Qwen"}, "selected_knobs": {"engine": "llamacpp"}, "bottleneck_breakdown": {"predicted_tok_s": 120.0}},
+            "stage2_ab_gate": {"status": "SKIPPED_PLAN_ONLY"},
+            "engine_adapter": {"engine": "vllm"},
+        }
+        rep_eng = compare_runs(clean, ap_rep)
+        self.assertEqual(rep_eng["arms"]["b"]["engine"], "vllm")
+
+    def test_card_null_delta_ctrl_chars_na_swap_void_provenance_and_symlink(self) -> None:
+        # 1) tier_b_probe tg_delta_pct=None + control chars + host swap VOID
+        tb_none_delta = {
+            "schema_version": "4.0.0",
+            "source": "rooflab_tier_b_probe",
+            "gpu_available": False,
+            "host_meta": {"cpu_model": "CPU\x1b[31mTest\x07\x00", "swap_used_mib": 0},
+            "facts": {"cpu_ram_total_mib": {"value": 32768, "prov": "MEAS", "tier": "A"}},
+            "tier_b": {
+                "status": "MEASURED",
+                "target_devices": ["CPU"],
+                "mmap_comparison": {"recommended_load_mode": "mmap", "tg_delta_pct": None},
+            },
+            "engine_preference": "llamacpp",
+        }
+        svg_ok = render_svg_card(tb_none_delta)
+        ET.fromstring(svg_ok)
+        self.assertIn("none vs mmap: n/a", svg_ok)
+        self.assertNotIn("\x1b", svg_ok)
+        self.assertNotIn("\x00", svg_ok)
+
+        tb_swapped = {**tb_none_delta, "host_meta": {"cpu_model": "CPU", "swap_used_mib": 128}}
+        svg_tb_void = render_svg_card(tb_swapped)
+        ET.fromstring(svg_tb_void)
+        self.assertIn("VOID", svg_tb_void)
+
+        # 2) bench-api without vm_swap_kb displays "Swap: N/A" (never "0 kB") & VRAM cap breach VOIDs
+        api_unsampled = {
+            "url": "http://127.0.0.1:8000/v1",
+            "model": "Test\x1bModel",
+            "engine_adapter": {"engine": "vllm"},
+            "memory": {"poller_source": "nvml", "peak_vram_mib": 18000.0},
+            "levels": [{"concurrency": 1, "requests_total": 1, "requests_ok": 1, "per_stream_decode_tps": 70.0}],
+        }
+        svg_api = render_svg_card(api_unsampled)
+        ET.fromstring(svg_api)
+        self.assertIn("Swap: N/A", svg_api)
+        self.assertNotIn("0 kB", svg_api)
+        self.assertIn("Engine: vllm", svg_api)
+
+        api_vram_breach = {**api_unsampled, "vram_cap_mib": 16000.0}
+        svg_vram_void = render_svg_card(api_vram_breach)
+        ET.fromstring(svg_vram_void)
+        self.assertIn("VOID", svg_vram_void)
+
+        # 3) autopilot safety_void / max_swap_delta_kb > 0 enforces VOID
+        auto_swap_void = {
+            "stage0_hardware": {"gpu_name": "RTX 3090", "topology_class": "discrete_cuda", "memory_summary": {"usable_gpu_mib": 23000}},
+            "stage1_plan": {"model_summary": {"name": "M1"}, "selected_knobs": {}, "bottleneck_breakdown": {"predicted_tok_s": 50.0}},
+            "stage2_ab_gate": {"status": "EXECUTED", "max_swap_delta_kb": 1024, "safety_void": False, "on_values": [50.0]},
+            "engine_adapter": {"engine": "sglang"},
+        }
+        svg_ap_void = render_svg_card(auto_swap_void)
+        ET.fromstring(svg_ap_void)
+        self.assertIn("VOID", svg_ap_void)
+        self.assertIn("Engine: sglang", svg_ap_void)
+
+        # 4) fit card distinguishes HW: MEAS/B from EST provenance badge +Swap: N/A + engine_preference
+        fit_meas_hw = {
+            "schema_version": "1.0.0",
+            "kv_dtype": "q8_0",
+            "engine_preference": "vllm",
+            "hardware": {"name": "RTX 3090", "topology": "discrete_cuda", "vram_usable_mib": 23000, "provenance": "MEAS/B"},
+            "counts": {"FULL_GPU": 1, "OOM": 0},
+            "recommendations": {"fastest_runnable": "ModelX", "largest_runnable": "ModelX"},
+            "models": [{"model_name": "ModelX", "placement_mode": "FULL_GPU", "pred_tg_tps": 150.0, "vram_used_mib": 18000.0}],
+        }
+        svg_fit = render_svg_card(fit_meas_hw)
+        ET.fromstring(svg_fit)
+        self.assertIn(">EST<", svg_fit)
+        self.assertIn("HW: MEAS/B", svg_fit)
+        self.assertIn("Swap: N/A", svg_fit)
+        self.assertIn("Engine: vllm", svg_fit)
+
+        # 5) write_svg_card rejects symlinks
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = pathlib.Path(tmp)
+            target = tmp_dir / "real.svg"
+            target.write_text("original", encoding="utf-8")
+            link = tmp_dir / "link.svg"
+            try:
+                link.symlink_to(target)
+            except (OSError, NotImplementedError):
+                pass
+            else:
+                with self.assertRaises(OSError):
+                    write_svg_card(api_unsampled, link)
+                self.assertEqual(target.read_text(encoding="utf-8"), "original")
+
+    def test_stats_cli_and_build_parser_without_numpy_or_resource_and_version_040(self) -> None:
+        pyproject_txt = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+        m_ver = re.search(r'^version\s*=\s*"([^"]+)"', pyproject_txt, re.M)
+        self.assertIsNotNone(m_ver)
+        expected_ver = "0.4.0"
+        self.assertEqual(m_ver.group(1), expected_ver)
+        self.assertEqual(rooflab.__version__, expected_ver)
+        self.assertEqual(orion_opt_lab.__version__, expected_ver)
+
+        script = (
+            "import io, json, sys\n"
+            "from contextlib import redirect_stdout\n"
+            "sys.modules['numpy'] = None\n"
+            "sys.modules['scipy'] = None\n"
+            "sys.modules['resource'] = None\n"
+            "sys.argv = ['rooflab', '--help']\n"
+            "from rooflab.cli import build_parser, main\n"
+            "from orion_opt_lab.cli import _envelope_from_detected\n"
+            "p = build_parser()\n"
+            "assert p.prog == 'rooflab', p.prog\n"
+            "buf_ver = io.StringIO()\n"
+            "with redirect_stdout(buf_ver):\n"
+            "    try:\n"
+            "        p.parse_args(['--version'])\n"
+            "    except SystemExit as exc:\n"
+            "        assert exc.code == 0\n"
+            "assert '0.4.0' in buf_ver.getvalue(), buf_ver.getvalue()\n"
+            "buf_eng = io.StringIO()\n"
+            "with redirect_stdout(buf_eng):\n"
+            "    assert main(['probe', '--list-engines']) == 0\n"
+            "assert 'v0.4.0' in buf_eng.getvalue(), buf_eng.getvalue()\n"
+            "for args in (\n"
+            "    ['stats', 'ab', '--off', '10,10.1,10.2', '--on', '11,11.1,11.2'],\n"
+            "    ['stats', 'aa', '--values', '24.0,24.1,23.9,24.05'],\n"
+            "    ['stats', 'adapt', '--off', '10,10.1,10.2', '--on', '11,11.1,11.2'],\n"
+            "):\n"
+            "    out = io.StringIO()\n"
+            "    with redirect_stdout(out):\n"
+            "        assert main(args) == 0\n"
+            "    json.loads(out.getvalue())\n"
+            "from orion_opt_lab.roofline_probe import detect_host_silicon\n"
+            "det = detect_host_silicon(profile_override='cpu')\n"
+            "det['provenance'] = 'MEAS'\n"
+            "env = _envelope_from_detected(det)\n"
+            "assert env.provenance == 'MEAS', env.provenance\n"
+            "print('STDLIB_CLI_STATS_OK')\n"
+        )
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(REPO_ROOT)
+        proc = subprocess.run(
+            [sys.executable, "-B", "-c", script],
+            cwd=str(REPO_ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
+        self.assertIn("STDLIB_CLI_STATS_OK", proc.stdout)
+
+    def test_documented_cli_commands_parse_cleanly(self) -> None:
+        from rooflab.cli import build_parser
+
+        parser = build_parser()
+        doc_paths = [
+            REPO_ROOT / "README.md",
+            REPO_ROOT / "docs" / "HARDWARE_GUIDES.md",
+        ]
+        extracted_cmds: list[tuple[str, list[str]]] = []
+        for dp in doc_paths:
+            raw = dp.read_text(encoding="utf-8")
+            # Collect fenced code blocks with bash/sh/no tag + inline `rooflab ...` commands
+            in_fence = False
+            buf = ""
+            for ln in raw.splitlines():
+                s = ln.strip()
+                if s.startswith("```"):
+                    if in_fence and buf:
+                        if buf.startswith("rooflab "):
+                            extracted_cmds.append((dp.name, shlex.split(buf)))
+                        elif buf.startswith("python3 -B -m rooflab "):
+                            extracted_cmds.append((dp.name, ["rooflab"] + shlex.split(buf)[4:]))
+                        buf = ""
+                    in_fence = not in_fence
+                    continue
+                if in_fence:
+                    if not s or s.startswith("#"):
+                        continue
+                    part = s[:-1].rstrip() if s.endswith("\\") else s
+                    buf = (buf + " " + part).strip() if buf else part
+                    if not s.endswith("\\"):
+                        if buf.startswith("rooflab "):
+                            extracted_cmds.append((dp.name, shlex.split(buf)))
+                        elif buf.startswith("python3 -B -m rooflab "):
+                            extracted_cmds.append((dp.name, ["rooflab"] + shlex.split(buf)[4:]))
+                        buf = ""
+                else:
+                    for m in re.finditer(r"`(rooflab\s+[^`]+)`", ln):
+                        toks = shlex.split(m.group(1).strip())
+                        # Inline prose mentions like `rooflab autopilot` or `rooflab card` lack positional args
+                        if len(toks) > 2:
+                            extracted_cmds.append((dp.name, toks))
+
+        self.assertGreater(len(extracted_cmds), 12)
+        for src_name, toks in extracted_cmds:
+            argv = toks[1:]
+            if not argv:
+                continue
+            try:
+                ns = parser.parse_args(argv)
+            except SystemExit as exc:
+                self.fail(f"Documented command in {src_name} failed to parse: {toks!r} (exit={exc})")
+            self.assertTrue(hasattr(ns, "func"), msg=f"Missing handler for {toks!r}")
+
+    def test_v04_cli_live_explain_xray_and_bench_api_cache_mode_without_numpy(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = pathlib.Path(tmp)
+            html_out = tmp_dir / "xray.html"
+            script = (
+                "import io, json, sys\n"
+                "from contextlib import redirect_stdout\n"
+                "from unittest import mock\n"
+                "sys.modules['numpy'] = None\n"
+                "sys.modules['scipy'] = None\n"
+                "sys.modules['resource'] = None\n"
+                "from rooflab.cli import main\n"
+                "buf_live = io.StringIO()\n"
+                "with redirect_stdout(buf_live):\n"
+                "    rc_live = main(['live', '--demo', '--once', '--no-color'])\n"
+                "assert rc_live == 0, rc_live\n"
+                "assert 'DEMO' in buf_live.getvalue() or 'Gemma' in buf_live.getvalue(), buf_live.getvalue()\n"
+                "buf_exp = io.StringIO()\n"
+                "with redirect_stdout(buf_exp):\n"
+                "    rc_exp = main(['explain', '--demo'])\n"
+                "assert rc_exp == 0, rc_exp\n"
+                "assert 'L1' in buf_exp.getvalue() or 'Gemma' in buf_exp.getvalue(), buf_exp.getvalue()\n"
+                "buf_xr = io.StringIO()\n"
+                "with redirect_stdout(buf_xr):\n"
+                f"    rc_xr = main(['xray', '--demo', '--measured-tps', '28.8', '--html', {str(html_out)!r}, '--json'])\n"
+                "assert rc_xr == 0, rc_xr\n"
+                "xr_doc = json.loads(buf_xr.getvalue())\n"
+                "assert xr_doc['residual']['measured_tok_s'] == 28.8\n"
+                "captured = {}\n"
+                "def _fake_api_bench(**kwargs):\n"
+                "    captured.update(kwargs)\n"
+                "    return {'schema_version': '1.0.0', 'url': kwargs['url'], 'cache_mode': kwargs['cache_mode'], 'levels': [], 'roofline_verdict': {'verdict': 'MEMORY_BW_BOUND'}}\n"
+                "with mock.patch('orion_opt_lab.api_bench.run_api_bench', side_effect=_fake_api_bench):\n"
+                "    buf_ba = io.StringIO()\n"
+                "    with redirect_stdout(buf_ba):\n"
+                "        rc_ba = main(['bench-api', '--url', 'http://127.0.0.1:8081/v1', '--cache-mode', 'warm', '--json'])\n"
+                "    assert rc_ba == 0, rc_ba\n"
+                "assert captured.get('cache_mode') == 'warm', captured\n"
+                "print('V04_CLI_SMOKE_OK')\n"
+            )
+            env = dict(os.environ)
+            env["PYTHONPATH"] = str(REPO_ROOT)
+            proc = subprocess.run(
+                [sys.executable, "-B", "-c", script],
+                cwd=str(REPO_ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
+            self.assertIn("V04_CLI_SMOKE_OK", proc.stdout)
+            self.assertTrue(html_out.is_file())
+            self.assertIn("<svg", html_out.read_text(encoding="utf-8").lower())
+
+            # --html rejects symlinks cleanly
+            sym_html = tmp_dir / "link.html"
+            victim = tmp_dir / "victim.html"
+            victim.write_text("keep", encoding="utf-8")
+            try:
+                sym_html.symlink_to(victim)
+            except (OSError, NotImplementedError):
+                pass
+            else:
+                import io
+                from rooflab.cli import main as cli_main
+
+                with mock.patch("sys.stderr", new=io.StringIO()):
+                    rc_sym = cli_main(["xray", "--demo", "--html", str(sym_html)])
+                self.assertEqual(rc_sym, 2)
+                self.assertEqual(victim.read_text(encoding="utf-8"), "keep")
 
 
 if __name__ == "__main__":
