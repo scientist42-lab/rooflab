@@ -51,6 +51,8 @@ jobs:
           rooflab live --demo --once
           rooflab explain --demo
           rooflab xray --demo --measured-tps 28.8 --json
+          rooflab ocr-bench --demo
+          rooflab ocr-bench --demo --json
 
       - name: Run Stdlib Core & Cross-Hardware Unit Tests
         shell: bash
@@ -61,7 +63,8 @@ jobs:
             tests/test_fit_and_api_bench.py \
             tests/test_autopilot_cross_hardware.py \
             tests/test_layer_model.py \
-            tests/test_live_monitor.py -v
+            tests/test_live_monitor.py \
+            tests/test_ocr_pipeline.py -v
 
   full-forensics:
     name: Full Forensics, Integrity, Privacy & Dynamic Ledger (Py ${{ matrix.python-version }})

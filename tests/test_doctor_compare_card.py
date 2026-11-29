@@ -1305,6 +1305,49 @@ class TestHardeningRegressionsAndParity(unittest.TestCase):
                 self.assertEqual(rc_sym, 2)
                 self.assertEqual(victim.read_text(encoding="utf-8"), "keep")
 
+    def test_ocr_bench_cli_demo_text_and_json_without_numpy(self) -> None:
+        script = (
+            "import io, json, sys\n"
+            "from contextlib import redirect_stdout\n"
+            "sys.modules['numpy'] = None\n"
+            "sys.modules['PIL'] = None\n"
+            "sys.modules['pypdfium2'] = None\n"
+            "import orion_opt_lab\n"
+            "assert callable(orion_opt_lab.run_ocr_bench)\n"
+            "assert callable(orion_opt_lab.run_ocr_bench_demo)\n"
+            "assert callable(orion_opt_lab.compute_ocr_parity)\n"
+            "assert callable(orion_opt_lab.render_ocr_bench_table)\n"
+            "from rooflab.cli import main\n"
+            "buf_txt = io.StringIO()\n"
+            "with redirect_stdout(buf_txt):\n"
+            "    rc_txt = main(['ocr-bench', '--demo'])\n"
+            "assert rc_txt == 0, rc_txt\n"
+            "tbl = buf_txt.getvalue()\n"
+            "assert 'chandra-ocr-2' in tbl and 'CER=0.00%' in tbl, tbl\n"
+            "assert all(len(line) <= 76 for line in tbl.splitlines()), tbl\n"
+            "buf_json = io.StringIO()\n"
+            "with redirect_stdout(buf_json):\n"
+            "    rc_json = main(['ocr-bench', '--demo', '--json'])\n"
+            "assert rc_json == 0, rc_json\n"
+            "doc = json.loads(buf_json.getvalue())\n"
+            "assert doc['schema_version'] == '1.0.0'\n"
+            "assert doc['parity']['cer_pct'] == 0.0\n"
+            "assert doc['void'] is False\n"
+            "print('OCR_BENCH_CLI_OK')\n"
+        )
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(REPO_ROOT)
+        proc = subprocess.run(
+            [sys.executable, "-B", "-c", script],
+            cwd=str(REPO_ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
+        self.assertIn("OCR_BENCH_CLI_OK", proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -45,6 +45,10 @@ rooflab live --web --demo --port 8765
 # 7. Decompose any model across the 5-Layer Physical Model (L1->L5) + export dark HTML/SVG X-Ray
 rooflab explain --demo
 rooflab xray --demo --measured-tps 28.8 --html xray.html
+
+# 8. Universal lossless Multimodal/OCR pipeline benchmark & zero-CER parity gate
+rooflab ocr-bench --demo
+rooflab ocr-bench --url http://127.0.0.1:8000/v1 --concurrency 1,2,4 --prefetch 4 --out ocr_run.json
 ```
 
 ### Real Glass-Box Output (`rooflab autopilot`)
@@ -91,6 +95,7 @@ Every prediction, bottleneck percentage, and chosen flag includes a plain-Englis
 | **Engine-Native Auto-Calibration** | Tier-B `test-backend-ops` (`CPY`, `MUL_MAT`, `FLASH_ATTN_EXT`) + `llama-bench` `-mmp 0` vs `mmap` (`MEAS`/`PRIOR` tagged) | None | None | None |
 | **Multi-Engine Honest Launchers** | `llamacpp`, `vLLM`, `SGLang`, `Ollama`, `MLX`, `openai-http` (explicitly rejects unsupported knobs) | Advisory only | Multi-engine | Any OpenAI HTTP |
 | **Cold/Warm `bench-api` & Quiescence Gate** | Keep-Alive + `TCP_NODELAY`, `--cache-mode cold\|warm` prefix contamination check, burst ITL `p50/p95/p99`, `AB/BA/BA/AB`, Host Quiescence (`VOID_NOISE`), native `perf_event_open(2)`, 20 Hz `VOID` veto | None | Quality guard + sweep | Aggregate HTTP stats |
+| **Lossless Multimodal/OCR Pipeline (`ocr-bench`)** | Async PDF/image `PrefetchPageQueue`, conservative margin trim + `28px` patch grid, live repeat-loop guard, strict `0.0%` CER/WER/Table/LaTeX parity gate, 6-state bottleneck classifier ([OCR_PIPELINE.md](docs/OCR_PIPELINE.md)) | None | None | Text prompts only |
 | **Zero-Dep SVG Scorecard & Ledger** | `rooflab card` (`880x440` SVG) + `compare` + SHA-256 hash-chained `ledger` | None | Reports | Reports |
 
 ---
@@ -115,7 +120,8 @@ Read the full narrative, all `6` publication figures, terminal scorecards, and W
 | **[docs/HOW_IT_WORKS.md](docs/HOW_IT_WORKS.md)** | 2-minute explanation of the Logistics + Timing + Workbench physics model and end-to-end `rooflab` pipeline |
 | **[docs/LAYER_MODEL.md](docs/LAYER_MODEL.md)** | 6-Stage Physical System Stack (`Stage 1/6 -> Stage 6/6`), `MB/tok` & Ideal-vs-Real kernel tax, `KV` crossover, `ORION_LAYER_PROFILE=1` residual attribution, and P52 kernel case studies |
 | **[docs/HARDWARE_GUIDES.md](docs/HARDWARE_GUIDES.md)** | Copy-paste field playbooks for **AMD Strix Halo (`gfx1151`)**, **NVIDIA RTX 3090 (`sm_86`)**, **Apple Silicon (`M1..M4`)**, and **4-8 GiB hybrid laptops** |
-| **[docs/CLI_REFERENCE.md](docs/CLI_REFERENCE.md)** | Complete command and flag reference (`fit`, `doctor`, `probe`, `autopilot`, `bench-api`, `compare`, `card`, `live`, `explain`, `xray`, `diagnose`, `optimize`, `inspect`, `stats`, `ledger`, `hw-probe`, `vn-plan`, `export-patches`) |
+| **[docs/CLI_REFERENCE.md](docs/CLI_REFERENCE.md)** | Complete command and flag reference (`fit`, `doctor`, `probe`, `autopilot`, `bench-api`, `ocr-bench`, `compare`, `card`, `live`, `explain`, `xray`, `diagnose`, `optimize`, `inspect`, `stats`, `ledger`, `hw-probe`, `vn-plan`, `export-patches`) |
+| **[docs/OCR_PIPELINE.md](docs/OCR_PIPELINE.md)** | End-to-end multimodal/OCR pipeline optimization guide (`Chandra-OCR-2`, `Qwen-VL`, `olmOCR`, `Gemma-4 Vision`, `DeepSeek-OCR`): async prefetch, `28px` patch alignment, loop guard, `0.0%` CER parity gate |
 | **[docs/ORION_P52_CASE_STUDY.md](docs/ORION_P52_CASE_STUDY.md)** | Complete ThinkPad P52 Wave `0..6B` + Slice `M6` evidence, `6` publication figures (`0..4` + Post-Wave-6B `Figure 9` gap analysis), terminal scorecards, and ledger highlights |
 | **[configs/rtx-3090/](configs/rtx-3090/) & [configs/strix-halo-128g/](configs/strix-halo-128g/)** | Ready-to-run build scripts and `models.ini` templates for RTX 3090 and AMD Strix Halo |
 | **[docs/DRAFTERS.md](docs/DRAFTERS.md)** & **[kits/chandra2_rtx3090/](kits/chandra2_rtx3090/)** | Lossless speculative drafters on Hugging Face ([`Scientist42/chandra-ocr-2-mmflash-dpace`](https://huggingface.co/Scientist42/chandra-ocr-2-mmflash-dpace), `E[tau]=5.00`) + RTX 3090 `vLLM`/`SGLang` launch scripts |

@@ -1767,6 +1767,12 @@ def cmd_live(args: argparse.Namespace) -> int:
             sampler.close()
 
 
+def cmd_ocr_bench(args: argparse.Namespace) -> int:
+    from .ocr_pipeline import run_ocr_bench_cli
+
+    return int(run_ocr_bench_cli(args))
+
+
 def _parse_measured_ops_arg(raw: str | None) -> dict[str, float] | None:
     if not raw:
         return None
@@ -2603,6 +2609,15 @@ def build_parser() -> argparse.ArgumentParser:
     pba.add_argument("--json", action="store_true", help="Print strict finite JSON report to stdout")
     pba.add_argument("--out", help="Optional path to save strict finite JSON report")
     pba.set_defaults(func=cmd_bench_api)
+
+    from .ocr_pipeline import build_ocr_bench_parser
+
+    pocr = sub.add_parser(
+        "ocr-bench",
+        help="Universal lossless Multimodal/OCR pipeline benchmark, prefetch monitor, and CER parity gate",
+    )
+    build_ocr_bench_parser(pocr)
+    pocr.set_defaults(func=cmd_ocr_bench)
 
     pdoc = sub.add_parser(
         "doctor",

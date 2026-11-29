@@ -2,7 +2,7 @@
 
 Run via either `rooflab <command>` (after `pip install -e .`) or zero-install `python3 -m rooflab <command>` (or `python3 -m orion_opt_lab <command>`). All core sizing, planning, fitting, probing, statistics, and ledger commands run in pure Python `>= 3.10` standard library with **zero `numpy` requirement**.
 
-> Return to [README.md](../README.md) | [How `rooflab` Works](HOW_IT_WORKS.md) | [Hardware Playbooks](HARDWARE_GUIDES.md) | [Orion P52 Case Study](ORION_P52_CASE_STUDY.md)
+> Return to [README.md](../README.md) | [How `rooflab` Works](HOW_IT_WORKS.md) | [OCR Pipeline Guide](OCR_PIPELINE.md) | [Hardware Playbooks](HARDWARE_GUIDES.md) | [Orion P52 Case Study](ORION_P52_CASE_STUDY.md)
 
 ---
 
@@ -109,6 +109,35 @@ rooflab bench-api --url http://127.0.0.1:8081/v1 --concurrency 1,2,4 --max-token
 - `--cache-mode {cold,warm}`: `cold` prepends unique per-run salt across warmup/rounds and flags `PREFIX_CACHE_CONTAMINATED` if `TTFT p50` collapses across rounds; `warm` reuses exact prompts (default: `cold`).
 - `--no-mem-poll`: Disable background NVML / AMD sysfs memory polling.
 - `--json`, `--out PATH`: Print or save strict finite JSON report.
+
+---
+
+### `ocr-bench` -- Universal Lossless Multimodal/OCR Pipeline Benchmark & Quality Gate
+Benchmarks OpenAI-compatible VLM/OCR servers (`vLLM`, `SGLang`, `llama.cpp`, `Ollama`, `MLX`) stage-by-stage (`render_ms`, `preprocess_ms`, `queue_wait_ms`, `gpu_idle_gap_ms`, `ttft_ms`, `decode_tps`, `step_cycle_ms`, `pages_per_min`), enforces live streaming repeat-loop abortion (`detect_repeat_loop`) and zero-loss parity gating (`compute_ocr_parity`: exact CER, WER, Exact Match, HTML/Markdown Table Match, LaTeX Math Block Match), and classifies runs into `MEMORY_BW_BOUND`, `VISION_PREFILL_BOUND`, `CPU_PREFETCH_STARVED`, `KV_OR_GRAPH_CLIFF`, `PARITY_FAIL`, or `SWAP_THRASH_VOID`. See [OCR_PIPELINE.md](OCR_PIPELINE.md).
+
+```bash
+rooflab ocr-bench --demo
+rooflab ocr-bench --url http://127.0.0.1:8000/v1 --concurrency 1,2,4 --prefetch 4 --out base.json
+rooflab ocr-bench --url http://127.0.0.1:8000/v1 --input ./scans --baseline-json base.json --max-cer-pct 0.0 --out cand.json
+```
+
+- `--url URL` (alias `--endpoint`): OpenAI-compatible base URL (default: `http://127.0.0.1:8081/v1`).
+- `--model ID`: Optional model ID override (auto-detected via `GET /models` if omitted).
+- `--input PATH`, `-i PATH`: PDF (uses `pypdfium2` if installed), image file, or image directory (`.png`/`.jpg`/`.webp`); omits to generate deterministic pure-stdlib synthetic PNG document pages.
+- `--pages N`, `--width PX`, `--height PX`, `--dpi N`: Synthetic page count or max input pages (`4`), synthetic page size (`1024 x 1408`), and PDF render DPI (`144`).
+- `--prompt-preset {chandra,markdown,html,latex}`, `--prompt TEXT`: Preset OCR prompt mode (default: `chandra`) or custom prompt override.
+- `--concurrency LIST`, `--rounds N`, `--warmup N`: Concurrency levels (default: `1,2,4`), timed rounds (`1`), and pre-sweep warmup count (`0`).
+- `--max-tokens N`, `--temperature F`, `--seed N`, `--timeout SEC`: Generation budget (`2048`), sampling temperature (`0.0`), base seed (`42`), and request timeout (`120.0`).
+- `--prefetch N`: Bounded background `PrefetchPageQueue` worker pool size (`0` disables prefetch; default: `4`).
+- `--trim-margins`, `--min-keep-margin-px N`, `--max-trim-ratio F`: Conservative lossless whitespace border crop when `PIL` is installed (`16` px kept, max `0.35` trim per axis).
+- `--patch-align N`, `--pad-to-patch`: Vision patch tile size (`28` px) for `vision_tokens_est`, plus optional white-border padding to exact grid multiples.
+- `--cache-mode {cold,warm}`: `cold` busts KV prefix cache per page and flags `PREFIX_CACHE_CONTAMINATED` if TTFT drops across rounds; `warm` reuses exact prompts (default: `cold`).
+- `--no-loop-guard`, `--retry-on-loop`: Disable early repeat-loop abort guard, or retry once at `temperature=0.05` on loop abort.
+- `--baseline PATH` (alias `--baseline-json`), `--max-cer-pct F`: Baseline JSON path for parity check and max allowed CER `%` (`0.0` default; exceeding emits `PARITY_FAIL` + `void=True` + exit code `2`).
+- `--pid PID`, `--no-mem-poll`: Target server PID for `/proc/<pid>/status` `VmSwap` monitoring (`SWAP_THRASH_VOID`), or disable NVML/AMD sysfs polling.
+- `--api-key KEY`, `--allow-insecure-http`: Optional Bearer token and non-loopback `http://` override (loopback allowed cleanly).
+- `--demo`: Run deterministic RTX 3090 `chandra-ocr-2` Stock `C=1` vs. `MMFlash + Prefetch + C=4` simulation (`0.00%` CER).
+- `--json`, `--out PATH`: Print strict finite JSON (`allow_nan=False`) or write atomically to `PATH`. Exits `2` whenever `void` is `true`.
 
 ---
 
