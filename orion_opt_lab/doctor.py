@@ -1,0 +1,1332 @@
+"""Zero-root 5-second system pitfall scanner for rooflab (`rooflab doctor`).
+
+Pure Python >= 3.10 standard library (zero numpy, zero privileged mutations).
+Reuses `detect_host_hardware` and `probe_nvml_device_telemetry` from
+`roofline_probe.py` when `host_info`/`nvml_info` are not injected.
+
+Checks cover:
+  - AMD UMA / Strix Halo: ttm.pages_limit (< 50% RAM -> FAIL with GRUB fix),
+    amdgpu GTT vs VRAM split, ACPI platform_profile, --no-mmap (-lm none).
+  - NVIDIA Discrete (RTX 3090 / P52): CUDA P2 memory clock clamp, GDDR6X
+    junction temp via NVML_FI_DEV_MEMORY_TEMP (Field 82: >=95 C WARN, >=105 C FAIL),
+    PCIe link gen/width downtraining, ReBAR / BAR1 aperture (< VRAM), and
+    display-attached baseline VRAM consumption.
+  - Apple Silicon UMA: iogpu.wired_limit_mb advisory, MLX vs llama.cpp Metal.
+  - General Linux Host: active SwapUsed / VmSwap, CPU scaling governor,
+    ulimit -c core-dump guard, and MemAvailable headroom.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import platform
+import shutil
+import subprocess
+import time
+from pathlib import Path
+from typing import Any, Callable, Mapping
+
+try:
+    import resource
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    resource = None  # type: ignore[assignment]
+
+from .roofline_probe import (
+    NVML_FI_DEV_MEMORY_TEMP,
+    detect_host_hardware,
+    probe_nvml_device_telemetry,
+)
+
+__all__ = [
+    "DOCTOR_SCHEMA_VERSION",
+    "VALID_CHECK_STATUSES",
+    "doctor_to_json",
+    "render_doctor_ascii",
+    "run_doctor",
+]
+
+DOCTOR_SCHEMA_VERSION = "1.0.0"
+VALID_CHECK_STATUSES: frozenset[str] = frozenset({"PASS", "WARN", "FAIL", "UNKNOWN"})
+
+_STATUS_RANK: dict[str, int] = {
+    "UNKNOWN": 0,
+    "PASS": 1,
+    "WARN": 2,
+    "FAIL": 3,
+}
+
+
+def _ascii_clean(text: Any) -> str:
+    s = str(text or "").replace("\u2014", "-").replace("\u2013", "-").replace("\t", " ")
+    return s.encode("ascii", errors="replace").decode("ascii")
+
+
+def _read_text_file(path: Path) -> str | None:
+    try:
+        if path.is_file():
+            return path.read_text(encoding="utf-8", errors="ignore").strip()
+    except OSError:
+        return None
+    return None
+
+
+def _read_int_file(path: Path) -> int | None:
+    raw = _read_text_file(path)
+    if raw is None:
+        return None
+    try:
+        return int(raw.strip())
+    except ValueError:
+        return None
+
+
+def _to_float(val: Any) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _to_int(val: Any) -> int | None:
+    f = _to_float(val)
+    if f is None:
+        return None
+    return int(round(f))
+
+
+def _invoke_cmd(
+    cmd: list[str],
+    *,
+    cmd_runner: Callable[..., Any] | None = None,
+    timeout: float = 3.0,
+) -> tuple[int, str]:
+    runner = cmd_runner or subprocess.run
+    try:
+        try:
+            res = runner(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+        except TypeError:
+            res = runner(cmd)
+        if isinstance(res, tuple):
+            rc = int(res[0]) if len(res) >= 1 else 1
+            out = str(res[1]) if len(res) >= 2 and res[1] is not None else ""
+            return rc, out
+        rc = int(getattr(res, "returncode", 1))
+        out = str(getattr(res, "stdout", "") or "")
+        return rc, out
+    except Exception:
+        return 1, ""
+
+
+def _resolve_nvml_for_index(
+    nvml_info: dict[str, Any] | list[dict[str, Any]] | None,
+    idx: int,
+) -> dict[str, Any] | None:
+    if nvml_info is None:
+        return None
+    if isinstance(nvml_info, list):
+        if 0 <= idx < len(nvml_info) and isinstance(nvml_info[idx], Mapping):
+            return dict(nvml_info[idx])
+        return None
+    if isinstance(nvml_info, Mapping):
+        if idx in nvml_info and isinstance(nvml_info[idx], Mapping):
+            return dict(nvml_info[idx])
+        if str(idx) in nvml_info and isinstance(nvml_info[str(idx)], Mapping):
+            return dict(nvml_info[str(idx)])
+        if idx == 0:
+            return dict(nvml_info)
+    return None
+
+
+def _make_check(
+    check_id: str,
+    *,
+    status: str,
+    category: str,
+    title: str,
+    measured: str,
+    detail: str = "",
+    fix_cmd: str = "",
+) -> dict[str, str]:
+    st = status.upper()
+    if st not in VALID_CHECK_STATUSES:
+        st = "UNKNOWN"
+    return {
+        "id": _ascii_clean(check_id),
+        "status": st,
+        "category": _ascii_clean(category),
+        "title": _ascii_clean(title),
+        "measured": _ascii_clean(measured),
+        "detail": _ascii_clean(detail),
+        "fix_cmd": _ascii_clean(fix_cmd),
+    }
+
+
+def _parse_meminfo(proc_base: Path) -> dict[str, int]:
+    out: dict[str, int] = {}
+    txt = _read_text_file(proc_base / "meminfo")
+    if not txt:
+        return out
+    kv: dict[str, int] = {}
+    for line in txt.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[1].isdigit():
+            kv[parts[0].rstrip(":")] = int(parts[1])
+    if "MemTotal" in kv:
+        out["ram_total_mib"] = kv["MemTotal"] // 1024
+    if "MemAvailable" in kv:
+        out["ram_available_mib"] = kv["MemAvailable"] // 1024
+    if "SwapTotal" in kv and "SwapFree" in kv:
+        out["swap_used_mib"] = max(0, (kv["SwapTotal"] - kv["SwapFree"]) // 1024)
+    return out
+
+
+def _read_ttm_from_sys(sys_base: Path) -> dict[str, Any]:
+    ttm_dir = sys_base / "module" / "ttm" / "parameters"
+    if not ttm_dir.is_dir():
+        return {}
+    pl_pages = _read_int_file(ttm_dir / "pages_limit")
+    pp_pages = _read_int_file(ttm_dir / "page_pool_size")
+    if pl_pages is None and pp_pages is None:
+        return {}
+    return {
+        "present": True,
+        "pages_limit_pages": pl_pages,
+        "pages_limit_mib": int((pl_pages * 4096) // (1024 * 1024)) if pl_pages is not None and pl_pages > 0 else None,
+        "page_pool_size_pages": pp_pages,
+        "page_pool_size_mib": int((pp_pages * 4096) // (1024 * 1024)) if pp_pages is not None and pp_pages >= 0 else None,
+    }
+
+
+def _read_scaling_governor(sys_base: Path) -> str | None:
+    cpu_dir = sys_base / "devices" / "system" / "cpu"
+    if not cpu_dir.is_dir():
+        return None
+    gov0 = _read_text_file(cpu_dir / "cpu0" / "cpufreq" / "scaling_governor")
+    if gov0:
+        return gov0.lower()
+    for p in sorted(cpu_dir.glob("cpu[0-9]*/cpufreq/scaling_governor")):
+        val = _read_text_file(p)
+        if val:
+            return val.lower()
+    return None
+
+
+def _read_platform_profile(sys_base: Path) -> str | None:
+    val = _read_text_file(sys_base / "firmware" / "acpi" / "platform_profile")
+    return val.lower() if val else None
+
+
+def _query_nvidia_smi_extra(cmd_runner: Callable[..., Any] | None) -> dict[int, dict[str, Any]]:
+    if cmd_runner is None and not shutil.which("nvidia-smi"):
+        return {}
+    rc, out = _invoke_cmd(
+        [
+            "nvidia-smi",
+            "--query-gpu=index,pstate,clocks.current.memory,clocks.max.memory,"
+            "pcie.link.gen.current,pcie.link.gen.max,pcie.link.width.current,pcie.link.width.max,display_active",
+            "--format=csv,noheader,nounits",
+        ],
+        cmd_runner=cmd_runner,
+    )
+    if rc != 0 or not out.strip():
+        return {}
+    parsed: dict[int, dict[str, Any]] = {}
+    for row_idx, line in enumerate(out.strip().splitlines()):
+        cols = [c.strip() for c in line.split(",")]
+        if len(cols) < 9:
+            continue
+        idx = _to_int(cols[0])
+        if idx is None:
+            idx = row_idx
+        ps_raw = cols[1].upper()
+        ps_int = _to_int(ps_raw[1:]) if ps_raw.startswith("P") and ps_raw[1:].isdigit() else _to_int(ps_raw)
+        parsed[idx] = {
+            "pstate": ps_int,
+            "pstate_label": f"P{ps_int}" if ps_int is not None else None,
+            "mem_clock_mhz": _to_float(cols[2]),
+            "max_mem_clock_mhz": _to_float(cols[3]),
+            "pcie_gen": _to_int(cols[4]),
+            "pcie_gen_max": _to_int(cols[5]),
+            "pcie_width": _to_int(cols[6]),
+            "pcie_width_max": _to_int(cols[7]),
+            "display_active": cols[8].lower() in ("enabled", "yes", "true", "1"),
+        }
+    return parsed
+
+
+def _check_amd_uma(
+    host: Mapping[str, Any],
+    amd_gpus: list[dict[str, Any]],
+    *,
+    sys_base: Path,
+    read_sysfs: bool,
+) -> list[dict[str, str]]:
+    checks: list[dict[str, str]] = []
+    ram_total_mib = _to_int(host.get("ram_total_mib")) or 0
+
+    ttm = dict(host.get("ttm") or {})
+    if (not ttm or not ttm.get("present")) and read_sysfs:
+        sys_ttm = _read_ttm_from_sys(sys_base)
+        if sys_ttm:
+            ttm = sys_ttm
+
+    pl_mib = _to_int(ttm.get("pages_limit_mib"))
+    if pl_mib is None and _to_int(ttm.get("pages_limit_pages")) is not None:
+        pl_mib = int((_to_int(ttm.get("pages_limit_pages")) or 0) * 4096 // (1024 * 1024))
+
+    pp_mib = _to_int(ttm.get("page_pool_size_mib"))
+    if pp_mib is None and _to_int(ttm.get("page_pool_size_pages")) is not None:
+        pp_mib = int((_to_int(ttm.get("page_pool_size_pages")) or 0) * 4096 // (1024 * 1024))
+
+    reserve_mib = min(16384, max(4096, int(ram_total_mib * 0.15))) if ram_total_mib > 0 else 16384
+    rec_gtt_mib = max(4096, ((ram_total_mib - reserve_mib) // 1024) * 1024) if ram_total_mib > 0 else 114688
+    rec_pages = int((rec_gtt_mib * 1024 * 1024) // 4096)
+    grub_fix = (
+        f'Add to GRUB_CMDLINE_LINUX: ttm.pages_limit={rec_pages} ttm.page_pool_size={rec_pages} '
+        f'(legacy kernel: amdgpu.gttsize={rec_gtt_mib})'
+    )
+
+    if pl_mib is not None and ram_total_mib > 0:
+        pct = 100.0 * float(pl_mib) / float(ram_total_mib)
+        pool_note = f", page_pool_size={pp_mib} MiB" if pp_mib is not None else ""
+        measured = f"pages_limit={pl_mib} MiB ({pct:.1f}% of {ram_total_mib} MiB RAM){pool_note}"
+        if pct < 50.0 or bool(ttm.get("below_half_ram")):
+            checks.append(
+                _make_check(
+                    "amd_ttm_pages_limit",
+                    status="FAIL",
+                    category="amd_uma",
+                    title="AMD TTM unified page pool cap (ttm.pages_limit)",
+                    measured=measured,
+                    detail="Linux TTM cap < 50% of system RAM artificially starves large AMD UMA models into OOM.",
+                    fix_cmd=grub_fix,
+                )
+            )
+        elif pct < 75.0:
+            checks.append(
+                _make_check(
+                    "amd_ttm_pages_limit",
+                    status="WARN",
+                    category="amd_uma",
+                    title="AMD TTM unified page pool cap (ttm.pages_limit)",
+                    measured=measured,
+                    detail="TTM pool is above 50% but below 75% RAM; raising to ~85% unlocks maximum model capacity.",
+                    fix_cmd=grub_fix,
+                )
+            )
+        else:
+            checks.append(
+                _make_check(
+                    "amd_ttm_pages_limit",
+                    status="PASS",
+                    category="amd_uma",
+                    title="AMD TTM unified page pool cap (ttm.pages_limit)",
+                    measured=measured,
+                    detail="TTM pool exposes >= 75% of unified system memory for GPU weights and KV cache.",
+                )
+            )
+    else:
+        checks.append(
+            _make_check(
+                "amd_ttm_pages_limit",
+                status="UNKNOWN",
+                category="amd_uma",
+                title="AMD TTM unified page pool cap (ttm.pages_limit)",
+                measured="ttm sysfs parameters unreadable",
+                detail="Could not read /sys/module/ttm/parameters/pages_limit.",
+                fix_cmd="cat /sys/module/ttm/parameters/pages_limit /sys/module/ttm/parameters/page_pool_size",
+            )
+        )
+
+    # amdgpu GTT vs VRAM carve-out split
+    for idx, g in enumerate(amd_gpus):
+        vram_tot = _to_int(g.get("vram_total_mib"))
+        gtt_tot = _to_int(g.get("gtt_total_mib"))
+        vram_used = _to_int(g.get("vram_used_mib"))
+        gtt_used = _to_int(g.get("gtt_used_mib"))
+        is_uma = bool(g.get("is_uma")) or ("gfx1151" in str(g.get("arch") or "").lower())
+        suffix = f"_{idx}" if len(amd_gpus) > 1 else ""
+        if vram_tot is not None and gtt_tot is not None:
+            v_str = f"VRAM={vram_tot} MiB" + (f" (used {vram_used})" if vram_used is not None else "")
+            g_str = f"GTT={gtt_tot} MiB" + (f" (used {gtt_used})" if gtt_used is not None else "")
+            measured = f"{v_str}, {g_str}"
+            if is_uma and ram_total_mib > 0 and vram_tot > int(ram_total_mib * 0.25):
+                checks.append(
+                    _make_check(
+                        f"amdgpu_gtt_vram_split{suffix}",
+                        status="WARN",
+                        category="amd_uma",
+                        title="amdgpu static VRAM carve-out vs GTT split",
+                        measured=measured,
+                        detail="Large BIOS UMA carve-out pins RAM away from CPU/OS; prefer 512 MiB-4 GiB BIOS VRAM + dynamic GTT.",
+                        fix_cmd="Set BIOS UMA Frame Buffer Size to 512M-4G and rely on ttm.pages_limit for unified pool.",
+                    )
+                )
+            elif is_uma and ram_total_mib > 0 and gtt_tot < int(ram_total_mib * 0.50):
+                checks.append(
+                    _make_check(
+                        f"amdgpu_gtt_vram_split{suffix}",
+                        status="WARN",
+                        category="amd_uma",
+                        title="amdgpu static VRAM carve-out vs GTT split",
+                        measured=measured,
+                        detail="GTT aperture is under 50% of system RAM.",
+                        fix_cmd=grub_fix,
+                    )
+                )
+            else:
+                checks.append(
+                    _make_check(
+                        f"amdgpu_gtt_vram_split{suffix}",
+                        status="PASS",
+                        category="amd_uma",
+                        title="amdgpu static VRAM carve-out vs GTT split",
+                        measured=measured,
+                        detail="Dynamic GTT pool is sized cleanly without excessive static carve-out.",
+                    )
+                )
+        else:
+            checks.append(
+                _make_check(
+                    f"amdgpu_gtt_vram_split{suffix}",
+                    status="UNKNOWN",
+                    category="amd_uma",
+                    title="amdgpu static VRAM carve-out vs GTT split",
+                    measured="mem_info_vram_total / mem_info_gtt_total unavailable",
+                    detail="amdgpu DRM sysfs memory counters not present.",
+                )
+            )
+
+    # ACPI platform_profile check
+    pprof = str(host.get("platform_profile") or "").strip().lower() or None
+    if pprof is None and read_sysfs:
+        pprof = _read_platform_profile(sys_base)
+    if pprof is None:
+        checks.append(
+            _make_check(
+                "amd_platform_profile",
+                status="UNKNOWN",
+                category="amd_uma",
+                title="ACPI platform_profile power policy",
+                measured="unreadable",
+                detail="/sys/firmware/acpi/platform_profile not exposed on this kernel/board.",
+            )
+        )
+    elif pprof == "performance":
+        checks.append(
+            _make_check(
+                "amd_platform_profile",
+                status="PASS",
+                category="amd_uma",
+                title="ACPI platform_profile power policy",
+                measured=pprof,
+                detail="Full STAPM/TDP envelope unlocked for sustained UMA bandwidth.",
+            )
+        )
+    else:
+        checks.append(
+            _make_check(
+                "amd_platform_profile",
+                status="WARN",
+                category="amd_uma",
+                title="ACPI platform_profile power policy",
+                measured=pprof,
+                detail=f"platform_profile={pprof!r} throttles APU STAPM/power envelope during long prefill/decode.",
+                fix_cmd="echo performance | sudo tee /sys/firmware/acpi/platform_profile",
+            )
+        )
+
+    # --no-mmap (-lm none) advisory for AMD UMA
+    if any(bool(g.get("is_uma")) or "gfx1151" in str(g.get("arch") or "").lower() or (_to_int(g.get("gtt_total_mib")) or 0) >= 8192 for g in amd_gpus):
+        load_mode = str(host.get("load_mode") or "").strip().lower()
+        no_mmap_ok = bool(host.get("no_mmap")) or load_mode == "none"
+        if no_mmap_ok:
+            checks.append(
+                _make_check(
+                    "amd_uma_no_mmap",
+                    status="PASS",
+                    category="amd_uma",
+                    title="AMD UMA --no-mmap (-lm none) load mode",
+                    measured="load_mode=none (--no-mmap active)",
+                    detail="Avoids Linux page-cache/GTT double buffering and minor-fault jitter.",
+                )
+            )
+        else:
+            checks.append(
+                _make_check(
+                    "amd_uma_no_mmap",
+                    status="WARN",
+                    category="amd_uma",
+                    title="AMD UMA --no-mmap (-lm none) load mode",
+                    measured="advisory (verify -lm none vs -lm mmap)",
+                    detail="On AMD UMA, mmap can double-buffer weights across page cache and GTT and trigger page-fault stalls.",
+                    fix_cmd="Pass --no-mmap (llama-server) or -lm none (llama-bench); verify with rooflab probe --engine --model <gguf>",
+                )
+            )
+    return checks
+
+
+def _check_nvidia_gpus(
+    nvidia_gpus: list[dict[str, Any]],
+    *,
+    nvml_info: dict[str, Any] | list[dict[str, Any]] | None,
+    use_host_nvml: bool,
+    smi_extra: Mapping[int, Mapping[str, Any]],
+) -> list[dict[str, str]]:
+    checks: list[dict[str, str]] = []
+    for idx, g in enumerate(nvidia_gpus):
+        nv_over = _resolve_nvml_for_index(nvml_info, idx)
+        if nv_over is None and use_host_nvml and (
+            g.get("pstate") is None and g.get("memory_temp_c") is None and g.get("bar1_total_mib") is None
+        ):
+            nv_over = probe_nvml_device_telemetry(idx)
+        merged: dict[str, Any] = dict(g)
+        if idx in smi_extra:
+            for k, v in smi_extra[idx].items():
+                if v is not None and merged.get(k) is None:
+                    merged[k] = v
+        if nv_over:
+            for k, v in nv_over.items():
+                if v is not None:
+                    merged[k] = v
+
+        gname = str(merged.get("name") or f"NVIDIA GPU {idx}")
+        pfx = f"nvidia_gpu{idx}"
+        tag = f"GPU{idx} ({gname})"
+
+        # 1. P2 memory clock clamp under load
+        ps = _to_int(merged.get("pstate"))
+        ps_lbl = str(merged.get("pstate_label") or (f"P{ps}" if ps is not None else ""))
+        mem_clk = _to_float(merged.get("mem_clock_mhz"))
+        max_mem_clk = _to_float(merged.get("max_mem_clock_mhz"))
+        clk_note = (
+            f", mem_clk={mem_clk:.0f}/{max_mem_clk:.0f} MHz"
+            if (mem_clk is not None and max_mem_clk is not None and max_mem_clk > 0)
+            else ""
+        )
+        if ps is None:
+            checks.append(
+                _make_check(
+                    f"{pfx}_p2_clamp",
+                    status="UNKNOWN",
+                    category="nvidia_gpu",
+                    title=f"{tag} P2 memory clock clamp",
+                    measured="P-state unavailable",
+                    detail="NVML performance state could not be read.",
+                    fix_cmd=f"nvidia-smi -i {idx} --query-gpu=pstate,clocks.mem,clocks.max.mem --format=csv",
+                )
+            )
+        elif ps == 2 or ps_lbl.upper() == "P2":
+            checks.append(
+                _make_check(
+                    f"{pfx}_p2_clamp",
+                    status="WARN",
+                    category="nvidia_gpu",
+                    title=f"{tag} P2 memory clock clamp",
+                    measured=f"P2{clk_note}",
+                    detail="CUDA Force P2 State clamps GDDR6/GDDR6X memory clock below P0 peak, cutting bandwidth-bound decode t/s.",
+                    fix_cmd=f"nvidia-smi -i {idx} -q -d CLOCK  # verify P0 vs P2 under load; disable CUDA Force P2 State if clamped",
+                )
+            )
+        elif ps in (0, 1):
+            if mem_clk is not None and max_mem_clk is not None and max_mem_clk > 0 and mem_clk < 0.90 * max_mem_clk:
+                checks.append(
+                    _make_check(
+                        f"{pfx}_p2_clamp",
+                        status="WARN",
+                        category="nvidia_gpu",
+                        title=f"{tag} P2 memory clock clamp",
+                        measured=f"{ps_lbl}{clk_note}",
+                        detail="Memory clock is more than 10% below maximum rated clock in active state.",
+                        fix_cmd=f"nvidia-smi -i {idx} -q -d CLOCK,PERFORMANCE",
+                    )
+                )
+            else:
+                checks.append(
+                    _make_check(
+                        f"{pfx}_p2_clamp",
+                        status="PASS",
+                        category="nvidia_gpu",
+                        title=f"{tag} P2 memory clock clamp",
+                        measured=f"{ps_lbl}{clk_note}",
+                        detail="Peak performance P-state active without P2 memory clock clamp.",
+                    )
+                )
+        else:
+            checks.append(
+                _make_check(
+                    f"{pfx}_p2_clamp",
+                    status="PASS",
+                    category="nvidia_gpu",
+                    title=f"{tag} P2 memory clock clamp",
+                    measured=f"{ps_lbl} (idle/low-power){clk_note}",
+                    detail="GPU is idle in low-power P-state; re-check under CUDA load to verify P0 vs P2.",
+                )
+            )
+
+        # 2. GDDR6X memory junction temperature (NVML_FI_DEV_MEMORY_TEMP Field 82)
+        mem_temp = _to_float(merged.get("memory_temp_c"))
+        if mem_temp is None:
+            checks.append(
+                _make_check(
+                    f"{pfx}_memory_temp",
+                    status="UNKNOWN",
+                    category="nvidia_gpu",
+                    title=f"{tag} GDDR6X/VRAM temp (NVML Field {NVML_FI_DEV_MEMORY_TEMP})",
+                    measured="unavailable (not exposed on pre-Ampere/non-GDDR6X sensors)",
+                    detail="NVML_FI_DEV_MEMORY_TEMP (Field 82) is supported on GDDR6X/HBM GPUs such as RTX 3090.",
+                )
+            )
+        elif mem_temp >= 105.0:
+            checks.append(
+                _make_check(
+                    f"{pfx}_memory_temp",
+                    status="FAIL",
+                    category="nvidia_gpu",
+                    title=f"{tag} GDDR6X/VRAM temp (NVML Field {NVML_FI_DEV_MEMORY_TEMP})",
+                    measured=f"{mem_temp:.1f} C (>= 105 C critical)",
+                    detail="GDDR6X junction temperature reached thermal throttle/damage ceiling (>= 105 C).",
+                    fix_cmd="Raise GPU fan curve, improve chassis airflow, or repad VRAM before running sustained inference.",
+                )
+            )
+        elif mem_temp >= 95.0:
+            checks.append(
+                _make_check(
+                    f"{pfx}_memory_temp",
+                    status="WARN",
+                    category="nvidia_gpu",
+                    title=f"{tag} GDDR6X/VRAM temp (NVML Field {NVML_FI_DEV_MEMORY_TEMP})",
+                    measured=f"{mem_temp:.1f} C (>= 95 C hot)",
+                    detail="GDDR6X junction temperature is >= 95 C and approaching thermal throttle.",
+                    fix_cmd="Increase fan speed / case airflow to keep NVML Field 82 memory temp < 95 C under load.",
+                )
+            )
+        else:
+            checks.append(
+                _make_check(
+                    f"{pfx}_memory_temp",
+                    status="PASS",
+                    category="nvidia_gpu",
+                    title=f"{tag} GDDR6X/VRAM temp (NVML Field {NVML_FI_DEV_MEMORY_TEMP})",
+                    measured=f"{mem_temp:.1f} C",
+                    detail="Memory junction temperature is comfortably below 95 C warning threshold.",
+                )
+            )
+
+        # 3. PCIe link gen / width downtraining
+        p_gen = _to_int(merged.get("pcie_gen"))
+        p_width = _to_int(merged.get("pcie_width"))
+        p_gen_max = _to_int(merged.get("pcie_gen_max"))
+        p_width_max = _to_int(merged.get("pcie_width_max"))
+        if p_gen is not None and p_width is not None:
+            max_s = (
+                f" (max Gen{p_gen_max} x{p_width_max})"
+                if (p_gen_max is not None and p_width_max is not None)
+                else ""
+            )
+            measured = f"PCIe Gen{p_gen} x{p_width}{max_s}"
+            width_down = p_width_max is not None and p_width < p_width_max
+            gen_down = p_gen_max is not None and p_gen < p_gen_max
+            abs_low = (p_width_max is None and p_width < 8) or (p_gen_max is None and p_gen <= 1)
+            if width_down or (p_width_max is None and p_width < 8):
+                checks.append(
+                    _make_check(
+                        f"{pfx}_pcie_link",
+                        status="WARN",
+                        category="pcie_bus",
+                        title=f"{tag} PCIe link gen/width",
+                        measured=measured,
+                        detail="PCIe lane width is downtrained, cutting H2D/D2H bandwidth for hybrid CPU-GPU offload.",
+                        fix_cmd="Check primary x16 slot seating, bifurcation, and riser cable; verify nvidia-smi -q -d PCIE.",
+                    )
+                )
+            elif gen_down or abs_low:
+                checks.append(
+                    _make_check(
+                        f"{pfx}_pcie_link",
+                        status="WARN",
+                        category="pcie_bus",
+                        title=f"{tag} PCIe link gen/width",
+                        measured=measured,
+                        detail="PCIe link generation is below max (may be idle ASPM downclock or BIOS Gen limit).",
+                        fix_cmd="Re-check link gen under active GPU load or set PCIe Link Speed in BIOS (disable ASPM for server).",
+                    )
+                )
+            else:
+                checks.append(
+                    _make_check(
+                        f"{pfx}_pcie_link",
+                        status="PASS",
+                        category="pcie_bus",
+                        title=f"{tag} PCIe link gen/width",
+                        measured=measured,
+                        detail="PCIe link negotiated at expected generation and lane width.",
+                    )
+                )
+        else:
+            checks.append(
+                _make_check(
+                    f"{pfx}_pcie_link",
+                    status="UNKNOWN",
+                    category="pcie_bus",
+                    title=f"{tag} PCIe link gen/width",
+                    measured="PCIe telemetry unavailable",
+                    detail="Could not determine current PCIe generation and width.",
+                )
+            )
+
+        # 4. ReBAR / BAR1 aperture (< VRAM)
+        bar1_tot = _to_float(merged.get("bar1_total_mib"))
+        rebar = merged.get("rebar_enabled")
+        vram_tot = _to_float(merged.get("vram_total_mib"))
+        cc_maj = _to_int(merged.get("cc_major"))
+        if bar1_tot is not None:
+            vram_s = f" vs {vram_tot:.0f} MiB VRAM" if vram_tot is not None else ""
+            measured = f"BAR1={bar1_tot:.0f} MiB{vram_s}"
+            rebar_short = (vram_tot is not None and bar1_tot < 0.90 * vram_tot) or (rebar is False)
+            if rebar_short:
+                if cc_maj is not None and 0 < cc_maj < 7:
+                    checks.append(
+                        _make_check(
+                            f"{pfx}_rebar_bar1",
+                            status="PASS",
+                            category="nvidia_gpu",
+                            title=f"{tag} ReBAR / BAR1 aperture",
+                            measured=f"{measured} (pre-Turing fixed BAR1)",
+                            detail="Pre-Turing GPU generation lacks native Resizable BAR; 256 MiB BAR1 is expected.",
+                        )
+                    )
+                else:
+                    checks.append(
+                        _make_check(
+                            f"{pfx}_rebar_bar1",
+                            status="WARN",
+                            category="nvidia_gpu",
+                            title=f"{tag} ReBAR / BAR1 aperture",
+                            measured=measured,
+                            detail="BAR1 aperture < VRAM indicates Resizable BAR is disabled (256 MiB legacy window slows host transfers).",
+                            fix_cmd="Enable Above 4G Decoding + Resizable BAR in BIOS/UEFI.",
+                        )
+                    )
+            else:
+                checks.append(
+                    _make_check(
+                        f"{pfx}_rebar_bar1",
+                        status="PASS",
+                        category="nvidia_gpu",
+                        title=f"{tag} ReBAR / BAR1 aperture",
+                        measured=measured,
+                        detail="Resizable BAR exposes full VRAM aperture.",
+                    )
+                )
+        elif rebar is False:
+            checks.append(
+                _make_check(
+                    f"{pfx}_rebar_bar1",
+                    status="WARN",
+                    category="nvidia_gpu",
+                    title=f"{tag} ReBAR / BAR1 aperture",
+                    measured="rebar_enabled=False",
+                    detail="Resizable BAR disabled.",
+                    fix_cmd="Enable Above 4G Decoding + Resizable BAR in BIOS/UEFI.",
+                )
+            )
+        elif rebar is True:
+            checks.append(
+                _make_check(
+                    f"{pfx}_rebar_bar1",
+                    status="PASS",
+                    category="nvidia_gpu",
+                    title=f"{tag} ReBAR / BAR1 aperture",
+                    measured="rebar_enabled=True",
+                    detail="Resizable BAR enabled.",
+                )
+            )
+        else:
+            checks.append(
+                _make_check(
+                    f"{pfx}_rebar_bar1",
+                    status="UNKNOWN",
+                    category="nvidia_gpu",
+                    title=f"{tag} ReBAR / BAR1 aperture",
+                    measured="BAR1 aperture unreadable",
+                    detail="NVML BAR1 info unavailable.",
+                )
+            )
+
+        # 5. Display-attached baseline VRAM usage
+        vram_used = _to_float(merged.get("vram_used_mib"))
+        disp_active = merged.get("display_active")
+        if vram_used is not None and vram_tot is not None and vram_tot > 0:
+            used_pct = 100.0 * vram_used / vram_tot
+            disp_tag = " [display active]" if disp_active else ""
+            measured = f"{vram_used:.0f} / {vram_tot:.0f} MiB ({used_pct:.1f}%){disp_tag}"
+            high_baseline = (
+                used_pct >= 15.0
+                or vram_used >= 1024.0
+                or (vram_tot <= 8192.0 and vram_used >= 250.0)
+            )
+            if high_baseline:
+                checks.append(
+                    _make_check(
+                        f"{pfx}_display_vram",
+                        status="WARN",
+                        category="nvidia_gpu",
+                        title=f"{tag} baseline display/desktop VRAM usage",
+                        measured=measured,
+                        detail="Significant baseline VRAM is occupied before inference (reduces KV headroom and graph margin).",
+                        fix_cmd="Check `nvidia-smi`; close desktop/browser GPU apps or set compute headroom accordingly.",
+                    )
+                )
+            else:
+                checks.append(
+                    _make_check(
+                        f"{pfx}_display_vram",
+                        status="PASS",
+                        category="nvidia_gpu",
+                        title=f"{tag} baseline display/desktop VRAM usage",
+                        measured=measured,
+                        detail="Baseline VRAM consumption is low.",
+                    )
+                )
+        else:
+            checks.append(
+                _make_check(
+                    f"{pfx}_display_vram",
+                    status="UNKNOWN",
+                    category="nvidia_gpu",
+                    title=f"{tag} baseline display/desktop VRAM usage",
+                    measured="VRAM usage unreadable",
+                    detail="Could not query GPU memory usage.",
+                )
+            )
+    return checks
+
+
+def _check_apple_uma(
+    host: Mapping[str, Any],
+    *,
+    cmd_runner: Callable[..., Any] | None,
+    allow_sysctl_probe: bool,
+) -> list[dict[str, str]]:
+    checks: list[dict[str, str]] = []
+    ram_total_mib = _to_int(host.get("ram_total_mib")) or 0
+    wired_rec = int(ram_total_mib * 0.80) if ram_total_mib > 0 else 0
+    wired_val = _to_int(host.get("iogpu_wired_limit_mb"))
+    if wired_val is None and allow_sysctl_probe:
+        rc, out = _invoke_cmd(["sysctl", "-n", "iogpu.wired_limit_mb"], cmd_runner=cmd_runner)
+        if rc == 0 and out.strip():
+            wired_val = _to_int(out.strip())
+
+    rec_cmd = f"sudo sysctl iogpu.wired_limit_mb={wired_rec}" if wired_rec > 0 else "sysctl iogpu.wired_limit_mb"
+    if wired_val is None:
+        checks.append(
+            _make_check(
+                "apple_wired_limit",
+                status="UNKNOWN",
+                category="apple_uma",
+                title="Apple Metal iogpu.wired_limit_mb",
+                measured="unreadable",
+                detail="Optional macOS Metal wired memory cap (never auto-applied).",
+                fix_cmd=f"sysctl iogpu.wired_limit_mb  # optional advisory: {rec_cmd}",
+            )
+        )
+    elif wired_val == 0 or (ram_total_mib > 0 and wired_val < int(ram_total_mib * 0.70)):
+        checks.append(
+            _make_check(
+                "apple_wired_limit",
+                status="WARN",
+                category="apple_uma",
+                title="Apple Metal iogpu.wired_limit_mb",
+                measured=f"{wired_val} MiB ({'macOS default' if wired_val == 0 else 'below 70% RAM'})",
+                detail="Default Metal wired ceiling (~66-75% RAM) can block very large unified models.",
+                fix_cmd=f"{rec_cmd}  # advisory only, resets on reboot",
+            )
+        )
+    else:
+        checks.append(
+            _make_check(
+                "apple_wired_limit",
+                status="PASS",
+                category="apple_uma",
+                title="Apple Metal iogpu.wired_limit_mb",
+                measured=f"{wired_val} MiB (RAM {ram_total_mib} MiB)",
+                detail="Metal wired limit allows >= 70% of unified RAM.",
+            )
+        )
+
+    checks.append(
+        _make_check(
+            "apple_mlx_vs_metal",
+            status="PASS",
+            category="apple_uma",
+            title="Apple Silicon engine guidance (MLX vs llama.cpp Metal)",
+            measured=f"Unified Memory ({ram_total_mib} MiB)" if ram_total_mib > 0 else "Apple Silicon UMA",
+            detail="Use MLX (mlx_lm.server) for native Safetensors/4-bit batching; use llama.cpp Metal (--no-mmap) for GGUF.",
+            fix_cmd="rooflab autopilot --engine mlx --model <repo_or_path>",
+        )
+    )
+    return checks
+
+
+def _check_general_host(
+    host: Mapping[str, Any],
+    *,
+    sys_name: str,
+    sys_base: Path,
+    read_sysfs: bool,
+) -> list[dict[str, str]]:
+    checks: list[dict[str, str]] = []
+    ram_tot = _to_int(host.get("ram_total_mib")) or 0
+    ram_avail = _to_int(host.get("ram_available_mib"))
+    swap_used = _to_int(host.get("swap_used_mib"))
+    vm_swap_kb = _to_int(host.get("vm_swap_kb"))
+
+    # 1. SwapUsed / VmSwap
+    if (vm_swap_kb is not None and vm_swap_kb > 0) or (swap_used is not None and swap_used > 256):
+        measured = (
+            f"VmSwap={vm_swap_kb} kB, SwapUsed={swap_used or 0} MiB"
+            if vm_swap_kb is not None and vm_swap_kb > 0
+            else f"SwapUsed={swap_used} MiB"
+        )
+        checks.append(
+            _make_check(
+                "host_swap_used",
+                status="FAIL",
+                category="memory",
+                title="Active SwapUsed / VmSwap",
+                measured=measured,
+                detail="Active swap pages violate zero-swap determinism and cause tail-latency spikes.",
+                fix_cmd="sudo swapoff -a && sudo swapon -a  # flush swap before benchmarking (never auto-applied)",
+            )
+        )
+    elif swap_used is not None and swap_used > 0:
+        checks.append(
+            _make_check(
+                "host_swap_used",
+                status="WARN",
+                category="memory",
+                title="Active SwapUsed / VmSwap",
+                measured=f"SwapUsed={swap_used} MiB",
+                detail="Non-zero OS swap detected; flush swap before running statistical A/B gates.",
+                fix_cmd="sudo swapoff -a && sudo swapon -a",
+            )
+        )
+    elif swap_used is not None:
+        checks.append(
+            _make_check(
+                "host_swap_used",
+                status="PASS",
+                category="memory",
+                title="Active SwapUsed / VmSwap",
+                measured="0 MiB swap used",
+                detail="Zero active swap; clean timing floor.",
+            )
+        )
+    else:
+        checks.append(
+            _make_check(
+                "host_swap_used",
+                status="UNKNOWN",
+                category="memory",
+                title="Active SwapUsed / VmSwap",
+                measured="swap metrics unavailable",
+                detail="Could not inspect host swap telemetry.",
+            )
+        )
+
+    # 2. CPU scaling governor (Linux)
+    if sys_name != "darwin":
+        gov = str(host.get("scaling_governor") or "").strip().lower() or None
+        if gov is None and read_sysfs:
+            gov = _read_scaling_governor(sys_base)
+        if gov is None:
+            checks.append(
+                _make_check(
+                    "cpu_scaling_governor",
+                    status="UNKNOWN",
+                    category="cpu",
+                    title="CPU cpufreq scaling_governor",
+                    measured="unavailable (VM/container or cpufreq absent)",
+                    detail="/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor not exposed.",
+                )
+            )
+        elif gov in ("powersave", "conservative", "ondemand"):
+            checks.append(
+                _make_check(
+                    "cpu_scaling_governor",
+                    status="WARN",
+                    category="cpu",
+                    title="CPU cpufreq scaling_governor",
+                    measured=gov,
+                    detail=f"Governor={gov!r} introduces frequency ramp lag on hybrid CPU MoE and launch threads.",
+                    fix_cmd="echo performance | sudo tee /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor",
+                )
+            )
+        else:
+            note = (
+                "Dynamic boost governor active (or set performance for lowest jitter)."
+                if gov == "schedutil"
+                else "CPU frequency governor locked for peak boost responsiveness."
+            )
+            checks.append(
+                _make_check(
+                    "cpu_scaling_governor",
+                    status="PASS",
+                    category="cpu",
+                    title="CPU cpufreq scaling_governor",
+                    measured=gov,
+                    detail=note,
+                )
+            )
+
+    # 3. ulimit -c core-dump guard
+    core_soft: int | None = None
+    if "rlimit_core" in host and host["rlimit_core"] is not None:
+        rc_val = host["rlimit_core"]
+        if isinstance(rc_val, (list, tuple)) and len(rc_val) >= 1:
+            core_soft = _to_int(rc_val[0])
+        else:
+            core_soft = _to_int(rc_val)
+    elif resource is not None:
+        try:
+            soft, _hard = resource.getrlimit(resource.RLIMIT_CORE)
+            core_soft = int(soft)
+        except Exception:
+            core_soft = None
+
+    if core_soft is None:
+        checks.append(
+            _make_check(
+                "ulimit_core",
+                status="UNKNOWN",
+                category="host",
+                title="Core-dump guard (ulimit -c)",
+                measured="unavailable",
+                detail="RLIMIT_CORE could not be queried.",
+                fix_cmd="ulimit -c 0",
+            )
+        )
+    elif core_soft == 0:
+        checks.append(
+            _make_check(
+                "ulimit_core",
+                status="PASS",
+                category="host",
+                title="Core-dump guard (ulimit -c)",
+                measured="0 bytes (disabled)",
+                detail="Prevents multi-GiB crash dumps from filling disk on OOM.",
+            )
+        )
+    else:
+        lbl = "unlimited" if core_soft < 0 else f"{core_soft} bytes"
+        checks.append(
+            _make_check(
+                "ulimit_core",
+                status="WARN",
+                category="host",
+                title="Core-dump guard (ulimit -c)",
+                measured=lbl,
+                detail="Non-zero core dump limit can dump multi-GiB model memory onto disk on crash.",
+                fix_cmd="ulimit -c 0",
+            )
+        )
+
+    # 4. MemAvailable headroom
+    if ram_tot > 0 and ram_avail is not None:
+        avail_pct = 100.0 * float(ram_avail) / float(ram_tot)
+        measured = f"{ram_avail} / {ram_tot} MiB ({avail_pct:.1f}% available)"
+        if ram_avail < 2048 or avail_pct < 15.0:
+            checks.append(
+                _make_check(
+                    "host_mem_available",
+                    status="FAIL",
+                    category="memory",
+                    title="Host MemAvailable headroom",
+                    measured=measured,
+                    detail="Critically low MemAvailable risks page-cache thrashing, OOM kills, or swap.",
+                    fix_cmd="Close memory-heavy processes or drop clean caches only if safe; keep >= 20% RAM free.",
+                )
+            )
+        elif ram_avail < 4096 or avail_pct < 30.0:
+            checks.append(
+                _make_check(
+                    "host_mem_available",
+                    status="WARN",
+                    category="memory",
+                    title="Host MemAvailable headroom",
+                    measured=measured,
+                    detail="Moderate MemAvailable headroom; large GGUF loads may evict page cache.",
+                    fix_cmd="Close idle browser/IDE tabs before loading large models.",
+                )
+            )
+        else:
+            checks.append(
+                _make_check(
+                    "host_mem_available",
+                    status="PASS",
+                    category="memory",
+                    title="Host MemAvailable headroom",
+                    measured=measured,
+                    detail="Healthy free host RAM headroom for weights, KV, and OS page cache.",
+                )
+            )
+    else:
+        checks.append(
+            _make_check(
+                "host_mem_available",
+                status="UNKNOWN",
+                category="memory",
+                title="Host MemAvailable headroom",
+                measured="RAM telemetry unavailable",
+                detail="Could not determine MemAvailable / MemTotal.",
+            )
+        )
+    return checks
+
+
+def run_doctor(
+    *,
+    host_info: dict[str, Any] | None = None,
+    nvml_info: dict[str, Any] | list[dict[str, Any]] | None = None,
+    proc_root: str | Path | None = None,
+    sys_root: str | Path | None = None,
+    cmd_runner: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """Run zero-root system pitfall checks across AMD UMA, NVIDIA, Apple UMA, and Linux host.
+
+    Never writes or applies privileged kernel/BIOS/sysctl changes; returns structured
+    checks and copy-paste advisory `fix_cmd` strings only.
+    """
+    sys_base = Path(sys_root) if sys_root is not None else Path("/sys")
+    proc_base = Path(proc_root) if proc_root is not None else Path("/proc")
+    host_injected = host_info is not None
+
+    if host_info is None:
+        drm_arg = (sys_base / "class" / "drm") if sys_root is not None else None
+        ttm_arg = (sys_base / "module" / "ttm" / "parameters") if sys_root is not None else None
+        nv_cb = (lambda idx: _resolve_nvml_for_index(nvml_info, idx) or {}) if nvml_info is not None else None
+        host = dict(
+            detect_host_hardware(
+                bench_mem=False,
+                drm_root=drm_arg,
+                ttm_root=ttm_arg,
+                proc_root=proc_root,
+                cmd_runner=cmd_runner,
+                nvml_probe_fn=nv_cb,
+            )
+        )
+    else:
+        host = dict(host_info)
+
+    if proc_root is not None:
+        mem_ov = _parse_meminfo(proc_base)
+        for k, v in mem_ov.items():
+            if host.get(k) is None or not host_injected:
+                host[k] = v
+
+    sys_name = str(host.get("system") or platform.system()).strip().lower()
+    read_sysfs = (not host_injected) or (sys_root is not None)
+
+    gpus = [dict(g) for g in (host.get("gpus") or []) if isinstance(g, Mapping)]
+    if not gpus and isinstance(nvml_info, Mapping) and nvml_info.get("available"):
+        gpus.append(
+            {
+                "vendor": "NVIDIA",
+                "name": str(nvml_info.get("name") or "NVIDIA GPU"),
+                "is_uma": False,
+            }
+        )
+
+    amd_gpus = [
+        g for g in gpus
+        if str(g.get("vendor") or "").lower() == "amd"
+        or "gfx" in str(g.get("arch") or "").lower()
+        or "radeon" in str(g.get("name") or "").lower()
+        or "strix" in str(g.get("name") or "").lower()
+    ]
+    nvidia_gpus = [g for g in gpus if str(g.get("vendor") or "").lower() == "nvidia"]
+    apple_gpus = [
+        g for g in gpus
+        if str(g.get("vendor") or "").lower() == "apple"
+        or "apple" in str(g.get("arch") or "").lower()
+        or "metal" in str(g.get("arch") or "").lower()
+    ]
+
+    checks: list[dict[str, str]] = []
+
+    has_amd_uma = bool(amd_gpus)
+    if has_amd_uma:
+        checks.extend(_check_amd_uma(host, amd_gpus, sys_base=sys_base, read_sysfs=read_sysfs))
+
+    if nvidia_gpus:
+        smi_extra: dict[int, dict[str, Any]] = {}
+        if (not host_injected) or (cmd_runner is not None):
+            smi_extra = _query_nvidia_smi_extra(cmd_runner)
+        checks.extend(
+            _check_nvidia_gpus(
+                nvidia_gpus,
+                nvml_info=nvml_info,
+                use_host_nvml=(not host_injected and cmd_runner is None),
+                smi_extra=smi_extra,
+            )
+        )
+
+    if sys_name == "darwin" or apple_gpus:
+        checks.extend(
+            _check_apple_uma(
+                host,
+                cmd_runner=cmd_runner,
+                allow_sysctl_probe=(sys_name == "darwin" and (not host_injected or cmd_runner is not None)),
+            )
+        )
+
+    checks.extend(_check_general_host(host, sys_name=sys_name, sys_base=sys_base, read_sysfs=read_sysfs))
+
+    counts = {"PASS": 0, "WARN": 0, "FAIL": 0, "UNKNOWN": 0}
+    for chk in checks:
+        counts[chk["status"]] = counts.get(chk["status"], 0) + 1
+
+    worst_rank = max((_STATUS_RANK.get(c["status"], 0) for c in checks), default=0)
+    overall = next((st for st, r in _STATUS_RANK.items() if r == worst_rank), "UNKNOWN")
+
+    recommendations = [
+        {
+            "id": c["id"],
+            "status": c["status"],
+            "title": c["title"],
+            "fix_cmd": c["fix_cmd"],
+        }
+        for c in checks
+        if c["status"] in ("WARN", "FAIL") and c["fix_cmd"]
+    ]
+
+    return {
+        "schema_version": DOCTOR_SCHEMA_VERSION,
+        "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "read_only": True,
+        "overall_status": overall,
+        "summary": {
+            "total": len(checks),
+            "pass": counts["PASS"],
+            "warn": counts["WARN"],
+            "fail": counts["FAIL"],
+            "unknown": counts["UNKNOWN"],
+        },
+        "host": {
+            "system": sys_name,
+            "cpu_model": _ascii_clean(host.get("cpu_model") or "unknown"),
+            "physical_cores": _to_int(host.get("physical_cores")) or 0,
+            "ram_total_mib": _to_int(host.get("ram_total_mib")) or 0,
+            "ram_available_mib": _to_int(host.get("ram_available_mib")),
+            "swap_used_mib": _to_int(host.get("swap_used_mib")),
+            "gpus": gpus,
+        },
+        "checks": checks,
+        "recommendations": recommendations,
+    }
+
+
+def _wrap_text(text: str, width: int) -> list[str]:
+    clean = _ascii_clean(text)
+    if len(clean) <= width:
+        return [clean]
+    words = clean.split(" ")
+    lines: list[str] = []
+    cur = ""
+    for w in words:
+        if not cur:
+            if len(w) <= width:
+                cur = w
+            else:
+                lines.append(w[:width])
+                cur = w[width:]
+        elif len(cur) + 1 + len(w) <= width:
+            cur = f"{cur} {w}"
+        else:
+            lines.append(cur)
+            if len(w) <= width:
+                cur = w
+            else:
+                lines.append(w[:width])
+                cur = w[width:]
+    if cur:
+        lines.append(cur)
+    return lines or [""]
+
+
+def render_doctor_ascii(report: Mapping[str, Any], *, max_width: int = 78) -> str:
+    """Render a crisp pure-ASCII Glass-Box diagnostic table (<= 78 cols, zero em/en-dashes)."""
+    w = max(64, min(78, int(max_width)))
+    inner = w - 4
+    bar = "+" + "-" * (w - 2) + "+"
+
+    def _row(text: str) -> str:
+        c = _ascii_clean(text)
+        if len(c) > inner:
+            c = c[: inner - 3] + "..."
+        return f"| {c:<{inner}} |"
+
+    def _wrapped_rows(prefix: str, text: str) -> list[str]:
+        indent = " " * len(prefix)
+        out_rows: list[str] = []
+        avail = max(16, inner - len(prefix))
+        for idx, chunk in enumerate(_wrap_text(text, avail)):
+            head = prefix if idx == 0 else indent
+            out_rows.append(_row(f"{head}{chunk}"))
+        return out_rows
+
+    host = report.get("host") or {}
+    summary = report.get("summary") or {}
+    gpus = host.get("gpus") or []
+    gpu_str = ", ".join(str(g.get("name") or g.get("vendor") or "GPU") for g in gpus) if gpus else "None (CPU-only)"
+    ram_tot = host.get("ram_total_mib") or 0
+    ram_av = host.get("ram_available_mib")
+    ram_s = f"{ram_av}/{ram_tot} MiB avail" if ram_av is not None else f"{ram_tot} MiB total"
+
+    lines: list[str] = [
+        bar,
+        _row(f"ROOFLAB DOCTOR | Overall: {report.get('overall_status', 'UNKNOWN')} (zero-root scan)"),
+        _row(f"Host: {host.get('system', '?')} | CPU: {host.get('cpu_model', 'unknown')}"),
+        _row(f"RAM : {ram_s} | GPU: {gpu_str}"),
+        _row(
+            f"Summary: PASS={summary.get('pass', 0)} WARN={summary.get('warn', 0)} "
+            f"FAIL={summary.get('fail', 0)} UNKNOWN={summary.get('unknown', 0)}"
+        ),
+        bar,
+    ]
+
+    badge_map = {"PASS": "[PASS]", "WARN": "[WARN]", "FAIL": "[FAIL]", "UNKNOWN": "[????]"}
+    for chk in report.get("checks") or []:
+        st = str(chk.get("status") or "UNKNOWN").upper()
+        badge = badge_map.get(st, "[????]")
+        cat = str(chk.get("category") or "host")
+        lines.extend(_wrapped_rows(f"{badge} ", f"[{cat}] {chk.get('title', chk.get('id', ''))}"))
+        lines.extend(_wrapped_rows("       ", f"Measured: {chk.get('measured', 'n/a')}"))
+        if st in ("WARN", "FAIL") and chk.get("fix_cmd"):
+            lines.extend(_wrapped_rows("       ", f"Fix: {chk['fix_cmd']}"))
+
+    lines.append(bar)
+    return "\n".join(lines) + "\n"
+
+
+def _assert_finite(obj: Any) -> None:
+    if isinstance(obj, float):
+        if not math.isfinite(obj):
+            raise ValueError(f"Non-finite float in doctor report: {obj}")
+    elif isinstance(obj, Mapping):
+        for v in obj.values():
+            _assert_finite(v)
+    elif isinstance(obj, (list, tuple)):
+        for v in obj:
+            _assert_finite(v)
+
+
+def doctor_to_json(report: Mapping[str, Any]) -> str:
+    """Serialize doctor report to strict finite JSON (`allow_nan=False`)."""
+    _assert_finite(report)
+    return json.dumps(report, indent=2, allow_nan=False) + "\n"

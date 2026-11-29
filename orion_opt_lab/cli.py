@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
+import textwrap
 from pathlib import Path
 from typing import Any
 
@@ -41,7 +43,132 @@ def cmd_inspect(args: argparse.Namespace) -> int:
     return 0
 
 
+def _clean_cli_ascii(text: str) -> str:
+    s = str(text).replace("\u2014", "-").replace("\u2013", "-").replace("\t", " ")
+    return s.encode("ascii", errors="replace").decode("ascii")
+
+
+def _wrap_78(text: str, *, indent: str = "  ", sub_indent: str = "    ") -> list[str]:
+    cleaned = _clean_cli_ascii(text)
+    wrapped = textwrap.wrap(
+        cleaned,
+        width=78,
+        initial_indent=indent,
+        subsequent_indent=sub_indent,
+        break_long_words=True,
+        break_on_hyphens=False,
+    )
+    return wrapped or [indent.rstrip()]
+
+
+def _render_engines_list_ascii(engines_payload: list[dict[str, Any]], *, max_width: int = 78) -> str:
+    w = max(64, min(78, int(max_width)))
+    inner = w - 4
+    bar = "+" + "-" * (w - 2) + "+"
+
+    def _row(txt: str) -> str:
+        c = _clean_cli_ascii(txt)
+        if len(c) > inner:
+            c = c[: inner - 3] + "..."
+        return f"| {c:<{inner}} |"
+
+    lines = [
+        bar,
+        _row("ROOFLAB AVAILABLE INFERENCE ENGINES (v4.0)"),
+        bar,
+        _row(f"{'Engine':<12} {'Status':<11} {'Backends':<22} {'Binary/Endpoint':<24}"),
+        bar,
+    ]
+    for e in engines_payload:
+        name = str(e.get("name") or "")[:12]
+        status = "AVAILABLE" if e.get("available") else "NOT_FOUND"
+        bks = ",".join(e.get("backends") or ()) or "-"
+        if len(bks) > 22:
+            bks = bks[:19] + "..."
+        bpath = str(e.get("binary_path") or e.get("version") or "-")
+        if len(bpath) > 24:
+            bpath = "..." + bpath[-21:]
+        lines.append(_row(f"{name:<12} {status:<11} {bks:<22} {bpath:<24}"))
+    lines.append(bar)
+    return "\n".join(lines) + "\n"
+
+
 def cmd_probe(args: argparse.Namespace) -> int:
+    json_arg = getattr(args, "json", None)
+    out_arg = getattr(args, "out", None)
+
+    if getattr(args, "list_engines", False):
+        from .engine_adapters import detect_available_engines, get_engine_adapter
+
+        infos = detect_available_engines()
+        engines_payload: list[dict[str, Any]] = []
+        for info in infos:
+            adapter = get_engine_adapter(info.name, orion_fork=info.orion_fork)
+            caps = adapter.capabilities(info)
+            row = info.to_dict()
+            row["capabilities"] = caps.to_dict()
+            engines_payload.append(row)
+        payload = {"schema_version": "4.0.0", "engines": engines_payload}
+        rendered = json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False)
+        if out_arg:
+            op = Path(out_arg)
+            op.parent.mkdir(parents=True, exist_ok=True)
+            op.write_text(rendered + "\n", encoding="utf-8")
+        if json_arg and json_arg != "__STDOUT__":
+            jp = Path(json_arg)
+            jp.parent.mkdir(parents=True, exist_ok=True)
+            jp.write_text(rendered + "\n", encoding="utf-8")
+        if json_arg:
+            print(rendered)
+        else:
+            print(_render_engines_list_ascii(engines_payload), end="")
+        return 0
+
+    engine_arg = getattr(args, "engine", None)
+    if engine_arg is not None:
+        from .engine_adapters import get_engine_adapter
+        from .tier_b_probe import render_tier_b_ascii, run_tier_b_probe
+
+        try:
+            adapter = get_engine_adapter(str(engine_arg))
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+
+        raw_lb = getattr(args, "llama_bench", None) or []
+        lb_list: list[str] = []
+        for item in raw_lb:
+            for tok in str(item).split(","):
+                s = tok.strip()
+                if s:
+                    lb_list.append(s)
+        lb_arg: str | list[str] | None = None
+        if len(lb_list) == 1:
+            lb_arg = lb_list[0]
+        elif len(lb_list) > 1:
+            lb_arg = lb_list
+
+        resolved_out = out_arg or (json_arg if (json_arg and json_arg != "__STDOUT__") else None)
+        report = run_tier_b_probe(
+            test_backend_ops_bin=getattr(args, "test_backend_ops", None),
+            llama_bench_bin=lb_arg,
+            model_path=getattr(args, "model", None),
+            backend=getattr(args, "backend", None),
+            out_path=resolved_out,
+        )
+        if isinstance(report.get("tier_b"), dict):
+            report["tier_b"]["requested_engine"] = adapter.name
+            report["tier_b"]["supports_kernel_probe"] = adapter.capabilities().supports_kernel_probe
+        if resolved_out:
+            rp = Path(resolved_out)
+            rp.parent.mkdir(parents=True, exist_ok=True)
+            rp.write_text(json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False) + "\n", encoding="utf-8")
+        if json_arg:
+            print(json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False))
+        else:
+            print(render_tier_b_ascii(report), end="")
+        return 0
+
     from .roofline_probe import BUILTIN_PROFILES, detect_host_hardware, profile_to_dict
 
     out: dict[str, Any] = {}
@@ -53,8 +180,14 @@ def cmd_probe(args: argparse.Namespace) -> int:
     if args.detect_only or not args.profile:
         out["detected_host"] = detect_host_hardware(bench_mem=bool(args.bench_mem and not args.detect_only))
     text = json.dumps(out, indent=2, ensure_ascii=False)
-    if args.json:
-        Path(args.json).write_text(text + "\n", encoding="utf-8")
+    if out_arg:
+        op = Path(out_arg)
+        op.parent.mkdir(parents=True, exist_ok=True)
+        op.write_text(text + "\n", encoding="utf-8")
+    if json_arg and json_arg != "__STDOUT__":
+        jp = Path(json_arg)
+        jp.parent.mkdir(parents=True, exist_ok=True)
+        jp.write_text(text + "\n", encoding="utf-8")
     print(text)
     return 0
 
@@ -1096,12 +1229,59 @@ def cmd_optimize(args: argparse.Namespace) -> int:
     return 0
 
 
+def _render_autopilot_engine_ascii(engine_info: dict[str, Any], *, max_width: int = 78) -> str:
+    w = max(64, min(78, int(max_width)))
+    inner = w - 4
+    bar = "+" + "-" * (w - 2) + "+"
+
+    def _box_lines(text: str, prefix: str = "", sub_prefix: str = "  ") -> list[str]:
+        cleaned = _clean_cli_ascii(text)
+        wrapped = textwrap.wrap(
+            cleaned,
+            width=inner,
+            initial_indent=prefix,
+            subsequent_indent=sub_prefix,
+            break_long_words=True,
+            break_on_hyphens=False,
+        ) or [prefix.rstrip()]
+        return [f"| {ln:<{inner}} |" for ln in wrapped]
+
+    lines: list[str] = [
+        bar,
+        *_box_lines(
+            f"ENGINE ADAPTER [{engine_info['engine']}] ({engine_info['display_name']}) | "
+            f"Available={engine_info['available']}"
+        ),
+        bar,
+        *_box_lines(f"Launch: {engine_info['launch_cmd']}", prefix="", sub_prefix="  "),
+    ]
+    unsupported = engine_info.get("unsupported_knobs") or {}
+    if unsupported:
+        lines.append(bar)
+        lines.extend(_box_lines("Unsupported Knobs (rejected honestly):"))
+        for k, why in sorted(unsupported.items()):
+            lines.extend(_box_lines(f"- {k}: {why}", prefix="  ", sub_prefix="    "))
+    snippet = str(engine_info.get("config_snippet") or "").strip()
+    if snippet:
+        lines.append(bar)
+        lines.extend(_box_lines(f"Config Snippet ({engine_info.get('config_file') or 'snippet'}):"))
+        for sline in snippet.splitlines():
+            lines.extend(_box_lines(sline, prefix="  ", sub_prefix="    "))
+    lines.append(bar)
+    return "\n".join(lines) + "\n"
+
+
 def cmd_autopilot(args: argparse.Namespace) -> int:
     if not args.model and not args.workload:
         print("ERROR: provide either --model <model.gguf> or --workload <preset_key>", file=sys.stderr)
         return 2
+    engine_pref = str(getattr(args, "engine", "auto") or "auto").strip().lower()
+    json_flag = bool(getattr(args, "json", False))
+    quiet_flag = bool(getattr(args, "quiet", False))
+    out_dir_str = str(getattr(args, "out_dir", "."))
     try:
         from .autopilot import run_autopilot
+        from .engine_adapters import recommend_engine_for_model
 
         run_ab = bool(getattr(args, "run_ab", False))
         plan_only = not run_ab if run_ab else bool(getattr(args, "plan_only", True))
@@ -1120,10 +1300,91 @@ def cmd_autopilot(args: argparse.Namespace) -> int:
             run_ab=run_ab,
             pairs=int(getattr(args, "pairs", 3)),
             sweep=bool(getattr(args, "sweep", False)),
-            out_dir=str(getattr(args, "out_dir", ".")),
-            json_mode=bool(getattr(args, "json", False)),
-            quiet=bool(getattr(args, "quiet", False)),
+            out_dir=out_dir_str,
+            json_mode=json_flag,
+            quiet=True if json_flag else quiet_flag,
         )
+
+        st0 = summary.get("stage0_hardware") or {}
+        st1 = summary.get("stage1_plan") or {}
+        ms = st1.get("model_summary") or {}
+        knobs = st1.get("selected_knobs") or {}
+        model_arg = str(args.model) if args.model else str(ms.get("name") or args.workload or "model")
+        model_desc: dict[str, Any] = {
+            "model_path": model_arg,
+            "model_name": ms.get("name") or model_arg,
+            "quant": ms.get("weight_dtype") or "",
+            "architecture": ms.get("arch") or "",
+            "is_sparse_moe": bool(ms.get("is_sparse_moe", False)),
+            "native_ctx": int(knobs.get("ctx_size") or 32768),
+            "source_format": "gguf" if (args.model and str(args.model).lower().endswith(".gguf")) else "",
+        }
+        adapter, einfo = recommend_engine_for_model(
+            model_desc,
+            preferred_engine=engine_pref,
+            topology_class=str(st0.get("topology_class") or ""),
+        )
+        plan_payload = dict(summary)
+        if getattr(args, "drafter", None):
+            plan_payload = {
+                **summary,
+                "stage1_plan": {
+                    **st1,
+                    "selected_knobs": {**knobs, "drafter": str(args.drafter)},
+                },
+            }
+        supported_knobs, unsupported_knobs = adapter.validate_knobs(plan_payload)
+        launch_cmd = adapter.render_launch_cmd(model_desc, plan_payload)
+        config_snippet = adapter.render_config_snippet(model_desc, plan_payload)
+
+        out_path = Path(out_dir_str)
+        out_path.mkdir(parents=True, exist_ok=True)
+        cfg_ext = {
+            "ollama": "Modelfile",
+            "llamacpp": "engine_llamacpp.ini",
+            "vllm": "engine_vllm.yaml",
+            "sglang": "engine_sglang.yaml",
+            "mlx": "engine_mlx.conf",
+            "openai-http": "engine_openai_http.conf",
+        }.get(adapter.name, f"engine_{adapter.name}.conf")
+        cfg_file = out_path / cfg_ext
+        cfg_file.write_text(_clean_cli_ascii(config_snippet), encoding="utf-8")
+
+        launch_file = out_path / f"engine_launch_{adapter.name}.sh"
+        launch_script = "#!/usr/bin/env bash\nset -euo pipefail\n" + _clean_cli_ascii(launch_cmd) + "\n"
+        launch_file.write_text(launch_script, encoding="utf-8")
+        try:
+            os.chmod(launch_file, 0o755)
+        except OSError:
+            pass
+
+        engine_block: dict[str, Any] = {
+            "requested_engine": engine_pref,
+            "engine": adapter.name,
+            "display_name": einfo.display_name,
+            "available": bool(einfo.available),
+            "orion_fork": bool(einfo.orion_fork),
+            "launch_cmd": _clean_cli_ascii(launch_cmd),
+            "config_snippet": _clean_cli_ascii(config_snippet),
+            "config_file": cfg_file.name,
+            "launch_script": launch_file.name,
+            "supported_knobs": supported_knobs,
+            "unsupported_knobs": unsupported_knobs,
+        }
+        summary["engine_adapter"] = engine_block
+        if isinstance(summary.get("stage3_artifacts"), dict):
+            summary["stage3_artifacts"]["engine_launch_script"] = launch_file.name
+            summary["stage3_artifacts"]["engine_config_snippet"] = cfg_file.name
+
+        summary_file = out_path / "autopilot_summary.json"
+        summary_for_disk = {k: v for k, v in summary.items() if k != "glass_box_ascii"}
+        summary_file.write_text(json.dumps(summary_for_disk, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+
+        if not quiet_flag:
+            if json_flag:
+                print(json.dumps(summary_for_disk, indent=2, allow_nan=False))
+            else:
+                print(_render_autopilot_engine_ascii(engine_block), end="")
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
@@ -1162,7 +1423,55 @@ def _envelope_from_detected(det: dict[str, Any]) -> Any:
     )
 
 
+def _render_fit_engine_hints_ascii(
+    report: dict[str, Any],
+    *,
+    show_all: bool,
+    max_width: int = 78,
+) -> str:
+    recs = list(report.get("engine_recommendations") or [])
+    if not recs:
+        return ""
+    if not show_all and len(recs) > 2:
+        rec_names = {
+            (report.get("recommendations") or {}).get("fastest_runnable"),
+            (report.get("recommendations") or {}).get("largest_runnable"),
+        }
+        chosen = [r for r in recs if r.get("model_name") in rec_names]
+        recs = chosen[:2] if chosen else recs[:2]
+    else:
+        recs = recs[:6]
+
+    w = max(64, min(78, int(max_width)))
+    inner = w - 4
+    bar = "+" + "-" * (w - 2) + "+"
+    lines: list[str] = [bar]
+    hdr = _clean_cli_ascii(f"ENGINE LAUNCH HINTS (--engine {report.get('engine_preference', 'auto')})")
+    lines.append(f"| {hdr[:inner]:<{inner}} |")
+    lines.append(bar)
+    for r in recs:
+        tag = f"{r['model_name']} ({r['quant']}) -> [{r['engine']}]"
+        tag_c = _clean_cli_ascii(tag)
+        if len(tag_c) > inner:
+            tag_c = tag_c[: inner - 3] + "..."
+        lines.append(f"| {tag_c:<{inner}} |")
+        cmd_c = _clean_cli_ascii(str(r.get("launch_cmd") or ""))
+        wrapped = textwrap.wrap(
+            cmd_c,
+            width=inner,
+            initial_indent="  ",
+            subsequent_indent="    ",
+            break_long_words=True,
+            break_on_hyphens=False,
+        ) or ["  "]
+        for wl in wrapped:
+            lines.append(f"| {wl:<{inner}} |")
+    lines.append(bar)
+    return "\n".join(lines) + "\n"
+
+
 def cmd_fit(args: argparse.Namespace) -> int:
+    from .engine_adapters import recommend_engine_for_model
     from .model_fit import fit_matrix_to_json, render_fit_table, run_fit_matrix
 
     try:
@@ -1180,11 +1489,42 @@ def cmd_fit(args: argparse.Namespace) -> int:
             target = _envelope_from_detected(det)
         else:
             target = profile_arg
+        hf_uris = getattr(args, "hf_uris", None)
         report = run_fit_matrix(
             target,
             models_dir=getattr(args, "models_dir", None),
+            hf_uris=hf_uris,
             kv_dtype=str(getattr(args, "kv_dtype", "q8_0")),
         )
+
+        engine_pref = str(getattr(args, "engine", "auto") or "auto").strip().lower()
+        topo = str((report.get("hardware") or {}).get("topology") or "")
+        engine_recs: list[dict[str, Any]] = []
+        for m_row in report.get("models") or []:
+            if m_row.get("placement_mode") == "OOM":
+                continue
+            adapter, einfo = recommend_engine_for_model(
+                m_row,
+                preferred_engine=engine_pref,
+                topology_class=topo,
+            )
+            launch_cmd = _clean_cli_ascii(adapter.render_launch_cmd(m_row, m_row))
+            _, unsupported_k = adapter.validate_knobs(m_row)
+            m_row["recommended_engine"] = adapter.name
+            m_row["launch_cmd"] = launch_cmd
+            engine_recs.append(
+                {
+                    "model_name": m_row["model_name"],
+                    "quant": m_row["quant"],
+                    "source": m_row["source"],
+                    "engine": adapter.name,
+                    "available": bool(einfo.available),
+                    "launch_cmd": launch_cmd,
+                    "unsupported_knobs": unsupported_k,
+                }
+            )
+        report["engine_preference"] = engine_pref
+        report["engine_recommendations"] = engine_recs
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
@@ -1197,6 +1537,10 @@ def cmd_fit(args: argparse.Namespace) -> int:
         print(fit_matrix_to_json(report), end="")
     else:
         print(render_fit_table(report), end="")
+        show_all = bool(hf_uris or getattr(args, "models_dir", None) or engine_pref != "auto")
+        hints = _render_fit_engine_hints_ascii(report, show_all=show_all)
+        if hints:
+            print(hints, end="")
     return 0
 
 
@@ -1232,6 +1576,90 @@ def cmd_bench_api(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_doctor(args: argparse.Namespace) -> int:
+    from .doctor import doctor_to_json, render_doctor_ascii, run_doctor
+
+    try:
+        report = run_doctor()
+    except (OSError, ValueError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    if getattr(args, "out", None):
+        out_p = Path(args.out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(doctor_to_json(report), encoding="utf-8")
+    if getattr(args, "json", False):
+        print(doctor_to_json(report), end="")
+    else:
+        print(render_doctor_ascii(report), end="")
+    return 0
+
+
+def _load_json_dict(path_str: str) -> dict[str, Any]:
+    raw = json.loads(Path(path_str).read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError(f"Expected JSON object in {path_str!r}")
+    return raw
+
+
+def cmd_compare(args: argparse.Namespace) -> int:
+    from .compare import (
+        compare_runs,
+        compare_to_json,
+        render_compare_ascii,
+        render_compare_markdown,
+    )
+
+    try:
+        run_a = _load_json_dict(str(args.run_a))
+        run_b = _load_json_dict(str(args.run_b))
+        report = compare_runs(
+            run_a,
+            run_b,
+            label_a=getattr(args, "label_a", None),
+            label_b=getattr(args, "label_b", None),
+        )
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    if getattr(args, "out", None):
+        out_p = Path(args.out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        if getattr(args, "md", False) and str(out_p).lower().endswith(".md") and not getattr(args, "json", False):
+            out_p.write_text(render_compare_markdown(report), encoding="utf-8")
+        else:
+            out_p.write_text(compare_to_json(report), encoding="utf-8")
+
+    if getattr(args, "json", False):
+        print(compare_to_json(report), end="")
+    elif getattr(args, "md", False):
+        print(render_compare_markdown(report), end="")
+    else:
+        print(render_compare_ascii(report), end="")
+    return 0
+
+
+def cmd_card(args: argparse.Namespace) -> int:
+    from .card import render_svg_card, write_svg_card
+
+    try:
+        report = _load_json_dict(str(args.report))
+        title = getattr(args, "title", None)
+        theme = str(getattr(args, "theme", "light") or "light")
+        out_arg = getattr(args, "out", None)
+        if out_arg:
+            dst = write_svg_card(report, out_arg, title=title, theme=theme)
+            print(f"Wrote SVG scorecard: {dst}")
+        else:
+            print(render_svg_card(report, title=title, theme=theme), end="")
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     from .doe_tuner import PRESET_FACTOR_SPACES
     from .perf_gate import DEFAULT_VRAM_POLL_INTERVAL_MS, MIN_WARMUP_TOKENS_T2_FLOOR
@@ -1250,11 +1678,39 @@ def build_parser() -> argparse.ArgumentParser:
     pi.add_argument("--quiet", action="store_true")
     pi.set_defaults(func=cmd_inspect)
 
-    pp = sub.add_parser("probe", help="Detect host hardware or inspect calibrated profiles")
+    pp = sub.add_parser("probe", help="Detect host hardware, list engines, or run Tier-B engine-native microprobes")
     pp.add_argument("--profile", choices=sorted(BUILTIN_PROFILES.keys()))
     pp.add_argument("--detect-only", action="store_true", help="Zero-load metadata probe (safe during benchmarks)")
     pp.add_argument("--bench-mem", action="store_true", help="Run idle-only host memory bandwidth microbench")
-    pp.add_argument("--json", help="Write probe JSON")
+    pp.add_argument(
+        "--engine",
+        nargs="?",
+        const="llamacpp",
+        default=None,
+        help="Run Tier-B engine-native microprobe (test-backend-ops + llama-bench -> silicon_profile_v4.json)",
+    )
+    pp.add_argument(
+        "--list-engines",
+        action="store_true",
+        help="List all 6 inference engine adapters detected on host and their capabilities",
+    )
+    pp.add_argument("--test-backend-ops", dest="test_backend_ops", help="Path to test-backend-ops binary or build dir")
+    pp.add_argument(
+        "--llama-bench",
+        action="append",
+        dest="llama_bench",
+        help="Path to llama-bench binary or build dir (repeatable for backend A/B)",
+    )
+    pp.add_argument("--model", help="Optional .gguf model path for llama-bench -lm none vs mmap & A/A check")
+    pp.add_argument("--backend", help="Backend device(s) for Tier-B probe (e.g. CUDA0,Vulkan0,CPU)")
+    pp.add_argument("--out", help="Write probe JSON report (e.g. silicon_profile_v4.json) to PATH")
+    pp.add_argument(
+        "--json",
+        nargs="?",
+        const="__STDOUT__",
+        default=None,
+        help="Print JSON to stdout or write probe JSON to PATH",
+    )
     pp.set_defaults(func=cmd_probe)
 
     pr = sub.add_parser("predict", help="Compare B=1 roofline ceilings across hardware profiles")
@@ -1801,6 +2257,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Run physics-pruned Taguchi L9 orthogonal sweep (doe_tuner) centered on the Von-Neumann optimum",
     )
+    pau.add_argument(
+        "--engine",
+        default="auto",
+        choices=["auto", "llamacpp", "vllm", "sglang", "ollama", "mlx", "openai-http"],
+        help="Target inference engine for native launch command & config snippet (default: auto)",
+    )
     pau.add_argument("--out-dir", default=".", help="Output directory for generated artifacts (default: current directory)")
     pau.add_argument("--json", action="store_true", help="Print strict finite JSON summary instead of Glass-Box ASCII")
     pau.add_argument("--quiet", action="store_true", help="Suppress stdout output (artifacts are still written)")
@@ -1808,9 +2270,21 @@ def build_parser() -> argparse.ArgumentParser:
 
     pfit = sub.add_parser(
         "fit",
-        help="Physics-powered model fit matrix across local GGUFs or built-in dense/MoE catalog",
+        help="Physics-powered model fit matrix across local GGUFs, remote hf:// URIs, or built-in catalog",
     )
     pfit.add_argument("--models-dir", help="Optional local directory of .gguf files to scan")
+    pfit.add_argument(
+        "--hf",
+        action="append",
+        dest="hf_uris",
+        help="Remote hf:// or HuggingFace URL (.gguf or safetensors repo); repeatable or comma-separated",
+    )
+    pfit.add_argument(
+        "--engine",
+        default="auto",
+        choices=["auto", "llamacpp", "vllm", "sglang", "ollama", "mlx", "openai-http"],
+        help="Target inference engine for launch command hints (default: auto)",
+    )
     pfit.add_argument(
         "--profile",
         default="auto",
@@ -1836,6 +2310,37 @@ def build_parser() -> argparse.ArgumentParser:
     pba.add_argument("--json", action="store_true", help="Print strict finite JSON report to stdout")
     pba.add_argument("--out", help="Optional path to save strict finite JSON report")
     pba.set_defaults(func=cmd_bench_api)
+
+    pdoc = sub.add_parser(
+        "doctor",
+        help="Zero-root 5-second system pitfall scanner (AMD TTM, NVIDIA P2/Field-82/ReBAR, Apple wired limit, Linux host)",
+    )
+    pdoc.add_argument("--json", action="store_true", help="Print strict finite JSON report to stdout")
+    pdoc.add_argument("--out", help="Optional path to save strict finite JSON report")
+    pdoc.set_defaults(func=cmd_doctor)
+
+    pcmp = sub.add_parser(
+        "compare",
+        help="Schema-aware run comparator with Student-t/Hodges-Lehmann stats and hard VOID propagation",
+    )
+    pcmp.add_argument("run_a", help="Path to baseline / Arm A JSON report")
+    pcmp.add_argument("run_b", help="Path to candidate / Arm B JSON report")
+    pcmp.add_argument("--label-a", dest="label_a", help="Display label for Arm A")
+    pcmp.add_argument("--label-b", dest="label_b", help="Display label for Arm B")
+    pcmp.add_argument("--md", action="store_true", help="Print Markdown report instead of ASCII table")
+    pcmp.add_argument("--json", action="store_true", help="Print strict finite JSON report to stdout")
+    pcmp.add_argument("--out", help="Optional path to save JSON (or .md with --md) comparison report")
+    pcmp.set_defaults(func=cmd_compare)
+
+    pcard = sub.add_parser(
+        "card",
+        help="Zero-dependency 880x440 pure-SVG benchmark scorecard renderer (light/dark Okabe-Ito theme)",
+    )
+    pcard.add_argument("report", help="Path to bench-api, compare, autopilot, fit, or tier_b_probe JSON report")
+    pcard.add_argument("--out", help="Output path for SVG scorecard (prints SVG to stdout if omitted)")
+    pcard.add_argument("--title", help="Optional custom scorecard title")
+    pcard.add_argument("--theme", choices=["light", "dark"], default="light", help="Color theme (default: light)")
+    pcard.set_defaults(func=cmd_card)
 
     return p
 

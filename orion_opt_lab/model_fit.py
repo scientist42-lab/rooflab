@@ -19,14 +19,19 @@ Ceiling`, pure-ASCII Glass-Box Fit Table (<= 78 cols), and strict JSON
 
 from __future__ import annotations
 
+import inspect
+import io
 import json
 import math
 import os
 import re
 import struct
+import urllib.error
+import urllib.parse
+import urllib.request
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, BinaryIO, Sequence
+from typing import Any, BinaryIO, Callable, Sequence
 
 from .dag_solver import SiliconModel, predict_hybrid_step
 
@@ -43,9 +48,24 @@ KV_BPE: dict[str, float] = {
 
 QUANT_BYTES_PER_WEIGHT: dict[str, float] = {
     "F32": 4.0,
+    "FP32": 4.0,
     "F16": 2.0,
+    "FP16": 2.0,
     "BF16": 2.0,
     "F8_E4M3": 1.0,
+    "FP8": 1.0,
+    "INT8": 1.0,
+    "W8A16": 17.0 / 16.0,
+    "GPTQ8": 17.0 / 16.0,
+    "MLX8": 17.0 / 16.0,
+    "BNB8": 1.05,
+    "AWQ": 9.0 / 16.0,
+    "AWQ4": 9.0 / 16.0,
+    "GPTQ4": 9.0 / 16.0,
+    "W4A16": 9.0 / 16.0,
+    "BNB4": 9.0 / 16.0,
+    "MLX4": 9.0 / 16.0,
+    "INT4": 9.0 / 16.0,
     "Q8_0": 34.0 / 32.0,
     "Q6_K": 210.0 / 256.0,
     "Q5_K": 176.0 / 256.0,
@@ -190,6 +210,15 @@ class FitModelSpec:
     vision_projector_mib: float = 0.0
     shard_count: int = 1
     is_mla: bool = False
+    kv_lora_rank: int = 0
+
+    @property
+    def n_experts(self) -> int:
+        return self.expert_count
+
+    @property
+    def active_experts(self) -> int:
+        return self.experts_active
 
     @property
     def is_sparse_moe(self) -> bool:
@@ -1024,7 +1053,19 @@ def _read_str(f: BinaryIO) -> str:
     return _read_exact(f, slen).decode("utf-8", errors="replace")
 
 
-def _read_kv_val(f: BinaryIO, vtype: int) -> Any:
+def _skip_exact(f: BinaryIO, n: int, *, total_len: int | None = None) -> None:
+    if n < 0:
+        raise ValueError(f"Negative GGUF skip size: {n}")
+    if n == 0:
+        return
+    if total_len is not None:
+        cur = f.tell()
+        if cur + n > total_len:
+            raise EOFError(f"Truncated GGUF stream (seek +{n}B past {total_len}B)")
+    f.seek(n, os.SEEK_CUR)
+
+
+def _read_kv_val(f: BinaryIO, vtype: int, *, total_len: int | None = None) -> Any:
     if vtype in _SCALAR_FMT:
         fmt, sz = _SCALAR_FMT[vtype]
         return struct.unpack(fmt, _read_exact(f, sz))[0]
@@ -1036,15 +1077,15 @@ def _read_kv_val(f: BinaryIO, vtype: int) -> Any:
             fmt, sz = _SCALAR_FMT[et]
             if cnt <= 256:
                 return list(struct.unpack("<" + fmt[1] * cnt, _read_exact(f, cnt * sz)))
-            f.seek(cnt * sz, os.SEEK_CUR)
+            _skip_exact(f, cnt * sz, total_len=total_len)
             return None
         if et == 8:
             for _ in range(cnt):
                 (slen,) = struct.unpack("<Q", _read_exact(f, 8))
-                f.seek(slen, os.SEEK_CUR)
+                _skip_exact(f, slen, total_len=total_len)
             return None
         for _ in range(cnt):
-            _read_kv_val(f, et)
+            _read_kv_val(f, et, total_len=total_len)
         return None
     raise ValueError(f"Unsupported GGUF value type: {vtype}")
 
@@ -1058,25 +1099,40 @@ def _is_projector_tensor(tname: str) -> bool:
     )
 
 
-def _parse_single_gguf_raw(path: Path) -> dict[str, Any]:
-    """Pure-stdlib GGUF v2/v3 header + tensor table parser returning raw metadata & byte sums."""
-    with path.open("rb") as f:
-        if _read_exact(f, 4) != _GGUF_MAGIC:
-            raise ValueError(f"Not a valid GGUF file: {path.name}")
-        version, tensor_count, kv_count = struct.unpack("<IQQ", _read_exact(f, 20))
-        if version not in (2, 3):
-            raise ValueError(f"Unsupported GGUF version: {version}")
-        meta: dict[str, Any] = {}
+def _parse_gguf_stream(
+    f: BinaryIO,
+    *,
+    total_len: int | None,
+    source_label: str,
+    file_bytes: int | None = None,
+    allow_partial_header: bool = False,
+    remote_total_bytes: int | None = None,
+) -> dict[str, Any]:
+    """Pure-stdlib GGUF v2/v3 header + tensor table parser on any seekable BinaryIO stream."""
+    if _read_exact(f, 4) != _GGUF_MAGIC:
+        raise ValueError(f"Not a valid GGUF file: {source_label}")
+    version, tensor_count, kv_count = struct.unpack("<IQQ", _read_exact(f, 20))
+    if version not in (2, 3):
+        raise ValueError(f"Unsupported GGUF version: {version}")
+    if tensor_count > 500000 or kv_count > 500000:
+        raise ValueError(f"Unreasonable GGUF header counts: tensors={tensor_count}, kvs={kv_count}")
+
+    meta: dict[str, Any] = {}
+    dtype_bytes: dict[str, int] = {}
+    total_b = emb_b = exp_b = proj_b = total_params = 0
+    partial_header = False
+
+    try:
         for _ in range(kv_count):
             k = _read_str(f)
             (vt,) = struct.unpack("<I", _read_exact(f, 4))
-            meta[k] = _read_kv_val(f, vt)
+            meta[k] = _read_kv_val(f, vt, total_len=total_len)
 
-        dtype_bytes: dict[str, int] = {}
-        total_b = emb_b = exp_b = proj_b = total_params = 0
         for _ in range(tensor_count):
             tname = _read_str(f)
             (ndims,) = struct.unpack("<I", _read_exact(f, 4))
+            if ndims > 16:
+                raise ValueError(f"Unreasonable GGUF tensor ndims={ndims} for {tname}")
             dims = struct.unpack("<" + "Q" * ndims, _read_exact(f, 8 * ndims))
             tid, _offset = struct.unpack("<IQ", _read_exact(f, 12))
             t_label, blk_sz, t_sz = _GGML_TYPES.get(tid, (f"UNKNOWN_{tid}", 1, 0))
@@ -1094,9 +1150,25 @@ def _parse_single_gguf_raw(path: Path) -> dict[str, Any]:
                 emb_b += nb
             elif "_exps" in low:
                 exp_b += nb
+    except EOFError:
+        if (
+            allow_partial_header
+            and remote_total_bytes is not None
+            and total_len is not None
+            and remote_total_bytes > total_len
+            and "general.architecture" in meta
+        ):
+            partial_header = True
+        else:
+            raise
 
+    eff_file_bytes = int(
+        remote_total_bytes
+        if remote_total_bytes is not None
+        else (file_bytes if file_bytes is not None else (total_len or total_b))
+    )
     return {
-        "path": path,
+        "source_label": source_label,
         "meta": meta,
         "dtype_bytes": dtype_bytes,
         "total_b": total_b,
@@ -1104,19 +1176,36 @@ def _parse_single_gguf_raw(path: Path) -> dict[str, Any]:
         "exp_b": exp_b,
         "proj_b": proj_b,
         "total_params": total_params,
-        "file_bytes": path.stat().st_size,
+        "file_bytes": eff_file_bytes,
+        "partial_header": partial_header,
     }
 
 
-def _aggregate_gguf_shards(
-    shards: Sequence[Path],
+def _parse_single_gguf_raw(path: Path) -> dict[str, Any]:
+    """Pure-stdlib GGUF v2/v3 header + tensor table parser returning raw metadata & byte sums."""
+    fsize = path.stat().st_size
+    with path.open("rb") as f:
+        parsed = _parse_gguf_stream(
+            f,
+            total_len=fsize,
+            source_label=path.name,
+            file_bytes=fsize,
+        )
+    parsed["path"] = path
+    return parsed
+
+
+def _build_fit_spec_from_parsed(
+    parsed_shards: Sequence[dict[str, Any]],
     *,
-    mmproj_path: Path | None = None,
+    default_stem: str,
+    source: str,
+    shard_count_override: int | None = None,
+    mm_parsed: dict[str, Any] | None = None,
 ) -> FitModelSpec:
-    """Aggregate one or more GGUF shard files (plus optional mmproj sidecar) into a FitModelSpec."""
-    parsed_shards = [_parse_single_gguf_raw(Path(s)) for s in shards]
+    """Build a FitModelSpec from one or more parsed GGUF header/tensor dicts."""
     if not parsed_shards:
-        raise ValueError("No GGUF shards supplied")
+        raise ValueError("No parsed GGUF shards supplied")
 
     meta: dict[str, Any] = {}
     dtype_bytes: dict[str, int] = {}
@@ -1134,17 +1223,12 @@ def _aggregate_gguf_shards(
         for t_lbl, nb in ps["dtype_bytes"].items():
             dtype_bytes[t_lbl] = dtype_bytes.get(t_lbl, 0) + int(nb)
 
-    if mmproj_path is not None and mmproj_path.is_file():
-        mm_parsed = _parse_single_gguf_raw(mmproj_path)
+    if mm_parsed is not None:
         mm_bytes = int(mm_parsed["total_b"]) or int(mm_parsed["file_bytes"])
         proj_b += mm_bytes
         total_b += mm_bytes
         total_params += int(mm_parsed["total_params"])
         total_file_bytes += int(mm_parsed["file_bytes"])
-
-    first_path = Path(shards[0])
-    m_shard = _RE_SHARD_GGUF.match(first_path.name)
-    default_stem = m_shard.group("base") if m_shard else first_path.stem
 
     arch = str(meta.get("general.architecture") or "unknown")
     model_name = str(meta.get("general.name") or default_stem)
@@ -1195,10 +1279,43 @@ def _aggregate_gguf_shards(
     proj_mib = proj_b / mib
     shared_mib = max(1.0, total_mib - emb_mib - exp_mib)
     dom_quant = max(dtype_bytes.items(), key=lambda kv: kv[1])[0] if dtype_bytes else "Q4_K"
+    if not dtype_bytes:
+        ft = meta.get("general.file_type")
+        _ft_map = {
+            0: "F32",
+            1: "F16",
+            2: "Q4_0",
+            3: "Q4_1",
+            7: "Q8_0",
+            10: "Q2_K",
+            11: "Q3_K",
+            12: "Q3_K",
+            13: "Q3_K",
+            14: "Q4_K_S",
+            15: "Q4_K_M",
+            16: "Q5_K",
+            17: "Q5_K",
+            18: "Q6_K",
+            30: "BF16",
+        }
+        if isinstance(ft, int) and ft in _ft_map:
+            dom_quant = _ft_map[ft]
+        else:
+            q_match = re.search(
+                r"(IQ[1-4]_[A-Z0-9]+|TQ[12]_0|MXFP4|NVFP4|Q[1-8]_[A-Z0-9_]+|BF16|F16|F32)",
+                default_stem.upper(),
+            )
+            if q_match:
+                dom_quant = q_match.group(1)
+
     is_q35 = "qwen35" in arch.lower() or "lfm2" in arch.lower()
     n_kv = max(1, n_layers - int(round(n_layers * 0.75))) if is_q35 else n_layers
     n_swa = int(round(n_kv * (5.0 / 6.0))) if (swa > 0 and n_kv >= 6) else 0
-    params_b = round(total_params / 1e9, 2) if total_params > 0 else round(total_mib / 600.0, 2)
+    if total_params > 0:
+        params_b = round(total_params / 1e9, 2)
+    else:
+        bpw_est = QUANT_BYTES_PER_WEIGHT.get(dom_quant.upper(), 0.62)
+        params_b = round(((total_mib * mib) / max(0.15, bpw_est)) / 1e9, 2)
     gamma = float(_EMPIRICAL_MRC_GAMMA.get(arch.lower(), 0.31))
 
     return FitModelSpec(
@@ -1220,10 +1337,34 @@ def _aggregate_gguf_shards(
         d_model=d_model,
         native_ctx=native_ctx,
         mrc_gamma=gamma,
-        source=first_path.name,
+        source=source,
         vision_projector_mib=round(proj_mib, 2),
-        shard_count=len(parsed_shards),
+        shard_count=int(shard_count_override if shard_count_override is not None else len(parsed_shards)),
         is_mla=is_mla,
+        kv_lora_rank=kv_lora_rank,
+    )
+
+
+def _aggregate_gguf_shards(
+    shards: Sequence[Path],
+    *,
+    mmproj_path: Path | None = None,
+) -> FitModelSpec:
+    """Aggregate one or more GGUF shard files (plus optional mmproj sidecar) into a FitModelSpec."""
+    parsed_shards = [_parse_single_gguf_raw(Path(s)) for s in shards]
+    if not parsed_shards:
+        raise ValueError("No GGUF shards supplied")
+
+    mm_parsed = _parse_single_gguf_raw(mmproj_path) if (mmproj_path is not None and mmproj_path.is_file()) else None
+    first_path = Path(shards[0])
+    m_shard = _RE_SHARD_GGUF.match(first_path.name)
+    default_stem = m_shard.group("base") if m_shard else first_path.stem
+
+    return _build_fit_spec_from_parsed(
+        parsed_shards,
+        default_stem=default_stem,
+        source=first_path.name,
+        mm_parsed=mm_parsed,
     )
 
 
@@ -1321,17 +1462,681 @@ def scan_models_dir(models_dir: str | Path, *, recursive: bool = True) -> list[F
 scan_gguf_dir = scan_models_dir
 
 
+_MAX_REMOTE_GGUF_INITIAL_BYTES = 256 * 1024
+_MAX_REMOTE_GGUF_BYTES = 2 * 1024 * 1024
+_MAX_REMOTE_CONFIG_BYTES = 64 * 1024
+_MAX_REMOTE_INDEX_BYTES = 2 * 1024 * 1024
+_HF_HTTP_TIMEOUT_S = 20.0
+
+
+def _parse_hf_uri(hf_uri: str) -> dict[str, str]:
+    """Parse hf://org/repo[/file], hf://org/repo@rev[/file], or HuggingFace/HTTP URLs."""
+    raw = str(hf_uri).strip()
+    if not raw:
+        raise ValueError("Empty HF URI")
+
+    if raw.startswith("hf://"):
+        body = raw[len("hf://") :]
+        if "?" in body:
+            body, _query = body.split("?", 1)
+        body = body.strip("/")
+        parts = [p for p in body.split("/") if p]
+        if len(parts) < 2:
+            raise ValueError(f"Invalid hf:// URI (expected hf://<org>/<repo>[/<path>]): {hf_uri!r}")
+        org = parts[0]
+        repo_part = parts[1]
+        if "@" in repo_part:
+            repo, rev = repo_part.split("@", 1)
+        else:
+            repo, rev = repo_part, "main"
+        if not org or not repo:
+            raise ValueError(f"Invalid hf:// URI (missing org or repo): {hf_uri!r}")
+        subpath = "/".join(parts[2:])
+        base_resolve = f"https://huggingface.co/{org}/{repo}/resolve/{rev}"
+        return {
+            "org": org,
+            "repo": repo,
+            "rev": rev,
+            "subpath": subpath,
+            "base_resolve": base_resolve,
+            "resolve_url": f"{base_resolve}/{subpath}" if subpath else base_resolve,
+            "is_hf": "1",
+        }
+
+    parsed = urllib.parse.urlsplit(raw)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"Unsupported HF URI or URL (expected hf:// or http(s)://): {hf_uri!r}")
+
+    host_low = parsed.netloc.lower()
+    path_parts = [p for p in parsed.path.split("/") if p]
+    if host_low in ("huggingface.co", "www.huggingface.co", "hf.co", "www.hf.co"):
+        if len(path_parts) < 2:
+            raise ValueError(f"Invalid HuggingFace URL (missing org/repo): {hf_uri!r}")
+        org, repo = path_parts[0], path_parts[1]
+        if len(path_parts) >= 4 and path_parts[2] in ("resolve", "blob", "raw", "tree"):
+            rev = path_parts[3]
+            subpath = "/".join(path_parts[4:])
+        else:
+            rev = "main"
+            subpath = "/".join(path_parts[2:])
+        base_resolve = f"{parsed.scheme}://{parsed.netloc}/{org}/{repo}/resolve/{rev}"
+        return {
+            "org": org,
+            "repo": repo,
+            "rev": rev,
+            "subpath": subpath,
+            "base_resolve": base_resolve,
+            "resolve_url": f"{base_resolve}/{subpath}" if subpath else base_resolve,
+            "is_hf": "1",
+        }
+
+    clean_path = parsed.path.rstrip("/")
+    base_url = f"{parsed.scheme}://{parsed.netloc}{clean_path}"
+    filename = path_parts[-1] if path_parts else ""
+    repo_guess = path_parts[-2] if (filename == "config.json" and len(path_parts) >= 2) else (filename or parsed.netloc)
+    return {
+        "org": "",
+        "repo": repo_guess,
+        "rev": "main",
+        "subpath": filename,
+        "base_resolve": base_url.rsplit("/", 1)[0] if filename == "config.json" else base_url,
+        "resolve_url": raw,
+        "is_hf": "",
+    }
+
+
+def _parse_content_range_total(header_val: str | None) -> int | None:
+    if not header_val:
+        return None
+    m = re.search(r"/(\d+)\s*$", header_val.strip())
+    if m:
+        try:
+            val = int(m.group(1))
+            return val if val > 0 else None
+        except ValueError:
+            return None
+    return None
+
+
+def _default_range_fetcher(url: str, start: int, end: int) -> tuple[bytes, int | None]:
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Range": f"bytes={int(start)}-{int(end)}",
+            "Accept-Encoding": "identity",
+            "User-Agent": "rooflab/0.2",
+        },
+        method="GET",
+    )
+    max_len = max(1, int(end) - int(start) + 1)
+    with urllib.request.urlopen(req, timeout=_HF_HTTP_TIMEOUT_S) as resp:
+        data = resp.read(max_len)
+        total = _parse_content_range_total(resp.headers.get("Content-Range"))
+        if total is None:
+            cl = resp.headers.get("Content-Length") or resp.headers.get("X-Linked-Size")
+            if cl and getattr(resp, "status", 200) == 200:
+                try:
+                    total = int(cl)
+                except ValueError:
+                    total = None
+        return data, total
+
+
+def _default_head_content_length(url: str) -> int | None:
+    req = urllib.request.Request(
+        url,
+        headers={"Accept-Encoding": "identity", "User-Agent": "rooflab/0.2"},
+        method="HEAD",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=_HF_HTTP_TIMEOUT_S) as resp:
+            for hname in ("X-Linked-Size", "Content-Length"):
+                val = resp.headers.get(hname)
+                if val:
+                    try:
+                        n = int(val)
+                        if n > 0:
+                            return n
+                    except ValueError:
+                        pass
+    except Exception:
+        pass
+    try:
+        _, total = _default_range_fetcher(url, 0, 0)
+        return total
+    except Exception:
+        return None
+
+
+def _default_http_fetcher(url: str, max_bytes: int) -> bytes:
+    req = urllib.request.Request(
+        url,
+        headers={"Accept-Encoding": "identity", "User-Agent": "rooflab/0.2"},
+        method="GET",
+    )
+    with urllib.request.urlopen(req, timeout=_HF_HTTP_TIMEOUT_S) as resp:
+        raw = resp.read(max_bytes + 1)
+        if len(raw) > max_bytes:
+            raise ValueError(f"Remote metadata exceeds {max_bytes}B cap: {url}")
+        return raw
+
+
+def _invoke_range_fetcher(
+    fetcher: Callable[..., Any],
+    url: str,
+    start: int,
+    end: int,
+) -> tuple[bytes, int | None, bool]:
+    """Call range_fetcher(url, start, end) returning (bytes, total_size_or_None, has_total_tuple)."""
+    res = fetcher(url, start, end)
+    if isinstance(res, tuple):
+        if len(res) < 2:
+            raise ValueError("range_fetcher tuple must be (bytes, total_size_or_None)")
+        data = bytes(res[0])
+        tot = int(res[1]) if res[1] is not None else None
+        return data, tot, True
+    if isinstance(res, (bytes, bytearray, memoryview)):
+        return bytes(res), None, False
+    raise TypeError(f"range_fetcher returned unsupported type: {type(res).__name__}")
+
+
+def _invoke_http_fetcher(fetcher: Callable[..., Any], url: str, max_bytes: int) -> Any:
+    """Invoke http_fetcher(url, max_bytes) or 1-arg http_fetcher(url)."""
+    try:
+        sig = inspect.signature(fetcher)
+        params = [
+            p
+            for p in sig.parameters.values()
+            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.VAR_POSITIONAL)
+        ]
+        if len(params) == 1 and params[0].kind != inspect.Parameter.VAR_POSITIONAL:
+            return fetcher(url)
+    except (TypeError, ValueError):
+        pass
+    try:
+        return fetcher(url, max_bytes)
+    except TypeError:
+        return fetcher(url)
+
+
+def _decode_json_payload(payload: Any, *, source: str) -> dict[str, Any]:
+    if isinstance(payload, dict):
+        return payload
+    if isinstance(payload, (bytes, bytearray, memoryview)):
+        payload = bytes(payload).decode("utf-8")
+    if isinstance(payload, str):
+        parsed = json.loads(payload)
+        if not isinstance(parsed, dict):
+            raise ValueError(f"Expected JSON object from {source}, got {type(parsed).__name__}")
+        return parsed
+    raise TypeError(f"Unsupported HTTP payload type from {source}: {type(payload).__name__}")
+
+
+def inspect_remote_hf_gguf(
+    hf_uri: str,
+    *,
+    range_fetcher: Callable[..., Any] | None = None,
+    head_fetcher: Callable[[str], int | None] | None = None,
+) -> FitModelSpec:
+    """Inspect a remote hf:// or HTTPS GGUF via HTTP Range requests (<= 2 MiB header read)."""
+    info = _parse_hf_uri(hf_uri)
+    resolve_url = info["resolve_url"]
+    subpath = info["subpath"] or urllib.parse.urlsplit(resolve_url).path.rsplit("/", 1)[-1]
+    filename = subpath.rsplit("/", 1)[-1] if subpath else ""
+    if not filename or not filename.lower().endswith(".gguf"):
+        raise ValueError(f"Remote GGUF URI must point to a .gguf file: {hf_uri!r}")
+
+    fetcher = range_fetcher if range_fetcher is not None else _default_range_fetcher
+    supports_total_tuple = range_fetcher is None
+
+    def _fetch_and_parse(url: str, label: str) -> tuple[dict[str, Any], int | None]:
+        nonlocal supports_total_tuple
+        chunk_size = _MAX_REMOTE_GGUF_INITIAL_BYTES
+        prev_len = -1
+        last_err: Exception | None = None
+        remote_total: int | None = None
+        while chunk_size <= _MAX_REMOTE_GGUF_BYTES:
+            buf, r_tot, has_tuple = _invoke_range_fetcher(fetcher, url, 0, chunk_size - 1)
+            if has_tuple:
+                supports_total_tuple = True
+            if r_tot is not None:
+                remote_total = r_tot
+            is_last_step = (chunk_size * 2) > _MAX_REMOTE_GGUF_BYTES
+            try:
+                parsed = _parse_gguf_stream(
+                    io.BytesIO(buf),
+                    total_len=len(buf),
+                    source_label=label,
+                    file_bytes=remote_total if remote_total is not None else len(buf),
+                    allow_partial_header=is_last_step,
+                    remote_total_bytes=remote_total,
+                )
+                return parsed, remote_total
+            except EOFError as exc:
+                last_err = exc
+                if len(buf) == prev_len or len(buf) < chunk_size:
+                    break
+                if remote_total is not None and len(buf) >= remote_total:
+                    break
+                prev_len = len(buf)
+                chunk_size *= 2
+        assert last_err is not None
+        raise last_err
+
+    parsed_main, main_remote_total = _fetch_and_parse(resolve_url, filename)
+    m_shard = _RE_SHARD_GGUF.match(filename)
+    shard_count = int(m_shard.group("total")) if m_shard is not None else 1
+    default_stem = m_shard.group("base") if m_shard is not None else filename[:-5]
+
+    if m_shard is not None and shard_count > 1:
+        base_name = m_shard.group("base")
+        idx_width = len(m_shard.group("idx"))
+        total_str = m_shard.group("total")
+        url_dir = resolve_url.rsplit("/", 1)[0]
+        shard_urls = [
+            f"{url_dir}/{base_name}-{i:0{idx_width}d}-of-{total_str}.gguf"
+            for i in range(1, shard_count + 1)
+        ]
+
+        # If user pointed to shard > 1 and it lacks architecture KV keys, fetch shard 1 metadata too.
+        if int(m_shard.group("idx")) != 1 and "general.architecture" not in parsed_main["meta"]:
+            try:
+                parsed_s1, s1_tot = _fetch_and_parse(shard_urls[0], f"{base_name}-00001-of-{total_str}.gguf")
+                for k, v in parsed_s1["meta"].items():
+                    if k not in parsed_main["meta"] or parsed_main["meta"][k] is None:
+                        parsed_main["meta"][k] = v
+                if main_remote_total is None and s1_tot is not None:
+                    main_remote_total = s1_tot
+            except Exception:
+                pass
+
+        # Sum HEAD Content-Length across all N shards if available
+        shard_lengths: list[int] = []
+        cur_idx = int(m_shard.group("idx"))
+        for i, s_url in enumerate(shard_urls, start=1):
+            slen: int | None = None
+            if head_fetcher is not None:
+                try:
+                    slen = head_fetcher(s_url)
+                except Exception:
+                    slen = None
+            elif range_fetcher is None:
+                slen = _default_head_content_length(s_url)
+            elif supports_total_tuple:
+                if i == cur_idx and main_remote_total is not None:
+                    slen = main_remote_total
+                else:
+                    try:
+                        _, s_tot, _ = _invoke_range_fetcher(fetcher, s_url, 0, 0)
+                        slen = s_tot
+                    except Exception:
+                        slen = None
+            if slen is None or int(slen) <= 0:
+                shard_lengths = []
+                break
+            shard_lengths.append(int(slen))
+
+        if len(shard_lengths) == shard_count:
+            total_head_bytes = sum(shard_lengths)
+            if total_head_bytes > int(parsed_main["total_b"]):
+                old_total_b = int(parsed_main["total_b"])
+                if old_total_b > 0:
+                    extra_b = total_head_bytes - old_total_b
+                    non_emb = max(1, old_total_b - int(parsed_main["emb_b"]) - int(parsed_main["proj_b"]))
+                    exp_frac = max(0.0, min(1.0, float(parsed_main["exp_b"]) / float(non_emb)))
+                    parsed_main["exp_b"] = int(parsed_main["exp_b"]) + int(round(extra_b * exp_frac))
+                    parsed_main["total_params"] = int(
+                        round(float(parsed_main["total_params"]) * (float(total_head_bytes) / float(old_total_b)))
+                    )
+                parsed_main["total_b"] = total_head_bytes
+                parsed_main["file_bytes"] = total_head_bytes
+
+    return _build_fit_spec_from_parsed(
+        [parsed_main],
+        default_stem=default_stem,
+        source=str(hf_uri).strip(),
+        shard_count_override=shard_count,
+    )
+
+
+def _extract_hf_quant_and_bpw(cfg: dict[str, Any], text_cfg: dict[str, Any]) -> tuple[str, float, bool]:
+    """Extract (quant_label, bytes_per_weight, is_mlx) from HF config.json."""
+    qcfg = cfg.get("quantization_config") or text_cfg.get("quantization_config")
+    mlx_qcfg = cfg.get("quantization") if isinstance(cfg.get("quantization"), dict) else None
+    is_mlx = mlx_qcfg is not None and "bits" in mlx_qcfg
+
+    if is_mlx and mlx_qcfg is not None:
+        bits = int(mlx_qcfg.get("bits") or 4)
+        q_lbl = f"MLX{bits}"
+        bpw = QUANT_BYTES_PER_WEIGHT.get(q_lbl, (bits / 8.0) * 1.125)
+        return q_lbl, bpw, True
+
+    if isinstance(qcfg, dict) and qcfg:
+        qmethod = str(qcfg.get("quant_method") or qcfg.get("format") or "").strip().lower()
+        bits_raw = qcfg.get("bits") or qcfg.get("w_bit") or qcfg.get("weight_bits")
+        bits = int(bits_raw) if bits_raw is not None else 0
+
+        if "awq" in qmethod:
+            bits = bits or 4
+            q_lbl = "AWQ" if bits == 4 else f"AWQ{bits}"
+            return q_lbl, QUANT_BYTES_PER_WEIGHT.get(q_lbl, (bits / 8.0) * 1.125), False
+        if "gptq" in qmethod:
+            bits = bits or 4
+            q_lbl = f"GPTQ{bits}"
+            return q_lbl, QUANT_BYTES_PER_WEIGHT.get(q_lbl, (bits / 8.0) * 1.125), False
+        if "fp8" in qmethod or "f8" in qmethod:
+            return "FP8", 1.0, False
+        if "compressed-tensors" in qmethod:
+            groups = qcfg.get("config_groups")
+            if isinstance(groups, dict):
+                for grp in groups.values():
+                    if isinstance(grp, dict) and isinstance(grp.get("weights"), dict):
+                        wcfg = grp["weights"]
+                        nbits = int(wcfg.get("num_bits") or 8)
+                        wtype = str(wcfg.get("type") or "").lower()
+                        if "float" in wtype and nbits == 8:
+                            return "FP8", 1.0, False
+                        if nbits == 4:
+                            return "W4A16", QUANT_BYTES_PER_WEIGHT["W4A16"], False
+                        if nbits == 8:
+                            return "W8A16", QUANT_BYTES_PER_WEIGHT["W8A16"], False
+            return "W8A16", QUANT_BYTES_PER_WEIGHT["W8A16"], False
+        if "bitsandbytes" in qmethod or qcfg.get("load_in_4bit") or qcfg.get("load_in_8bit"):
+            if qcfg.get("load_in_4bit") or bits == 4:
+                return "BNB4", QUANT_BYTES_PER_WEIGHT["BNB4"], False
+            return "BNB8", QUANT_BYTES_PER_WEIGHT["BNB8"], False
+        if bits in (4, 8):
+            q_lbl = f"INT{bits}"
+            return q_lbl, QUANT_BYTES_PER_WEIGHT.get(q_lbl, bits / 8.0), False
+
+    raw_dtype = str(text_cfg.get("torch_dtype") or cfg.get("torch_dtype") or text_cfg.get("dtype") or cfg.get("dtype") or "bfloat16").lower()
+    if "float8" in raw_dtype or "fp8" in raw_dtype or "f8_e4m3" in raw_dtype:
+        return "FP8", 1.0, False
+    if "bfloat16" in raw_dtype or "bf16" in raw_dtype:
+        return "BF16", 2.0, False
+    if "float16" in raw_dtype or "fp16" in raw_dtype:
+        return "F16", 2.0, False
+    if "float32" in raw_dtype or "fp32" in raw_dtype:
+        return "F32", 4.0, False
+    return "BF16", 2.0, False
+
+
+def inspect_remote_hf_safetensors(
+    hf_uri: str,
+    *,
+    http_fetcher: Callable[..., Any] | None = None,
+) -> FitModelSpec:
+    """Inspect a remote HuggingFace safetensors/vLLM/SGLang/MLX repo via config.json + optional index.json."""
+    info = _parse_hf_uri(hf_uri)
+    subpath = info["subpath"].strip("/")
+    base_resolve = info["base_resolve"].rstrip("/")
+    if info["is_hf"]:
+        if subpath and not subpath.endswith(".json"):
+            prefix = f"{base_resolve}/{subpath}"
+        else:
+            prefix = base_resolve
+        config_url = f"{prefix}/config.json"
+        index_url = f"{prefix}/model.safetensors.index.json"
+        single_st_url = f"{prefix}/model.safetensors"
+    else:
+        if info["resolve_url"].endswith("/config.json"):
+            config_url = info["resolve_url"]
+            prefix = config_url.rsplit("/", 1)[0]
+        else:
+            prefix = base_resolve
+            config_url = f"{prefix}/config.json"
+        index_url = f"{prefix}/model.safetensors.index.json"
+        single_st_url = f"{prefix}/model.safetensors"
+
+    fetcher = http_fetcher if http_fetcher is not None else _default_http_fetcher
+    cfg = _decode_json_payload(
+        _invoke_http_fetcher(fetcher, config_url, _MAX_REMOTE_CONFIG_BYTES),
+        source=config_url,
+    )
+
+    index_data: dict[str, Any] | None = None
+    try:
+        idx_raw = _invoke_http_fetcher(fetcher, index_url, _MAX_REMOTE_INDEX_BYTES)
+        if idx_raw:
+            index_data = _decode_json_payload(idx_raw, source=index_url)
+    except (FileNotFoundError, KeyError, urllib.error.HTTPError, urllib.error.URLError):
+        index_data = None
+
+    text_cfg = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else {}
+    vis_cfg = cfg.get("vision_config") if isinstance(cfg.get("vision_config"), dict) else {}
+
+    def _cfg_get(key: str, default: Any = None) -> Any:
+        if key in text_cfg and text_cfg[key] is not None:
+            return text_cfg[key]
+        if key in cfg and cfg[key] is not None:
+            return cfg[key]
+        return default
+
+    def _cfg_int(key: str, default: int = 0) -> int:
+        val = _cfg_get(key, None)
+        if val is None or isinstance(val, bool):
+            return default
+        try:
+            return int(val)
+        except (TypeError, ValueError):
+            return default
+
+    arch_list = cfg.get("architectures") if isinstance(cfg.get("architectures"), list) else []
+    arch_raw = str(_cfg_get("model_type") or (arch_list[0] if arch_list else "llama")).strip()
+    arch_low = arch_raw.lower()
+
+    model_name = str(info["repo"] or arch_raw or "hf-model")
+    d_model = max(256, _cfg_int("hidden_size", 0) or _cfg_int("d_model", 0) or _cfg_int("n_embd", 4096))
+    n_layers = max(1, _cfg_int("num_hidden_layers", 0) or _cfg_int("n_layer", 0) or _cfg_int("num_layers", 32))
+    n_heads = max(1, _cfg_int("num_attention_heads", 0) or _cfg_int("n_head", 32))
+    n_kv_heads = max(1, _cfg_int("num_key_value_heads", 0) or n_heads)
+    head_dim = max(32, _cfg_int("head_dim", 0) or (d_model // max(1, n_heads)))
+    has_explicit_ffn = (_cfg_int("intermediate_size", 0) > 0) or (_cfg_int("moe_intermediate_size", 0) > 0)
+    inter_size = _cfg_int("intermediate_size", 0) or (d_model * 4)
+    has_explicit_vocab = _cfg_int("vocab_size", 0) > 0
+    vocab_size = _cfg_int("vocab_size", 32000)
+    native_ctx = max(
+        8192,
+        _cfg_int("max_position_embeddings", 0) or _cfg_int("max_seq_len", 0) or _cfg_int("seq_length", 32768) or 32768,
+    )
+
+    kv_lora_rank = _cfg_int("kv_lora_rank", 0)
+    qk_rope_head_dim = _cfg_int("qk_rope_head_dim", 0) or _cfg_int("rope_head_dim", 0)
+    is_mla = kv_lora_rank > 0
+    if is_mla:
+        kv_elems = max(1, kv_lora_rank + max(0, qk_rope_head_dim))
+    else:
+        kv_elems = max(128, n_kv_heads * head_dim * 2)
+
+    n_exp = (
+        _cfg_int("num_local_experts", 0)
+        or _cfg_int("n_routed_experts", 0)
+        or _cfg_int("num_experts", 0)
+    )
+    k_act = (
+        _cfg_int("num_experts_per_tok", 0)
+        or _cfg_int("num_activated_experts", 0)
+        or _cfg_int("experts_per_token", 0)
+    )
+
+    layer_types = _cfg_get("layer_types")
+    swa = _cfg_int("sliding_window", 0)
+    use_swa = bool(_cfg_get("use_sliding_window", False))
+    if isinstance(layer_types, list) and layer_types:
+        lt_low = [str(x).lower() for x in layer_types]
+        n_swa = sum(1 for x in lt_low if "sliding" in x)
+        n_kv = sum(1 for x in lt_low if ("full_attention" in x or "sliding" in x))
+        if n_kv <= 0:
+            n_kv = sum(1 for x in lt_low if not any(tok in x for tok in ("linear", "ssm", "mamba", "conv")))
+        n_kv = max(1, n_kv)
+    else:
+        is_hybrid_lin = any(tok in arch_low for tok in ("qwen35", "qwen3_5", "lfm2"))
+        n_kv = max(1, n_layers - int(round(n_layers * 0.75))) if is_hybrid_lin else n_layers
+        is_gemma_swa = ("gemma" in arch_low and swa > 0) or use_swa
+        n_swa = int(round(n_kv * (5.0 / 6.0))) if (is_gemma_swa and swa > 0 and n_kv >= 6) else 0
+
+    quant_label, bpw, is_mlx = _extract_hf_quant_and_bpw(cfg, text_cfg)
+
+    # Analytical parameter estimate across embeddings, attention (MLA or GQA), FFN/MoE, and vision tower
+    tied = bool(_cfg_get("tie_word_embeddings", False))
+    emb_params = vocab_size * d_model * (1 if tied else 2)
+    if is_mla:
+        q_lora_rank = _cfg_int("q_lora_rank", 0)
+        qk_nope = _cfg_int("qk_nope_head_dim", 128)
+        v_head = _cfg_int("v_head_dim", 128)
+        if q_lora_rank > 0:
+            q_proj_p = d_model * q_lora_rank + q_lora_rank * n_heads * (qk_nope + max(0, qk_rope_head_dim))
+        else:
+            q_proj_p = d_model * n_heads * (qk_nope + max(0, qk_rope_head_dim))
+        kv_proj_p = d_model * (kv_lora_rank + max(0, qk_rope_head_dim)) + kv_lora_rank * n_heads * (qk_nope + v_head)
+        o_proj_p = n_heads * v_head * d_model
+        attn_per_layer = q_proj_p + kv_proj_p + o_proj_p
+    else:
+        q_dim = n_heads * head_dim
+        kv_dim = n_kv_heads * head_dim
+        attn_per_layer = d_model * q_dim + 2 * d_model * kv_dim + q_dim * d_model
+
+    first_k_dense = min(n_layers, max(0, _cfg_int("first_k_dense_replace", 0)))
+    moe_layers = max(0, n_layers - first_k_dense) if n_exp > 1 else 0
+    dense_layers = n_layers - moe_layers
+    moe_inter = _cfg_int("moe_intermediate_size", 0) or inter_size
+    n_shared_exp = _cfg_int("n_shared_experts", 0)
+    shared_exp_inter = _cfg_int("shared_expert_intermediate_size", 0) or (n_shared_exp * moe_inter)
+
+    dense_ffn_params = dense_layers * 3 * d_model * inter_size
+    routed_exp_params = moe_layers * n_exp * 3 * d_model * moe_inter
+    shared_exp_params = moe_layers * (3 * d_model * shared_exp_inter + d_model * n_exp)
+
+    vis_params = 0
+    if vis_cfg:
+        vh = int(vis_cfg.get("hidden_size") or 1152)
+        vd = int(vis_cfg.get("depth") or vis_cfg.get("num_hidden_layers") or 24)
+        vi = int(vis_cfg.get("intermediate_size") or (vh * 4))
+        vis_params = vd * (4 * vh * vh + 3 * vh * vi) + 4 * vh * d_model
+
+    lm_params = emb_params + n_layers * attn_per_layer + dense_ffn_params + routed_exp_params + shared_exp_params
+    total_params_est = lm_params + vis_params
+    vis_bpw = 2.0 if (vis_cfg and bpw < 2.0 and not is_mlx) else bpw
+
+    weight_map = index_data.get("weight_map") if (index_data and isinstance(index_data.get("weight_map"), dict)) else {}
+    shard_count = max(1, len({str(v) for v in weight_map.values() if v})) if weight_map else 1
+
+    index_total_size = 0
+    if index_data and isinstance(index_data.get("metadata"), dict):
+        try:
+            index_total_size = int(index_data["metadata"].get("total_size") or 0)
+        except (TypeError, ValueError):
+            index_total_size = 0
+
+    if index_total_size > 0:
+        total_weight_bytes = index_total_size
+    else:
+        head_st_bytes = _default_head_content_length(single_st_url) if http_fetcher is None else None
+        if head_st_bytes is not None and head_st_bytes > 0:
+            total_weight_bytes = head_st_bytes
+        else:
+            total_weight_bytes = int(round(lm_params * bpw + vis_params * vis_bpw))
+
+    mib = 1024.0 * 1024.0
+    total_mib = max(1.0, total_weight_bytes / mib)
+
+    if index_total_size > 0:
+        params_from_bytes = total_weight_bytes / max(0.25, bpw)
+        if has_explicit_ffn and has_explicit_vocab and total_params_est > 0:
+            rel_diff = abs(total_params_est * bpw - total_weight_bytes) / float(total_weight_bytes)
+            eff_params = total_params_est if rel_diff <= 0.35 else params_from_bytes
+        else:
+            eff_params = params_from_bytes
+    else:
+        eff_params = total_params_est
+    params_b = round(max(0.1, eff_params / 1e9), 2)
+
+    if vis_params > 0:
+        vis_mib_est = (vis_params * vis_bpw) / mib
+        proj_mib = round(min(total_mib * 0.45, vis_mib_est), 2)
+    elif weight_map:
+        vis_keys = sum(
+            1
+            for k in weight_map
+            if any(tok in str(k).lower() for tok in ("visual.", "vision_tower", "vision_model", "merger.", "multi_modal_projector"))
+        )
+        proj_mib = round(total_mib * (vis_keys / float(max(1, len(weight_map)))), 2) if vis_keys > 0 else 0.0
+    else:
+        proj_mib = 0.0
+
+    if n_exp > 1:
+        if weight_map:
+            exp_keys = sum(1 for k in weight_map if "experts" in str(k).lower() and "shared" not in str(k).lower())
+            exp_key_frac = exp_keys / float(max(1, len(weight_map)))
+        else:
+            exp_key_frac = 0.0
+        if routed_exp_params > 0 and has_explicit_ffn:
+            exp_frac = routed_exp_params / float(max(1, total_params_est))
+        elif exp_key_frac > 0.15:
+            exp_frac = max(0.75, min(0.95, exp_key_frac))
+        else:
+            exp_frac = 0.88
+        exp_mib = round(total_mib * max(0.35, min(0.96, exp_frac)), 2)
+    else:
+        exp_mib = 0.0
+
+    emb_frac = min(0.25, emb_params / float(max(1, total_params_est))) if has_explicit_vocab else 0.05
+    emb_mib = round(min(max(0.0, total_mib - exp_mib), total_mib * emb_frac), 2)
+    shared_mib = round(max(1.0, total_mib - emb_mib - exp_mib), 2)
+    gamma = float(_EMPIRICAL_MRC_GAMMA.get(arch_low, 0.31))
+
+    return FitModelSpec(
+        model_name=model_name,
+        quant=quant_label,
+        params_b=params_b,
+        total_weight_mib=round(total_mib, 2),
+        shared_weight_mib=shared_mib,
+        expert_weight_mib=exp_mib,
+        token_embd_mib=emb_mib,
+        architecture=arch_raw,
+        expert_count=n_exp,
+        experts_active=k_act,
+        n_layers=n_layers,
+        n_kv_layers=n_kv,
+        n_swa_layers=n_swa,
+        sliding_window=swa,
+        kv_elems_per_layer_per_token=kv_elems,
+        d_model=d_model,
+        native_ctx=native_ctx,
+        mrc_gamma=gamma,
+        source=str(hf_uri).strip(),
+        vision_projector_mib=proj_mib,
+        shard_count=shard_count,
+        is_mla=is_mla,
+        kv_lora_rank=kv_lora_rank,
+    )
+
+
+def inspect_remote_hf_model(
+    hf_uri: str,
+    *,
+    range_fetcher: Callable[..., Any] | None = None,
+    http_fetcher: Callable[..., Any] | None = None,
+    head_fetcher: Callable[[str], int | None] | None = None,
+) -> FitModelSpec:
+    """Inspect either a remote GGUF file URI or a remote safetensors/vLLM/SGLang/MLX repo URI."""
+    clean_no_q = str(hf_uri).strip().split("?", 1)[0].split("#", 1)[0].lower()
+    if clean_no_q.endswith(".gguf"):
+        return inspect_remote_hf_gguf(hf_uri, range_fetcher=range_fetcher, head_fetcher=head_fetcher)
+    return inspect_remote_hf_safetensors(hf_uri, http_fetcher=http_fetcher)
+
+
 def _normalize_quant_for_roofline(quant: str) -> str:
     q = quant.upper().strip()
     if q.startswith("Q4_K"):
         return "Q4_K"
     if q.startswith("Q6_K"):
         return "Q6_K"
-    if q.startswith("Q8"):
+    if q.startswith(("Q8", "FP8", "F8_", "GPTQ8", "BNB8", "MLX8", "W8A16", "INT8")):
         return "Q8_0"
-    if q.startswith(("Q4_0", "IQ4_", "MXFP4", "NVFP4")):
+    if q.startswith(("Q4_0", "IQ4_", "MXFP4", "NVFP4", "AWQ", "GPTQ4", "BNB4", "MLX4", "W4A16", "INT4")):
         return "Q4_0"
-    if q in ("F32", "FP32", "F16", "BF16", "F64"):
+    if q in ("F32", "FP32", "F16", "FP16", "BF16", "F64"):
         return "FP32"
     return "Q4_K"
 
@@ -1591,11 +2396,28 @@ def evaluate_model_fit(
     )
 
 
+def _normalize_hf_uris(hf_uris: Sequence[str] | str | None) -> list[str]:
+    if not hf_uris:
+        return []
+    raw_items = [hf_uris] if isinstance(hf_uris, str) else list(hf_uris)
+    out: list[str] = []
+    for item in raw_items:
+        for tok in str(item).split(","):
+            s = tok.strip()
+            if s:
+                out.append(s)
+    return out
+
+
 def run_fit_matrix(
     hardware: FitHardwareEnvelope | SiliconModel | str | Path = "p52",
     *,
     models_dir: str | Path | None = None,
     catalog: Sequence[FitModelSpec] | None = None,
+    hf_uris: Sequence[str] | str | None = None,
+    range_fetcher: Callable[..., Any] | None = None,
+    http_fetcher: Callable[..., Any] | None = None,
+    head_fetcher: Callable[[str], int | None] | None = None,
     kv_dtype: str = "q8_0",
     vram_usable_mib: float | None = None,
     host_ram_usable_mib: float | None = None,
@@ -1603,7 +2425,7 @@ def run_fit_matrix(
     runtime_overhead_mib: float | None = None,
     recursive: bool = True,
 ) -> dict[str, Any]:
-    """Evaluate local GGUF models or reference catalog against target hardware."""
+    """Evaluate local GGUF models, remote hf:// repos/GGUFs, or reference catalog against target hardware."""
     env = resolve_fit_hardware(
         hardware,
         vram_usable_mib=vram_usable_mib,
@@ -1611,12 +2433,39 @@ def run_fit_matrix(
         graph_vram_floor_mib=graph_vram_floor_mib,
         runtime_overhead_mib=runtime_overhead_mib,
     )
+    hf_list = _normalize_hf_uris(hf_uris)
     if catalog is not None:
         models = list(catalog)
         source_kind = "custom_catalog"
-    elif models_dir is not None:
-        models = scan_models_dir(models_dir, recursive=recursive)
-        source_kind = "models_dir"
+        if hf_list:
+            models.extend(
+                inspect_remote_hf_model(
+                    u,
+                    range_fetcher=range_fetcher,
+                    http_fetcher=http_fetcher,
+                    head_fetcher=head_fetcher,
+                )
+                for u in hf_list
+            )
+            source_kind = "custom_catalog+hf_remote"
+    elif models_dir is not None or hf_list:
+        models = []
+        kinds: list[str] = []
+        if models_dir is not None:
+            models.extend(scan_models_dir(models_dir, recursive=recursive))
+            kinds.append("models_dir")
+        if hf_list:
+            models.extend(
+                inspect_remote_hf_model(
+                    u,
+                    range_fetcher=range_fetcher,
+                    http_fetcher=http_fetcher,
+                    head_fetcher=head_fetcher,
+                )
+                for u in hf_list
+            )
+            kinds.append("hf_remote")
+        source_kind = "+".join(kinds)
     else:
         models = list(REFERENCE_FIT_CATALOG)
         source_kind = "reference_catalog"

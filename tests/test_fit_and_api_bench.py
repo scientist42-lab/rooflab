@@ -37,6 +37,9 @@ from orion_opt_lab.model_fit import (
     FIT_HARDWARE_PROFILES,
     FitModelSpec,
     fit_matrix_to_json,
+    inspect_remote_hf_gguf,
+    inspect_remote_hf_model,
+    inspect_remote_hf_safetensors,
     load_gguf_fit_spec,
     render_fit_table,
     resolve_fit_hardware,
@@ -702,6 +705,252 @@ class TestModelFitMatrix(unittest.TestCase):
             bw = benchmark_host_memory_gbs(array_mib=2, repeats=2)
             self.assertGreater(bw, 0.0)
 
+    def test_inspect_remote_hf_gguf_range_fetch_mla_multishard_and_growth(self) -> None:
+        def _pack_str(s: str) -> bytes:
+            b = s.encode("utf-8")
+            return struct.pack("<Q", len(b)) + b
+
+        # Build a synthetic DeepSeek-MLA MoE GGUF header > 256 KiB (~320 KiB) followed by dummy weights
+        # so range_fetcher must grow 256 KiB -> 512 KiB (< 2 MiB) and never download the weight tail.
+        kvs = [
+            ("general.architecture", 8, _pack_str("deepseek2")),
+            ("general.name", 8, _pack_str("DeepSeek-V3-Remote-MLA")),
+            ("deepseek2.block_count", 4, struct.pack("<I", 61)),
+            ("deepseek2.embedding_length", 4, struct.pack("<I", 7168)),
+            ("deepseek2.attention.head_count_kv", 4, struct.pack("<I", 128)),
+            ("deepseek2.attention.key_length", 4, struct.pack("<I", 192)),
+            ("deepseek2.attention.kv_lora_rank", 4, struct.pack("<I", 512)),
+            ("deepseek2.attention.qk_rope_head_dim", 4, struct.pack("<I", 64)),
+            ("deepseek2.expert_count", 4, struct.pack("<I", 256)),
+            ("deepseek2.expert_used_count", 4, struct.pack("<I", 8)),
+            ("deepseek2.context_length", 4, struct.pack("<I", 131072)),
+        ]
+        # Add dummy tensors so metadata exceeds 256 KiB (e.g. ~320 KiB), staying well under 2 MiB.
+        n_el_main = 1048576 * 256  # 144 MiB in Q4_K (tid=12)
+        tensors: list[tuple[str, tuple[int, ...], int]] = [
+            ("token_embd.weight", (4096, 4096), 12),
+            ("blk.0.attn_kv_a_mqa.weight", (n_el_main,), 12),
+            ("blk.0.ffn_gate_exps.weight", (n_el_main * 4,), 12),
+            ("vision.patch_embd.weight", (1048576,), 1),  # 2.0 MiB F16 projector
+        ]
+        for idx in range(7000):
+            tensors.append((f"blk.0.meta_pad_{idx:05d}.weight", (32,), 12))
+
+        buf = bytearray()
+        buf += b"GGUF"
+        buf += struct.pack("<IQQ", 3, len(tensors), len(kvs))
+        for k, vt, raw_v in kvs:
+            buf += _pack_str(k)
+            buf += struct.pack("<I", vt)
+            buf += raw_v
+        offset = 0
+        for tname, dims, tid in tensors:
+            buf += _pack_str(tname)
+            buf += struct.pack("<I", len(dims))
+            for d in dims:
+                buf += struct.pack("<Q", d)
+            buf += struct.pack("<IQ", tid, offset)
+            offset += 64
+        header_len = len(buf)
+        self.assertGreater(header_len, 256 * 1024)
+        self.assertLess(header_len, 512 * 1024)
+        # Pad simulated large file blob with 4 MiB tail that must never be fetched
+        full_blob = bytes(buf) + (b"\xAA" * (4 * 1024 * 1024))
+        total_remote_bytes = 2_147_483_648  # 2 GiB simulated shard size
+
+        range_calls: list[tuple[str, int, int]] = []
+
+        def _mock_range_fetcher(url: str, start: int, end: int) -> tuple[bytes, int]:
+            range_calls.append((url, start, end))
+            self.assertEqual(start, 0)
+            self.assertLess(end, 2 * 1024 * 1024)
+            return full_blob[start : end + 1], total_remote_bytes
+
+        with mock.patch.dict(sys.modules, {"numpy": None}):
+            spec = inspect_remote_hf_gguf(
+                "hf://unsloth/DeepSeek-V3-GGUF/DeepSeek-V3-Q4_K-00001-of-00003.gguf",
+                range_fetcher=_mock_range_fetcher,
+            )
+
+        # Must resolve HuggingFace URL, grow 256 KiB -> 512 KiB, and only probe 0-0 for shards 2 & 3
+        self.assertEqual(
+            range_calls[0],
+            ("https://huggingface.co/unsloth/DeepSeek-V3-GGUF/resolve/main/DeepSeek-V3-Q4_K-00001-of-00003.gguf", 0, 262143),
+        )
+        self.assertEqual(
+            range_calls[1],
+            ("https://huggingface.co/unsloth/DeepSeek-V3-GGUF/resolve/main/DeepSeek-V3-Q4_K-00001-of-00003.gguf", 0, 524287),
+        )
+        self.assertEqual(len(range_calls), 4)
+        self.assertEqual(spec.model_name, "DeepSeek-V3-Remote-MLA")
+        self.assertEqual(spec.quant, "Q4_K")
+        self.assertEqual(spec.n_layers, 61)
+        self.assertEqual(spec.n_experts, 256)
+        self.assertEqual(spec.active_experts, 8)
+        self.assertTrue(spec.is_mla)
+        self.assertEqual(spec.kv_lora_rank, 512)
+        self.assertEqual(spec.kv_elems_per_layer_per_token, 512 + 64)
+        self.assertAlmostEqual(spec.vision_projector_mib, 2.0, places=1)
+        self.assertEqual(spec.shard_count, 3)
+        # 3 shards * 2 GiB = 6144 MiB summed via HEAD/total size
+        self.assertAlmostEqual(spec.total_weight_mib, 6144.0, places=1)
+
+    def test_inspect_remote_hf_safetensors_chandra2_deepseek_mla_and_awq_gptq_mlx(self) -> None:
+        files: dict[str, str] = {
+            # 1. Dense BF16 VLM (Chandra-OCR-2 / Qwen3.5 style with linear+full attention)
+            "https://huggingface.co/datalab-to/chandra-ocr-2/resolve/main/config.json": json.dumps(
+                {
+                    "architectures": ["Qwen3_5ForConditionalGeneration"],
+                    "model_type": "qwen3_5",
+                    "torch_dtype": "bfloat16",
+                    "text_config": {
+                        "hidden_size": 2560,
+                        "num_hidden_layers": 32,
+                        "num_attention_heads": 16,
+                        "num_key_value_heads": 4,
+                        "head_dim": 256,
+                        "intermediate_size": 9216,
+                        "vocab_size": 248320,
+                        "max_position_embeddings": 65536,
+                        "layer_types": ["linear_attention"] * 24 + ["full_attention"] * 8,
+                    },
+                    "vision_config": {
+                        "hidden_size": 1152,
+                        "depth": 27,
+                        "intermediate_size": 4304,
+                    },
+                }
+            ),
+            "https://huggingface.co/datalab-to/chandra-ocr-2/resolve/main/model.safetensors.index.json": json.dumps(
+                {
+                    "metadata": {"total_size": 10737418240},  # 10 GiB = 10240 MiB
+                    "weight_map": {
+                        "model.language_model.embed_tokens.weight": "model-00001-of-00003.safetensors",
+                        "model.visual.patch_embed.proj.weight": "model-00002-of-00003.safetensors",
+                        "model.visual.merger.mlp.0.weight": "model-00003-of-00003.safetensors",
+                    },
+                }
+            ),
+            # 2. DeepSeek MLA MoE FP8
+            "https://huggingface.co/deepseek-ai/DeepSeek-R1/resolve/main/config.json": json.dumps(
+                {
+                    "architectures": ["DeepseekV3ForCausalLM"],
+                    "model_type": "deepseek_v3",
+                    "hidden_size": 7168,
+                    "num_hidden_layers": 61,
+                    "num_attention_heads": 128,
+                    "num_key_value_heads": 128,
+                    "head_dim": 128,
+                    "kv_lora_rank": 512,
+                    "qk_rope_head_dim": 64,
+                    "qk_nope_head_dim": 128,
+                    "v_head_dim": 128,
+                    "q_lora_rank": 1536,
+                    "num_local_experts": 256,
+                    "num_experts_per_tok": 8,
+                    "moe_intermediate_size": 2048,
+                    "intermediate_size": 18432,
+                    "first_k_dense_replace": 3,
+                    "n_shared_experts": 1,
+                    "vocab_size": 129280,
+                    "max_position_embeddings": 131072,
+                    "torch_dtype": "bfloat16",
+                    "quantization_config": {"quant_method": "fp8", "activation_scheme": "dynamic"},
+                }
+            ),
+            "https://huggingface.co/deepseek-ai/DeepSeek-R1/resolve/main/model.safetensors.index.json": json.dumps(
+                {
+                    "metadata": {"total_size": 671000000000},
+                    "weight_map": {
+                        "model.layers.0.self_attn.kv_a_proj_with_mqa.weight": "model-00001-of-00163.safetensors",
+                        "model.layers.3.mlp.experts.0.gate_proj.weight": "model-00002-of-00163.safetensors",
+                        "model.layers.60.mlp.experts.255.down_proj.weight": "model-00163-of-00163.safetensors",
+                    },
+                }
+            ),
+            # 3. AWQ without index.json (config-only fallback)
+            "https://huggingface.co/Qwen/Qwen3-8B-AWQ/resolve/main/config.json": json.dumps(
+                {
+                    "model_type": "qwen3",
+                    "hidden_size": 4096,
+                    "num_hidden_layers": 36,
+                    "num_attention_heads": 32,
+                    "num_key_value_heads": 8,
+                    "head_dim": 128,
+                    "intermediate_size": 12288,
+                    "vocab_size": 151936,
+                    "torch_dtype": "float16",
+                    "quantization_config": {"quant_method": "awq", "bits": 4, "group_size": 128},
+                }
+            ),
+            # 4. MLX 4-bit
+            "https://huggingface.co/mlx-community/Qwen3-4B-4bit/resolve/main/config.json": json.dumps(
+                {
+                    "model_type": "qwen3",
+                    "hidden_size": 2560,
+                    "num_hidden_layers": 36,
+                    "num_attention_heads": 32,
+                    "num_key_value_heads": 8,
+                    "head_dim": 128,
+                    "intermediate_size": 9728,
+                    "vocab_size": 151936,
+                    "quantization": {"group_size": 64, "bits": 4},
+                }
+            ),
+        }
+
+        fetched_urls: list[str] = []
+
+        def _mock_http_fetcher(url: str) -> bytes:
+            fetched_urls.append(url)
+            if url not in files:
+                raise FileNotFoundError(url)
+            return files[url].encode("utf-8")
+
+        with mock.patch.dict(sys.modules, {"numpy": None}):
+            chandra = inspect_remote_hf_safetensors("hf://datalab-to/chandra-ocr-2", http_fetcher=_mock_http_fetcher)
+            ds = inspect_remote_hf_safetensors("hf://deepseek-ai/DeepSeek-R1", http_fetcher=_mock_http_fetcher)
+            awq = inspect_remote_hf_safetensors("hf://Qwen/Qwen3-8B-AWQ", http_fetcher=_mock_http_fetcher)
+            mlx = inspect_remote_hf_safetensors("hf://mlx-community/Qwen3-4B-4bit", http_fetcher=_mock_http_fetcher)
+
+            rep = run_fit_matrix(
+                "rtx3090",
+                hf_uris=["hf://datalab-to/chandra-ocr-2", "hf://Qwen/Qwen3-8B-AWQ"],
+                http_fetcher=_mock_http_fetcher,
+            )
+
+        self.assertEqual(chandra.model_name, "chandra-ocr-2")
+        self.assertEqual(chandra.quant, "BF16")
+        self.assertEqual(chandra.n_layers, 32)
+        self.assertEqual(chandra.n_kv_layers, 8)
+        self.assertEqual(chandra.shard_count, 3)
+        self.assertAlmostEqual(chandra.total_weight_mib, 10240.0, places=1)
+        self.assertGreater(chandra.vision_projector_mib, 500.0)
+
+        self.assertEqual(ds.model_name, "DeepSeek-R1")
+        self.assertEqual(ds.quant, "FP8")
+        self.assertTrue(ds.is_mla)
+        self.assertEqual(ds.kv_lora_rank, 512)
+        self.assertEqual(ds.kv_elems_per_layer_per_token, 576)
+        self.assertEqual(ds.n_experts, 256)
+        self.assertEqual(ds.active_experts, 8)
+        self.assertEqual(ds.shard_count, 3)
+        self.assertGreater(ds.expert_weight_mib, 500000.0)
+        self.assertGreater(ds.params_b, 600.0)
+
+        self.assertEqual(awq.quant, "AWQ")
+        self.assertGreater(awq.total_weight_mib, 3000.0)
+        self.assertLess(awq.total_weight_mib, 6500.0)
+        self.assertEqual(mlx.quant, "MLX4")
+        self.assertGreater(mlx.total_weight_mib, 1500.0)
+
+        self.assertEqual(rep["source_kind"], "hf_remote")
+        self.assertEqual(len(rep["models"]), 2)
+        for m in rep["models"]:
+            self.assertEqual(m["placement_mode"], "FULL_GPU")
+            self.assertGreater(m["pred_tg_tps"], 0.0)
+            self.assertGreater(m["pred_pp512_tps"], 0.0)
+
 
 class TestApiBench(unittest.TestCase):
     def _assert_ascii_78_cols(self, table: str) -> None:
@@ -912,6 +1161,266 @@ class TestCliFitAndBenchApi(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_cli_probe_list_engines_and_tier_b_zero_numpy(self) -> None:
+        import contextlib
+        import io
+        import subprocess
+
+        # 1. Fresh-process zero-numpy check for `python3 -B -m rooflab probe --list-engines` and lazy exports
+        script = (
+            "import json, sys\n"
+            "sys.modules['numpy'] = None\n"
+            "import rooflab\n"
+            "from rooflab import cli\n"
+            "assert callable(rooflab.inspect_remote_hf_gguf)\n"
+            "assert callable(rooflab.inspect_remote_hf_safetensors)\n"
+            "assert callable(rooflab.detect_available_engines)\n"
+            "assert callable(rooflab.run_tier_b_probe)\n"
+            "assert cli.main(['probe', '--list-engines', '--json']) == 0\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-B", "-c", script],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
+        listed = json.loads(proc.stdout)
+        names = [e["name"] for e in listed["engines"]]
+        self.assertEqual(names, ["llamacpp", "vllm", "sglang", "ollama", "mlx", "openai-http"])
+
+        # 2. ASCII table formatting for `rooflab probe --list-engines`
+        from rooflab import cli as rooflab_cli
+
+        buf_tbl = io.StringIO()
+        with mock.patch.dict(sys.modules, {"numpy": None}):
+            with contextlib.redirect_stdout(buf_tbl):
+                rc_tbl = rooflab_cli.main(["probe", "--list-engines"])
+        self.assertEqual(rc_tbl, 0)
+        tbl_out = buf_tbl.getvalue()
+        self.assertIn("ROOFLAB AVAILABLE INFERENCE ENGINES", tbl_out)
+        self.assertIn("llamacpp", tbl_out)
+        self.assertIn("vllm", tbl_out)
+        for line in tbl_out.splitlines():
+            self.assertLessEqual(len(line), 78)
+
+        # 3. `rooflab probe --engine --test-backend-ops ... --llama-bench ... --model ... --backend ... --out ...`
+        with tempfile.TemporaryDirectory(prefix="orion_cli_tierb_") as td:
+            out_v4 = pathlib.Path(td) / "silicon_profile_v4.json"
+            captured: dict[str, Any] = {}
+
+            def _fake_run_tier_b(**kwargs: Any) -> dict[str, Any]:
+                captured.update(kwargs)
+                return {
+                    "schema_version": "4.0.0",
+                    "gpu_available": True,
+                    "host_meta": {"cpu_model": "MockCPU", "physical_cores": 8, "total_ram_mib": 65536},
+                    "gpu_device": {"name": "MockGPU", "arch": "sm_86", "total_vram_mib": 24576},
+                    "facts": {
+                        "gpu_mem_bw_gbps": {"value": 812.5, "prov": "MEAS", "tier": "B"},
+                        "cpu_mem_bw_gbps": {"value": 54.2, "prov": "MEAS", "tier": "B"},
+                        "flash_attn_long_ctx_floor_us": {"value": 420.0, "prov": "MEAS", "tier": "B"},
+                    },
+                    "tier_b": {
+                        "status": "MEASURED",
+                        "target_devices": ["CUDA0"],
+                        "eta_q": {"Q4_K": {"1": 0.91, "4": 0.85, "8": 0.79}},
+                    },
+                }
+
+            buf_eng = io.StringIO()
+            with mock.patch.dict(sys.modules, {"numpy": None}):
+                with mock.patch("orion_opt_lab.tier_b_probe.run_tier_b_probe", side_effect=_fake_run_tier_b):
+                    with contextlib.redirect_stdout(buf_eng):
+                        rc_eng = rooflab_cli.main(
+                            [
+                                "probe",
+                                "--engine",
+                                "--test-backend-ops",
+                                "/mock/test-backend-ops",
+                                "--llama-bench",
+                                "/mock/llama-bench-a",
+                                "--llama-bench",
+                                "/mock/llama-bench-b",
+                                "--model",
+                                "/mock/model.gguf",
+                                "--backend",
+                                "CUDA0,CPU",
+                                "--out",
+                                str(out_v4),
+                            ]
+                        )
+            self.assertEqual(rc_eng, 0)
+            self.assertEqual(captured["test_backend_ops_bin"], "/mock/test-backend-ops")
+            self.assertEqual(captured["llama_bench_bin"], ["/mock/llama-bench-a", "/mock/llama-bench-b"])
+            self.assertEqual(captured["model_path"], "/mock/model.gguf")
+            self.assertEqual(captured["backend"], "CUDA0,CPU")
+            self.assertEqual(captured["out_path"], str(out_v4))
+            self.assertTrue(out_v4.is_file())
+            written = json.loads(out_v4.read_text(encoding="utf-8"))
+            self.assertEqual(written["facts"]["gpu_mem_bw_gbps"]["prov"], "MEAS")
+            self.assertIn("ROOFLAB TIER-B ENGINE AUTO-CALIBRATOR", buf_eng.getvalue())
+
+    def test_cli_fit_hf_and_autopilot_multi_engine_zero_numpy(self) -> None:
+        import contextlib
+        import io
+        from rooflab import cli as rooflab_cli
+
+        mock_files: dict[str, bytes] = {
+            "https://huggingface.co/datalab-to/chandra-ocr-2/resolve/main/config.json": json.dumps(
+                {
+                    "architectures": ["Qwen3_5ForConditionalGeneration"],
+                    "model_type": "qwen3_5",
+                    "torch_dtype": "bfloat16",
+                    "text_config": {
+                        "hidden_size": 2560,
+                        "num_hidden_layers": 32,
+                        "num_attention_heads": 16,
+                        "num_key_value_heads": 4,
+                        "head_dim": 256,
+                        "intermediate_size": 9216,
+                        "vocab_size": 248320,
+                        "max_position_embeddings": 65536,
+                        "layer_types": ["linear_attention"] * 24 + ["full_attention"] * 8,
+                    },
+                    "vision_config": {"hidden_size": 1152, "depth": 27, "intermediate_size": 4304},
+                }
+            ).encode("utf-8"),
+            "https://huggingface.co/datalab-to/chandra-ocr-2/resolve/main/model.safetensors.index.json": json.dumps(
+                {
+                    "metadata": {"total_size": 10737418240},
+                    "weight_map": {"model.visual.patch_embed.proj.weight": "model-00001-of-00002.safetensors"},
+                }
+            ).encode("utf-8"),
+        }
+
+        class _FakeResp:
+            def __init__(self, body: bytes) -> None:
+                self._body = body
+                self.headers = {"Content-Length": str(len(body))}
+                self.status = 200
+
+            def read(self, n: int = -1) -> bytes:
+                return self._body if n < 0 else self._body[:n]
+
+            def __enter__(self) -> "_FakeResp":
+                return self
+
+            def __exit__(self, *_args: Any) -> None:
+                return None
+
+        def _fake_urlopen(req: Any, timeout: float = 20.0) -> _FakeResp:
+            url = req.full_url if hasattr(req, "full_url") else str(req)
+            if url not in mock_files:
+                raise FileNotFoundError(url)
+            return _FakeResp(mock_files[url])
+
+        buf_fit = io.StringIO()
+        buf_fit_j = io.StringIO()
+        with mock.patch.dict(sys.modules, {"numpy": None}):
+            with mock.patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+                with contextlib.redirect_stdout(buf_fit):
+                    rc_fit = rooflab_cli.main(
+                        [
+                            "fit",
+                            "--profile",
+                            "rtx3090",
+                            "--hf",
+                            "hf://datalab-to/chandra-ocr-2",
+                            "--engine",
+                            "vllm",
+                        ]
+                    )
+                with contextlib.redirect_stdout(buf_fit_j):
+                    rc_fit_j = rooflab_cli.main(
+                        [
+                            "fit",
+                            "--profile",
+                            "rtx3090",
+                            "--hf",
+                            "hf://datalab-to/chandra-ocr-2",
+                            "--engine",
+                            "vllm",
+                            "--json",
+                        ]
+                    )
+        self.assertEqual(rc_fit, 0)
+        self.assertEqual(rc_fit_j, 0)
+        fit_ascii = buf_fit.getvalue()
+        self.assertIn("chandra-ocr-2", fit_ascii)
+        self.assertIn("vllm serve", fit_ascii)
+        for line in fit_ascii.splitlines():
+            self.assertLessEqual(len(line), 78)
+        fit_json = json.loads(buf_fit_j.getvalue())
+        self.assertEqual(fit_json["source_kind"], "hf_remote")
+        self.assertEqual(fit_json["engine_recommendations"][0]["engine"], "vllm")
+        self.assertIn("vllm serve datalab-to/chandra-ocr-2", fit_json["engine_recommendations"][0]["launch_cmd"])
+
+        # Test `rooflab autopilot --engine <engine>` across vllm, sglang, ollama, mlx, openai-http, llamacpp
+        with tempfile.TemporaryDirectory(prefix="orion_ap_engines_") as td:
+            for eng, expected_cmd in (
+                ("vllm", "vllm serve"),
+                ("sglang", "sglang.launch_server"),
+                ("ollama", "ollama run"),
+                ("mlx", "mlx_lm.server"),
+                ("openai-http", "rooflab bench-api"),
+                ("llamacpp", "llama-server"),
+            ):
+                out_d = pathlib.Path(td) / eng
+                buf_ap = io.StringIO()
+                with mock.patch.dict(sys.modules, {"numpy": None}):
+                    with contextlib.redirect_stdout(buf_ap):
+                        rc_ap = rooflab_cli.main(
+                            [
+                                "autopilot",
+                                "--workload",
+                                "qwen36-35b-a3b",
+                                "--profile",
+                                "rtx3090",
+                                "--engine",
+                                eng,
+                                "--plan-only",
+                                "--json",
+                                "--out-dir",
+                                str(out_d),
+                            ]
+                        )
+                self.assertEqual(rc_ap, 0, msg=f"engine={eng}")
+                ap_json = json.loads(buf_ap.getvalue())
+                self.assertEqual(ap_json["engine_adapter"]["engine"], eng)
+                self.assertIn(expected_cmd, ap_json["engine_adapter"]["launch_cmd"])
+                self.assertTrue((out_d / f"engine_launch_{eng}.sh").is_file())
+                self.assertTrue((out_d / ap_json["engine_adapter"]["config_file"]).is_file())
+
+            # Also verify non-JSON ASCII output for `rooflab autopilot --engine vllm`
+            out_vllm_ascii = pathlib.Path(td) / "vllm_ascii"
+            buf_ap_txt = io.StringIO()
+            with mock.patch.dict(sys.modules, {"numpy": None}):
+                with contextlib.redirect_stdout(buf_ap_txt):
+                    rc_ap_txt = rooflab_cli.main(
+                        [
+                            "autopilot",
+                            "--workload",
+                            "qwen36-35b-a3b",
+                            "--profile",
+                            "rtx3090",
+                            "--engine",
+                            "vllm",
+                            "--plan-only",
+                            "--out-dir",
+                            str(out_vllm_ascii),
+                        ]
+                    )
+            self.assertEqual(rc_ap_txt, 0)
+            txt_out = buf_ap_txt.getvalue()
+            self.assertIn("ENGINE ADAPTER [vllm]", txt_out)
+            self.assertIn("vllm serve", txt_out)
+            self.assertNotIn("\u2014", txt_out)
+            self.assertNotIn("\u2013", txt_out)
+            for line in txt_out.splitlines():
+                self.assertLessEqual(len(line), 78)
 
 
 if __name__ == "__main__":
