@@ -52,8 +52,8 @@ class TestChandra2MaxStackKit(unittest.TestCase):
             self.assertIn(profile, hlp.stdout)
 
         cases = [
-            ("mmflash-bf16", "sglang", ["--speculative-algorithm", "DFLASH", "Scientist42/chandra-ocr-2-mmflash-dpace", "--disable-radix-cache"]),
-            ("mmflash-bf16", "vllm", ["datalab-to/chandra-ocr-2", "dflash", "Scientist42/chandra-ocr-2-mmflash-dpace"]),
+            ("mmflash-bf16", "sglang", ["--speculative-algorithm", "DFLASH", "Scientist42/chandra-ocr-2-mmflash-dpace-v3", "--disable-radix-cache"]),
+            ("mmflash-bf16", "vllm", ["datalab-to/chandra-ocr-2", "dflash", "Scientist42/chandra-ocr-2-mmflash-dpace-v3"]),
             ("mmflash-w8a16", "sglang", ["--quantization", "compressed-tensors", "DFLASH"]),
             ("mmflash-w8a16", "vllm", ["--quantization", "compressed-tensors", "dflash"]),
             ("mtp-v2-radix", "sglang", ["chandra-ocr-2-mtp-v2-repacked", "EAGLE", "--speculative-num-steps"]),

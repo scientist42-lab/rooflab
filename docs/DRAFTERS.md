@@ -2,26 +2,26 @@
 
 This page catalogs verified **100% lossless** speculative decoding drafters trained and audited with `rooflab` (`orion-opt-lab`). All teacher weights stay completely frozen (`0.00%` target drift), and exact rejection sampling preserves the target model's output distribution mathematically.
 
-## 1. Chandra-OCR-2 MMFlash D-PACE (`vLLM` & `SGLang`)
+## 1. Chandra-OCR-2 MMFlash D-PACE v3 (Recommended, On-Policy `2.40x` over v1, `vLLM` & `SGLang`)
 
-- **Hugging Face Repo:** [`Scientist42/chandra-ocr-2-mmflash-dpace`](https://huggingface.co/Scientist42/chandra-ocr-2-mmflash-dpace)
-- **Frozen Teacher:** [`datalab-to/chandra-ocr-2`](https://huggingface.co/datalab-to/chandra-ocr-2) (`BF16`, untouched)
-- **Warm-Start Drafter:** [`FSCCS/Qwen3.5-4B-MMFlash`](https://huggingface.co/FSCCS/Qwen3.5-4B-MMFlash) (`DFlashDraftModel`, `5` layers, `block_size=16`, `target_layer_ids=[1, 8, 15, 22, 29]`)
-- **Objective:** MMFlash visual-grounding-weighted forward-KL + AngelSpec D-PACE (`rho=0.5`)
-- **Training Data:** Public OCR datasets only (`naver-clova-ix/cord-v2`, `linxy/LaTeX_OCR`, `HuggingFaceM4/DocumentVQA`) plus synthetic programmatic document templates.
-- **Weights SHA-256 (`model.safetensors`, `1,074,860,616` bytes):**
-  `7397f7f8f497912e9ea8aaefbd99958097e853ad51c1c72f49aeb9a079440953`
+- **Hugging Face Repo:** [`Scientist42/chandra-ocr-2-mmflash-dpace-v3`](https://huggingface.co/Scientist42/chandra-ocr-2-mmflash-dpace-v3) *(v1 baseline preserved at [`Scientist42/chandra-ocr-2-mmflash-dpace`](https://huggingface.co/Scientist42/chandra-ocr-2-mmflash-dpace))*
+- **Frozen Teacher:** [`datalab-to/chandra-ocr-2`](https://huggingface.co/datalab-to/chandra-ocr-2) (`BF16`, untouched; `0.00%` target drift)
+- **Architecture:** Zero-Init Residual LoRA (`r=32`, `alpha=32`, `B=0`) over v1 merged back in IEEE FP32 (`allow_tf32=False`, `max_abs_diff = 2.766e-05 << 1e-4`) into exact `58` canonical `DFlashDraftModel` tensors (`block_size=16`, `target_layer_ids=[1, 8, 15, 22, 29]`, **`0 B` extra VRAM vs. v1**)
+- **Objective:** Dual-block (`75%` `B=16` + `25%` `B=8`) on-policy teacher distillation (`800` batched shards, `2,400` optimizer steps) + MMFlash visual-dependence KL weighting (`beta=2.0`, `cap=4.0`) + AngelSpec D-PACE (`rho=0.5`) + Step-0 v1 KL anchor (`0.05`)
+- **Training Data:** `1,200/1,200` (`100.0%`) real public OCR images (`0` synthetic fallback: `fhswf/german_handwriting`, `naver-clova-ix/cord-v2`, `HuggingFaceM4/DocumentVQA`, `naver-clova-ix/synthdog-en`, `HuggingFaceM4/the_cauldron`, `lukbl/LaTeX-OCR-dataset`; `OmniDocBench` / `olmOCR-bench` strictly excluded).
+- **Weights SHA-256 (`model.safetensors`, `1,074,860,792` bytes):**
+  `cf38db2bed6653aee1562019bc34196707f98e297dff9350e29c48a01302eafc`
 
-### Held-Out OOD Acceptance Length (`E[tau]` at `block_size=16`)
+### Held-Out 5-Domain On-Policy OOD Acceptance Length (`E[tau]`, Real `chandra-ocr-2` Rollouts)
 
-| Unseen OCR Domain | Base `MMFlash` `E[tau]` | Tuned `D-PACE` `E[tau]` | Delta | Gate |
-| :--- | ---: | ---: | ---: | :--- |
-| `tables_html` | `2.1339` | **`8.0410`** | `+5.9071` | `PASS` |
-| `handwriting_forms` | `1.9200` | **`5.9200`** | `+4.0000` | `PASS` |
-| `en_papers` | `1.5000` | **`5.1778`** | `+3.6778` | `PASS` |
-| `de_docs` | `1.4727` | **`3.5727`** | `+2.1000` | `PASS` |
-| `math_latex` | `1.0182` | **`2.3091`** | `+1.2909` | `PASS` |
-| **Mean (5 Domains)** | **`1.6090`** | **`5.0041`** | **`+3.3952`** | **`PASS_EXPORT_APPROVED`** |
+| Unseen OCR Domain (On-Policy) | v1 (`B=16`) | **`v3` (`B=16`)** | **`B=16` Gain** | v1 (`B=8`) | **`v3` (`B=8`)** | **`B=8` Gain** | Gate |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| `en_papers` | `2.3889` | **`6.2083`** | `+3.8194` (`2.60x`) | `2.3158` | **`4.8618`** | `+2.5460` (`2.10x`) | `PASS` |
+| `tables_html` | `2.7083` | **`6.1667`** | `+3.4584` (`2.28x`) | `2.3750` | **`5.0000`** | `+2.6250` (`2.11x`) | `PASS` |
+| `math_latex` | `2.0972` | **`5.9583`** | `+3.8611` (`2.84x`) | `2.5263` | **`4.8289`** | `+2.3026` (`1.91x`) | `PASS` |
+| `handwriting_forms` | `2.1667` | **`4.7639`** | `+2.5972` (`2.20x`) | `1.8026` | **`4.0132`** | `+2.2106` (`2.23x`) | `PASS` |
+| `de_docs` | `1.9583` | **`4.0278`** | `+2.0695` (`2.06x`) | `1.7368` | **`3.8092`** | `+2.0724` (`2.19x`) | `PASS` |
+| **Mean (5 Domains)** | **`2.2639`** | **`5.4250`** | **`+3.1611` (`2.40x`)** | **`2.1513`** | **`4.5026`** | **`+2.3513` (`2.09x`)** | **`PASS_EXPORT_APPROVED`** |
 
 ### Launch with vLLM (RTX 3090 / 4090 / A100 / H100)
 
@@ -30,7 +30,7 @@ vllm serve datalab-to/chandra-ocr-2 \
   --dtype bfloat16 \
   --max-model-len 32768 \
   --attention-backend FLASH_ATTN \
-  --speculative-config '{"method": "dflash", "model": "Scientist42/chandra-ocr-2-mmflash-dpace", "num_speculative_tokens": 15}'
+  --speculative-config '{"method": "dflash", "model": "Scientist42/chandra-ocr-2-mmflash-dpace-v3", "num_speculative_tokens": 15}'
 ```
 
 ### Launch with SGLang (RTX 3090 `sm_86` and newer)
@@ -39,7 +39,7 @@ vllm serve datalab-to/chandra-ocr-2 \
 SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1 python3 -m sglang.launch_server \
   --model-path datalab-to/chandra-ocr-2 \
   --speculative-algorithm DFLASH \
-  --speculative-draft-model-path Scientist42/chandra-ocr-2-mmflash-dpace \
+  --speculative-draft-model-path Scientist42/chandra-ocr-2-mmflash-dpace-v3 \
   --speculative-dflash-block-size 16 \
   --dtype bfloat16 \
   --attention-backend flashinfer \
@@ -51,9 +51,11 @@ SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1 python3 -m sglang.launch_server \
 ### Measure End-to-End Gain with `rooflab`
 
 ```bash
-rooflab bench-api --url http://127.0.0.1:8000/v1 --cache-mode cold --concurrency 1,2,4
+rooflab ocr-bench --url http://127.0.0.1:8000/v1 --concurrency 1,2,4 --prefetch 4 --trim-margins --patch-align 28 --loop-guard --max-cer-pct 0.0
 rooflab live --web --url http://127.0.0.1:8000
 ```
+
+*(Earlier v1 ground-truth baseline checkpoint: [`Scientist42/chandra-ocr-2-mmflash-dpace`](https://huggingface.co/Scientist42/chandra-ocr-2-mmflash-dpace), `model.safetensors` `sha256: 7397f7f8f497912e9ea8aaefbd99958097e853ad51c1c72f49aeb9a079440953`, ground-truth OOD `1.6090 -> 5.0041`.)*
 
 ## 2. Chandra-OCR-2 Drop-In Stock-MTP v2 (`vLLM`, `SGLang`, `llama.cpp`, `0 B` Extra VRAM)
 

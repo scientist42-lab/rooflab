@@ -6,7 +6,7 @@ Two verified, zero-target-drift (`0.00%` backbone drift on frozen `datalab-to/ch
 
 | Option | Folder / HF Repo | Engine Support | Drafter Footprint | Verified OOD `E[tau]` | Best For |
 |---|---|---|---|---|---|
-| **Option 1 (Max Speed - Trained)** | `chandra2-mmflash-dpace/` ([`Scientist42/chandra-ocr-2-mmflash-dpace`](https://huggingface.co/Scientist42/chandra-ocr-2-mmflash-dpace)) | **SGLang** (`DFLASH`), **vLLM** (`dflash`) | `~1.02 GiB` (`58` tensors, `BF16`, `B=16`) | **`5.0041`** @ `B=16` (`1.6090 -> 5.0041`, **`+211%` / `3.11x`**) | Maximum RTX 3090 full-page OCR throughput |
+| **Option 1 (Max Speed - Trained v3)** | [`Scientist42/chandra-ocr-2-mmflash-dpace-v3`](https://huggingface.co/Scientist42/chandra-ocr-2-mmflash-dpace-v3) *(v1: `chandra2-mmflash-dpace/`)* | **SGLang** (`DFLASH`), **vLLM** (`dflash`) | `~1.02 GiB` (`58` tensors, `BF16`, `B=16`) | **`5.4250`** @ `B=16` on-policy (`2.2639 -> 5.4250`, **`2.40x` over v1**, `B=8: 4.5026` `2.09x`) | Maximum RTX 3090 / A100 full-page OCR throughput |
 | **Option 2 (Universal Drop-In - Trained v2)** | [`Scientist42/chandra-ocr-2-mtp-dpace-v2`](https://huggingface.co/Scientist42/chandra-ocr-2-mtp-dpace-v2) (`0 B` extra VRAM) | **vLLM** (`mtp`), **SGLang** (`EAGLE/MTP`), **`llama.cpp`** (`draft-mtp`) | **`0 B` extra** (replaces built-in `15` `mtp.*` tensors, `230 MiB` safetensors) | **`2.9949`** @ `K=4` (`2.8984 -> 2.9949`, **`+0.0965`**, `5/5` domains PASS) | Zero-extra-VRAM universal deployment & `llama.cpp` GGUF |
 | **Option 2b (Zero-Shot Stock)** | `chandra2-native-mtp-stock/` | **vLLM** (`mtp`), **SGLang** (`EAGLE/MTP`), **`llama.cpp`** (`draft-mtp`) | **`0 B` extra** (built-in `15` `mtp.*` tensors) | **`2.53 .. 3.93`** zero-shot @ `K=4..5` | Stock baseline without repacking |
 

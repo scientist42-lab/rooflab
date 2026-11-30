@@ -3,8 +3,8 @@
 # Supports RTX 3090 (sm_86, 24 GiB), RTX 4090, A100, H100, and llama.cpp GGUF.
 #
 # Profiles:
-#   mmflash-bf16   : 100% lossless BF16 + Scientist42/chandra-ocr-2-mmflash-dpace (B=16)
-#   mmflash-w8a16  : W8A16 Marlin + Scientist42/chandra-ocr-2-mmflash-dpace (peak 24 GiB speed)
+#   mmflash-bf16   : 100% lossless BF16 + Scientist42/chandra-ocr-2-mmflash-dpace-v3 (B=16)
+#   mmflash-w8a16  : W8A16 Marlin + Scientist42/chandra-ocr-2-mmflash-dpace-v3 (peak 24 GiB speed)
 #   mtp-v2-radix   : Scientist42/chandra-ocr-2-mtp-dpace-v2 (0 B extra VRAM) + Radix/Prefix cache
 #   mtp-v2-w8a16   : W8A16 Marlin + MTP v2 + Radix/Prefix cache (max N=4..8 batch throughput)
 set -euo pipefail
@@ -159,7 +159,7 @@ if [ -z "${DRAFT_DIR}" ]; then
   if [ "${ENGINE}" = "llamacpp" ]; then
     DRAFT_DIR="${SCRIPT_DIR}/chandra2_gguf/mtp-chandra-ocr-2-v2-Q8_0.gguf"
   elif [ "${IS_MMFLASH}" -eq 1 ]; then
-    DRAFT_DIR="Scientist42/chandra-ocr-2-mmflash-dpace"
+    DRAFT_DIR="Scientist42/chandra-ocr-2-mmflash-dpace-v3"
   else
     DRAFT_DIR="${MODEL_DIR}"
   fi
