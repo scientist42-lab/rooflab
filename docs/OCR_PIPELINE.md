@@ -175,12 +175,46 @@ rooflab ocr-bench --url http://127.0.0.1:11434/v1 --model qwen2.5vl:7b --prompt-
 
 ---
 
+## Measured Live: NVIDIA RTX 3090 FE `Chandra-OCR-2` Pareto & Regime Crossover
+
+To test whether one speculative decoding regime dominates both latency and throughput, we benchmarked frozen `datalab-to/chandra-ocr-2` (`BF16`, `vLLM`) live on an **NVIDIA RTX 3090 FE (`24 GiB` GDDR6X, `sm_86`, `~296-298 W`)** across concurrency `C = 1..16`, measuring median page latency (`s/page`), throughput (`pages/min`, aggregate `t/s`), and NVML GPU energy per page (`J/page`).
+
+![Chandra-OCR-2 on RTX 3090 FE: Latency vs. Throughput vs. Energy Pareto](assets/rtx3090_chandra2_pareto.png)
+
+*Lossless vector figure:* [`docs/assets/rtx3090_chandra2_pareto.svg`](assets/rtx3090_chandra2_pareto.svg)
+
+| Profile | `C` | Pages/min | Agg `t/s` | Dec `t/s` | TTFT p50 | ITL p50 | Page Lat p50 | Power | Energy (`J/pg`) | VRAM | Temp |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `W8A16 + MMFlash v3 (B=16)` | 1 | 9.20 | 180.07 | 200.47 | 660.3 ms | 5.02 ms | **7.13 s** | 298.2 W | 1,945.8 J | 20,876 MiB | 60 C |
+| `W8A16 + MMFlash v3 (B=16)` | 4 | **22.47** | **440.01** | 155.53 | 232.7 ms | 6.35 ms | **7.94 s** | 297.3 W | 793.9 J | 20,880 MiB | 62 C |
+| `W8A16 + MMFlash v3 (B=16)` | 8 | 27.53 | 518.24 | 106.53 | 404.3 ms | 9.90 ms | 14.10 s | 297.6 W | 648.6 J | 20,880 MiB | 63 C |
+| `W8A16 + MMFlash v3 (B=16)` | 12 | 27.95 | 546.47 | 110.35 | 2,951.0 ms | 9.15 ms | 15.16 s | 297.5 W | 638.7 J | 20,880 MiB | 65 C |
+| `BF16 + MMFlash v3 (B=16)` | 1 | 9.05 | 177.14 | 200.51 | 766.6 ms | 5.01 ms | **7.15 s** | 295.6 W | 1,960.7 J | 20,907 MiB | 55 C |
+| `BF16 + MMFlash v3 (B=16)` | 2 | 15.79 | 308.62 | 181.27 | 171.8 ms | 5.52 ms | **7.20 s** | 296.6 W | 1,127.4 J | 20,909 MiB | 57 C |
+| `BF16 + MMFlash v3 (B=16)` | 4 | 22.20 | 435.12 | 154.09 | 294.9 ms | 6.48 ms | **7.99 s** | 295.5 W | 798.4 J | 20,911 MiB | 59 C |
+| `BF16 + MMFlash v3 (B=16)` | 8 | 27.95 | 526.61 | 111.14 | 471.7 ms | 9.63 ms | 12.89 s | 295.9 W | 635.2 J | 20,911 MiB | 60 C |
+| `BF16 + MMFlash v3 (B=16)` | 12 | 27.81 | 543.98 | 109.30 | 3,155.6 ms | 9.39 ms | 17.22 s | 296.0 W | 638.6 J | 20,911 MiB | 62 C |
+| `BF16 + MMFlash v3 (B=8)` | 1 | 8.32 | 162.86 | 183.36 | 762.3 ms | 5.40 ms | 7.91 s | 295.6 W | 2,132.2 J | 20,885 MiB | 58 C |
+| `BF16 + MMFlash v3 (B=8)` | 4 | 22.18 | 434.63 | 153.62 | 390.1 ms | 6.50 ms | 8.04 s | 296.1 W | 801.1 J | 20,887 MiB | 59 C |
+| `MTP v2 (0 B) + Radix*` | 1 | 7.46 | 146.12 | 159.52 | 694.9 ms | 6.38 ms | 8.38 s | 298.4 W | 2,399.4 J | 20,876 MiB | 58 C |
+| `MTP v2 (0 B) + Radix*` | 4 | 20.43 | 399.54 | 139.82 | 216.6 ms | 7.23 ms | 8.77 s | 298.4 W | 876.3 J | 20,880 MiB | 59 C |
+| `MTP v2 (0 B) + Radix*` | 8 | **38.19** | **719.03** | 123.72 | 391.1 ms | 8.06 ms | 10.19 s | 296.7 W | **466.2 J** | 20,880 MiB | 61 C |
+| `MTP v2 (0 B) + Radix*` | 12 | **51.83** | **1,013.48** | 109.52 | 370.8 ms | 9.38 ms | 11.77 s | 297.1 W | **344.0 J** | 20,880 MiB | 62 C |
+| `MTP v2 (0 B) + Radix*` | 16 | **54.61** | **1,063.40** | 84.24 | 658.1 ms | 12.21 ms | 15.10 s | 297.6 W | **327.0 J** | 20,880 MiB | 63 C |
+
+**Key Takeaways (Time Optimum != Energy Optimum):**
+1. **Interactive Latency Winner (`C=1..4`):** **`MMFlash v3 B=16`** (`W8A16` or `BF16`) delivers the fastest single-page and interactive response (`7.13-7.94 s/pg`, reaching **`22.47 ppm` / `440.0 t/s`** at `C=4` while staying under `8.0 s` latency).
+2. **Batch Throughput & Energy Winner (`C=8..16`):** **`MTP v2` (`0 B` extra drafter VRAM + `--enable-prefix-caching`)** crosses over cleanly past `C >= 6..8`, hitting **`54.61 pages/min` (`1,063.4 t/s`)** and **`327.0 J/pg`** at `C=16` (**`7.34x` more energy-efficient** than `MTP v2` at `C=1` `2,399.4 J/pg`, and `~6.0x` lower energy/page than `C=1` `MMFlash v3`).
+3. **`*`Honest Prefix-Cache Disclosure:** The Pareto sweep cycles `6` distinct pages (`n_pages = 6` at `C=1..4`, wrapping modulo `6` at `C=8, 12, 16`). Because `mtp_v2_radix` enables vLLM `--enable-prefix-caching`, `C=8..16` benefits from shared vision/KV prefix cache hits across repeated pages; estimated `MTP v2` throughput on strictly unique unseen pages at `C=16` is **`~46-50 pages/min`**, while `MMFlash v3` batch profiles receive zero prefix-cache speedup.
+
+---
+
 ## Chandra-OCR-2 Maximum-Stack Kit (`kits/chandra2_rtx3090/`)
 
 For turnkey RTX 3090 (`24 GiB`, `sm_86`) / 4090 / A100 / H100 / `llama.cpp` deployments, [kits/chandra2_rtx3090/](../kits/chandra2_rtx3090/README_RTX3090.md) packages a unified launcher and `ocr-bench`-integrated 5-stage comparator:
 
 - **[`serve_chandra2_maxstack.sh`](../kits/chandra2_rtx3090/serve_chandra2_maxstack.sh):** Single launcher covering all 4 verified stackable profiles (`mmflash-bf16`, `mmflash-w8a16`, `mtp-v2-radix`, `mtp-v2-w8a16`) across `sglang`, `vllm`, and `llamacpp`, with `--dry-run` flag inspection.
-- **[`bench_chandra2_maxstack.py`](../kits/chandra2_rtx3090/bench_chandra2_maxstack.py):** Calls `rooflab ocr-bench` directly to benchmark and compare the 5 multiplicative stages (`Stock BF16` -> `+rooflab Pipeline` -> `+MTP v2 (0B + Radix)` -> `+MMFlash D-PACE` -> `+W8A16 Marlin + MMFlash`) under a strict `0.0%` CER / WER / Table / LaTeX parity gate (`--demo`, `--self-test`, and live `--url` / `--merge-json`).
+- **[`bench_chandra2_maxstack.py`](../kits/chandra2_rtx3090/bench_chandra2_maxstack.py):** Calls `rooflab ocr-bench` directly to benchmark and compare the 5 multiplicative stages (`Stock BF16` -> `+rooflab Pipeline` -> `+MTP v2 (0B + Radix)` -> `+MMFlash D-PACE` -> `+W8A16 Marlin + MMFlash`) under a strict `0.0%` CER / WER / Table / LaTeX parity gate (`--demo`, `--self-test`, `--pixel-lossless` to preserve exact `data-bbox` coordinates without margin-trim/padding, `--baseline` maxstack-JSON unwrapping, and live `--url` / `--merge-json`).
 
 ```bash
 # Inspect exact flags for any serving profile
@@ -189,4 +223,9 @@ For turnkey RTX 3090 (`24 GiB`, `sm_86`) / 4090 / A100 / H100 / `llama.cpp` depl
 # Run offline 5-stage multiplicative demo + zero-CPU self-test
 python3 kits/chandra2_rtx3090/bench_chandra2_maxstack.py --demo
 python3 kits/chandra2_rtx3090/bench_chandra2_maxstack.py --self-test
+
+# Preserve exact data-bbox geometry & compare against a Stock BF16 maxstack JSON baseline
+python3 kits/chandra2_rtx3090/bench_chandra2_maxstack.py \
+  --url http://127.0.0.1:8000/v1 --stage "+MMFlash D-PACE" \
+  --pixel-lossless --baseline stock_maxstack.json --out-json mmflash_eval.json
 ```

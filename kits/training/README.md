@@ -12,12 +12,14 @@ For already-trained weights and ready-to-run `vLLM` / `SGLang` / `llama-server` 
 | :--- | :--- | :--- |
 | **[train_chandra2_mmflash_dpace_a100.py](train_chandra2_mmflash_dpace_a100.py)** | Multimodal Block-Diffusion (`DFlash`) drafter v1 training with Visual-Grounding Forward-KL + AngelSpec D-PACE (`rho=0.5`) | [`Scientist42/chandra-ocr-2-mmflash-dpace`](https://huggingface.co/Scientist42/chandra-ocr-2-mmflash-dpace) (`5`-domain mean `E[tau]`: `1.6090 -> 5.0041`) |
 | **[train_chandra2_mmflash_v2.py](train_chandra2_mmflash_v2.py)** | MMFlash v2 dual-block (`B in {8, 16}`) drafter warm-started from `Scientist42/chandra-ocr-2-mmflash-dpace` with MMFlash (Nov 2026) Visual-Dependence KL weighting (`KL(p_vis \|\| p_blind)`), frozen v1 KL-anchor (`lambda=0.15`), AngelSpec D-PACE, and 10x 4-dataset public streaming mix | Merged BF16 `chandra2-mmflash-v2` + `vLLM`/`SGLang` RTX 3090 (`BF16`) & RTX 4090/H100 (`--quantization fp8`) scripts (dual `B=8`/`B=16` OOD gate) |
-| **[train_chandra2_mmflash_v3.py](train_chandra2_mmflash_v3.py)** | MMFlash v3 Zero-Init Residual LoRA (`r=16, B=0`, 36 linear projections) warm-started from `Scientist42/chandra-ocr-2-mmflash-dpace` (`58` canonical tensors) with 100% fast-streaming real public OCR mix (`0` `olmOCR-mix` timeout), on-policy Chandra-2 rollout, Visual-Dependence KL weighting, Step-0 v1 KL-anchor (`0.25`) + Frobenius LoRA anchor (`1e-4`), and 75/25 `B=16/B=8` schedule | Drop-in merged 58-tensor BF16 `chandra2-mmflash-v3` (`0 B` extra VRAM, IEEE FP32 merge check `< 1e-4`) + RTX 3090 (`BF16`) & RTX 4090/H100 (`--quantization fp8`) scripts (strict 5-domain OOD gate `B16 >= 5.05`, `delta >= +0.10`, `drop_b16 <= 0.02`, `drop_b8 <= 0.03`) |
-| **[train_chandra2_mtp_dpace_v2.py](train_chandra2_mtp_dpace_v2.py)** | Drop-in stock Qwen3.5 MTP upgrade (`15` canonical `mtp.*` tensors, `0 B` extra VRAM) with Zero-Init Residual LoRA (`r=16`, `B=0`), MMFlash (Nov 2026) Visual-Dependence KL weighting (`KL(p_vis \|\| p_blind)`), EAGLE-3 step weights (`85%` on `K=2..5`), hidden-state feature alignment, Step-0 KL anchor, and 4-dataset on-policy streaming mix | Drop-in merged `model-mtp-dpace-v2.safetensors` (`5/5` unseen OCR domains WIN: `2.8984 -> 2.9949`, `+0.0965`) + `vLLM`/`SGLang`/`llama.cpp --mtp` scripts |
+| **[train_chandra2_mmflash_v3.py](train_chandra2_mmflash_v3.py)** | MMFlash v3b Zero-Init Residual LoRA (`r=32, B=0`, 36 linear projections) warm-started from `Scientist42/chandra-ocr-2-mmflash-dpace` (`58` canonical tensors) with left-padded batched on-policy Chandra-2 extraction (`extract_bs=8`, OOM halving `8->4->2->1`), 100% real public OCR mix, Visual-Dependence KL weighting, Step-0 v1 KL-anchor (`0.05`) + Frobenius LoRA anchor (`1e-5`), and 75/25 `B=16/B=8` schedule | [`Scientist42/chandra-ocr-2-mmflash-dpace-v3`](https://huggingface.co/Scientist42/chandra-ocr-2-mmflash-dpace-v3) (`5/5` unseen on-policy domains: `B=16` `2.2639 -> 5.4250` `2.40x`, `B=8` `2.1513 -> 4.5026` `2.09x`) |
+| **[train_chandra2_mmflash_v4.py](train_chandra2_mmflash_v4.py)** | MMFlash v4 2-stage anti-forgetting trainer warm-started from `Scientist42/chandra-ocr-2-mmflash-dpace-v3` (`2,400` real OCR mix, batched `256`-tok on-policy extraction, Stage-1 LoRA `r=64` IEEE FP32 merge -> Stage-2 full-weight cosine `1.2e-5` + frozen v3 KL-anchor `0.08` + EMA `0.995`) | Clean 58-tensor BF16 `chandra2-mmflash-v4` + RTX 3090 (`BF16`) & RTX 4090/H100 (`--quantization fp8`) scripts (dual-block gate `delta_b16 >= +0.20`, `drop_b16 <= 0.02`, `drop_b8 <= 0.03`) |
+| **[train_chandra2_mtp_dpace_v2.py](train_chandra2_mtp_dpace_v2.py)** | Drop-in stock Qwen3.5 MTP v2 upgrade (`15` canonical `mtp.*` tensors, `0 B` extra VRAM) with Zero-Init Residual LoRA (`r=16`, `B=0`), MMFlash Visual-Dependence KL weighting, EAGLE-3 step weights (`85%` on `K=2..5`), hidden-state feature alignment, and Step-0 KL anchor | Drop-in merged `model-mtp-dpace-v2.safetensors` (`5/5` unseen OCR domains WIN: `2.8984 -> 2.9949`, `+0.0965`) + `vLLM`/`SGLang`/`llama.cpp --mtp` scripts |
+| **[train_chandra2_mtp_dpace_v3.py](train_chandra2_mtp_dpace_v3.py)** | Drop-in stock Qwen3.5 MTP v3 (`15` canonical `mtp.*` tensors, `0 B` extra VRAM) scaling to `1,200` real OCR docs + batched `224`-tok on-policy extraction (`1,000` shards), Zero-Init LoRA `r=32`, `lr=1.5e-4`, `grad_accum=2`, `6` epochs, EAGLE-3 `K=1..5`, Visual-Dependence KL, and Step-0 KL anchor (`0.05`) | Drop-in merged `model-mtp-dpace-v3.safetensors` (`repack_chandra2_mtp_v3.py` + `vLLM`/`SGLang`/`llama.cpp --mtp`, gated on `K=4` `delta >= +0.15`, `drop <= 0.015`) |
 | **[train_gemma4_qat_mtp_dpace_a100.py](train_gemma4_qat_mtp_dpace_a100.py)** | QAT-only Gemma-4 Multi-Token Prediction (MTP) LoRA distillation with on-policy GKD + D-PACE (`rho=0.5`), SHA-256 provenance guard, and offline `--apply-lora-npz` GGUF merger | [`Scientist42/gemma-4-26B-A4B-it-mtp-dpace-Q4_0-GGUF`](https://huggingface.co/Scientist42/gemma-4-26B-A4B-it-mtp-dpace-Q4_0-GGUF) (`5`-domain mean `E[tau]`: `2.5191 -> 2.8455`) |
 | **[job_w5_universal_bf16_imatrix.py](job_w5_universal_bf16_imatrix.py)** | Universal BF16/F16 (or `Q8_0 > 85 GiB`) 9-pillar importance matrix builder & two-stage reference-logit `llama-perplexity --kl-divergence` `SHIP_PASS` gate | Portable `< 40 MiB` `.imatrix.gguf` + `imatrix_kld_report.json` + `corpus_manifest.json` |
 
-All six scripts auto-detect Colab (`/content`) vs. local Linux/workstation (`./`), and respect `ORION_WORK_ROOT` to override the root working directory.
+All eight scripts auto-detect Colab (`/content`) vs. local Linux/workstation (`./`), and respect `ORION_WORK_ROOT` to override the root working directory.
 
 ---
 
@@ -29,12 +31,14 @@ Run the built-in self-tests before spending any GPU compute:
 python3 -W error kits/training/train_chandra2_mmflash_dpace_a100.py --self-test
 python3 -W error kits/training/train_chandra2_mmflash_v2.py --self-test
 python3 -W error kits/training/train_chandra2_mmflash_v3.py --self-test
+python3 -W error kits/training/train_chandra2_mmflash_v4.py --self-test
 python3 -W error kits/training/train_chandra2_mtp_dpace_v2.py --self-test
+python3 -W error kits/training/train_chandra2_mtp_dpace_v3.py --self-test
 python3 -W error kits/training/train_gemma4_qat_mtp_dpace_a100.py --self-test
 python3 -W error kits/training/job_w5_universal_bf16_imatrix.py --self-test
 ```
 
-Expected checks: `7/7`, `10/10`, `10/10`, `10/10`, `8/8`, and `10/10` PASS respectively (`np` required; PyTorch tensor parity checks activate automatically when `torch` is installed).
+Expected checks: `7/7`, `10/10`, `10/10`, `10/10`, `10/10`, `10/10`, `8/8`, and `10/10` PASS respectively (`np` required; PyTorch tensor parity checks activate automatically when `torch` is installed).
 
 ---
 
@@ -86,21 +90,21 @@ Key environment/CLI knobs: `--mmflash-sources`, `--train-block-sizes` (`8,16`), 
 
 ---
 
-## 1c. `train_chandra2_mmflash_v3.py` (Chandra-OCR-2 MMFlash v3 Zero-Init LoRA)
+## 1c. `train_chandra2_mmflash_v3.py` (Chandra-OCR-2 MMFlash v3b Batched On-Policy Zero-Init LoRA)
 
-Combines the proven Zero-Init Residual LoRA (`r=16`, `alpha=16`, `B=0` init) + IEEE FP32 merge recipe from Session E2 v2 with 100% fast-streaming real public OCR datasets (`25%` `fhswf/german_handwriting` / `IAM-line`, `30%` `cord-v2` + `DocumentVQA` + `synthdog-en`, `25%` `HuggingFaceM4/the_cauldron` OCR configs + `pubtabnet_html`, `20%` `LaTeX-OCR-dataset` / `latex-formulas`; zero `olmOCR-mix` timeout). Warm-starts from [`Scientist42/chandra-ocr-2-mmflash-dpace`](https://huggingface.co/Scientist42/chandra-ocr-2-mmflash-dpace) (`58` canonical tensors), trains with on-policy Chandra-2 targets (`on_policy_tokens=192`), MMFlash Visual-Dependence KL weighting (`beta=2.0`, `cap=4.0`, mean=1.0), AngelSpec D-PACE (`rho=0.5`), Step-0 v1 KL-anchor (`0.25`, `0 B` extra VRAM via `use_lora=False`), Frobenius L2 LoRA anchor (`1e-4`), and a `75%` `B=16` + `25%` `B=8` block schedule (`5` epochs, cosine `lr=4e-5`).
+Combines the proven Zero-Init Residual LoRA (`r=32`, `alpha=32`, `B=0` init) + IEEE FP32 merge recipe from Session E2 v2 with left-padded batched on-policy teacher generation (`--extract-batch-size 8` on A100/G4, `4` on L4, OOM auto-halving `8->4->2->1`, `--on-policy-tokens 160`) over 100% fast-streaming real public OCR datasets (`25%` `fhswf/german_handwriting` / `IAM-line`, `30%` `cord-v2` + `DocumentVQA` + `synthdog-en`, `25%` `HuggingFaceM4/the_cauldron` OCR configs + `pubtabnet_html`, `20%` `LaTeX-OCR-dataset` / `latex-formulas`). Warm-starts from [`Scientist42/chandra-ocr-2-mmflash-dpace`](https://huggingface.co/Scientist42/chandra-ocr-2-mmflash-dpace) (`58` canonical tensors), trains with MMFlash Visual-Dependence KL weighting (`beta=2.0`, `cap=4.0`, mean=1.0), AngelSpec D-PACE (`rho=0.5`), Step-0 v1 KL-anchor (`0.05`, `0 B` extra VRAM via `use_lora=False`), Frobenius L2 LoRA anchor (`1e-5`), and a `75%` `B=16` + `25%` `B=8` block schedule (`6` epochs, `grad_accum=2`, cosine `lr=2e-4`).
 
-Exports merged `58`-tensor `BF16` `chandra2-mmflash-v3` (verified `< 1e-4` in exact IEEE FP32 with `allow_tf32=False`) ONLY when `mean_delta_b16 >= +0.10`, `mean_cand_b16 >= 5.05`, `max_domain_drop_b16 <= 0.02`, and `max_domain_drop_b8 <= 0.03`.
+Exports merged `58`-tensor `BF16` `chandra2-mmflash-v3` (verified `< 1e-4` in exact IEEE FP32 with `allow_tf32=False`) ONLY when the relative on-policy 5-domain OOD gate passes (`mean_delta_b16 >= +0.25`, `max_domain_drop_b16 <= 0.02`, and `max_domain_drop_b8 <= 0.03`).
 
 ```bash
-# Colab A100 (auto 1200 shards) or L4 (auto 600 shards)
+# Colab A100/G4 (auto extract_bs=8, up to 800 on-policy shards) or L4 (auto extract_bs=4)
 python3 kits/training/train_chandra2_mmflash_v3.py \
   --out-dir ./out_chandra2_mmflash_v3 \
   --out-tar ./out_w5_chandra2_mmflash_v3.tar.gz \
-  --epochs 5
+  --epochs 6
 ```
 
-Key environment/CLI knobs: `--lora-rank` (`16`), `--lora-alpha` (`16`), `--lr` (`4e-5`), `--epochs` (`5`), `--block-size-schedule` (`16,16,16,8`), `--on-policy-tokens` (`192`), `--visual-dep-beta` (`2.0`), `--visual-dep-cap` (`4.0`), `--lambda-v1-anchor` (`0.25`), `--lambda-lora-anchor` (`1e-4`), `--n-train-shards` (`0` = auto `600` L4 / `1200` A100).
+Key environment/CLI knobs: `--extract-batch-size` (`0` = auto `8` A100/G4, `4` L4), `--max-extract-shards` (`800`), `--on-policy-tokens` (`160`), `--lora-rank` (`32`), `--lora-alpha` (`32`), `--lr` (`2e-4`), `--grad-accum` (`2`), `--epochs` (`6`), `--block-size-schedule` (`16,16,16,8`), `--visual-dep-beta` (`2.0`), `--visual-dep-cap` (`4.0`), `--lambda-v1-anchor` (`0.05`), `--lambda-anchor` (`1e-5`).
 
 ---
 

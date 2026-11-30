@@ -1,46 +1,43 @@
 #!/usr/bin/env python3
 """
-Workstation Orion Wave 5 - Session E1 v3: Chandra-OCR-2 MMFlash v3 Block-Diffusion Drafter
-(Warm-Start + Zero-Init Residual LoRA r=16/B=0 + 100% Fast Real Public OCR Streaming +
-On-Policy Chandra-2 Rollout + MMFlash Nov-2026 Visual-Dependence KL Weighting + 75/25 B16/B8).
+Workstation Orion Wave 5 - Session E1 v3b: Chandra-OCR-2 MMFlash v3b Block-Diffusion Drafter
+(Warm-Start + Zero-Init Residual LoRA r=32/B=0 + Left-Padded Batched On-Policy Extraction +
+100% Fast Real Public OCR Streaming + MMFlash Visual-Dependence KL + 75/25 B16/B8).
 
 Target hardware:
-  - Training: Colab A100-40/80GB (1200 shards) or L4-24GB (600 shards), or local RTX 3090 (24 GiB sm_86).
+  - Training: Colab A100-40/80GB or G4-96GB (extract_bs=8, 500-800 on-policy shards, ~1200-2400 steps),
+    Colab L4-24GB (extract_bs=4, 600 shards), or local RTX 3090 (24 GiB sm_86).
   - Serving: Drop-in merged 58-tensor BF16 `model.safetensors` (`chandra2-mmflash-v3`, 0 B extra VRAM
     vs published v1) for vLLM (`--speculative-config method=dflash`) and SGLang (`--speculative-algorithm DFLASH`)
     in BF16 (RTX 3090 sm_86) or FP8 (`--quantization fp8` on RTX 4090 / H100).
 
-Key Upgrades Over Session E1 v2 (`train_chandra2_mmflash_v2.py`):
-  1. Zero-Init Residual LoRA (`r=16`, `alpha=16`, `B=0` init) Across All 36 Linear Projections:
+Key Upgrades in Session E1 v3b:
+  1. Left-Padded Batched On-Policy Teacher Extraction (`--extract-batch-size 8`, OOM halving `8->4->2->1`):
+     - Runs left-padded batched `teacher.generate(..., use_cache=True, do_sample=False, max_new_tokens=160)`
+       grouped by prompt length, trims per-sample PAD/EOS tokens cleanly, and extracts unpadded
+       per-sample teacher features + blind visual-dependence KL so zero pad tokens ever leak.
+  2. Zero-Init Residual LoRA (`r=32`, `alpha=32`, `B=0` init) Across All 36 Linear Projections:
      - Warm-starts from `Scientist42/chandra-ocr-2-mmflash-dpace` (`58/58` canonical tensors,
        fallback `FSCCS/Qwen3.5-4B-MMFlash`) and wraps `fc` + all 5x7 attention/MLP linear
        projections (`q/k/v/o_proj`, `gate/up/down_proj`) with Zero-Init Residual LoRA (`B=0`).
-     - Step 0 is bit-exact identity (`max_abs_diff == 0.0`) with published v1 (`E[tau]=4.93..5.00`),
-       and frozen v1 KL-anchor (`lambda_v1_anchor=0.25`) runs with `use_lora=False` (`0 B` extra VRAM!).
+     - Step 0 is bit-exact identity (`max_abs_diff == 0.0`), and frozen v1 KL-anchor
+       (`lambda_v1_anchor=0.05`) runs with `use_lora=False` (`0 B` extra VRAM).
      - Merges cleanly back into the exact 58 canonical `model.safetensors` tensors with IEEE FP32
-       merge verification (`allow_tf32=False`, `autocast(enabled=False)`, `max_abs_diff < 1e-4`).
-  2. 100% Fast-Streaming Real Public OCR Mix (ZERO `olmOCR-mix` Timeout):
-     - `25%` `de_handwriting`: `fhswf/german_handwriting` + fallback `Teklia/IAM-line`
-     - `30%` `receipts_forms_docs`: `naver-clova-ix/cord-v2` + `HuggingFaceM4/DocumentVQA` +
-       `naver-clova-ix/synthdog-en`
-     - `25%` `tables_scientific_docs`: `HuggingFaceM4/the_cauldron` (`docvqa`, `infographicvqa`,
-       `tabmwp`, `chartqa`, `rendered_text`) + `vikp/pubtabnet_html` / `apoidea/pubtabnet-html`
-     - `20%` `math_latex`: `lukbl/LaTeX-OCR-dataset` + `linxy/LaTeX_OCR` / `OleehyO/latex-formulas`
-     - Strictly excludes `OmniDocBench` / `Real5-OmniDocBench` / `olmOCR-bench` from training.
-  3. On-Policy Teacher Rollout + MMFlash Visual-Dependence + Dual Anchors + 75/25 Block Schedule:
-     - On-policy frozen BF16 `datalab-to/chandra-ocr-2` targets (`on_policy_tokens=192`).
-     - Visual-Dependence KL weighting (`KL(p_vis || p_blind)`, `beta=2.0`, `cap=4.0`, mean=1.0)
-       + AngelSpec D-PACE (`rho=0.5`) + Step-0 v1 KL-anchor (`0.25`) + Frobenius LoRA anchor (`1e-4`).
-     - `75%` `B=16` + `25%` `B=8` block schedule (`16,16,16,8`), `epochs=5`, `lr=4e-5` cosine (10% warmup).
-  4. Honest 5-Domain Dual-Block OOD Gate:
-     - `PASS_EXPORT_APPROVED` iff `mean_delta_b16 >= +0.10`, `mean_cand_b16 >= 5.05`,
-       `max_domain_drop_b16 <= 0.02`, AND `max_domain_drop_b8 <= 0.03`.
+       merge verification (`allow_tf32=False`, `autocast(dev.type, enabled=False)`, `max_abs_diff < 1e-4`).
+  3. 100% Fast-Streaming Real Public OCR Mix (1,200/1,200 real images, 0 synthetic fallback):
+     - `25%` `de_handwriting`, `30%` `receipts_forms_docs`, `25%` `tables_scientific_docs`,
+       `20%` `math_latex`; strictly excludes `OmniDocBench` / `olmOCR-bench`.
+  4. Calibrated Relative On-Policy 5-Domain Dual-Block OOD Gate:
+     - `epochs=6`, `lr=2e-4` cosine (10% warmup), `grad_accum=2`, `lambda_v1_anchor=0.05`,
+       `lambda_anchor=1e-5`, `75/25` `B=16/B=8` schedule (`16,16,16,8`).
+     - `PASS_EXPORT_APPROVED` iff `mean_delta_b16 >= +0.25`, `drop_b16 <= 0.02`, AND `drop_b8 <= 0.03`
+       across all 5 unseen OCR domains (saves & exports best non-regressing epoch automatically).
 
 Usage:
   Pure-CPU self-test (0 CU, 0 GPU, < 15s):
     python3 -B -W error train_chandra2_mmflash_v3.py --self-test
 
-  Colab A100/L4 or RTX 3090 training run:
+  Colab A100/G4/L4 or RTX 3090 training run:
     python3 train_chandra2_mmflash_v3.py --out-dir ./out_chandra2_mmflash_v3
 
 Pure ASCII, zero host paths, zero PII, RLIMIT_CORE=0, strict allow_nan=False JSON.
@@ -120,25 +117,28 @@ DEFAULT_DFLASH_LAYERS = 5
 DEFAULT_BLOCK_SIZE_SCHEDULE: Tuple[int, ...] = (16, 16, 16, 8)  # 75% B=16 + 25% B=8
 DEFAULT_EVAL_BLOCK_SIZES: Tuple[int, ...] = (8, 16)
 DEFAULT_PRIMARY_BLOCK_SIZE = 16
-DEFAULT_LORA_RANK = 16
-DEFAULT_LORA_ALPHA = 16.0
-DEFAULT_LR = 4.0e-5
+DEFAULT_LORA_RANK = 32
+DEFAULT_LORA_ALPHA = 32.0
+DEFAULT_LR = 2.0e-4
+DEFAULT_GRAD_ACCUM = 2
 DEFAULT_WEIGHT_DECAY = 0.01
 DEFAULT_WARMUP_FRAC = 0.10
-DEFAULT_EPOCHS = 5
+DEFAULT_EPOCHS = 6
 DEFAULT_DPACE_RHO = 0.5
 DEFAULT_VISUAL_DEP_BETA = 2.0
 DEFAULT_VISUAL_DEP_CAP = 4.0
 DEFAULT_VISUAL_DEP_SCALE = 1.0
-DEFAULT_LAMBDA_V1_ANCHOR = 0.25
-DEFAULT_LAMBDA_LORA_ANCHOR = 1.0e-4
-DEFAULT_ON_POLICY_TOKENS = 192
+DEFAULT_LAMBDA_V1_ANCHOR = 0.05
+DEFAULT_LAMBDA_LORA_ANCHOR = 1.0e-5
+DEFAULT_ON_POLICY_TOKENS = 160
+DEFAULT_EXTRACT_BATCH_SIZE = 8
+DEFAULT_MAX_EXTRACT_SHARDS = 800
 DEFAULT_TOPK_LOGITS = 32
 DEFAULT_BLOCKS_PER_DOC = 6
 DEFAULT_MAX_DOMAIN_DROP_B16 = 0.02
 DEFAULT_MAX_DOMAIN_DROP_B8 = 0.03
-DEFAULT_MIN_OVERALL_GAIN_B16 = 0.10
-DEFAULT_MIN_OVERALL_ETAU_B16 = 5.05
+DEFAULT_MIN_OVERALL_GAIN_B16 = 0.25
+DEFAULT_MIN_OVERALL_ETAU_B16 = 0.0
 DEFAULT_STREAM_TIMEOUT_S = 30.0
 DEFAULT_MAX_WALL_MIN = 40.0
 DEFAULT_BUDGET_CU_CAP = 10.0
@@ -299,45 +299,50 @@ def probe_gpu_profile(vram_mib: int) -> Dict[str, Any]:
         return {
             "tier": "blackwell_g4_96gb",
             "grad_ckpt": False,
-            "grad_accum": 8,
+            "grad_accum": DEFAULT_GRAD_ACCUM,
             "vocab_chunk": 8192,
             "cu_per_hour": 13.0,
             "default_train_shards": 1200,
+            "default_extract_bs": 8,
         }
     if vm >= 70000:
         return {
             "tier": "a100_80gb",
             "grad_ckpt": False,
-            "grad_accum": 8,
+            "grad_accum": DEFAULT_GRAD_ACCUM,
             "vocab_chunk": 8192,
             "cu_per_hour": 13.0,
             "default_train_shards": 1200,
+            "default_extract_bs": 8,
         }
     if vm >= 36000:
         return {
             "tier": "a100_40gb",
             "grad_ckpt": False,
-            "grad_accum": 8,
+            "grad_accum": DEFAULT_GRAD_ACCUM,
             "vocab_chunk": 8192,
             "cu_per_hour": 11.8,
             "default_train_shards": 1200,
+            "default_extract_bs": 8,
         }
     if vm >= 20000:
         return {
             "tier": "l4_24gb",
             "grad_ckpt": True,
-            "grad_accum": 6,
+            "grad_accum": DEFAULT_GRAD_ACCUM,
             "vocab_chunk": 4096,
             "cu_per_hour": 5.0,
             "default_train_shards": 600,
+            "default_extract_bs": 4,
         }
     return {
         "tier": "cpu_fallback",
         "grad_ckpt": False,
-        "grad_accum": 4,
+        "grad_accum": DEFAULT_GRAD_ACCUM,
         "vocab_chunk": 2048,
         "cu_per_hour": 0.0,
         "default_train_shards": 64,
+        "default_extract_bs": 1,
     }
 
 
@@ -1279,13 +1284,13 @@ def evaluate_dual_block_ood_gate(
     min_overall_e_tau_b16: float = DEFAULT_MIN_OVERALL_ETAU_B16,
 ) -> Dict[str, Any]:
     """
-    Honest 5-domain dual-block OOD gate for MMFlash v3:
+    Calibrated relative on-policy 5-domain dual-block OOD gate for MMFlash v3b:
       PASS_EXPORT_APPROVED iff:
         - All 5 unseen OCR domains present.
         - No domain drops > max_domain_drop_b16 (0.02) on B=16.
         - No domain drops > max_domain_drop_b8 (0.03) on B=8.
-        - mean_delta_b16 >= +0.10.
-        - mean_cand_b16 >= 5.05.
+        - mean_delta_b16 >= min_overall_gain_b16 (+0.25 relative jump on on-policy eval).
+        - Optional absolute floor min_overall_e_tau_b16 (default 0.0 = disabled for on-policy eval).
     """
     k_pri = f"e_tau_b{int(primary_block_size)}"
     k_sec = f"e_tau_b{int(secondary_block_size)}"
@@ -1363,10 +1368,11 @@ def evaluate_dual_block_ood_gate(
         verdict = "PASS_EXPORT_APPROVED"
         allow = True
         sec_str = f"; B{secondary_block_size} {mean_bs:.4f} -> {mean_cs:.4f} ({mean_ds:+.4f})" if has_sec else ""
+        floor_str = f", >= {min_overall_e_tau_b16:.2f}" if float(min_overall_e_tau_b16) > 0.0 else ""
         reason = (
             f"All {len(required_domains)} unseen OCR domains passed "
             f"(tol_b16={max_domain_drop_b16:.3f}, tol_b8={max_domain_drop_b8:.3f}): "
-            f"B{primary_block_size} {mean_bp:.4f} -> {mean_cp:.4f} ({mean_dp:+.4f}, >= {min_overall_e_tau_b16:.2f}){sec_str}"
+            f"B{primary_block_size} {mean_bp:.4f} -> {mean_cp:.4f} ({mean_dp:+.4f}{floor_str}){sec_str}"
         )
 
     out: Dict[str, Any] = {
@@ -1426,6 +1432,57 @@ def slice_multimodal_inputs_safe(
         else:
             out[k] = v
     return out
+
+
+def left_pad_sequence_batch_np(
+    seqs: Sequence[Sequence[int]],
+    pad_token_id: int,
+) -> Tuple[np.ndarray, np.ndarray, List[int]]:
+    """Left-pad variable-length prompt token IDs cleanly for batched autoregressive generate()."""
+    if not seqs:
+        raise ValueError("Cannot left-pad an empty batch")
+    lens = [len(s) for s in seqs]
+    max_len = max(lens)
+    bsz = len(seqs)
+    ids = np.full((bsz, max_len), int(pad_token_id), dtype=np.int64)
+    mask = np.zeros((bsz, max_len), dtype=np.int64)
+    left_pads: List[int] = []
+    for bi, s in enumerate(seqs):
+        lp = max_len - len(s)
+        left_pads.append(lp)
+        if s:
+            ids[bi, lp:] = np.asarray(s, dtype=np.int64)
+            mask[bi, lp:] = 1
+    return ids, mask, left_pads
+
+
+def trim_batched_generated_tokens(
+    gen_new_ids: Sequence[int],
+    *,
+    pad_token_id: Optional[int],
+    eos_token_ids: Sequence[int],
+) -> List[int]:
+    """
+    Trim trailing PAD/post-EOS tokens from one row of batched generate() output (`gen_out[bi, batch_prompt_len:]`)
+    so the resulting continuation matches unpadded batch_size=1 generation bit-for-bit with zero pad leakage.
+    """
+    eos_set = {int(e) for e in eos_token_ids if e is not None}
+    pad_i = int(pad_token_id) if pad_token_id is not None else None
+    out: List[int] = []
+    for raw_t in gen_new_ids:
+        ti = int(raw_t)
+        if pad_i is not None and ti == pad_i and ti not in eos_set:
+            break
+        out.append(ti)
+        if ti in eos_set:
+            break
+    return out
+
+
+def next_oom_fallback_batch_size(cur_bs: int) -> int:
+    """Halve extraction batch size on CUDA OOM (8 -> 4 -> 2 -> 1)."""
+    b = int(cur_bs)
+    return max(1, b // 2) if b > 1 else 1
 
 
 def _resolve_qwen35_text_components(vlm_model: Any) -> Tuple[Any, Any, Any]:
@@ -2113,9 +2170,9 @@ def write_mmflash_v3_deployment_bundle(
     readme = (
         f"# {model_rel_name}\n\n"
         f"- **Frozen Teacher:** `{teacher_repo}` (`BF16`, `0.00%` target drift)\n"
-        f"- **Warm-Start Drafter:** `{warmstart_source}` (`58` canonical tensors, Zero-Init Residual LoRA `r=16, B=0`, merged cleanly back to `58` tensors)\n"
-        "- **Objective:** On-Policy Chandra-2 Rollout + MMFlash Visual-Dependence KL Weighting (`KL(p_vis || p_blind)`) + "
-        "AngelSpec D-PACE (`rho=0.5`) + Step-0 v1 KL-Anchor (`0.25`) + Frobenius L2 LoRA Anchor (`1e-4`) + 75/25 `B=16/B=8` Schedule\n"
+        f"- **Warm-Start Drafter:** `{warmstart_source}` (`58` canonical tensors, Zero-Init Residual LoRA `r=32, B=0`, merged cleanly back to `58` tensors)\n"
+        "- **Objective:** Batched On-Policy Chandra-2 Rollout + MMFlash Visual-Dependence KL Weighting (`KL(p_vis || p_blind)`) + "
+        "AngelSpec D-PACE (`rho=0.5`) + Step-0 v1 KL-Anchor (`0.05`) + Frobenius L2 LoRA Anchor (`1e-5`) + 75/25 `B=16/B=8` Schedule\n"
         "- **Serving Modes:**\n"
         "  - RTX 3090 (`sm_86`, BF16): `vllm_launch_rtx3090.sh` or `sglang_launch_rtx3090.sh` (`B=16` for `C=1`, `B=8` for `C=4..8`)\n"
         "  - RTX 4090 / H100 (`--quantization fp8`): `vllm_launch_fp8_hopper_ada.sh` or `sglang_launch_fp8_hopper_ada.sh`\n"
@@ -2230,14 +2287,16 @@ def run_colab_training(args: argparse.Namespace) -> int:
     vram_mib = int(torch.cuda.get_device_properties(0).total_memory // (1024 * 1024)) if dev.type == "cuda" else 0
     prof = probe_gpu_profile(vram_mib)
     n_train_target = int(args.n_train_shards) if int(args.n_train_shards) > 0 else int(prof["default_train_shards"])
+    eff_extract_bs = int(args.extract_batch_size) if int(args.extract_batch_size) > 0 else int(prof["default_extract_bs"])
+    eff_grad_accum = max(1, int(args.grad_accum)) if int(args.grad_accum) > 0 else int(prof["grad_accum"])
     if dev.type == "cuda" and torch.cuda.get_device_capability(0)[0] >= 8:
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
     dtype = torch.bfloat16 if (dev.type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float32
     log(
         f"[Hardware] dev={dev} vram={vram_mib}MiB tier={prof['tier']} dtype={dtype} "
-        f"train_shards={n_train_target} grad_accum={prof['grad_accum']} epochs={args.epochs} "
-        f"lr={args.lr:.2e} r={args.lora_rank} alpha={args.lora_alpha:.1f} "
+        f"train_shards={n_train_target} (max_ext={args.max_extract_shards}) extract_bs={eff_extract_bs} "
+        f"grad_accum={eff_grad_accum} epochs={args.epochs} lr={args.lr:.2e} r={args.lora_rank} alpha={args.lora_alpha:.1f} "
         f"block_sched={list(block_schedule)} on_policy={args.on_policy_tokens} "
         f"vis_beta={args.visual_dep_beta:.2f} lam_v1={args.lambda_v1_anchor:.2f} lam_lora={args.lambda_lora_anchor:.1e} "
         f"wall_cap={args.max_wall_min:.1f}m cu_cap={args.cu_cap:.1f}"
@@ -2309,13 +2368,16 @@ def run_colab_training(args: argparse.Namespace) -> int:
             timeout_s=float(args.stream_timeout_s),
         )
 
-    # 3. Stage-0: On-Policy Chandra-2 Rollout + Hidden States + Top-K Logits + Visual-Dependence KL
+    # 3. Stage-0: Left-Padded Batched On-Policy Rollout + Unpadded Feature & Visual-Dependence Extraction
     captured: Dict[int, torch.Tensor] = {}
+    capture_enabled = [False]
     hooks = []
     for lid in target_layer_ids:
         if 0 <= lid < len(t_layers):
             def _make_hook(layer_idx: int):
                 def _hook(_mod, _inp, out):
+                    if not capture_enabled[0]:
+                        return
                     hs = out[0] if isinstance(out, (tuple, list)) else out
                     captured[layer_idx] = hs.detach()
                 return _hook
@@ -2325,38 +2387,36 @@ def run_colab_training(args: argparse.Namespace) -> int:
     min_asst_tokens = max(max_train_bs, max(DEFAULT_EVAL_BLOCK_SIZES)) + 4
     on_policy_tokens = int(args.on_policy_tokens)
 
-    def _extract_shard(rec: Dict[str, Any], *, use_on_policy: bool) -> Optional[Dict[str, Any]]:
-        captured.clear()
-        img_capped = cap_image_pixels(rec["image"], max_pixels=args.max_image_pixels)
-        user_msg = [{"role": "user", "content": [{"type": "image", "image": img_capped}, {"type": "text", "text": rec["prompt"]}]}]
-        prompt_only = processor.apply_chat_template(user_msg, tokenize=False, add_generation_prompt=True)
-        inputs_p = processor(text=[prompt_only], images=[img_capped], return_tensors="pt")
-        p_len = int(inputs_p["input_ids"].shape[1])
+    tok = getattr(processor, "tokenizer", processor)
+    raw_eos = getattr(getattr(teacher, "generation_config", None), "eos_token_id", None)
+    eos_ids_list: List[int] = []
+    if isinstance(raw_eos, (list, tuple)):
+        eos_ids_list.extend(int(x) for x in raw_eos if x is not None)
+    elif raw_eos is not None:
+        eos_ids_list.append(int(raw_eos))
+    if getattr(tok, "eos_token_id", None) is not None and int(tok.eos_token_id) not in eos_ids_list:
+        eos_ids_list.append(int(tok.eos_token_id))
+    pad_id_raw = getattr(tok, "pad_token_id", None)
+    pad_id = int(pad_id_raw) if pad_id_raw is not None else (eos_ids_list[0] if eos_ids_list else 0)
 
+    def _finalize_unpadded_shard(
+        rec: Dict[str, Any],
+        img_capped: Any,
+        user_msg: List[Dict[str, Any]],
+        in_p_single: Dict[str, Any],
+        p_len: int,
+        gen_new_trimmed: Optional[List[int]],
+    ) -> Optional[Dict[str, Any]]:
         inputs_f: Optional[Dict[str, Any]] = None
-        if use_on_policy and on_policy_tokens > 0 and p_len + min_asst_tokens <= args.max_seq_len:
-            gen_budget = min(on_policy_tokens, args.max_seq_len - p_len)
-            in_p_gpu = {k: (v.to(dev) if hasattr(v, "to") else v) for k, v in inputs_p.items()}
-            try:
-                captured.clear()
-                with torch.inference_mode(), torch.amp.autocast("cuda", dtype=dtype, enabled=(dev.type == "cuda")):
-                    gen_ids = teacher.generate(
-                        **in_p_gpu,
-                        max_new_tokens=int(gen_budget),
-                        do_sample=False,
-                        use_cache=True,
-                    )
-                if gen_ids.shape[1] - p_len >= min_asst_tokens:
-                    cand_in = dict(inputs_p)
-                    cand_in["input_ids"] = gen_ids.cpu()
-                    cand_in["attention_mask"] = torch.ones_like(cand_in["input_ids"])
-                    if "mm_token_type_ids" in cand_in and cand_in["mm_token_type_ids"].shape[1] == p_len:
-                        pad_mm = torch.zeros((1, int(gen_ids.shape[1]) - p_len), dtype=cand_in["mm_token_type_ids"].dtype)
-                        cand_in["mm_token_type_ids"] = torch.cat([cand_in["mm_token_type_ids"], pad_mm], dim=1)
-                    inputs_f = slice_multimodal_inputs_safe(cand_in, p_len, args.max_seq_len, min_asst_tokens=min_asst_tokens)
-            except Exception as exc:
-                log(f"[Stage-0] On-policy generate fallback for {rec['id']}: {exc}")
-                inputs_f = None
+        if gen_new_trimmed is not None and len(gen_new_trimmed) >= min_asst_tokens:
+            cand_in = dict(in_p_single)
+            gen_t = torch.tensor([gen_new_trimmed], dtype=in_p_single["input_ids"].dtype)
+            cand_in["input_ids"] = torch.cat([in_p_single["input_ids"], gen_t], dim=1)
+            cand_in["attention_mask"] = torch.ones_like(cand_in["input_ids"])
+            if "mm_token_type_ids" in cand_in and cand_in["mm_token_type_ids"].shape[1] == p_len:
+                pad_mm = torch.zeros((1, len(gen_new_trimmed)), dtype=cand_in["mm_token_type_ids"].dtype)
+                cand_in["mm_token_type_ids"] = torch.cat([cand_in["mm_token_type_ids"], pad_mm], dim=1)
+            inputs_f = slice_multimodal_inputs_safe(cand_in, p_len, args.max_seq_len, min_asst_tokens=min_asst_tokens)
 
         if inputs_f is None:
             gt_str = str(rec.get("ground_truth") or "").strip()
@@ -2373,18 +2433,20 @@ def run_colab_training(args: argparse.Namespace) -> int:
         inputs_gpu = {k: (v.to(dev) if hasattr(v, "to") else v) for k, v in inputs_f.items()}
         captured.clear()
         with torch.inference_mode(), torch.amp.autocast("cuda", dtype=dtype, enabled=(dev.type == "cuda")):
+            capture_enabled[0] = True
             out_img = teacher(**inputs_gpu, use_cache=False)
+            capture_enabled[0] = False
             logits_img = out_img.logits[0, p_len - 1 : seq_len - 1].float()
             lp_img = torch.log_softmax(logits_img, dim=-1)
             tk_lp, tk_ids = torch.topk(lp_img, k=min(topk_k, lp_img.shape[-1]), dim=-1)
             h_cat = torch.cat([captured[lid][0] for lid in target_layer_ids], dim=-1).to(torch.bfloat16).cpu()
+            captured.clear()
 
             asst_n = int(tk_ids.shape[0])
             w_vis = np.ones((asst_n,), dtype=np.float32)
             vis_kl_mean = 0.0
             if float(args.visual_dep_beta) > 0.0 and asst_n >= 2:
                 try:
-                    captured.clear()
                     tok_blind = inputs_f["input_ids"][:, p_len - 1 : seq_len - 1].to(dev)
                     out_blind = teacher(input_ids=tok_blind, use_cache=False)
                     lp_blind = torch.log_softmax(out_blind.logits[0].float(), dim=-1)
@@ -2408,7 +2470,6 @@ def run_colab_training(args: argparse.Namespace) -> int:
                     del out_blind, lp_blind, tok_blind
                 except Exception as exc:
                     log(f"[Stage-0] Visual-dependence blind pass fallback for {rec['id']}: {exc}")
-            captured.clear()
             del out_img, logits_img, lp_img, inputs_gpu
 
         return {
@@ -2423,35 +2484,182 @@ def run_colab_training(args: argparse.Namespace) -> int:
             "vis_kl_mean": round(vis_kl_mean, 4),
         }
 
-    train_shards: List[Dict[str, Any]] = []
+    cur_extract_bs = [max(1, eff_extract_bs)]
+
+    def _extract_records_batched(
+        records_in: Sequence[Dict[str, Any]],
+        *,
+        use_on_policy: bool,
+        max_shards: int,
+        use_wall_guard: bool,
+        label: str,
+    ) -> List[Dict[str, Any]]:
+        out_shards: List[Dict[str, Any]] = []
+        orig_pad_side = getattr(tok, "padding_side", "right")
+        orig_pad_tok = getattr(tok, "pad_token", None)
+        t_ext = time.monotonic()
+        chunk_sz = 32
+        try:
+            tok.padding_side = "left"
+            if getattr(tok, "pad_token_id", None) is None and getattr(tok, "eos_token", None) is not None:
+                tok.pad_token = tok.eos_token
+
+            for c0 in range(0, len(records_in), chunk_sz):
+                if max_shards > 0 and len(out_shards) >= max_shards:
+                    break
+                if use_wall_guard:
+                    stop, emin, ecu = check_budget_guard(t_start, args.max_wall_min * 0.45, prof["cu_per_hour"], args.cu_cap)
+                    if stop and len(out_shards) >= 40:
+                        log(f"[Stage-0/{label}] Reached extraction guard ({emin}m, ~{ecu} CU); proceeding with {len(out_shards)} shards")
+                        break
+
+                raw_chunk = records_in[c0 : c0 + chunk_sz]
+                prepared: List[Dict[str, Any]] = []
+                for rec in raw_chunk:
+                    img_raw = rec.get("image")
+                    if img_raw is None:
+                        continue
+                    img_capped = cap_image_pixels(img_raw, max_pixels=args.max_image_pixels)
+                    rec["image"] = None
+                    user_msg = [{"role": "user", "content": [{"type": "image", "image": img_capped}, {"type": "text", "text": rec["prompt"]}]}]
+                    prompt_only = processor.apply_chat_template(user_msg, tokenize=False, add_generation_prompt=True)
+                    in_p_single = processor(text=[prompt_only], images=[img_capped], return_tensors="pt")
+                    p_len = int(in_p_single["input_ids"].shape[1])
+                    if p_len + min_asst_tokens > args.max_seq_len:
+                        continue
+                    prepared.append({
+                        "rec": rec,
+                        "img": img_capped,
+                        "user_msg": user_msg,
+                        "prompt_only": prompt_only,
+                        "in_p_single": in_p_single,
+                        "p_len": p_len,
+                    })
+
+                # Sort mini-chunk by prompt length to minimize left-padding waste inside each generate() batch
+                prepared.sort(key=lambda x: x["p_len"])
+                pos_p = 0
+                while pos_p < len(prepared):
+                    if max_shards > 0 and len(out_shards) >= max_shards:
+                        break
+                    if use_wall_guard:
+                        stop, emin, ecu = check_budget_guard(t_start, args.max_wall_min * 0.45, prof["cu_per_hour"], args.cu_cap)
+                        if stop and len(out_shards) >= 40:
+                            break
+                    rem_cap = (max_shards - len(out_shards)) if max_shards > 0 else len(prepared)
+                    bs_cur = min(cur_extract_bs[0], len(prepared) - pos_p, max(1, rem_cap))
+                    sub = prepared[pos_p : pos_p + bs_cur]
+
+                    gen_trimmed_list: List[Optional[List[int]]] = [None] * len(sub)
+                    if use_on_policy and on_policy_tokens > 0:
+                        max_p = max(it["p_len"] for it in sub)
+                        gen_budget = min(on_policy_tokens, args.max_seq_len - max_p)
+                        if gen_budget >= min_asst_tokens:
+                            try:
+                                if len(sub) == 1:
+                                    in_b = sub[0]["in_p_single"]
+                                else:
+                                    in_b = processor(
+                                        text=[it["prompt_only"] for it in sub],
+                                        images=[it["img"] for it in sub],
+                                        padding=True,
+                                        return_tensors="pt",
+                                    )
+                                b_prompt_len = int(in_b["input_ids"].shape[1])
+                                in_b_gpu = {k: (v.to(dev) if hasattr(v, "to") else v) for k, v in in_b.items()}
+                                capture_enabled[0] = False
+                                captured.clear()
+                                with torch.inference_mode(), torch.amp.autocast("cuda", dtype=dtype, enabled=(dev.type == "cuda")):
+                                    gen_out = teacher.generate(
+                                        **in_b_gpu,
+                                        max_new_tokens=int(gen_budget),
+                                        do_sample=False,
+                                        use_cache=True,
+                                        pad_token_id=pad_id,
+                                    )
+                                for bi in range(len(sub)):
+                                    raw_new = gen_out[bi, b_prompt_len:].cpu().tolist()
+                                    gen_trimmed_list[bi] = trim_batched_generated_tokens(
+                                        raw_new,
+                                        pad_token_id=pad_id,
+                                        eos_token_ids=eos_ids_list,
+                                    )
+                                del gen_out, in_b_gpu, in_b
+                            except Exception as exc:
+                                captured.clear()
+                                if dev.type == "cuda":
+                                    torch.cuda.empty_cache()
+                                if bs_cur > 1:
+                                    next_bs = next_oom_fallback_batch_size(bs_cur)
+                                    log(
+                                        f"[Stage-0/{label}] Batched generate (bs={bs_cur}) fallback -> bs={next_bs} "
+                                        f"({type(exc).__name__}: {exc})"
+                                    )
+                                    cur_extract_bs[0] = min(cur_extract_bs[0], next_bs)
+                                    continue
+                                log(f"[Stage-0/{label}] Single generate fallback for {sub[0]['rec']['id']}: {exc}")
+
+                    for bi, it in enumerate(sub):
+                        sh = _finalize_unpadded_shard(
+                            it["rec"],
+                            it["img"],
+                            it["user_msg"],
+                            it["in_p_single"],
+                            it["p_len"],
+                            gen_trimmed_list[bi],
+                        )
+                        it["img"] = None
+                        it["in_p_single"] = None
+                        if sh is not None:
+                            out_shards.append(sh)
+                    pos_p += len(sub)
+
+                del prepared
+                gc.collect()
+                if dev.type == "cuda":
+                    torch.cuda.empty_cache()
+                log(
+                    f"[Stage-0/{label}] Extracted {len(out_shards)} shards "
+                    f"(bs={cur_extract_bs[0]}, elapsed={time.monotonic() - t_ext:.1f}s)"
+                )
+        finally:
+            capture_enabled[0] = False
+            tok.padding_side = orig_pad_side
+            if orig_pad_tok is not None:
+                tok.pad_token = orig_pad_tok
+        return out_shards
+
+    train_shards = _extract_records_batched(
+        train_recs,
+        use_on_policy=(on_policy_tokens > 0),
+        max_shards=int(args.max_extract_shards),
+        use_wall_guard=True,
+        label="train",
+    )
+    eval_flat_recs = [rec for dom in OCR_DOMAINS for rec in eval_by_dom[dom]]
+    eval_flat_shards = _extract_records_batched(
+        eval_flat_recs,
+        use_on_policy=(on_policy_tokens > 0),
+        max_shards=0,
+        use_wall_guard=False,
+        label="eval",
+    )
     eval_shards_by_dom: Dict[str, List[Dict[str, Any]]] = {d: [] for d in OCR_DOMAINS}
-    eval_omnidoc_shards: List[Dict[str, Any]] = []
+    for sh in eval_flat_shards:
+        if sh["domain"] in eval_shards_by_dom:
+            eval_shards_by_dom[sh["domain"]].append(sh)
 
-    for idx_r, rec in enumerate(train_recs):
-        stop, emin, ecu = check_budget_guard(t_start, args.max_wall_min * 0.55, prof["cu_per_hour"], args.cu_cap)
-        if stop and len(train_shards) >= 40:
-            log(f"[Stage-0] Reached extraction guard ({emin}m, ~{ecu} CU); proceeding with {len(train_shards)} train shards")
-            break
-        sh = _extract_shard(rec, use_on_policy=(on_policy_tokens > 0))
-        rec["image"] = None
-        if sh is not None:
-            train_shards.append(sh)
-        if (idx_r + 1) % 50 == 0:
-            gc.collect()
-            log(f"[Stage-0] Extracted {len(train_shards)}/{idx_r + 1} on-policy train shards...")
-
-    for dom in OCR_DOMAINS:
-        for rec in eval_by_dom[dom]:
-            sh = _extract_shard(rec, use_on_policy=(on_policy_tokens > 0))
-            rec["image"] = None
-            if sh is not None:
-                eval_shards_by_dom[dom].append(sh)
-
-    for rec in eval_omnidoc_recs:
-        sh = _extract_shard(rec, use_on_policy=(on_policy_tokens > 0))
-        rec["image"] = None
-        if sh is not None:
-            eval_omnidoc_shards.append(sh)
+    eval_omnidoc_shards = (
+        _extract_records_batched(
+            eval_omnidoc_recs,
+            use_on_policy=(on_policy_tokens > 0),
+            max_shards=0,
+            use_wall_guard=False,
+            label="omnidoc",
+        )
+        if eval_omnidoc_recs
+        else []
+    )
 
     for h in hooks:
         h.remove()
@@ -2463,8 +2671,8 @@ def run_colab_training(args: argparse.Namespace) -> int:
     if dev.type == "cuda":
         torch.cuda.empty_cache()
     log(
-        f"[Stage-0] Cached {len(train_shards)} train shards (on_policy={on_policy_tokens}, top-{topk_k} logits, vis_beta={args.visual_dep_beta}) "
-        f"+ {sum(len(v) for v in eval_shards_by_dom.values())} OOD eval shards; freed teacher backbone"
+        f"[Stage-0] Cached {len(train_shards)} train shards (extract_bs={cur_extract_bs[0]}, on_policy={on_policy_tokens}, "
+        f"top-{topk_k} logits, vis_beta={args.visual_dep_beta}) + {sum(len(v) for v in eval_shards_by_dom.values())} OOD eval shards; freed teacher"
     )
 
     # 4. Dual Block-Size (B=8 & B=16) OOD Evaluator
@@ -2525,7 +2733,7 @@ def run_colab_training(args: argparse.Namespace) -> int:
         betas=(0.9, 0.95),
         weight_decay=float(args.weight_decay),
     )
-    steps_per_ep = max(1, int(math.ceil(len(train_shards) / float(prof["grad_accum"]))))
+    steps_per_ep = max(1, int(math.ceil(len(train_shards) / float(eff_grad_accum))))
     total_opt_steps = max(1, steps_per_ep * int(args.epochs))
 
     best_gate = evaluate_dual_block_ood_gate(
@@ -2539,6 +2747,8 @@ def run_colab_training(args: argparse.Namespace) -> int:
         min_overall_e_tau_b16=float(args.min_overall_e_tau_b16),
     )
     best_state = drafter.export_merged_canonical_state_dict(export_dtype=torch.bfloat16, key_prefix=key_prefix)
+    best_nonreg_lora_sd = {k: v.detach().cpu().clone() for k, v in drafter.state_dict().items() if k.endswith(".lora_a") or k.endswith(".lora_b")}
+    best_nonreg_mean_b16 = float(best_gate["mean_base_e_tau"])
     best_merge_diff = step0_diff
     best_ood = copy.deepcopy(base_ood)
     rng = random.Random(args.seed)
@@ -2626,12 +2836,12 @@ def run_colab_training(args: argparse.Namespace) -> int:
                 doc_loss = doc_loss + l2_pen
                 ep_l2_anc += float(l2_pen.detach().item())
 
-            (doc_loss / float(prof["grad_accum"])).backward()
+            (doc_loss / float(eff_grad_accum)).backward()
             ep_kl += doc_kl
             ep_v1_anc += doc_anc
             ep_docs += 1
             accum += 1
-            if accum >= prof["grad_accum"] or (s_idx + 1) == len(train_shards):
+            if accum >= eff_grad_accum or (s_idx + 1) == len(train_shards):
                 lr_scale = cosine_warmup_lr_factor(opt_steps, total_opt_steps, warmup_frac=float(args.warmup_frac))
                 cur_lr = float(args.lr) * lr_scale
                 for pg in optim.param_groups:
@@ -2659,7 +2869,11 @@ def run_colab_training(args: argparse.Namespace) -> int:
             f"kl={ep_kl / n_d:.4f}, v1_anc={ep_v1_anc / n_d:.4f}, l2={ep_l2_anc / n_d:.2e}): "
             f"{cur_gate['verdict']} ({cur_gate['reason']})"
         )
-        if cur_gate["allow_export"] and float(cur_gate["mean_cand_e_tau"]) > float(best_gate["mean_cand_e_tau"]):
+        all_doms_nonreg = all(bool(st.get("pass", False)) for st in cur_gate.get("per_domain", {}).values()) and len(cur_gate.get("per_domain", {})) == len(OCR_DOMAINS)
+        if all_doms_nonreg and float(cur_gate["mean_cand_e_tau"]) > best_nonreg_mean_b16:
+            best_nonreg_mean_b16 = float(cur_gate["mean_cand_e_tau"])
+            best_nonreg_lora_sd = {k: v.detach().cpu().clone() for k, v in drafter.state_dict().items() if k.endswith(".lora_a") or k.endswith(".lora_b")}
+        if cur_gate["allow_export"] and ((not best_gate["allow_export"]) or float(cur_gate["mean_cand_e_tau"]) > float(best_gate["mean_cand_e_tau"])):
             merge_diff = verify_lora_merge_equivalence_torch(drafter, mmflash_cfg, tol=1e-4, block_sizes=DEFAULT_EVAL_BLOCK_SIZES)
             best_gate = cur_gate
             best_ood = cur_ood
@@ -2723,6 +2937,8 @@ def run_colab_training(args: argparse.Namespace) -> int:
         "lora": {"rank": int(args.lora_rank), "alpha": float(args.lora_alpha), "n_trainable": n_trainable, "n_total": n_total},
         "loss_config": {
             "lr": float(args.lr),
+            "grad_accum": eff_grad_accum,
+            "extract_batch_size": cur_extract_bs[0],
             "weight_decay": float(args.weight_decay),
             "warmup_frac": float(args.warmup_frac),
             "dpace_rho": float(args.dpace_rho),
@@ -2737,7 +2953,15 @@ def run_colab_training(args: argparse.Namespace) -> int:
         },
         "corpus_mix": mix_report,
         "hardware": {"tier": prof["tier"], "vram_mib": vram_mib, "elapsed_min": elapsed_min, "est_cu": est_cu},
-        "training": {"epochs": int(args.epochs), "opt_steps": opt_steps, "n_train_shards": len(train_shards), "base_ood": base_ood, "best_ood": best_ood},
+        "training": {
+            "epochs": int(args.epochs),
+            "opt_steps": opt_steps,
+            "n_train_shards": len(train_shards),
+            "best_nonreg_mean_b16": round(best_nonreg_mean_b16, 4),
+            "n_saved_lora_tensors": len(best_nonreg_lora_sd),
+            "base_ood": base_ood,
+            "best_ood": best_ood,
+        },
         "eval_only_omnidocbench": omnidoc_eval,
         "ood_domain_gate": best_gate,
         "export": export_info,
@@ -2759,22 +2983,22 @@ def run_self_test() -> int:
     n_tests = 10
     rng_np = np.random.default_rng(7)
 
-    # Test 1: Zero-Init Residual LoRA (r=16, alpha=16, B=0) step-0 identity, Frobenius anchor & exact 58 keys
+    # Test 1: Zero-Init Residual LoRA (r=32, alpha=32, B=0) step-0 identity, Frobenius anchor & exact 58 keys
     assert len(CANONICAL_DFLASH_58_KEYS) == 58
     lora_proj_keys = [k for k in CANONICAL_DFLASH_58_KEYS if k == "fc.weight" or "_proj.weight" in k]
     norm_keys = [k for k in CANONICAL_DFLASH_58_KEYS if k not in lora_proj_keys]
     assert len(lora_proj_keys) == 36 and len(norm_keys) == 22
-    w_base = rng_np.standard_normal((24, 32)) * 0.2
-    x_in = rng_np.standard_normal((5, 32)) * 0.5
-    lin_np = ZeroInitLoRALinearNP(w_base, rank=16, alpha=16.0, seed=7)
+    w_base = rng_np.standard_normal((40, 48)) * 0.2
+    x_in = rng_np.standard_normal((5, 48)) * 0.5
+    lin_np = ZeroInitLoRALinearNP(w_base, rank=32, alpha=32.0, seed=7)
     assert float(np.max(np.abs(lin_np.forward(x_in, use_lora=True) - lin_np.forward(x_in, use_lora=False)))) == 0.0
-    lin_np.lora_b = rng_np.standard_normal((24, 16)) * 0.05
+    lin_np.lora_b = rng_np.standard_normal((40, 32)) * 0.05
     frob_direct = float(np.sum((lin_np.scale * (lin_np.lora_b @ lin_np.lora_a)) ** 2))
     frob_fast = lora_frobenius_sq_fast_np(lin_np.lora_a, lin_np.lora_b, lin_np.scale)
     assert abs(frob_direct - frob_fast) < 1e-10
-    log(f"[PASS 1/{n_tests}] Zero-Init LoRA step-0 identity (diff=0.0), Frobenius anchor & 58 canonical keys (36 LoRA + 22 norm) verified")
+    log(f"[PASS 1/{n_tests}] Zero-Init LoRA r=32 step-0 identity (diff=0.0), Frobenius anchor & 58 canonical keys verified")
 
-    # Test 2: IEEE FP32 TF32-safe LoRA merge equivalence (<1e-4) in NumPy & PyTorch (both B=8 and B=16)
+    # Test 2: IEEE FP32 TF32-safe LoRA r=32 merge equivalence (<1e-4) in NumPy & PyTorch (both B=8 and B=16)
     diff_np = float(np.max(np.abs(lin_np.forward(x_in, use_lora=True) - (x_in @ lin_np.merged_weight().T))))
     assert diff_np < 1e-12
     torch_verified = False
@@ -2790,7 +3014,7 @@ def run_self_test() -> int:
             "intermediate_size": 64,
             "dflash_config": {"target_layer_ids": [1, 8, 15, 22, 29]},
         }
-        mod = build_native_dflash_draft_model_lora(mini_cfg, lora_rank=8, lora_alpha=8.0)
+        mod = build_native_dflash_draft_model_lora(mini_cfg, lora_rank=32, lora_alpha=32.0)
         assert len(mod.lora_modules()) == 36
         ctx_t = torch.randn(1, 20, 5 * 32)
         noi_t = torch.randn(1, 16, 32)
@@ -2806,9 +3030,9 @@ def run_self_test() -> int:
         merged_58 = mod.export_merged_canonical_state_dict()
         assert len(merged_58) == 58 and set(merged_58.keys()) == set(CANONICAL_DFLASH_58_KEYS)
         torch_verified = True
-        log(f"[PASS 2/{n_tests}] IEEE FP32 TF32-safe LoRA merge equivalence verified (np={diff_np:.1e}, torch={diff_pt:.1e}, 58 keys)")
+        log(f"[PASS 2/{n_tests}] IEEE FP32 TF32-safe LoRA r=32 merge equivalence verified (np={diff_np:.1e}, torch={diff_pt:.1e}, 58 keys)")
     except ImportError:
-        log(f"[PASS 2/{n_tests}] IEEE FP32 LoRA merge equivalence verified (np={diff_np:.1e}; torch not installed)")
+        log(f"[PASS 2/{n_tests}] IEEE FP32 LoRA r=32 merge equivalence verified (np={diff_np:.1e}; torch not installed)")
 
     # Test 3: MMFlash (Nov 2026) Visual-Dependence Weighting KL(p_vis || p_blind)
     lp_vis = np.full((6, 8), -6.0, dtype=np.float64)
@@ -2825,7 +3049,7 @@ def run_self_test() -> int:
     assert np.isfinite(compute_visual_dependence_weights_np(np.array([0.0, float("nan"), 3.0]))).all()
     log(f"[PASS 3/{n_tests}] MMFlash visual-dependence weighting KL(p_vis||p_blind) verified (mean=1.0, ratio={float(vd_w[3:].mean() / vd_w[:3].mean()):.2f}x)")
 
-    # Test 4: 75/25 B16/B8 schedule, masks, D-PACE, tiled LSE, cosine LR & defaults (epochs=5, lr=4e-5, 600 L4 / 1200 A100)
+    # Test 4: 75/25 B16/B8 schedule, masks, D-PACE, tiled LSE, cosine LR & v3b defaults
     sched = parse_block_size_schedule("16,16,16,8")
     assert sched == (16, 16, 16, 8) and sched.count(16) == 3 and sched.count(8) == 1
     for bs in (8, 16):
@@ -2840,9 +3064,13 @@ def run_self_test() -> int:
     assert abs(cosine_warmup_lr_factor(9, 100, warmup_frac=0.10) - 1.00) < 1e-9
     assert abs(cosine_warmup_lr_factor(100, 100, warmup_frac=0.10) - 0.10) < 1e-9
     def_args = parse_args([])
-    assert def_args.epochs == 5 and abs(def_args.lr - 4e-5) < 1e-12 and abs(def_args.lambda_v1_anchor - 0.25) < 1e-12
+    assert def_args.epochs == 6 and abs(def_args.lr - 2e-4) < 1e-12 and def_args.grad_accum == 2
+    assert def_args.lora_rank == 32 and abs(def_args.lora_alpha - 32.0) < 1e-12 and def_args.on_policy_tokens == 160
+    assert abs(def_args.lambda_v1_anchor - 0.05) < 1e-12 and abs(def_args.lambda_lora_anchor - 1e-5) < 1e-12
+    assert abs(parse_args(["--lambda-anchor", "3e-5"]).lambda_lora_anchor - 3e-5) < 1e-12
+    assert probe_gpu_profile(24000)["default_extract_bs"] == 4 and probe_gpu_profile(40000)["default_extract_bs"] == 8
     assert probe_gpu_profile(24000)["default_train_shards"] == 600 and probe_gpu_profile(80000)["default_train_shards"] == 1200
-    log(f"[PASS 4/{n_tests}] 75/25 B16/B8 schedule, D-PACE, tiled LSE, cosine LR (4e-5, 5 ep) & GPU defaults verified")
+    log(f"[PASS 4/{n_tests}] 75/25 B16/B8 schedule, D-PACE, tiled LSE, cosine LR & v3b defaults (r=32, lr=2e-4, ga=2, 6ep) verified")
 
     # Test 5: Step-0 v1 KL-anchor (0.25) + Frobenius anchor gradient flow & central finite-diff parity (<1e-7)
     n_tok, h_dim, v_dim = 6, 12, 48
@@ -2935,7 +3163,29 @@ def run_self_test() -> int:
 
     tr_real, rep_real = build_public_streaming_train_corpus(20, seed=42, enable_streaming=True, per_source_timeout_s=5.0, loader_fn=_fast_mock_loader)
     assert len(tr_real) == 20 and rep_real["real_ocr_ratio"] == 1.0 and rep_real["fallback_records"] == 0
-    log(f"[PASS 6/{n_tests}] Fast 4-bucket real OCR mix (0 olmOCR-mix, the_cauldron schema, OmniDocBench excluded, real=100%) verified")
+
+    # Verify batched left-padded extraction equivalence vs unpadded batch_size=1 + OOM halving (8->4->2->1)
+    prompts_var = [[11, 12, 13], [21, 22, 23, 24, 25], [31, 32]]
+    pad_tok, eos_tok = 999, 888
+    lp_ids, lp_mask, lp_counts = left_pad_sequence_batch_np(prompts_var, pad_token_id=pad_tok)
+    assert lp_ids.shape == (3, 5) and lp_counts == [2, 0, 3]
+    assert list(lp_ids[0, lp_counts[0]:]) == prompts_var[0] and int(lp_mask[0, :2].sum()) == 0 and int(lp_mask[0, 2:].sum()) == 3
+    # Simulate batched generate outputs with trailing PAD/EOS padding on shorter continuations
+    gen_batched_tails = [
+        [101, 102, eos_tok, pad_tok, pad_tok],
+        [201, 202, 203, 204, 205],
+        [301, eos_tok, eos_tok, pad_tok, pad_tok],
+    ]
+    expected_bs1 = [[101, 102, eos_tok], [201, 202, 203, 204, 205], [301, eos_tok]]
+    for bi in range(3):
+        trimmed = trim_batched_generated_tokens(gen_batched_tails[bi], pad_token_id=pad_tok, eos_token_ids=[eos_tok])
+        assert trimmed == expected_bs1[bi] and pad_tok not in trimmed
+        reconstructed = prompts_var[bi] + trimmed
+        assert pad_tok not in reconstructed
+    # Also verify pad_id == eos_id case
+    assert trim_batched_generated_tokens([50, 51, eos_tok, eos_tok], pad_token_id=eos_tok, eos_token_ids=[eos_tok]) == [50, 51, eos_tok]
+    assert [next_oom_fallback_batch_size(x) for x in (8, 4, 2, 1)] == [4, 2, 1, 1]
+    log(f"[PASS 6/{n_tests}] Fast real OCR mix (100% real) + left-padded batched extraction equivalence & OOM halving (8->4->2->1) verified")
 
     # Test 7: 5-domain OCR corpus, disjoint OOD split, image cap, lockstep slicer & warm-start fallback
     corpus = build_multimodal_ocr_corpus(n_per_domain=4, seed=42)
@@ -2951,40 +3201,37 @@ def run_self_test() -> int:
     assert detect_dflash_key_prefix(["model.fc.weight"]) == "model." and detect_dflash_key_prefix(["fc.weight"]) == ""
     log(f"[PASS 7/{n_tests}] 5-domain OCR corpus, disjoint OOD split, lockstep slicer & warm-start resolution verified")
 
-    # Test 8: Honest 5-domain dual-block OOD gate (delta_b16>=+0.10, cand_b16>=5.05, drop_b16<=0.02, drop_b8<=0.03)
+    # Test 8: Calibrated relative on-policy 5-domain dual-block OOD gate (delta_b16>=+0.25, drop_b16<=0.02, drop_b8<=0.03, no 5.05 floor!)
     base_ood = {
-        "de_docs": {"e_tau_b8": 2.40, "e_tau_b16": 3.02},
-        "en_papers": {"e_tau_b8": 2.95, "e_tau_b16": 3.55},
-        "handwriting_forms": {"e_tau_b8": 3.05, "e_tau_b16": 3.73},
-        "math_latex": {"e_tau_b8": 3.70, "e_tau_b16": 5.16},
-        "tables_html": {"e_tau_b8": 5.28, "e_tau_b16": 9.20},
-    }  # mean_b16 = 4.9320
+        "de_docs": {"e_tau_b8": 1.7174, "e_tau_b16": 2.0568},
+        "en_papers": {"e_tau_b8": 2.2065, "e_tau_b16": 2.2500},
+        "handwriting_forms": {"e_tau_b8": 1.9891, "e_tau_b16": 2.3068},
+        "math_latex": {"e_tau_b8": 2.4728, "e_tau_b16": 2.1250},
+        "tables_html": {"e_tau_b8": 3.1576, "e_tau_b16": 3.4545},
+    }  # real live v1 on-policy mean_b16 = 2.4386
     good_ood = {
-        "de_docs": {"e_tau_b8": 2.55, "e_tau_b16": 3.30},
-        "en_papers": {"e_tau_b8": 3.10, "e_tau_b16": 3.85},
-        "handwriting_forms": {"e_tau_b8": 3.03, "e_tau_b16": 3.72},  # -0.01 <= 0.02, -0.02 <= 0.03
-        "math_latex": {"e_tau_b8": 3.80, "e_tau_b16": 5.30},
-        "tables_html": {"e_tau_b8": 5.26, "e_tau_b16": 9.19},  # -0.01 <= 0.02, -0.02 <= 0.03
-    }  # mean_b16 = 5.0720 (+0.1400 >= 0.10, >= 5.05)
+        "de_docs": {"e_tau_b8": 2.05, "e_tau_b16": 2.48},
+        "en_papers": {"e_tau_b8": 2.45, "e_tau_b16": 2.65},
+        "handwriting_forms": {"e_tau_b8": 1.97, "e_tau_b16": 2.29},  # -0.0168 <= 0.02, -0.0191 <= 0.03
+        "math_latex": {"e_tau_b8": 2.68, "e_tau_b16": 2.55},
+        "tables_html": {"e_tau_b8": 3.35, "e_tau_b16": 3.70},
+    }  # mean_b16 = 2.7340 (+0.2954 >= +0.25 -> PASS without hardcoded 5.05 floor!)
     g_pass = evaluate_dual_block_ood_gate(base_ood, good_ood)
     assert g_pass["allow_export"] and g_pass["verdict"] == "PASS_EXPORT_APPROVED"
+    assert g_pass["mean_cand_e_tau"] < 5.00 and g_pass["mean_delta_e_tau"] >= 0.25
 
     reg_b16 = copy.deepcopy(good_ood)
-    reg_b16["handwriting_forms"]["e_tau_b16"] = 3.70  # -0.03 > 0.02 -> ABORT
+    reg_b16["handwriting_forms"]["e_tau_b16"] = 2.27  # -0.0368 > 0.02 -> ABORT
     assert evaluate_dual_block_ood_gate(base_ood, reg_b16)["verdict"] == "ABORTED_OOD_REGRESSION"
 
     reg_b8 = copy.deepcopy(good_ood)
-    reg_b8["handwriting_forms"]["e_tau_b8"] = 3.01  # -0.04 > 0.03 -> ABORT
+    reg_b8["handwriting_forms"]["e_tau_b8"] = 1.94  # -0.0491 > 0.03 -> ABORT
     assert evaluate_dual_block_ood_gate(base_ood, reg_b8)["verdict"] == "ABORTED_OOD_REGRESSION"
 
     low_gain = copy.deepcopy(base_ood)
-    low_gain["de_docs"]["e_tau_b16"] = 3.35  # +0.066 < 0.10 -> ABORT
+    low_gain["de_docs"]["e_tau_b16"] = 2.55  # mean gain +0.0986 < +0.25 -> ABORT
     assert evaluate_dual_block_ood_gate(base_ood, low_gain)["verdict"] == "ABORTED_INSUFFICIENT_GAIN"
-
-    low_base = {d: {"e_tau_b8": 3.20, "e_tau_b16": 4.80} for d in OCR_DOMAINS}
-    below_floor = {d: {"e_tau_b8": 3.40, "e_tau_b16": 5.00} for d in OCR_DOMAINS}  # +0.20 gain but 5.00 < 5.05 -> ABORT
-    assert evaluate_dual_block_ood_gate(low_base, below_floor)["verdict"] == "ABORTED_BELOW_MIN_ETAU"
-    log(f"[PASS 8/{n_tests}] Honest 5-domain dual-block OOD gate (PASS, B16/B8 tol, gain>=0.10, floor>=5.05) verified")
+    log(f"[PASS 8/{n_tests}] Calibrated relative on-policy 5-domain OOD gate (delta>=+0.25, drop_b16<=0.02, drop_b8<=0.03) verified")
 
     # Test 9: Exact 58-tensor model.safetensors export + chandra2-mmflash-v3 bundle + sha256 + JSON & exit guards
     with tempfile.TemporaryDirectory(prefix="orion_mmv3_st_") as td:
@@ -3042,10 +3289,13 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap.add_argument("--eval-omnidocbench", action="store_true", default=False, help="Optional eval-only OmniDocBench check (NEVER trained on).")
     ap.add_argument("--eval-omnidocbench-max", type=int, default=int(os.environ.get("ORION_EVAL_OMNIDOC_MAX", "24")))
     ap.add_argument("--block-size-schedule", default=os.environ.get("ORION_BLOCK_SIZE_SCHEDULE", ",".join(str(x) for x in DEFAULT_BLOCK_SIZE_SCHEDULE)))
+    ap.add_argument("--extract-batch-size", type=int, default=int(os.environ.get("ORION_EXTRACT_BATCH_SIZE", "0")), help="0 = auto (8 A100/G4, 4 L4); auto-halves on CUDA OOM.")
+    ap.add_argument("--max-extract-shards", type=int, default=int(os.environ.get("ORION_MAX_EXTRACT_SHARDS", str(DEFAULT_MAX_EXTRACT_SHARDS))), help="Cap Stage-0 on-policy shards (0 = unlimited).")
     ap.add_argument("--on-policy-tokens", type=int, default=int(os.environ.get("ORION_ON_POLICY_TOKENS", str(DEFAULT_ON_POLICY_TOKENS))))
     ap.add_argument("--topk-logits", type=int, default=int(os.environ.get("ORION_TOPK_LOGITS", str(DEFAULT_TOPK_LOGITS))))
     ap.add_argument("--blocks-per-doc", type=int, default=int(os.environ.get("ORION_BLOCKS_PER_DOC", str(DEFAULT_BLOCKS_PER_DOC))))
     ap.add_argument("--epochs", type=int, default=int(os.environ.get("ORION_EPOCHS", str(DEFAULT_EPOCHS))))
+    ap.add_argument("--grad-accum", type=int, default=int(os.environ.get("ORION_GRAD_ACCUM", str(DEFAULT_GRAD_ACCUM))))
     ap.add_argument("--lora-rank", type=int, default=int(os.environ.get("ORION_LORA_RANK", str(DEFAULT_LORA_RANK))))
     ap.add_argument("--lora-alpha", type=float, default=float(os.environ.get("ORION_LORA_ALPHA", str(DEFAULT_LORA_ALPHA))))
     ap.add_argument("--lr", type=float, default=float(os.environ.get("ORION_LR", str(DEFAULT_LR))))
@@ -3056,7 +3306,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap.add_argument("--visual-dep-cap", type=float, default=float(os.environ.get("ORION_VISUAL_DEP_CAP", str(DEFAULT_VISUAL_DEP_CAP))))
     ap.add_argument("--visual-dep-scale", type=float, default=float(os.environ.get("ORION_VISUAL_DEP_SCALE", str(DEFAULT_VISUAL_DEP_SCALE))))
     ap.add_argument("--lambda-v1-anchor", type=float, default=float(os.environ.get("ORION_LAMBDA_V1_ANCHOR", str(DEFAULT_LAMBDA_V1_ANCHOR))))
-    ap.add_argument("--lambda-lora-anchor", type=float, default=float(os.environ.get("ORION_LAMBDA_LORA_ANCHOR", str(DEFAULT_LAMBDA_LORA_ANCHOR))))
+    ap.add_argument("--lambda-anchor", "--lambda-lora-anchor", dest="lambda_lora_anchor", type=float, default=float(os.environ.get("ORION_LAMBDA_LORA_ANCHOR", str(DEFAULT_LAMBDA_LORA_ANCHOR))))
     ap.add_argument("--max-seq-len", type=int, default=int(os.environ.get("ORION_MAX_SEQ_LEN", "2048")))
     ap.add_argument("--max-image-pixels", type=int, default=int(os.environ.get("ORION_MAX_IMAGE_PIXELS", "262144")))
     ap.add_argument("--max-domain-drop-b16", type=float, default=float(os.environ.get("ORION_MAX_DROP_B16", str(DEFAULT_MAX_DOMAIN_DROP_B16))))

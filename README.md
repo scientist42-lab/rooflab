@@ -136,16 +136,28 @@ rooflab ocr-bench --url http://127.0.0.1:8000/v1 --concurrency 1,2,4 --prefetch 
 
 ---
 
-## Proven in the Extreme: 2018 4 GiB ThinkPad P52 Case Study
+## Live Bare-Metal Benchmarks: 2018 4 GiB ThinkPad P52 & NVIDIA RTX 3090 FE
 
 Before generalizing across Strix Halo `128 GiB`, RTX 3090 `24 GiB`, and Apple Metal, we pressure-tested the physics engine on a 2018 `4 GiB` Lenovo ThinkPad P52 (`i7-8850H` + `Quadro P1000 sm_61` + `32 GiB` DDR4) squeezing 24B-35B sparse MoEs and 128K contexts under strict parity (`BIT_EXACT` or `KLD <= 0.0061`) and `VmSwap == 0 kB`:
 
 ![Figure 1: Running 35B AI Models on a 2018 4 GiB Laptop](assets/figures/fig1_orion_architecture_and_throughput.png)
 
-- **1.36x to 2.74x Faster Live Decode (`1.12x to 7.95x` Prefill):** `Qwen3.6-35B-A3B` climbs `11.1 -> 26.7 t/s` (`2.40x` greedy / `30.4 t/s` `2.74x` code-rich) + `+35.23%` at `32K` (`W5-11v2`); `Gemma-4-E2B` climbs `35.0 -> 62.2 t/s` (`2.04x` 7-prompt peak) and **`70.12 t/s` 5-domain (`+7.26%`, `code_refactor +13.34%`)** in Slice `M6`; `LFM2.5-24B` hits `28.9 t/s` (`1.47x` + `+3.50%` Slice `M6`); `Gemma-4-26B` hits `25.4..29.9 t/s` (`+2.63%` Slice `M6` + **`+4.18%` `6/6` Slice `M7 v2`**); `LFM3-1.7B` jumps **`55.49 -> 59.30 t/s` (`+6.87%` `6/6` Slice `M6b`, `stem_science +10.43%`)**; `Inkling-2-Mini` hits `12.7 t/s` solo (`+0.98%` `-8 MiB` Slice `M7 v2`, `+10.90%` at `64K`).
-- **Audited Honest Science:** **`92` hash-chained ledger entries (`#0..#91`, head `ab38987970`)** (`60 KEPT / 20 REVERTED / 12 DISPROVEN` across Waves `0..6B` + Slices `M6`, `M7 v2`, `M6b`, `M8` + Colab `Session D`), `6` `300 DPI` publication figures (`0..4` + Post-Wave-6B `Figure 9` gap analysis), and `6` sanitized `llama.cpp` patch buckets verified clean against upstream `e300919`.
+- **1.36x to 2.74x Faster Live Decode (`1.12x to 7.95x` Prefill) on ThinkPad P52 (`Slice M6..M9`):** `Gemma-4-E2B` climbs `35.0 -> 62.2 t/s` (`2.04x` Wave 5), `70.12 t/s` (`+7.26%`, `Slice M6`), and **`67.92 -> 83.16 t/s` (`+22.44%`, 3-domain `6/6 STAT_WIN`, `21,043/21,043` `CUDA0` PASS, `0 kB` swap, `2,779 MiB` VRAM; `69.19 -> 81.33 t/s` `+17.56%` 5-domain) in `Slice M9` PROMOTED**; `Qwen3.6-35B-A3B` climbs `11.1 -> 26.7 t/s` (`2.40x` / `30.4 t/s` code-rich) + `+35.23%` at `32K` (`W5-11v2`); `LFM2.5-24B` hits `28.9 t/s` (`1.47x` + `+3.50%` `M6`); `Gemma-4-26B` hits `25.4..29.9 t/s` (`+2.63%` `M6` + `+4.18%` `6/6` `M7 v2`); `LFM3-1.7B` hits `59.30 t/s` (`+6.87%` `6/6` `M6b`); `Inkling-2-Mini` hits `12.7 t/s` solo (`+0.98%` `M7 v2`, `+10.90%` at `64K`).
+- **Live NVIDIA RTX 3090 FE (`24 GiB` GDDR6X, `sm_86`) `rooflab` X-Ray & Tuning Highlights ([`configs/rtx-3090/models.ini.template`](configs/rtx-3090/models.ini.template)):**
+  - **Measured Silicon Roofs:** **`865.2 GB/s`** sustained GDDR6X Read (`92.4%` of `936.1 GB/s` peak) and **`4 -> 8 MiB` L2 cache latency cliff (`134.8 -> 272.6 ns`, `2.02x`)**.
+  - **Caught `mmq-few` Dispatch Cliff (`Qwen3.6-35B`):** `B=5` (**`11.47 ms`**) beats `B=4` (`13.20 ms`) by **`13.1%`** because `mmq-few.cu` cuts off `Q8_0` at `min_ncols=5`, dumping `36.5%` of verify compute into un-reused stock `Q8_0` `MMVQ` (`125.7 GB/s` = `14.5%` GDDR6X).
+  - **Measured `llama.cpp` FE Profiles (`n=3`, `ub=1024`, no `FORCE_MMQ`):** `LFM2.5-24B` **`297.9 t/s`** `B=1` / **`418.7 t/s`** `--parallel 4`; `Gemma-4-26B` **`232.1 t/s`** / **`273.9 t/s`**; `Qwen3.6-35B` **`175.9 t/s`** / **`232.2 t/s`**; `Gemma-4-E2B` **`247.0 t/s`**.
+- **Live RTX 3090 `Chandra-OCR-2` Pareto & Regime Crossover (`vLLM`, frozen `datalab-to/chandra-ocr-2` `BF16`, `0.00%` CER; see [docs/OCR_PIPELINE.md](docs/OCR_PIPELINE.md)):**
 
-Read the full narrative, all `6` publication figures, terminal scorecards, and Wave `0..6B` + Slice `M6` tables in **[docs/ORION_P52_CASE_STUDY.md](docs/ORION_P52_CASE_STUDY.md)**.
+| Regime / Role | Winning Stack | `C` | Median Latency | Throughput | Energy (`J/pg`) | Key Physics Finding |
+| :--- | :--- | ---: | ---: | ---: | ---: | :--- |
+| **Interactive Latency Optimum** | `W8A16 + MMFlash v3 (B=16)` | `1..4` | **`7.13-7.94 s/pg`** | `9.20 -> 22.47 ppm` (**`440.0 t/s`**) | `1,945.8 -> 793.9 J` | `B=16` block diffusion minimizes TTFT+step time (`BF16`: `7.15-7.99 s/pg`) |
+| **Batch Throughput & Energy Optimum** | `MTP v2 (0 B VRAM) + Radix*` | `8..16` | `10.19 -> 15.10 s/pg` | **`38.19 -> 54.61 ppm`** (**`1,063.4 t/s`**) | **`466.2 -> 327.0 J`** | **`7.34x`** lower energy/page than `MTP v2 C=1` (`2,399.4 J/pg`); Time Opt != Energy Opt |
+
+  *\*Transparency note: Pareto sweep cycles `6` distinct pages modulo `6`; at `C=8..16`, `MTP v2` with `--enable-prefix-caching` reuses shared vision/KV hashes across repeated pages (`54.61 ppm` / `1,063.4 t/s`), whereas strictly unique pages at `C=16` are estimated at **`~46-50 pages/min`** (`MMFlash v3` batch runs receive 0 prefix-cache reuse). See [docs/assets/rtx3090_chandra2_pareto.svg](docs/assets/rtx3090_chandra2_pareto.svg).*
+- **Audited Honest Science:** **`92` hash-chained ledger entries (`#0..#91`, head `ab38987970`)** (`60 KEPT / 20 REVERTED / 12 DISPROVEN` across Waves `0..6B` + Slices `M6`, `M7 v2`, `M6b`, `M8` + Colab `Session D`; plus `Slice M9` PROMOTED), `6` `300 DPI` P52 figures (`0..4` + Post-Wave-6B `Figure 9` gap analysis) plus Okabe-Ito `Chandra-OCR-2` RTX 3090 Pareto ([rtx3090_chandra2_pareto.png](docs/assets/rtx3090_chandra2_pareto.png)), and `6` sanitized `llama.cpp` patch buckets verified clean against upstream `e300919`.
+
+Read the full P52 narrative, all `6` P52 figures, terminal scorecards, and Wave `0..6B` + Slice `M6` tables in **[docs/ORION_P52_CASE_STUDY.md](docs/ORION_P52_CASE_STUDY.md)**, and the full RTX 3090 `Chandra-OCR-2` Pareto matrix in **[docs/OCR_PIPELINE.md](docs/OCR_PIPELINE.md)** (`--pixel-lossless` geometry preservation + `--baseline` maxstack-JSON support).
 
 ---
 

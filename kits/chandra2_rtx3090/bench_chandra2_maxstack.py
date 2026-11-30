@@ -573,10 +573,14 @@ def benchmark_stage_live(
     max_cer_pct: float = 0.0,
     poll_memory: bool = True,
     allow_insecure_http: bool = False,
+    pixel_lossless: bool = False,
 ) -> dict[str, Any]:
     """Run `orion_opt_lab.ocr_pipeline.run_ocr_bench` configured for one Maximum-Stack stage."""
     canonical = resolve_stage_name(stage_name)
     preset = dict(STAGE_PRESETS.get(canonical, STAGE_PRESETS["+MMFlash D-PACE"]))
+    if pixel_lossless:
+        preset["trim_margins"] = False
+        preset["pad_to_patch"] = False
     conc = tuple(concurrency_override) if concurrency_override else tuple(preset["concurrency"])
     report = run_ocr_bench(
         url=url,
@@ -839,6 +843,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--api-key", default=os.environ.get("OPENAI_API_KEY"), help="Optional Bearer API key")
     ap.add_argument("--allow-insecure-http", action="store_true", help="Allow Bearer key over non-loopback http://")
     ap.add_argument("--no-mem-poll", action="store_true", help="Disable background NVML/AMD sysfs memory polling")
+    ap.add_argument("--pixel-lossless", action="store_true", help="Disable margin-trim and 28px padding to preserve exact data-bbox coordinates (0.0%% CER)")
     ap.add_argument("--baseline", "--baseline-json", dest="baseline", default=None, help="Optional Stock BF16 baseline JSON for CER gate")
     ap.add_argument("--max-cer-pct", type=float, default=0.0, help="Maximum allowed CER %% for parity gate (default: 0.0)")
     ap.add_argument("--merge-json", action="append", default=[], help="Optional prior stage/maxstack JSONs to merge")
@@ -866,6 +871,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             else None
         )
         baseline_obj: Any = args.baseline
+        if isinstance(baseline_obj, str) and Path(baseline_obj).is_file():
+            loaded_bl = _load_merged_stage_reports([baseline_obj])
+            if "Stock BF16" in loaded_bl:
+                baseline_obj = loaded_bl["Stock BF16"]
+            elif len(loaded_bl) == 1:
+                baseline_obj = next(iter(loaded_bl.values()))
         if baseline_obj is None and "Stock BF16" in stage_reports:
             baseline_obj = stage_reports["Stock BF16"]
 
@@ -900,6 +911,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     max_cer_pct=float(args.max_cer_pct),
                     poll_memory=not bool(args.no_mem_poll),
                     allow_insecure_http=bool(args.allow_insecure_http),
+                    pixel_lossless=bool(args.pixel_lossless),
                 )
                 stage_reports[st_name] = rep
                 if st_name == "Stock BF16" and baseline_obj is None:
