@@ -145,8 +145,13 @@ Before generalizing across Strix Halo `128 GiB`, RTX 3090 `24 GiB`, and Apple Me
 - **1.36x to 2.74x Faster Live Decode (`1.12x to 7.95x` Prefill) on ThinkPad P52 (`Slice M6..M9`):** `Gemma-4-E2B` climbs `35.0 -> 62.2 t/s` (`2.04x` Wave 5), `70.12 t/s` (`+7.26%`, `Slice M6`), and **`67.92 -> 83.16 t/s` (`+22.44%`, 3-domain `6/6 STAT_WIN`, `21,043/21,043` `CUDA0` PASS, `0 kB` swap, `2,779 MiB` VRAM; `69.19 -> 81.33 t/s` `+17.56%` 5-domain) in `Slice M9` PROMOTED**; `Qwen3.6-35B-A3B` climbs `11.1 -> 26.7 t/s` (`2.40x` / `30.4 t/s` code-rich) + `+35.23%` at `32K` (`W5-11v2`); `LFM2.5-24B` hits `28.9 t/s` (`1.47x` + `+3.50%` `M6`); `Gemma-4-26B` hits `25.4..29.9 t/s` (`+2.63%` `M6` + `+4.18%` `6/6` `M7 v2`); `LFM3-1.7B` hits `59.30 t/s` (`+6.87%` `6/6` `M6b`); `Inkling-2-Mini` hits `12.7 t/s` solo (`+0.98%` `M7 v2`, `+10.90%` at `64K`).
 - **Live NVIDIA RTX 3090 FE (`24 GiB` GDDR6X, `sm_86`) `rooflab` X-Ray & Tuning Highlights ([`configs/rtx-3090/models.ini.template`](configs/rtx-3090/models.ini.template)):**
   - **Measured Silicon Roofs:** **`865.2 GB/s`** sustained GDDR6X Read (`92.4%` of `936.1 GB/s` peak) and **`4 -> 8 MiB` L2 cache latency cliff (`134.8 -> 272.6 ns`, `2.02x`)**.
-  - **Caught `mmq-few` Dispatch Cliff (`Qwen3.6-35B`):** `B=5` (**`11.47 ms`**) beats `B=4` (`13.20 ms`) by **`13.1%`** because `mmq-few.cu` cuts off `Q8_0` at `min_ncols=5`, dumping `36.5%` of verify compute into un-reused stock `Q8_0` `MMVQ` (`125.7 GB/s` = `14.5%` GDDR6X).
+  - **Caught `mmq-few` Dispatch Cliff (`Qwen3.6-35B`):** `B=5` (**`11.47 ms`** raw `rtx3090` / `10.61 ms` verifier) beats `B=4` (`13.20 ms` / `11.14 ms`) because `mmq-few.cu` cuts off `Q8_0` at `min_ncols=5`, dumping `36.5%` of verify compute into un-reused stock `Q8_0` `MMVQ` (`125.7 GB/s` = `14.5%` GDDR6X).
   - **Measured `llama.cpp` FE Profiles (`n=3`, `ub=1024`, no `FORCE_MMQ`):** `LFM2.5-24B` **`297.9 t/s`** `B=1` / **`418.7 t/s`** `--parallel 4`; `Gemma-4-26B` **`232.1 t/s`** / **`273.9 t/s`**; `Qwen3.6-35B` **`175.9 t/s`** / **`232.2 t/s`**; `Gemma-4-E2B` **`247.0 t/s`**.
+  - **`Slice R1` (`sm_86` Ampere `MMVQ` + `MMVF`, `ORION_DISABLE_R1_SM86=1`) PROMOTED:** Independent verifier `N=6` `AB/BA/BA/AB/AB/BA` gate (`3,896/3,896 CUDA0` ON & OFF PASS, `0 B` spill, `6,030x` higher router F32 precision vs. TF32, `0 kB` swap, `0` `sm_61` change; see [vector SVG](docs/assets/rtx3090_slice_r1_cliff_fix.svg)):
+    - **Eliminated `B=4` Cliff & Tail-Wave Latency (`c(B=1..8)` median):** `Qwen3.6-35B` `B=4` drops **`11.14 -> 8.81 ms` (`-20.89%`)**; `Gemma-4-26B` `B=8` drops **`17.19 -> 13.59 ms` (`-20.97%`)**; `LFM2.5-24B` `B=8` drops **`11.07 -> 9.13 ms` (`-17.55%`)**.
+    - **Live E2E Decode & Energy (`J/tok`):** `Qwen3.6-35B (DFlash2 n=3)` **`178.23 -> 206.51 t/s` (`+15.89%`, `6/6 STAT_WIN`, `-14.59% J/tok`, `code_refactor +18.44% BIT_EXACT`)**; `Gemma-4-26B (MTP n=3)` **`187.12 -> 197.90 t/s` (`+5.80%`, `5/6 STAT_WIN`, `-7.72% J/tok`)**; `LFM2.5-24B (Plain B=1)` **`273.61 -> 278.96 t/s` (`+1.97%`, `6/6 STAT_WIN`, `-2.95% J/tok`)**; `LFM2.5-24B (N-Gram)` **`268.45 -> 276.33 t/s` (`+2.97%`, `6/6`, `-4.77% J/tok`)**.
+
+![Slice R1 on RTX 3090 (sm_86): Eliminating the B=4 Dispatch Cliff](docs/assets/rtx3090_slice_r1_cliff_fix.png)
 - **Live RTX 3090 `Chandra-OCR-2` Pareto & Regime Crossover (`vLLM`, frozen `datalab-to/chandra-ocr-2` `BF16`, `0.00%` CER; see [docs/OCR_PIPELINE.md](docs/OCR_PIPELINE.md)):**
 
 | Regime / Role | Winning Stack | `C` | Median Latency | Throughput | Energy (`J/pg`) | Key Physics Finding |
@@ -155,7 +160,7 @@ Before generalizing across Strix Halo `128 GiB`, RTX 3090 `24 GiB`, and Apple Me
 | **Batch Throughput & Energy Optimum** | `MTP v2 (0 B VRAM) + Radix*` | `8..16` | `10.19 -> 15.10 s/pg` | **`38.19 -> 54.61 ppm`** (**`1,063.4 t/s`**) | **`466.2 -> 327.0 J`** | **`7.34x`** lower energy/page than `MTP v2 C=1` (`2,399.4 J/pg`); Time Opt != Energy Opt |
 
   *\*Transparency note: Pareto sweep cycles `6` distinct pages modulo `6`; at `C=8..16`, `MTP v2` with `--enable-prefix-caching` reuses shared vision/KV hashes across repeated pages (`54.61 ppm` / `1,063.4 t/s`), whereas strictly unique pages at `C=16` are estimated at **`~46-50 pages/min`** (`MMFlash v3` batch runs receive 0 prefix-cache reuse). See [docs/assets/rtx3090_chandra2_pareto.svg](docs/assets/rtx3090_chandra2_pareto.svg).*
-- **Audited Honest Science:** **`92` hash-chained ledger entries (`#0..#91`, head `ab38987970`)** (`60 KEPT / 20 REVERTED / 12 DISPROVEN` across Waves `0..6B` + Slices `M6`, `M7 v2`, `M6b`, `M8` + Colab `Session D`; plus `Slice M9` PROMOTED), `6` `300 DPI` P52 figures (`0..4` + Post-Wave-6B `Figure 9` gap analysis) plus Okabe-Ito `Chandra-OCR-2` RTX 3090 Pareto ([rtx3090_chandra2_pareto.png](docs/assets/rtx3090_chandra2_pareto.png)), and `6` sanitized `llama.cpp` patch buckets verified clean against upstream `e300919`.
+- **Audited Honest Science:** **`92` hash-chained ledger entries (`#0..#91`, head `ab38987970`)** (`60 KEPT / 20 REVERTED / 12 DISPROVEN` across Waves `0..6B` + Slices `M6`, `M7 v2`, `M6b`, `M8` + Colab `Session D`; plus `Slice M9` & `Slice R1` PROMOTED), `6` `300 DPI` P52 figures (`0..4` + Post-Wave-6B `Figure 9` gap analysis) plus Okabe-Ito RTX 3090 figures ([rtx3090_chandra2_pareto.png](docs/assets/rtx3090_chandra2_pareto.png), [rtx3090_slice_r1_cliff_fix.png](docs/assets/rtx3090_slice_r1_cliff_fix.png)), and `6` sanitized `llama.cpp` patch buckets verified clean against upstream `e300919`.
 
 Read the full P52 narrative, all `6` P52 figures, terminal scorecards, and Wave `0..6B` + Slice `M6` tables in **[docs/ORION_P52_CASE_STUDY.md](docs/ORION_P52_CASE_STUDY.md)**, and the full RTX 3090 `Chandra-OCR-2` Pareto matrix in **[docs/OCR_PIPELINE.md](docs/OCR_PIPELINE.md)** (`--pixel-lossless` geometry preservation + `--baseline` maxstack-JSON support).
 
@@ -197,7 +202,7 @@ Read the full P52 narrative, all `6` P52 figures, terminal scorecards, and Wave 
 ## Verification & Audits
 
 ```bash
-python3 -B -m unittest discover -s tests -q     # 330+ unit & Prove-It tests (0 GPU required)
+python3 -B -m unittest discover -s tests -q     # 336+ unit & Prove-It tests (0 GPU required)
 python3 -B scripts/repo_integrity_check.py .    # AST, relative links/figures, JSON/JSONL, patches
 python3 -B scripts/privacy_audit.py .           # PII, secrets, local paths, PNG metadata, dashes
 EXPECT_HEAD="$(tr -d ' \t\r\n' < ledger/HEAD)"
