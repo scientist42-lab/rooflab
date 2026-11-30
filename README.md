@@ -210,4 +210,5 @@ python3 -B -m rooflab ledger verify ledger/orion_runs.chained.jsonl --min-entrie
 
 - Report bugs via [Bug Report](.github/ISSUE_TEMPLATE/bug_report.yml) or share measured hardware profiles via [Hardware Profile Request](.github/ISSUE_TEMPLATE/hardware_profile.yml).
 - Contribution guidelines live in [CONTRIBUTING.md](CONTRIBUTING.md); release notes in [CHANGELOG.md](CHANGELOG.md); responsible security disclosure & threat model in [SECURITY.md](SECURITY.md).
+- **Support Open Compute:** If `rooflab` or our lossless drafters save you GPU hours, you can support open-source research and compute on [Ko-fi (ko-fi.com/scientist42)](https://ko-fi.com/scientist42).
 - **License:** MIT License. See [LICENSE](LICENSE).
