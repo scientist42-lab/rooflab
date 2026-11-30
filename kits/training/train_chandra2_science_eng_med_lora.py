@@ -62,6 +62,7 @@ import copy
 import datetime
 import gc
 import hashlib
+import html
 import importlib.metadata
 import io
 import json
@@ -724,12 +725,21 @@ def levenshtein_distance(seq_a: Sequence[Any], seq_b: Sequence[Any]) -> int:
     return prev[m]
 
 
+_HTML_BLOCK_BREAK_RE = re.compile(r"</?(?:div|p|br|tr|li|h[1-6]|table|thead|tbody|section|article)\b[^>]*>", re.IGNORECASE)
+_HTML_CELL_BREAK_RE = re.compile(r"</?t[dh]\b[^>]*>", re.IGNORECASE)
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+
+
 def strip_markdown_to_plain_text(md: str) -> str:
-    """Normalize Markdown formatting noise for pure-text CER while preserving symbols & numbers."""
-    s = str(md or "")
+    """Normalize HTML + Markdown layout noise for apples-to-apples pure-text CER."""
+    s = html.unescape(str(md or ""))
+    # Strip Chandra-OCR-2 HTML layout wrappers (<div data-bbox=...>, <table>, <math>, etc.)
+    s = _HTML_BLOCK_BREAK_RE.sub("\n", s)
+    s = _HTML_CELL_BREAK_RE.sub(" ", s)
+    s = _HTML_TAG_RE.sub("", s)
     s = re.sub(r"^\s*#{1,6}\s+", "", s, flags=re.MULTILINE)
     s = re.sub(r"^\s*\|?[\s:\-]+\|[\s:\-\|]*$", "", s, flags=re.MULTILINE)
-    s = s.replace("**", "").replace("__", "").replace("`", "")
+    s = s.replace("|", " ").replace("**", "").replace("__", "").replace("`", "")
     s = re.sub(r"\s+", " ", s).strip()
     return s
 
@@ -744,23 +754,23 @@ def compute_cer(pred: str, ref: str, *, plain_text: bool = True) -> float:
     return min(1.0, float(dist) / float(len(r)))
 
 
-_DISPLAY_MATH_RE = re.compile(r"\$\$(.+?)\$\$|\\\[(.+?)\\\]", re.DOTALL)
+_DISPLAY_MATH_RE = re.compile(r"\$\$(.+?)\$\$|\\\[(.+?)\\\]|<math\b[^>]*>(.+?)</math>", re.DOTALL | re.IGNORECASE)
 _INLINE_MATH_RE = re.compile(r"(?<!\$)\$(?!\$)(.+?)(?<!\$)\$(?!\$)")
 
 
 def extract_latex_expressions(md: str) -> List[str]:
-    """Extract normalized display and inline LaTeX math spans from Markdown+LaTeX text."""
-    text = str(md or "")
+    """Extract normalized display, inline, and HTML <math> LaTeX spans."""
+    text = html.unescape(str(md or ""))
     exprs: List[str] = []
 
     def _norm(raw: str) -> str:
-        s = raw.strip()
+        s = _HTML_TAG_RE.sub("", raw).strip()
         s = s.replace(r"\left", "").replace(r"\right", "").replace(r"\,", " ").replace(r"\;", " ")
         s = re.sub(r"\s+", " ", s).strip()
         return s
 
     for m in _DISPLAY_MATH_RE.finditer(text):
-        body = m.group(1) if m.group(1) is not None else m.group(2)
+        body = m.group(1) if m.group(1) is not None else (m.group(2) if m.group(2) is not None else m.group(3))
         n = _norm(body or "")
         if n:
             exprs.append(n)
@@ -804,16 +814,31 @@ def compute_latex_match(pred: str, ref: str) -> Optional[float]:
     return round(float(recall_sim * (0.85 + 0.15 * prec_factor)), 6)
 
 
+_HTML_TR_RE = re.compile(r"<tr\b[^>]*>(.*?)</tr>", re.DOTALL | re.IGNORECASE)
+_HTML_CELL_RE = re.compile(r"<t[dh]\b[^>]*>(.*?)</t[dh]>", re.DOTALL | re.IGNORECASE)
+
+
 def extract_markdown_table_cells(md: str) -> List[List[str]]:
-    """Extract normalized rows/cells from Markdown pipe tables (ignoring separator lines)."""
+    """Extract normalized rows/cells from Markdown pipe tables OR HTML <table> grids."""
+    text = html.unescape(str(md or ""))
     rows: List[List[str]] = []
     sep_re = re.compile(r"^[\s\|:\-]+$")
-    for raw_line in str(md or "").splitlines():
+    for raw_line in text.splitlines():
         line = raw_line.strip()
         if "|" not in line or sep_re.match(line):
             continue
         inner = line.strip("|")
-        cells = [re.sub(r"\s+", " ", c.strip()) for c in inner.split("|")]
+        cells = [re.sub(r"\s+", " ", _HTML_TAG_RE.sub("", c).strip()) for c in inner.split("|")]
+        if len(cells) >= 2:
+            rows.append(cells)
+    if rows:
+        return rows
+    # Fallback: parse Chandra-OCR-2 native HTML <table><tr><td>...</td></tr></table>
+    for tr_m in _HTML_TR_RE.finditer(text):
+        cells = [
+            re.sub(r"\s+", " ", _HTML_TAG_RE.sub("", c_m.group(1)).strip())
+            for c_m in _HTML_CELL_RE.finditer(tr_m.group(1))
+        ]
         if len(cells) >= 2:
             rows.append(cells)
     return rows
@@ -848,7 +873,7 @@ def compute_table_match(pred: str, ref: str) -> Optional[float]:
 
 
 _DOSAGE_UNIT_RE = re.compile(
-    r"(\d+(?:[.,]\d+)?)\s*(ug|mcg|\u00b5g|\u03bcg|mg)\b",
+    r"(\d+(?:[.,]\d+)?)\s*(?:\\mathrm\{|\\text\{)?(ug|mcg|\u00b5g|\u03bcg|\\mu\s*g|mg)(?:\})?\b",
     re.IGNORECASE,
 )
 
@@ -856,13 +881,15 @@ _DOSAGE_UNIT_RE = re.compile(
 def compute_clinical_unit_safety(pred: str, ref: str) -> Optional[float]:
     """Verify exact ug/mcg vs mg clinical dosage disambiguation (1.0 = zero dangerous unit flips)."""
     def _norm_unit(u: str) -> str:
-        low = u.lower()
-        return "ug" if low in ("ug", "mcg", "\u00b5g", "\u03bcg") else "mg"
+        low = re.sub(r"\s+", "", u.lower())
+        return "ug" if low in ("ug", "mcg", "\u00b5g", "\u03bcg", r"\mug") else "mg"
 
-    ref_doses = [(m.group(1).replace(",", "."), _norm_unit(m.group(2))) for m in _DOSAGE_UNIT_RE.finditer(str(ref or ""))]
+    clean_ref = html.unescape(_HTML_TAG_RE.sub(" ", str(ref or "")))
+    clean_pred = html.unescape(_HTML_TAG_RE.sub(" ", str(pred or "")))
+    ref_doses = [(m.group(1).replace(",", "."), _norm_unit(m.group(2))) for m in _DOSAGE_UNIT_RE.finditer(clean_ref)]
     if not ref_doses:
         return None
-    pred_doses = [(m.group(1).replace(",", "."), _norm_unit(m.group(2))) for m in _DOSAGE_UNIT_RE.finditer(str(pred or ""))]
+    pred_doses = [(m.group(1).replace(",", "."), _norm_unit(m.group(2))) for m in _DOSAGE_UNIT_RE.finditer(clean_pred)]
     pred_counter = collections.Counter(pred_doses)
     matched = 0
     for dose in ref_doses:
@@ -1246,6 +1273,40 @@ def _chunked_ce_and_kl_anchor_torch(
     return total, ce_loss, kl_loss
 
 
+def normalize_peft_lora_state_dict(raw_sd: Mapping[str, Any]) -> Dict[str, Any]:
+    """Canonicalize LoRA safetensors keys for PEFT & vLLM --enable-lora (strip .default.)."""
+    out: Dict[str, Any] = {}
+    for k, v in raw_sd.items():
+        if "lora_" not in k:
+            continue
+        clean_k = k.replace(".lora_A.default.", ".lora_A.").replace(".lora_B.default.", ".lora_B.")
+        if hasattr(v, "detach"):
+            v = v.detach().cpu().clone()
+        out[clean_k] = v
+    return out
+
+
+def _compute_peft_frobenius_anchor(model: Any, lora_alpha: float, lora_rank: int) -> Optional[Any]:
+    """Compute mean normalized ||scale * B @ A||_F^2 across active PEFT LoRA modules."""
+    scale = float(lora_alpha) / float(max(1, int(lora_rank)))
+    terms: List[Any] = []
+    for mod in model.modules():
+        la = getattr(mod, "lora_A", None)
+        lb = getattr(mod, "lora_B", None)
+        base = getattr(mod, "base_layer", None)
+        if not (isinstance(la, Mapping) and isinstance(lb, Mapping) and "default" in la and "default" in lb):
+            continue
+        a_w = la["default"].weight.float()
+        b_w = lb["default"].weight.float()
+        btb = b_w.t() @ b_w
+        aat = a_w @ a_w.t()
+        denom = float(base.weight.numel()) if (base is not None and hasattr(base, "weight")) else float(b_w.shape[0] * a_w.shape[1])
+        terms.append(((btb * aat).sum() * (scale * scale)) / max(1.0, denom))
+    if not terms:
+        return None
+    return sum(terms) / float(len(terms))
+
+
 def write_lora_deployment_bundle(
     export_dir: Path,
     *,
@@ -1618,9 +1679,14 @@ def run_training(args: argparse.Namespace) -> int:
                 w_shift,
                 lambda_kl=float(args.lambda_kl_anchor),
             )
-            if float(args.lambda_lora_l2) > 0.0 and wrapped_mods:
-                l2_acc = sum(m.frobenius_anchor() for _, m in wrapped_mods) / float(len(wrapped_mods))
-                loss = loss + float(args.lambda_lora_l2) * l2_acc
+            if float(args.lambda_lora_l2) > 0.0:
+                if wrapped_mods:
+                    l2_acc = sum(m.frobenius_anchor() for _, m in wrapped_mods) / float(len(wrapped_mods))
+                    loss = loss + float(args.lambda_lora_l2) * l2_acc
+                elif use_peft:
+                    l2_acc = _compute_peft_frobenius_anchor(model, float(args.lora_alpha), int(args.lora_rank))
+                    if l2_acc is not None:
+                        loss = loss + float(args.lambda_lora_l2) * l2_acc
 
             (loss / float(grad_accum)).backward()
             ep_ce += float(ce_l.detach().item())
@@ -1665,7 +1731,16 @@ def run_training(args: argparse.Namespace) -> int:
             best_gate = cur_gate
             best_eval = cur_eval
             if use_peft:
-                best_lora_sd = {k: v.detach().cpu().clone() for k, v in model.state_dict().items() if "lora_" in k}
+                try:
+                    from peft import get_peft_model_state_dict
+
+                    raw_sd = get_peft_model_state_dict(model)
+                except Exception:
+                    raw_sd = model.state_dict()
+                best_lora_sd = {
+                    k: (v.to(torch.bfloat16) if hasattr(v, "to") else v)
+                    for k, v in normalize_peft_lora_state_dict(raw_sd).items()
+                }
             else:
                 best_lora_sd = {}
                 for name, mod in wrapped_mods:
@@ -1767,10 +1842,23 @@ def run_self_test() -> int:
     assert compute_latex_match(ref_med, ref_med) == 1.0
     assert compute_table_match(ref_med, ref_med) == 1.0
     assert compute_clinical_unit_safety(ref_med, ref_med) == 1.0
+    # Verify fair HTML-vs-Markdown parity (Chandra-OCR-2 native HTML layout output vs Markdown GT)
+    html_pred = (
+        '<div data-bbox="[10,10,500,80]"><h1>Entlassungsbericht PAT-SYNTH-0042</h1></div>'
+        '<div data-bbox="[10,90,500,150]">Medikation: L-Thyroxin 75 \\mu g 1-0-0-0; Metoprololsuccinat 47,5 mg 1-0-1-0.</div>'
+        '<div data-bbox="[10,160,500,220]">Formel: <math>GFR = 141 \\times (S_{cr}/0.9)^{-0.411}</math></div>'
+        '<table><tr><th>Parameter</th><th>Wert</th><th>Referenz</th></tr>'
+        '<tr><td>Hb</td><td>13,4 g/dL</td><td>12,0-16,0</td></tr>'
+        '<tr><td>TSH</td><td>2,14 mIU/L</td><td>0,27-4,20</td></tr></table>'
+    )
+    assert compute_cer(html_pred, ref_med) < 0.05, f"HTML layout tags leaked into CER: {compute_cer(html_pred, ref_med)}"
+    assert compute_latex_match(html_pred, ref_med) == 1.0
+    assert compute_table_match(html_pred, ref_med) == 1.0
+    assert compute_clinical_unit_safety(html_pred, ref_med) == 1.0
     bad_unit = ref_med.replace("75 ug", "75 mg")
     assert compute_clinical_unit_safety(bad_unit, ref_med) < 0.6, "Failed to catch dangerous ug->mg flip!"
     assert compute_cer(bad_unit, ref_med) > 0.0
-    log("[PASS 1/10] Pure-text CER, LaTeX match, pipe-table match & clinical ug/mg safety verified")
+    log("[PASS 1/10] Pure-text CER (HTML+MD), LaTeX (<math>+$), table (HTML+pipe) & ug/mg safety verified")
 
     # 2. 7-discipline + general_ocr taxonomy classifier
     samples = [
@@ -1944,9 +2032,18 @@ def run_self_test() -> int:
     # 9. Safetensors + PEFT bundle + vLLM launcher + sha256_manifest + strict finite JSON
     with tempfile.TemporaryDirectory(prefix="chandra2_sci_export_") as td:
         ex_dir = Path(td) / "chandra2-science-eng-med-lora"
+        norm_sd = normalize_peft_lora_state_dict({
+            "base_model.model.layers.0.self_attn.q_proj.lora_A.default.weight": lora_np.lora_a.astype(np.float32),
+            "base_model.model.layers.0.self_attn.q_proj.lora_B.default.weight": lora_np.lora_b.astype(np.float32),
+            "base_model.model.layers.0.self_attn.q_proj.base_layer.weight": np.zeros((2, 2), dtype=np.float32),
+        })
+        assert set(norm_sd.keys()) == {
+            "base_model.model.layers.0.self_attn.q_proj.lora_A.weight",
+            "base_model.model.layers.0.self_attn.q_proj.lora_B.weight",
+        }
         st_path = write_safetensors_numpy(
             ex_dir / "adapter_model.safetensors",
-            {"base_model.model.layers.0.self_attn.q_proj.lora_A.weight": lora_np.lora_a.astype(np.float32)},
+            norm_sd,
             metadata={"rooflab_repo": REPO_URL},
         )
         hdr = read_safetensors_header(st_path)
