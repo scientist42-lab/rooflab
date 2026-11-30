@@ -6,7 +6,7 @@
 
 Report suspected vulnerabilities privately via **GitHub Security Advisories**:
 
-- **Private Advisory Portal:** [https://github.com/MarvelousMaveric/rooflab/security/advisories/new](https://github.com/MarvelousMaveric/rooflab/security/advisories/new)
+- **Private Advisory Portal:** [https://github.com/scientist42-lab/rooflab/security/advisories/new](https://github.com/scientist42-lab/rooflab/security/advisories/new)
 
 Please include:
 1. A clear description of the issue and affected module/command (`fit`, `bench-api`, `live`, `inspect`, `ocr-bench`, etc.).

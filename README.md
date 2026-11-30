@@ -1,7 +1,7 @@
 # rooflab *(formerly `orion-opt-lab`)*
 
-[![rooflab CI](https://github.com/MarvelousMaveric/rooflab/actions/workflows/ci.yml/badge.svg)](https://github.com/MarvelousMaveric/rooflab/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/MarvelousMaveric/rooflab?style=flat-square)](https://github.com/MarvelousMaveric/rooflab/releases/latest)
+[![rooflab CI](https://github.com/scientist42-lab/rooflab/actions/workflows/ci.yml/badge.svg)](https://github.com/scientist42-lab/rooflab/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/scientist42-lab/rooflab?style=flat-square)](https://github.com/scientist42-lab/rooflab/releases/latest)
 ![Python >=3.10](https://img.shields.io/badge/Python-%3E%3D3.10-blue?style=flat-square)
 ![Zero-Dep Stdlib Core](https://img.shields.io/badge/Core-Zero--Dep%20Stdlib-009E73?style=flat-square)
 ![License: MIT](https://img.shields.io/badge/License-MIT-slate?style=flat-square)

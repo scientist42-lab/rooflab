@@ -7,7 +7,7 @@ Thank you for helping improve **rooflab**! Every contribution must preserve thre
 ## Development Setup
 
 ```bash
-git clone https://github.com/MarvelousMaveric/rooflab.git
+git clone https://github.com/scientist42-lab/rooflab.git
 cd rooflab
 
 # Editable install with zero external dependencies (pure stdlib >= 3.10)

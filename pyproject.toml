@@ -42,10 +42,10 @@ classifiers = [
 dependencies = []
 
 [project.urls]
-Homepage = "https://github.com/MarvelousMaveric/rooflab"
-Repository = "https://github.com/MarvelousMaveric/rooflab"
-Issues = "https://github.com/MarvelousMaveric/rooflab/issues"
-Changelog = "https://github.com/MarvelousMaveric/rooflab/blob/main/CHANGELOG.md"
+Homepage = "https://github.com/scientist42-lab/rooflab"
+Repository = "https://github.com/scientist42-lab/rooflab"
+Issues = "https://github.com/scientist42-lab/rooflab/issues"
+Changelog = "https://github.com/scientist42-lab/rooflab/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 forensics = ["numpy>=1.24"]

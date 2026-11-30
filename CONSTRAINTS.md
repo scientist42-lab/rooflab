@@ -1,6 +1,6 @@
 # Constraints
 
-Last reviewed: 2026-11-27 by @MarvelousMaveric
+Last reviewed: 2026-11-27 by @scientist42-lab
 
 > **Core Philosophy (Anti-Local-Optimum Design):**
 > Safety, quality (`0%` loss / `BIT_EXACT`), privacy, and ledger integrity are **hard blocking constraints** that never bend. Performance, throughput, and model-accuracy metrics are **measured and ledger-tracked** (not rigid per-commit ratchets) so multi-step architectural pivots can cross temporary valleys to escape local optima before the final A/B gate decides `KEPT` vs. `REVERTED`.
@@ -42,4 +42,4 @@ These metrics are recorded in `ledger/orion_runs.chained.jsonl` and reported tra
 
 | ID | Rule | Path | Reason | Owner | Expires |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| none | - | - | No active exceptions | @MarvelousMaveric | - |
+| none | - | - | No active exceptions | @scientist42-lab | - |
