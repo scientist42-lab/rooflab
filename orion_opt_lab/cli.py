@@ -737,7 +737,16 @@ def cmd_gate(args: argparse.Namespace) -> int:
 
 
 def cmd_cuda_bench(args: argparse.Namespace) -> int:
-    from .cuda_microbench import compute_occupancy, export_nvbench_lite_header, parse_ptxas_output
+    from .cuda_microbench import (
+        analyze_sass_hot_windows,
+        audit_binary_sass,
+        compute_occupancy,
+        export_nvbench_lite_header,
+        parse_amdgcn_disasm,
+        parse_cuobjdump_resource_usage,
+        parse_cuobjdump_sass,
+        parse_ptxas_output,
+    )
 
     if args.cb_cmd == "export-header":
         out = export_nvbench_lite_header(args.out)
@@ -751,6 +760,56 @@ def cmd_cuda_bench(args: argparse.Namespace) -> int:
         txt = Path(args.log).read_text(encoding="utf-8") if args.log != "-" else sys.stdin.read()
         res = parse_ptxas_output(txt, threads_per_block=args.threads, arch=args.arch)
         print(json.dumps(res, indent=2))
+        return 0
+    if args.cb_cmd == "sass-audit":
+        try:
+            if args.amdgcn_log:
+                txt = Path(args.amdgcn_log).read_text(encoding="utf-8")
+                parsed = parse_amdgcn_disasm(txt)
+                pat = re.compile(args.filter, re.IGNORECASE) if args.filter else None
+                rows = [v for k, v in sorted(parsed.items()) if (pat is None or pat.search(k))]
+                rep = analyze_sass_hot_windows(rows, arch="gfx_amdgcn", threads_per_block=args.threads, top_k=args.top_k)
+            elif args.sass_log or args.resource_log:
+                res_map = parse_cuobjdump_resource_usage(Path(args.resource_log).read_text(encoding="utf-8")) if args.resource_log else {}
+                sass_map = parse_cuobjdump_sass(Path(args.sass_log).read_text(encoding="utf-8")) if args.sass_log else {}
+                names = sorted(set(res_map.keys()) | set(sass_map.keys()))
+                pat = re.compile(args.filter, re.IGNORECASE) if args.filter else None
+                rows = []
+                for fn in names:
+                    if pat is not None and not pat.search(fn):
+                        continue
+                    item: dict[str, Any] = {"name": fn}
+                    if fn in res_map:
+                        item.update(res_map[fn])
+                    if fn in sass_map:
+                        item.update(sass_map[fn])
+                    rows.append(item)
+                rep = analyze_sass_hot_windows(rows, arch=args.arch, threads_per_block=args.threads, top_k=args.top_k)
+            elif args.binary:
+                rep = audit_binary_sass(
+                    args.binary,
+                    arch=args.arch,
+                    filter_regex=args.filter,
+                    threads_per_block=args.threads,
+                    top_k=args.top_k,
+                    max_kernels=args.max_kernels,
+                    cuobjdump_bin=args.cuobjdump,
+                )
+            else:
+                print("ERROR: provide a binary path or --sass-log / --resource-log / --amdgcn-log", file=sys.stderr)
+                return 2
+        except (OSError, ValueError, RuntimeError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+
+        # Keep stdout concise by omitting all_kernels unless --include-all is passed
+        out_rep = dict(rep)
+        if not args.include_all:
+            out_rep.pop("all_kernels", None)
+        payload = json.dumps(out_rep, indent=2, allow_nan=False)
+        if args.out:
+            _atomic_write_text(args.out, json.dumps(rep, indent=2, allow_nan=False) + "\n", mode=0o644)
+        print(payload)
         return 0
     return 1
 
@@ -2254,15 +2313,28 @@ def build_parser() -> argparse.ArgumentParser:
     cbsub = pcb.add_subparsers(dest="cb_cmd", required=True)
     cbe = cbsub.add_parser("export-header", help="Write orion_nvbench_lite.cuh header")
     cbe.add_argument("out")
-    cbo = cbsub.add_parser("occ", help="Compute exact sm_61 or sm_86 occupancy")
+    cbo = cbsub.add_parser("occ", help="Compute exact sm_61/sm_86/sm_89/sm_90 occupancy")
     cbo.add_argument("--regs", type=int, required=True)
     cbo.add_argument("--smem", type=int, default=0)
     cbo.add_argument("--threads", type=int, default=128)
-    cbo.add_argument("--arch", default="sm_61", choices=["sm_61", "sm_86"])
+    cbo.add_argument("--arch", default="sm_61", choices=["sm_61", "sm_86", "sm_89", "sm_90"])
     cbp = cbsub.add_parser("parse-ptxas", help="Parse nvcc -Xptxas=-v output into JSON")
     cbp.add_argument("log", help="Log path or '-' for stdin")
     cbp.add_argument("--threads", type=int, default=128)
-    cbp.add_argument("--arch", default="sm_61", choices=["sm_61", "sm_86"])
+    cbp.add_argument("--arch", default="sm_61", choices=["sm_61", "sm_86", "sm_89", "sm_90"])
+    cbs = cbsub.add_parser("sass-audit", help="Automated Hot-Window GPU Assembly (SASS / AMDGCN) Auditor")
+    cbs.add_argument("binary", nargs="?", default=None, help="Path to CUDA .so/.o/executable binary")
+    cbs.add_argument("--sass-log", default=None, help="Offline cuobjdump --dump-sass text file")
+    cbs.add_argument("--resource-log", default=None, help="Offline cuobjdump --dump-resource-usage text file")
+    cbs.add_argument("--amdgcn-log", default=None, help="Offline AMDGCN disassembly file")
+    cbs.add_argument("--arch", default="sm_86", choices=["sm_61", "sm_86", "sm_89", "sm_90"])
+    cbs.add_argument("--filter", default=None, help="Case-insensitive regex filter on mangled kernel names")
+    cbs.add_argument("--threads", type=int, default=128)
+    cbs.add_argument("--top-k", type=int, default=10)
+    cbs.add_argument("--max-kernels", type=int, default=64)
+    cbs.add_argument("--cuobjdump", default=None, help="Explicit path to cuobjdump binary")
+    cbs.add_argument("--include-all", action="store_true", help="Include all_kernels array in stdout JSON")
+    cbs.add_argument("--out", default=None, help="Optional path to save full JSON audit report")
     pcb.set_defaults(func=cmd_cuda_bench)
 
     pev = sub.add_parser("evolve", help="OpenEvolve/AutoKernel MAP-Elites archive & 5-stage anti-cheat gate")

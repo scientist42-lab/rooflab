@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
+import shutil
+import subprocess
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 from .hw_probe_v2 import fit_eta_q_anchors, fit_small_op_floor_us
 
@@ -46,7 +49,29 @@ ARCH_LIMITS: dict[str, ArchLimits] = {
         reg_alloc_gran=256,
         smem_per_sm=102400,
         smem_alloc_gran=128,
-        sustained_bw_gbs=820.0,
+        sustained_bw_gbs=865.2,
+    ),
+    "sm_89": ArchLimits(
+        arch="sm_89",
+        max_threads_per_sm=1536,
+        max_warps_per_sm=48,
+        max_blocks_per_sm=24,
+        regs_per_sm=65536,
+        reg_alloc_gran=256,
+        smem_per_sm=102400,
+        smem_alloc_gran=128,
+        sustained_bw_gbs=940.0,
+    ),
+    "sm_90": ArchLimits(
+        arch="sm_90",
+        max_threads_per_sm=2048,
+        max_warps_per_sm=64,
+        max_blocks_per_sm=32,
+        regs_per_sm=65536,
+        reg_alloc_gran=256,
+        smem_per_sm=233472,
+        smem_alloc_gran=128,
+        sustained_bw_gbs=3100.0,
     ),
 }
 
@@ -1454,3 +1479,476 @@ def parse_eta_q_anchor_probe(
         if isinstance(obj, dict) and obj.get("mode") == "eta_q_anchor_probe":
             records.append(obj)
     return fit_eta_q_anchors(records, peak_vram_bw_gbps=peak_vram_bw_gbps)
+
+
+# ---------------------------------------------------------------------------
+# Automated Hot-Window GPU Assembly Auditor (NVIDIA SASS + AMDGCN)
+# ---------------------------------------------------------------------------
+
+_RES_ARCH_RE = re.compile(r"^\s*arch\s*=\s*(sm_\d+)\b")
+_RES_FUNC_RE = re.compile(r"^\s*Function\s+([^\s:]+)\s*:")
+_RES_LINE_RE = re.compile(
+    r"REG:(\d+)\s+STACK:(\d+)\s+SHARED:(\d+)\s+LOCAL:(\d+)"
+)
+_SASS_FUNC_RE = re.compile(r"^\s*Function\s*:\s*([^\s]+)")
+_SASS_INSN_RE = re.compile(r"/\*[0-9a-fA-F]+\*/\s*(?:@!?U?P\d+\s+)?([A-Z][A-Z0-9_.]*)\b")
+
+
+def discover_cuobjdump(explicit_path: str | Path | None = None) -> str | None:
+    """Locate cuobjdump executable across explicit path, env, PATH, and standard tool dirs."""
+    if explicit_path:
+        p = Path(explicit_path)
+        if p.is_file():
+            return str(p)
+        found = shutil.which(str(explicit_path))
+        if found:
+            return found
+    env_p = os.environ.get("ORION_CUOBJDUMP", "").strip()
+    if env_p and Path(env_p).is_file():
+        return env_p
+    in_path = shutil.which("cuobjdump")
+    if in_path:
+        return in_path
+    for cand in (
+        "/usr/local/cuda/bin/cuobjdump",
+        "/opt/cuda/bin/cuobjdump",
+    ):
+        if Path(cand).is_file():
+            return cand
+    return None
+
+
+def parse_cuobjdump_resource_usage(text: str) -> dict[str, dict[str, Any]]:
+    """Parse `cuobjdump --dump-resource-usage` output into per-kernel resource dicts."""
+    out: dict[str, dict[str, Any]] = {}
+    cur_arch = "sm_86"
+    cur_fn: str | None = None
+    for line in text.splitlines():
+        ma = _RES_ARCH_RE.match(line)
+        if ma:
+            cur_arch = ma.group(1)
+            continue
+        mf = _RES_FUNC_RE.match(line)
+        if mf:
+            cur_fn = mf.group(1)
+            out.setdefault(
+                cur_fn,
+                {
+                    "name": cur_fn,
+                    "arch": cur_arch,
+                    "regs": 0,
+                    "stack_bytes": 0,
+                    "smem_bytes": 0,
+                    "local_bytes": 0,
+                },
+            )
+            continue
+        if cur_fn:
+            mr = _RES_LINE_RE.search(line)
+            if mr:
+                rec = out[cur_fn]
+                rec["arch"] = cur_arch
+                rec["regs"] = int(mr.group(1))
+                rec["stack_bytes"] = int(mr.group(2))
+                rec["smem_bytes"] = int(mr.group(3))
+                rec["local_bytes"] = int(mr.group(4))
+    return out
+
+
+def parse_cuobjdump_sass(text: str) -> dict[str, dict[str, Any]]:
+    """Parse `cuobjdump --dump-sass` disassembly into per-kernel opcode counters."""
+    out: dict[str, dict[str, Any]] = {}
+    cur: dict[str, Any] | None = None
+
+    for line in text.splitlines():
+        mf = _SASS_FUNC_RE.match(line)
+        if mf:
+            fn = mf.group(1)
+            cur = out.setdefault(
+                fn,
+                {
+                    "name": fn,
+                    "isa": "nvidia_sass",
+                    "total_insns": 0,
+                    "bar_count": 0,
+                    "depbar_count": 0,
+                    "stl_count": 0,
+                    "ldl_count": 0,
+                    "spill_ops": 0,
+                    "ldg_u16_count": 0,
+                    "ldg_u8_count": 0,
+                    "ldg_wide_count": 0,
+                    "ldg_total_count": 0,
+                    "stg_count": 0,
+                    "lds_count": 0,
+                    "sts_count": 0,
+                    "idp_ops": 0,
+                    "hmma_ops": 0,
+                    "ffma_ops": 0,
+                    "imad_compute_ops": 0,
+                    "compute_ops": 0,
+                    "call_ops": 0,
+                },
+            )
+            continue
+        if cur is None:
+            continue
+        mi = _SASS_INSN_RE.search(line)
+        if not mi:
+            continue
+        op = mi.group(1)
+        cur["total_insns"] += 1
+
+        if op == "BAR" or op.startswith("BAR."):
+            cur["bar_count"] += 1
+        elif op.startswith("DEPBAR"):
+            cur["depbar_count"] += 1
+        elif op == "STL" or op.startswith("STL."):
+            cur["stl_count"] += 1
+            cur["spill_ops"] += 1
+        elif op == "LDL" or op.startswith("LDL."):
+            cur["ldl_count"] += 1
+            cur["spill_ops"] += 1
+        elif op == "LDG" or op.startswith("LDG."):
+            cur["ldg_total_count"] += 1
+            parts = set(op.split("."))
+            if "U16" in parts or "S16" in parts or "16" in parts:
+                cur["ldg_u16_count"] += 1
+            elif "U8" in parts or "S8" in parts or "8" in parts:
+                cur["ldg_u8_count"] += 1
+            else:
+                cur["ldg_wide_count"] += 1
+        elif op == "STG" or op.startswith("STG."):
+            cur["stg_count"] += 1
+        elif op == "LDS" or op.startswith("LDS."):
+            cur["lds_count"] += 1
+        elif op == "STS" or op.startswith("STS."):
+            cur["sts_count"] += 1
+        elif op.startswith("IDP"):
+            cur["idp_ops"] += 1
+            cur["compute_ops"] += 1
+        elif op.startswith(("HMMA", "IMMA", "DMMA", "BMMA", "QMMA", "GMMA")):
+            cur["hmma_ops"] += 1
+            cur["compute_ops"] += 1
+        elif op.startswith(("FFMA", "HFMA", "DFMA", "FMA", "FMUL", "FADD", "HMUL", "HADD")):
+            cur["ffma_ops"] += 1
+            cur["compute_ops"] += 1
+        elif op.startswith("IMAD") and ".MOV" not in op and ".WIDE" not in op and ".IADD" not in op:
+            cur["imad_compute_ops"] += 1
+            cur["compute_ops"] += 1
+        elif op == "CALL" or op.startswith("CALL."):
+            cur["call_ops"] += 1
+
+    for rec in out.values():
+        comp = max(1, int(rec["compute_ops"]))
+        rec["ldg_per_compute"] = round(float(rec["ldg_total_count"]) / float(comp), 3)
+        rec["ldg_per_idp"] = round(float(rec["ldg_total_count"]) / float(rec["idp_ops"]), 3) if rec["idp_ops"] > 0 else None
+    return out
+
+
+def parse_amdgcn_disasm(text: str) -> dict[str, dict[str, Any]]:
+    """Parse AMDGCN disassembly (`llvm-objdump` / `.amdhsa_kernel`) into per-kernel diagnostics."""
+    out: dict[str, dict[str, Any]] = {}
+    cur: dict[str, Any] | None = None
+    lbl_re = re.compile(r"^(?:[0-9a-fA-F]+\s+<([^>]+)>:|\.amdhsa_kernel\s+([^\s]+))")
+    vgpr_meta_re = re.compile(r"\.amdhsa_next_free_vgpr\s+(\d+)")
+    sgpr_meta_re = re.compile(r"\.amdhsa_next_free_sgpr\s+(\d+)")
+    lds_meta_re = re.compile(r"\.amdhsa_group_segment_fixed_size\s+(\d+)")
+    vreg_use_re = re.compile(r"\bv(\d+)\b|\bv\[(\d+):(\d+)\]")
+    sreg_use_re = re.compile(r"\bs(\d+)\b|\bs\[(\d+):(\d+)\]")
+    insn_re = re.compile(r"^\s*(?:[0-9a-fA-F]+:\s+)?([a-z][a-z0-9_]+)\b")
+
+    for line in text.splitlines():
+        ml = lbl_re.match(line.strip())
+        if ml:
+            fn = ml.group(1) or ml.group(2)
+            cur = out.setdefault(
+                fn,
+                {
+                    "name": fn,
+                    "isa": "amdgcn",
+                    "arch": "gfx_amdgcn",
+                    "regs": 0,
+                    "sgprs": 0,
+                    "stack_bytes": 0,
+                    "smem_bytes": 0,
+                    "local_bytes": 0,
+                    "total_insns": 0,
+                    "bar_count": 0,
+                    "s_waitcnt_count": 0,
+                    "spill_ops": 0,
+                    "ldg_u16_count": 0,
+                    "ldg_wide_count": 0,
+                    "ldg_total_count": 0,
+                    "compute_ops": 0,
+                    "call_ops": 0,
+                },
+            )
+            continue
+        if cur is None:
+            continue
+        mv = vgpr_meta_re.search(line)
+        if mv:
+            cur["regs"] = max(int(cur["regs"]), int(mv.group(1)))
+            continue
+        ms = sgpr_meta_re.search(line)
+        if ms:
+            cur["sgprs"] = max(int(cur["sgprs"]), int(ms.group(1)))
+            continue
+        md = lds_meta_re.search(line)
+        if md:
+            cur["smem_bytes"] = max(int(cur["smem_bytes"]), int(md.group(1)))
+            continue
+
+        mi = insn_re.match(line)
+        if not mi:
+            continue
+        op = mi.group(1)
+        if op.startswith("."):
+            continue
+        cur["total_insns"] += 1
+        for vr in vreg_use_re.finditer(line):
+            idx = int(vr.group(1) if vr.group(1) is not None else vr.group(3))
+            cur["regs"] = max(int(cur["regs"]), idx + 1)
+        for sr in sreg_use_re.finditer(line):
+            idx = int(sr.group(1) if sr.group(1) is not None else sr.group(3))
+            cur["sgprs"] = max(int(cur["sgprs"]), idx + 1)
+
+        if op == "s_barrier":
+            cur["bar_count"] += 1
+        elif op == "s_waitcnt" or op.startswith("s_waitcnt_"):
+            cur["s_waitcnt_count"] += 1
+        elif op.startswith(("scratch_load", "scratch_store")):
+            cur["spill_ops"] += 1
+        elif op.startswith(("buffer_load", "global_load", "flat_load")):
+            cur["ldg_total_count"] += 1
+            if "ushort" in op or "sshort" in op or "d16" in op:
+                cur["ldg_u16_count"] += 1
+            else:
+                cur["ldg_wide_count"] += 1
+        elif op.startswith(("v_fma", "v_dot", "v_mfma", "v_wmma", "v_mac", "v_mad", "v_fmac")):
+            cur["compute_ops"] += 1
+        elif op == "s_swappc_b64":
+            cur["call_ops"] += 1
+
+    for rec in out.values():
+        comp = max(1, int(rec["compute_ops"]))
+        rec["ldg_per_compute"] = round(float(rec["ldg_total_count"]) / float(comp), 3)
+        rec["ldg_per_idp"] = None
+    return out
+
+
+def analyze_sass_hot_windows(
+    kernels: Sequence[Mapping[str, Any]],
+    *,
+    arch: str = "sm_86",
+    threads_per_block: int = 128,
+    top_k: int = 10,
+) -> dict[str, Any]:
+    """Score and rank per-kernel GPU assembly hot windows for spills, narrow LDG.U16, reload ratio, BAR/SMEM, and occ."""
+    scored: list[dict[str, Any]] = []
+    flag_totals: dict[str, int] = {}
+
+    for raw in kernels:
+        rec = dict(raw)
+        isa = str(rec.get("isa") or "nvidia_sass")
+        k_arch = str(rec.get("arch") or arch)
+        regs = int(rec.get("regs", 0) or 0)
+        smem = int(rec.get("smem_bytes", 0) or 0)
+        stack = int(rec.get("stack_bytes", 0) or 0)
+        local_b = int(rec.get("local_bytes", 0) or 0)
+        bar = int(rec.get("bar_count", 0) or 0)
+        spill = int(rec.get("spill_ops", 0) or 0)
+        ldg_u16 = int(rec.get("ldg_u16_count", 0) or 0)
+        ldg_wide = int(rec.get("ldg_wide_count", 0) or 0)
+        ldg_tot = int(rec.get("ldg_total_count", ldg_u16 + ldg_wide) or 0)
+        comp = int(rec.get("compute_ops", 0) or 0)
+        idp = int(rec.get("idp_ops", 0) or 0)
+        calls = int(rec.get("call_ops", 0) or 0)
+        tot_insns = int(rec.get("total_insns", 0) or 0)
+        waitcnt = int(rec.get("s_waitcnt_count", 0) or 0)
+        ldg_ratio = float(rec.get("ldg_per_compute", round(ldg_tot / float(max(1, comp)), 3)))
+        ldg_idp_ratio = (ldg_tot / float(idp)) if idp > 0 else None
+
+        if isa == "amdgcn":
+            # Approximate RDNA/CDNA occupancy from 256-VGPR SIMD file (wave32/64)
+            waves_by_vgpr = max(1, min(16, 256 // max(1, ((regs + 7) // 8) * 8))) if regs > 0 else 16
+            occ_info = {
+                "arch": k_arch,
+                "active_blocks_per_sm": max(1, waves_by_vgpr // 2),
+                "active_warps_per_sm": waves_by_vgpr,
+                "occupancy_pct": round(100.0 * waves_by_vgpr / 16.0, 1),
+                "limiter": "vgprs" if regs > 64 else "waves",
+            }
+        else:
+            occ_info = compute_occupancy(max(1, regs), smem, threads_per_block, arch=k_arch if k_arch in ARCH_LIMITS else arch)
+
+        flags: list[str] = []
+        recs: list[str] = []
+        score = 0.0
+
+        if spill > 0 or stack > 0 or local_b > 0:
+            flags.append("REGISTER_SPILL")
+            recs.append(f"Eliminate local memory spill (STL/LDL={spill}, STACK={stack}B, LOCAL={local_b}B).")
+            score += 45.0 + min(30.0, spill * 1.5 + (stack + local_b) / 16.0)
+
+        if ldg_u16 >= 4 and (ldg_u16 / float(max(1, ldg_tot))) >= 0.20:
+            flags.append("NARROW_LDG_U16")
+            recs.append(f"Replace {ldg_u16} narrow 16-bit LDG.U16 loads with aligned 32/64/128-bit vector loads.")
+            score += 22.0 + min(25.0, ldg_u16 * 0.75)
+
+        if (idp >= 4 and ldg_idp_ratio is not None and ldg_idp_ratio > 1.5) or (comp >= 8 and ldg_tot >= 8 and ldg_ratio > 1.5):
+            flags.append("WEIGHT_RELOAD_BUG")
+            shown_r = ldg_idp_ratio if (idp >= 4 and ldg_idp_ratio is not None) else ldg_ratio
+            recs.append(f"High load/compute ratio ({shown_r:.2f} > 1.50): fuse/reuse weights across batch rows in registers.")
+            score += 25.0 + min(25.0, (shown_r - 1.5) * 12.0)
+
+        if bar >= 1 and (smem >= 256 or bar >= 2):
+            flags.append("BARRIER_SMEM_OVERHEAD")
+            recs.append(f"Eliminate BAR.SYNC ({bar}) + SMEM ({smem}B) via warp-shuffle reduction or warp-per-row tile.")
+            score += 14.0 + min(18.0, bar * 4.0 + smem / 512.0)
+
+        if regs > 64 or float(occ_info["occupancy_pct"]) < 50.0:
+            flags.append("LOW_OCCUPANCY_REG")
+            recs.append(f"Reduce register pressure (REG={regs}, occ={occ_info['occupancy_pct']}%) to <= 64 regs.")
+            score += 18.0 + min(22.0, max(0, regs - 64) * 0.45)
+
+        if calls > 0:
+            flags.append("UNINLINED_CALL")
+            recs.append(f"Force-inline {calls} device CALL instruction(s) in hot path.")
+            score += 10.0 + min(10.0, calls * 3.0)
+
+        if isa == "amdgcn" and tot_insns >= 16 and (waitcnt / float(tot_insns)) > 0.12:
+            flags.append("EXCESSIVE_WAITCNT")
+            recs.append(f"Hoist loads and coalesce s_waitcnt ({waitcnt}/{tot_insns} insns).")
+            score += 15.0
+
+        for fl in flags:
+            flag_totals[fl] = flag_totals.get(fl, 0) + 1
+
+        scored.append({
+            "name": str(rec.get("name", "unknown")),
+            "isa": isa,
+            "arch": occ_info["arch"],
+            "regs": regs,
+            "stack_bytes": stack,
+            "smem_bytes": smem,
+            "local_bytes": local_b,
+            "occupancy_pct": occ_info["occupancy_pct"],
+            "active_warps_per_sm": occ_info["active_warps_per_sm"],
+            "limiter": occ_info["limiter"],
+            "total_insns": tot_insns,
+            "bar_count": bar,
+            "spill_ops": spill,
+            "ldg_u16_count": ldg_u16,
+            "ldg_wide_count": ldg_wide,
+            "ldg_total_count": ldg_tot,
+            "compute_ops": comp,
+            "idp_ops": idp,
+            "hmma_ops": int(rec.get("hmma_ops", 0) or 0),
+            "ffma_ops": int(rec.get("ffma_ops", 0) or 0),
+            "call_ops": calls,
+            "s_waitcnt_count": waitcnt,
+            "ldg_per_compute": round(ldg_ratio, 3),
+            "ldg_per_idp": round(ldg_idp_ratio, 3) if ldg_idp_ratio is not None else None,
+            "hot_score": round(score, 2),
+            "flags": flags,
+            "recommendations": recs,
+        })
+
+    scored.sort(key=lambda x: (-x["hot_score"], -x["regs"], x["name"]))
+    return {
+        "schema_version": "1.0.0",
+        "arch": arch,
+        "threads_per_block": int(threads_per_block),
+        "n_kernels_audited": len(scored),
+        "n_kernels_flagged": sum(1 for k in scored if k["flags"]),
+        "flag_summary": dict(sorted(flag_totals.items())),
+        "top_hot_windows": scored[: max(1, int(top_k))],
+        "all_kernels": scored,
+    }
+
+
+def audit_binary_sass(
+    binary_path: str | Path,
+    *,
+    arch: str = "sm_86",
+    filter_regex: str | None = None,
+    threads_per_block: int = 128,
+    top_k: int = 10,
+    max_kernels: int = 64,
+    cuobjdump_bin: str | Path | None = None,
+) -> dict[str, Any]:
+    """Run `cuobjdump --dump-resource-usage` + `--dump-sass` on a CUDA binary/shared library (read-only CPU)."""
+    bin_p = Path(binary_path)
+    if not bin_p.is_file():
+        raise FileNotFoundError(f"CUDA binary not found: {bin_p}")
+    tool = discover_cuobjdump(cuobjdump_bin)
+    if not tool:
+        raise FileNotFoundError("cuobjdump executable not found; pass --cuobjdump or offline --sass-log/--resource-log")
+
+    res_cp = subprocess.run(
+        [tool, "--dump-resource-usage", str(bin_p)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=180,
+        check=False,
+    )
+    if res_cp.returncode != 0:
+        raise RuntimeError(f"cuobjdump --dump-resource-usage failed (rc={res_cp.returncode}): {res_cp.stderr.strip()[:240]}")
+
+    res_map = parse_cuobjdump_resource_usage(res_cp.stdout)
+    pat = re.compile(filter_regex, re.IGNORECASE) if filter_regex else None
+    matched_names = [fn for fn in sorted(res_map.keys()) if (pat is None or pat.search(fn))]
+
+    # Prioritize highest resource pressure (spills/stack/regs/smem) when capping disassembly budget
+    matched_names.sort(
+        key=lambda fn: (
+            -(res_map[fn]["stack_bytes"] + res_map[fn]["local_bytes"]),
+            -res_map[fn]["regs"],
+            -res_map[fn]["smem_bytes"],
+            fn,
+        )
+    )
+    selected = matched_names[: max(1, int(max_kernels))]
+
+    sass_map: dict[str, dict[str, Any]] = {}
+    if selected:
+        # Batch up to 16 functions per cuobjdump invocation to keep command lines fast & compact
+        batch_sz = 16
+        for i in range(0, len(selected), batch_sz):
+            chunk = selected[i : i + batch_sz]
+            sass_cp = subprocess.run(
+                [tool, "--dump-sass", "-fun", ",".join(chunk), str(bin_p)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=240,
+                check=False,
+            )
+            if sass_cp.returncode == 0 and sass_cp.stdout:
+                sass_map.update(parse_cuobjdump_sass(sass_cp.stdout))
+
+    merged: list[dict[str, Any]] = []
+    for fn in selected:
+        item = dict(res_map[fn])
+        if fn in sass_map:
+            item.update(sass_map[fn])
+        merged.append(item)
+
+    rep = analyze_sass_hot_windows(
+        merged,
+        arch=arch,
+        threads_per_block=threads_per_block,
+        top_k=top_k,
+    )
+    rep["binary_name"] = bin_p.name
+    rep["total_functions_in_binary"] = len(res_map)
+    rep["matched_functions"] = len(matched_names)
+    rep["filter_regex"] = filter_regex
+    return rep
