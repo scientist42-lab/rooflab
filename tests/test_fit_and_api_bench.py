@@ -1009,8 +1009,8 @@ class TestApiBench(unittest.TestCase):
 
     def test_serialized_mock_server_classified_compute_bound(self) -> None:
         srv = _make_mock_sse_server(
-            ttft_s=0.025,
-            token_delay_s=0.015,
+            ttft_s=0.04,
+            token_delay_s=0.025,
             n_tokens=6,
             serialize_requests=True,
         )
@@ -1020,7 +1020,7 @@ class TestApiBench(unittest.TestCase):
             url = f"http://127.0.0.1:{srv.server_address[1]}/v1"
             rep = run_api_bench(
                 url,
-                concurrency=(1, 2),
+                concurrency=(1, 2, 4),
                 rounds=2,
                 warmup=1,
                 max_tokens=32,
@@ -1031,7 +1031,7 @@ class TestApiBench(unittest.TestCase):
             srv.server_close()
 
         self.assertIn(rep["roofline_verdict"]["verdict"], ("COMPUTE_BOUND", "KV_OR_GRAPH_CLIFF"))
-        self.assertLess(rep["levels"][1]["scaling_vs_c1"], 1.25)
+        self.assertLess(rep["levels"][-1]["scaling_vs_c1"], 1.25)
 
     def test_all_four_roofline_verdicts_explicit(self) -> None:
         # 1. KV_OR_GRAPH_CLIFF via low free VRAM

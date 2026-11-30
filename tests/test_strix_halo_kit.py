@@ -273,9 +273,6 @@ class TestStrixHaloKit(unittest.TestCase):
             self.assertEqual(out["total_scratch_spill_ops"], 2)
 
     def test_compare_chart_zero_metadata_png_and_svg(self) -> None:
-        if importlib.util.find_spec("matplotlib") is None:
-            self.fail("matplotlib must be installed to validate --compare-chart outputs")
-
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             sample = {
@@ -300,6 +297,15 @@ class TestStrixHaloKit(unittest.TestCase):
             }
             json_path = root / "strix_halo_xray.json"
             json_path.write_text(xray.strict_json_dumps(sample), encoding="utf-8")
+
+            if importlib.util.find_spec("matplotlib") is None:
+                models_map, curve, la, lb = xray._extract_strix_models_for_chart(sample)
+                self.assertIn("Qwen3.6-35B", models_map)
+                self.assertEqual(len(curve), 8)
+                self.assertEqual((la, lb), ("Vulkan_RADV", "ROCm_HIP"))
+                with self.assertRaisesRegex(RuntimeError, "matplotlib"):
+                    xray.generate_comparison_chart(json_path, out_prefix=root / "showdown", dpi=150)
+                return
 
             res = xray.generate_comparison_chart(json_path, out_prefix=root / "showdown", dpi=150)
             png_path = Path(res["png_path"])
