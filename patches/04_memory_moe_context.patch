@@ -1154,7 +1154,7 @@ index c93494f..f754c2e 100644
  
      enum llama_context_type ctx_type;
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index 1bd3f8d..614ff00 100644
+index 1bd3f8d..c59e0ca 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
 @@ -258,13 +258,35 @@ void llm_graph_input_batch_idxs::set_input(const llama_ubatch * ubatch) {
@@ -1468,7 +1468,7 @@ index 1bd3f8d..614ff00 100644
  
      if (w->type == GGML_TYPE_NVFP4) {
          ggml_prec_set_acc(res, GGML_PREC_BF16);
-@@ -1910,12 +1920,26 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
+@@ -1910,12 +1920,32 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
      prec_policy.apply(res);
  
      if (w_s) {
@@ -1480,8 +1480,15 @@ index 1bd3f8d..614ff00 100644
 +        const int64_t n_expert = w_s_eff->ne[0];
          const int64_t n_tokens = cur->ne[2];
 -        ggml_tensor * s = ggml_reshape_3d(ctx0, w_s, 1, n_expert, 1);
+-        s = ggml_repeat_4d(ctx0, s, 1, n_expert, n_tokens, 1);
 +        ggml_tensor * s = ggml_reshape_3d(ctx0, w_s_eff, 1, n_expert, 1);
-         s = ggml_repeat_4d(ctx0, s, 1, n_expert, n_tokens, 1);
++        static const bool disable_r3_repeat_skip = []() {
++            const char * e = getenv("ORION_DISABLE_R3_SM86");
++            return e != nullptr && e[0] != '\0' && e[0] != '0';
++        }();
++        if (n_tokens != 1 || disable_r3_repeat_skip || w->type == GGML_TYPE_NVFP4) {
++            s = ggml_repeat_4d(ctx0, s, 1, n_expert, n_tokens, 1);
++        }
 +        const bool pin_cpu = !cached && slots != nullptr && backend_cpu != nullptr;
 +        if (pin_cpu) {
 +            ggml_backend_sched_set_tensor_backend(sched, s, backend_cpu);
@@ -1497,7 +1504,7 @@ index 1bd3f8d..614ff00 100644
      }
      for (const auto & lora : *loras) {
          llama_adapter_lora_weight * lw = lora.first->get_weight(w);
-@@ -2302,7 +2326,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+@@ -2302,7 +2332,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
           ggml_tensor * gate_up_exps,
           ggml_tensor * selected_experts_in,
           ggml_tensor * post_exp_norm,
@@ -1507,7 +1514,7 @@ index 1bd3f8d..614ff00 100644
      return build_moe_ffn(
          cur,
          gate_inp,  /* gate_inp_b  */ nullptr,
-@@ -2322,7 +2347,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+@@ -2322,7 +2353,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
          /* gate_up_exps_b */ nullptr,
          selected_experts_in,
          post_exp_norm,
@@ -1517,7 +1524,7 @@ index 1bd3f8d..614ff00 100644
      );
  }
  
-@@ -2349,7 +2375,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+@@ -2349,7 +2381,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
           ggml_tensor * gate_up_exps_b,
           ggml_tensor * selected_experts_in,
           ggml_tensor * post_exp_norm,
@@ -1527,7 +1534,7 @@ index 1bd3f8d..614ff00 100644
      const llm_arch arch = model.arch;
      const int64_t n_embd   = cur->ne[0];
      const int64_t n_tokens = cur->ne[1];
-@@ -2513,7 +2540,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+@@ -2513,7 +2546,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
  
      // the experts of host-resident layers may be read from the MoE cache (see llama_moe_cache::build_lookup)
      const llama_moe_cache_lookup cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :
@@ -1536,7 +1543,7 @@ index 1bd3f8d..614ff00 100644
  
      cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
  
-@@ -2524,14 +2551,22 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+@@ -2524,14 +2557,22 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
          cb(cur, "ffn_moe_weighted", il);
      }
  
@@ -1560,7 +1567,7 @@ index 1bd3f8d..614ff00 100644
              cb(gate_up, "ffn_moe_gate_up", il);
  
              if (gate_up_exps_b) {
-@@ -2546,7 +2581,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+@@ -2546,7 +2587,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
              cb(up, "ffn_moe_up", il);
          } else {
              // separate gate and up path
@@ -1569,7 +1576,7 @@ index 1bd3f8d..614ff00 100644
              cb(up, "ffn_moe_up", il);
  
              if (up_exps_b) {
-@@ -2555,7 +2590,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+@@ -2555,7 +2596,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
              }
  
              if (gate_exps) {
@@ -1578,7 +1585,7 @@ index 1bd3f8d..614ff00 100644
                  cb(cur, "ffn_moe_gate", il);
              } else {
                  cur = up;
-@@ -2602,17 +2637,11 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+@@ -2602,17 +2643,11 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                  } break;
              case LLM_FFN_SITU:
                  {
@@ -1598,7 +1605,7 @@ index 1bd3f8d..614ff00 100644
                      cb(cur, "ffn_moe_situ", il);
                  } break;
              case LLM_FFN_GELU:
-@@ -2663,7 +2692,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+@@ -2663,7 +2698,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
              cur = amax_src1.res;
          }
  
@@ -1607,7 +1614,7 @@ index 1bd3f8d..614ff00 100644
          //ggml_prec_set_src(experts, GGML_PREC_BF16, 1); // (see TODO above)
          cb(experts, "ffn_moe_down", il);
  
-@@ -2674,59 +2703,184 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+@@ -2674,59 +2709,184 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
          return experts;
      };
  
@@ -1813,10 +1820,7 @@ index 1bd3f8d..614ff00 100644
 +
 +        // aggregate experts
 +        moe_out = cur_experts[0];
- 
--    if (n_expert_used_il == 1) {
--        // avoid returning a non-contiguous tensor
--        moe_out = ggml_cont(ctx0, moe_out);
++
 +        for (uint32_t i = 1; i < n_expert_used_il; ++i) {
 +            moe_out = ggml_add(ctx0, moe_out, cur_experts[i]);
 +            if (pin_cpu_reduce) {
@@ -1825,7 +1829,10 @@ index 1bd3f8d..614ff00 100644
 +
 +            ggml_build_forward_expand(gf, moe_out);
 +        }
-+
+ 
+-    if (n_expert_used_il == 1) {
+-        // avoid returning a non-contiguous tensor
+-        moe_out = ggml_cont(ctx0, moe_out);
 +        if (n_expert_used_il == 1) {
 +            // avoid returning a non-contiguous tensor
 +            moe_out = ggml_cont(ctx0, moe_out);
@@ -1833,7 +1840,7 @@ index 1bd3f8d..614ff00 100644
      }
  
      cb(moe_out, "ffn_moe_out", il);
-@@ -3114,7 +3268,9 @@ ggml_tensor * llm_graph_context::build_attn_mha(
+@@ -3114,7 +3274,9 @@ ggml_tensor * llm_graph_context::build_attn_mha(
           ggml_tensor * v_mla,
               int64_t   n_kv_max,
                 float   kq_scale,
@@ -1844,7 +1851,7 @@ index 1bd3f8d..614ff00 100644
      const bool v_trans = v->nb[1] > v->nb[2];
  
      // split the batch into streams if needed
-@@ -3159,10 +3315,21 @@ ggml_tensor * llm_graph_context::build_attn_mha(
+@@ -3159,10 +3321,21 @@ ggml_tensor * llm_graph_context::build_attn_mha(
          res->add_fused_node({kv_rows ? LLM_FUSED_OP_FLASH_ATTN_KV_ROWS : LLM_FUSED_OP_FLASH_ATTN, cur, il});
  
          ggml_flash_attn_ext_add_sinks(cur, sinks);
@@ -1866,7 +1873,7 @@ index 1bd3f8d..614ff00 100644
          if (v_mla) {
  #if 0
              // v_mla can be applied as a matrix-vector multiplication with broadcasting across dimension 3 == n_tokens.
-@@ -3238,7 +3405,11 @@ ggml_tensor * llm_graph_context::build_attn_mha(
+@@ -3238,7 +3411,11 @@ ggml_tensor * llm_graph_context::build_attn_mha(
          // recombine streams
          cur = ggml_cont_2d(ctx0, cur, cur->ne[0]*cur->ne[1], cur->ne[2]*cur->ne[3]);
  
@@ -1879,7 +1886,7 @@ index 1bd3f8d..614ff00 100644
              // all nodes between the KV store and the attention output are run on the CPU
              ggml_backend_sched_set_tensor_backend(sched, cur, backend_cpu);
          }
-@@ -3421,10 +3592,12 @@ ggml_tensor * llm_graph_context::build_attn(
+@@ -3421,10 +3598,12 @@ ggml_tensor * llm_graph_context::build_attn(
  
      if (inp->self_k_rot[il]) {
          q_cur = llama_mul_mat_hadamard(ctx0, q_cur, inp->self_k_rot[il]);
@@ -1894,7 +1901,7 @@ index 1bd3f8d..614ff00 100644
          v_cur = llama_mul_mat_hadamard(ctx0, v_cur, inp->self_v_rot[il]);
      }
  
-@@ -3436,8 +3609,12 @@ ggml_tensor * llm_graph_context::build_attn(
+@@ -3436,8 +3615,12 @@ ggml_tensor * llm_graph_context::build_attn(
      // by doing so, the number of splits in the graph is reduced
      // expand k later to enable rope fusion which directly writes into k-v cache
      ggml_build_forward_expand(gf, q_cur);
@@ -1909,7 +1916,7 @@ index 1bd3f8d..614ff00 100644
  
      ggml_tensor * q = q_cur;
      ggml_tensor * k;
-@@ -3449,11 +3626,13 @@ ggml_tensor * llm_graph_context::build_attn(
+@@ -3449,11 +3632,13 @@ ggml_tensor * llm_graph_context::build_attn(
          k = k_cur;
          v = v_cur;
      } else {
@@ -1926,7 +1933,7 @@ index 1bd3f8d..614ff00 100644
              ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
          }
  
-@@ -3691,7 +3870,9 @@ static ggml_tensor * build_attn_iswa_impl(
+@@ -3691,7 +3876,9 @@ static ggml_tensor * build_attn_iswa_impl(
          ggml_tensor * sinks,
          ggml_tensor * v_mla,
              float     kq_scale,
@@ -1937,7 +1944,87 @@ index 1bd3f8d..614ff00 100644
      ggml_context * ctx0 = gctx.ctx0;
      ggml_cgraph  * gf   = gctx.gf;
  
-@@ -3757,7 +3938,56 @@ static ggml_tensor * build_attn_iswa_impl(
+@@ -3720,18 +3907,6 @@ static ggml_tensor * build_attn_iswa_impl(
+ 
+     build_attn_scale_kv_inputs(ctx0, mctx_cur, q_cur, k_cur, v_cur, il);
+ 
+-    // these nodes are added to the graph together so that they are not reordered
+-    // by doing so, the number of splits in the graph is reduced
+-    ggml_build_forward_expand(gf, q_cur);
+-
+-    if (k_cur) {
+-        ggml_build_forward_expand(gf, k_cur);
+-    }
+-
+-    if (v_cur) {
+-        ggml_build_forward_expand(gf, v_cur);
+-    }
+-
+     // whole seq fits into batch in training mode
+     const bool use_kv_cur = cparams.training && k_cur && v_cur;
+     if (use_kv_cur) {
+@@ -3740,24 +3915,109 @@ static ggml_tensor * build_attn_iswa_impl(
+ 
+     const bool store_kv = !use_kv_cur || hparams.n_layer_kv_from_start >= 0;
+ 
+-    // optionally store to KV cache
+-    if (store_kv && k_cur) {
+-        const auto & k_idxs = is_swa ? inp->get_k_idxs_swa() : inp->get_k_idxs();
++    static const bool disable_r6_iswa_kv = []() {
++        const char * e = getenv("ORION_DISABLE_R6_SM86");
++        return e != nullptr && e[0] != '\0' && e[0] != '0';
++    }();
+ 
+-        ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
+-    }
++    // these nodes are added to the graph together so that they are not reordered
++    // by doing so, the number of splits in the graph is reduced
++    ggml_build_forward_expand(gf, q_cur);
+ 
+-    if (store_kv && v_cur) {
+-        const auto & v_idxs = is_swa ? inp->get_v_idxs_swa() : inp->get_v_idxs();
++    if (!disable_r6_iswa_kv) {
++        // Slice R6-A: pair k_cur+cpy_k and v_cur+cpy_v contiguously so CUDA fuses
++        // Kcur RMS_NORM->MUL->ROPE->SET_ROWS and Vcur RMS_NORM->SET_ROWS.
++        if (k_cur) {
++            ggml_build_forward_expand(gf, k_cur);
++            if (store_kv) {
++                const auto & k_idxs = is_swa ? inp->get_k_idxs_swa() : inp->get_k_idxs();
++                ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
++            }
++        }
++        if (v_cur) {
++            ggml_build_forward_expand(gf, v_cur);
++            if (store_kv) {
++                const auto & v_idxs = is_swa ? inp->get_v_idxs_swa() : inp->get_v_idxs();
++                ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
++            }
++        }
++    } else {
++        if (k_cur) {
++            ggml_build_forward_expand(gf, k_cur);
++        }
++
++        if (v_cur) {
++            ggml_build_forward_expand(gf, v_cur);
++        }
++
++        // optionally store to KV cache
++        if (store_kv && k_cur) {
++            const auto & k_idxs = is_swa ? inp->get_k_idxs_swa() : inp->get_k_idxs();
++
++            ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
++        }
+ 
+-        ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
++        if (store_kv && v_cur) {
++            const auto & v_idxs = is_swa ? inp->get_v_idxs_swa() : inp->get_v_idxs();
++
++            ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
++        }
+     }
+ 
+     ggml_tensor * q = q_cur;
      ggml_tensor * k = use_kv_cur ? k_cur : mctx_cur->get_k(ctx0, il);
      ggml_tensor * v = use_kv_cur ? v_cur : mctx_cur->get_v(ctx0, il);
  
@@ -1995,7 +2082,7 @@ index 1bd3f8d..614ff00 100644
      cur = build_attn_scale_kv_output(ctx0, mctx_cur, cur, il);
      gctx.cb(cur, "kqv_out", il);
  
-@@ -4150,6 +4380,22 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
+@@ -4150,6 +4410,22 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
      inp->s_copy_main = ggml_view_1d(ctx0, inp->s_copy, n_seqs, 0);
      inp->s_copy_tail = ggml_view_1d(ctx0, inp->s_copy, n_rs - 1, inp->s_copy->nb[0]);
  
@@ -2018,7 +2105,7 @@ index 1bd3f8d..614ff00 100644
      inp->head = mctx_cur->get_head();
      inp->rs_z = mctx_cur->get_rs_z();
  
-@@ -4172,6 +4418,19 @@ ggml_tensor * llm_graph_context::build_rs(
+@@ -4172,6 +4448,19 @@ ggml_tensor * llm_graph_context::build_rs(
          const llm_graph_get_rows_fn & get_state_rows) const {
      const auto * kv_state = inp->mctx;
  
@@ -2038,7 +2125,7 @@ index 1bd3f8d..614ff00 100644
      // a custom getter reads the states of the ubatch straight from the cache, so the gather skips the first
      // state: it still holds the n_rs - n_seqs extra states and copies no state of a single sequence ubatch
      ggml_tensor * state_copy = get_state_rows ? inp->s_copy_tail : inp->s_copy;
-@@ -4181,6 +4440,35 @@ ggml_tensor * llm_graph_context::build_rs(
+@@ -4181,6 +4470,35 @@ ggml_tensor * llm_graph_context::build_rs(
                      get_state_rows);
  }
  
@@ -2074,7 +2161,7 @@ index 1bd3f8d..614ff00 100644
  void llm_graph_context::build_conv_state_store(
          llm_graph_input_rs * inp,
          ggml_tensor * s,
-@@ -4421,6 +4709,30 @@ ggml_tensor * llm_graph_context::build_attn(
+@@ -4421,6 +4739,30 @@ ggml_tensor * llm_graph_context::build_attn(
      return build_attn_iswa_impl(*this, inp_attn, wo, wo_b, wo_s, q_cur, k_cur, v_cur, nullptr, kq_mask, nullptr, sinks, nullptr, kq_scale, il);
  }
  
@@ -2105,7 +2192,7 @@ index 1bd3f8d..614ff00 100644
  void llm_graph_context::build_dense_out(
      ggml_tensor * dense_2,
      ggml_tensor * dense_2_b,
-@@ -4560,15 +4872,80 @@ void llm_graph_context::build_logits() const {
+@@ -4560,15 +4902,80 @@ void llm_graph_context::build_logits() const {
      }
  }
  
@@ -2189,7 +2276,7 @@ index 1bd3f8d..614ff00 100644
  
      // row layout: [layer_0 | layer_1 | ...] in ascending layer id order
      int64_t col = 0;
-@@ -4577,17 +4954,25 @@ void llm_graph_context::build_layer_inp_dev() const {
+@@ -4577,17 +4984,25 @@ void llm_graph_context::build_layer_inp_dev() const {
              continue;
          }
  
