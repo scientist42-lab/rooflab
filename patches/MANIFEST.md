@@ -13,6 +13,12 @@
 | `05_tests.patch` | 8 | 214616 | `ORION_DISABLE_DFLY`, `ORION_DISABLE_W1_REPLAYSSM`, `ORION_DISABLE_W3_DFLY`, `ORION_DISABLE_W3_DYNAMIC_K`, `ORION_DISABLE_W3_LOOP_MOE_POLICY`, `ORION_DISABLE_W4_DYNK_GRAPH_GUARD`, `ORION_DISABLE_W4_HOST_GAP_OPT`, `ORION_DISABLE_W4_MOE_ADMISSION_GUARD`, `ORION_DISABLE_W5_PENALTY_OPT`, `ORION_W3_DYNAMIC_K_COST_RATIO`, `ORION_W3_DYNAMIC_K_DEBUG`, `ORION_W3_MOE_LOOP_POWER`, `ORION_W3_MOE_SKEW_STRENGTH`, `ORION_W4_ADMIT_MARGIN`, `ORION_W4_GHOST_MARGIN`, `ORION_W4_M5_ADAPTIVE_MARGIN`, `ORION_W4_RESET_MULT` |
 | `06_misc.patch` | 8 | 133433 | `ORION_DISABLE_S1B_ASYNC_PREFETCH`, `ORION_DISABLE_S1_BORROW_SCRATCH`, `ORION_DISABLE_T3_NT_COPY`, `ORION_DISABLE_W3_ASYNC_COPY` |
 
+## Upstream Clean-Room PR Proposals
+| Patch File | Files | Size (B) | Kill-Switches |
+|---|---:|---:|---|
+| `upstream_pr1_penalty_opt.patch` | 2 | 8415 | none (clean-room upstream proposal) |
+| `upstream_pr2_ckpt_hoist.patch` | 1 | 1689 | none (clean-room upstream proposal) |
+
 ## Hardware Transferability Notes
 - **RTX 3090 (`sm_86`):** Apply `02_cpu_avx2`, `03_speculative`, and `04_memory_moe` directly; CUDA `sm_61` paths auto-guard on compute capability.
 - **AMD Strix Halo (`gfx1151` UMA):** Apply `02_cpu_avx2`, `03_speculative`, and `04_memory_moe`; run with `--no-mmap` and A/B test Vulkan RADV vs ROCm HIP.

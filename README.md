@@ -150,6 +150,7 @@ Before generalizing across Strix Halo `128 GiB`, RTX 3090 `24 GiB`, and Apple Me
   - **`Slice R1` (`sm_86` Ampere `MMVQ` + `MMVF`, `ORION_DISABLE_R1_SM86=1`) PROMOTED:** Independent verifier `N=6` `AB/BA/BA/AB/AB/BA` gate (`3,896/3,896 CUDA0` ON & OFF PASS, `0 B` spill, `6,030x` higher router F32 precision vs. TF32, `0 kB` swap, `0` `sm_61` change; see [vector SVG](docs/assets/rtx3090_slice_r1_cliff_fix.svg)):
     - **Eliminated `B=4` Cliff & Tail-Wave Latency (`c(B=1..8)` median):** `Qwen3.6-35B` `B=4` drops **`11.14 -> 8.81 ms` (`-20.89%`)**; `Gemma-4-26B` `B=8` drops **`17.19 -> 13.59 ms` (`-20.97%`)**; `LFM2.5-24B` `B=8` drops **`11.07 -> 9.13 ms` (`-17.55%`)**.
     - **Live E2E Decode & Energy (`J/tok`):** `Qwen3.6-35B (DFlash2 n=3)` **`178.23 -> 206.51 t/s` (`+15.89%`, `6/6 STAT_WIN`, `-14.59% J/tok`, `code_refactor +18.44% BIT_EXACT`)**; `Gemma-4-26B (MTP n=3)` **`187.12 -> 197.90 t/s` (`+5.80%`, `5/6 STAT_WIN`, `-7.72% J/tok`)**; `LFM2.5-24B (Plain B=1)` **`273.61 -> 278.96 t/s` (`+1.97%`, `6/6 STAT_WIN`, `-2.95% J/tok`)**; `LFM2.5-24B (N-Gram)` **`268.45 -> 276.33 t/s` (`+2.97%`, `6/6`, `-4.77% J/tok`)**.
+    - **Multi-Slot (`--parallel 4`, `300 W`):** `LFM2.5-24B` `418.7 ->` **`492.73 t/s` (`+17.7%`, `0.60 J/tok`)**; `Gemma-4-26B` `273.9 ->` **`328.83 t/s` (`+20.0%`, `0.90 J/tok`)**; `Qwen3.6-35B` `232.2 ->` **`296.53 t/s` (`+27.7%`, `1.00 J/tok`)**.
 
 ![Slice R1 on RTX 3090 (sm_86): Eliminating the B=4 Dispatch Cliff](docs/assets/rtx3090_slice_r1_cliff_fix.png)
 - **Live RTX 3090 `Chandra-OCR-2` Pareto & Regime Crossover (`vLLM`, frozen `datalab-to/chandra-ocr-2` `BF16`, `0.00%` CER; see [docs/OCR_PIPELINE.md](docs/OCR_PIPELINE.md)):**
@@ -177,7 +178,7 @@ Read the full P52 narrative, all `6` P52 figures, terminal scorecards, and Wave 
 | **[docs/OCR_PIPELINE.md](docs/OCR_PIPELINE.md)** | End-to-end multimodal/OCR pipeline optimization guide (`Chandra-OCR-2`, `Qwen-VL`, `olmOCR`, `Gemma-4 Vision`, `DeepSeek-OCR`): async prefetch, `28px` patch alignment, loop guard, `0.0%` CER parity gate |
 | **[docs/ORION_P52_CASE_STUDY.md](docs/ORION_P52_CASE_STUDY.md)** | Complete ThinkPad P52 Wave `0..6B` + Slice `M6` evidence, `6` publication figures (`0..4` + Post-Wave-6B `Figure 9` gap analysis), terminal scorecards, and ledger highlights |
 | **[configs/rtx-3090/](configs/rtx-3090/) & [configs/strix-halo-128g/](configs/strix-halo-128g/)** | Ready-to-run build scripts and `models.ini` templates for RTX 3090 and AMD Strix Halo |
-| **[docs/DRAFTERS.md](docs/DRAFTERS.md)** & **[kits/chandra2_rtx3090/](kits/chandra2_rtx3090/)** | Lossless speculative drafters on Hugging Face ([`chandra-ocr-2-mmflash-dpace-v3`](https://huggingface.co/Scientist42/chandra-ocr-2-mmflash-dpace-v3) `E[tau]=5.43` on-policy `2.40x` over v1, [`chandra-ocr-2-mtp-dpace-v2`](https://huggingface.co/Scientist42/chandra-ocr-2-mtp-dpace-v2) `0 B` VRAM drop-in, [`gemma-4-26B-A4B-it-mtp-dpace-Q4_0-GGUF`](https://huggingface.co/Scientist42/gemma-4-26B-A4B-it-mtp-dpace-Q4_0-GGUF)) + RTX 3090 Maximum-Stack scripts |
+| **[docs/DRAFTERS.md](docs/DRAFTERS.md)** & **[kits/chandra2_rtx3090/](kits/chandra2_rtx3090/)** | Lossless speculative drafters on Hugging Face ([`chandra-ocr-2-mtp-dpace-v3`](https://huggingface.co/Scientist42/chandra-ocr-2-mtp-dpace-v3) `0 B` VRAM drop-in, [`chandra-ocr-2-mmflash-dpace-v3`](https://huggingface.co/Scientist42/chandra-ocr-2-mmflash-dpace-v3) `E[tau]=5.43` on-policy `2.40x` over v1, [`chandra-ocr-2-mtp-dpace-v2`](https://huggingface.co/Scientist42/chandra-ocr-2-mtp-dpace-v2), [`gemma-4-26B-A4B-it-mtp-dpace-Q4_0-GGUF`](https://huggingface.co/Scientist42/gemma-4-26B-A4B-it-mtp-dpace-Q4_0-GGUF)) + RTX 3090 Maximum-Stack scripts |
 | **[kits/training/](kits/training/)** | Reproducible Colab L4/A100/RTX 3090 scripts for `Chandra-OCR-2` `MMFlash` (`v1`/`v2`) & Stock-`MTP` `v2`, `Gemma-4` QAT-MTP GKD+D-PACE (`--apply-lora-npz`), and 9-pillar BF16 `imatrix` + KLD gating |
 | **[patches/MANIFEST.md](patches/MANIFEST.md)** | Standalone sanitized `llama.cpp` patch buckets (`01..06` + upstream PRs) with SHA-256 digests and `ORION_*` kill-switches |
 | **[ledger/LEDGER.md](ledger/LEDGER.md)** | Tamper-evident SHA-256 hash-chained experiment ledger (`#0..#91`, pinned [ledger/HEAD](ledger/HEAD)) |
@@ -202,6 +203,7 @@ Read the full P52 narrative, all `6` P52 figures, terminal scorecards, and Wave 
 ## Verification & Audits
 
 ```bash
+# Full suite (install .[forensics] for numpy tests; stdlib core tests run without numpy in CI)
 python3 -B -m unittest discover -s tests -q     # 336+ unit & Prove-It tests (0 GPU required)
 python3 -B scripts/repo_integrity_check.py .    # AST, relative links/figures, JSON/JSONL, patches
 python3 -B scripts/privacy_audit.py .           # PII, secrets, local paths, PNG metadata, dashes
@@ -211,9 +213,10 @@ python3 -B -m rooflab ledger verify ledger/orion_runs.chained.jsonl --min-entrie
 
 ---
 
-## Community, Security & License
+## Community, Hardware Testing, Security & License
 
 - Report bugs via [Bug Report](.github/ISSUE_TEMPLATE/bug_report.yml) or share measured hardware profiles via [Hardware Profile Request](.github/ISSUE_TEMPLATE/hardware_profile.yml).
+- **Testing new hardware:** Always curious to see what new GPUs, APUs, NPUs, or runtimes can actually do on real local workloads. If you'd like honest, reproducible roofline and energy measurements on your hardware (loaner unit or remote access), reach out via [X (`@scientist42lab`)](https://x.com/scientist42lab) or the contact listed on [github.com/scientist42-lab](https://github.com/scientist42-lab).
 - Contribution guidelines live in [CONTRIBUTING.md](CONTRIBUTING.md); release notes in [CHANGELOG.md](CHANGELOG.md); responsible security disclosure & threat model in [SECURITY.md](SECURITY.md).
 - **Support Open Compute:** If `rooflab` or our lossless drafters save you GPU hours, you can support open-source research and compute on [Ko-fi (ko-fi.com/scientist42)](https://ko-fi.com/scientist42).
 - **License:** MIT License. See [LICENSE](LICENSE).
