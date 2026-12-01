@@ -800,6 +800,228 @@ class TestDemoSimulatorTuiAndWebServer(unittest.TestCase):
         self.assertEqual(last_json["source_mode"], "demo")
         self.assertEqual(last_json["bottleneck_code"], "DDR4_MOE_LIMIT")
 
+    def test_telemetry_sampler_and_clean_vs_confounded_correlation(self) -> None:
+        import time
+        from pathlib import Path
+
+        from orion_opt_lab import cli
+        from orion_opt_lab.live_monitor import TelemetrySampler, correlate_telemetry
+        from orion_opt_lab.stats_gate import analyze_paired_ab
+
+        # 1. Offline mocked TelemetrySampler background capture (no GPU needed)
+        tick = {"t": 0.0, "seq": 0}
+
+        def _fake_clock() -> float:
+            tick["t"] += 0.055
+            return tick["t"]
+
+        def _fake_sample() -> dict[str, Any]:
+            tick["seq"] += 1
+            return {
+                "temp_c": 62.0 + 0.1 * tick["seq"],
+                "power_w": 240.0,
+                "clk_sm_mhz": 1875.0,
+                "clk_mem_mhz": 9751.0,
+                "clk_mem_max_mhz": 9751.0,
+                "pstate": 0,
+                "throttle_reasons": "None",
+                "thermal_throttled": False,
+                "pcie_link_width": 16,
+                "pcie_link_width_max": 16,
+                "pcie_tx_mbps": 120.0,
+                "pcie_rx_mbps": 90.0,
+                "vram_used_mib": 14500.0,
+                "vm_swap_kb": 0,
+            }
+
+        with TelemetrySampler(interval_ms=20.0, sample_fn=_fake_sample, clock_fn=_fake_clock) as ts:
+            time.sleep(0.08)
+        captured = ts.samples
+        self.assertGreaterEqual(len(captured), 2)
+        for req_k in (
+            "t_ms",
+            "temp_c",
+            "power_w",
+            "clk_sm_mhz",
+            "clk_mem_mhz",
+            "pstate",
+            "throttle_reasons",
+            "pcie_link_width",
+            "pcie_tx_mbps",
+            "pcie_rx_mbps",
+            "vram_used_mib",
+            "vm_swap_kb",
+        ):
+            self.assertIn(req_k, captured[0])
+
+        # 2. Clean gain scenario: 20% faster ON with stable SM clock & low steady temp -> no confound
+        clean_samples = [
+            {
+                "t_ms": float(i * 50),
+                "temp_c": 64.0 + (0.05 if i % 2 else 0.0),
+                "power_w": 250.0,
+                "clk_sm_mhz": 1875.0 + (2.0 if i % 2 == 0 else -2.0),
+                "clk_mem_mhz": 9751.0,
+                "clk_mem_max_mhz": 9751.0,
+                "pstate": 0,
+                "throttle_reasons": "None",
+                "thermal_throttled": False,
+                "pcie_link_width": 16,
+                "pcie_link_width_max": 16,
+                "vram_used_mib": 15000.0,
+                "vm_swap_kb": 0,
+            }
+            for i in range(16)
+        ]
+        clean_lats = [1000.0, 800.0, 802.0, 1002.0, 801.0, 998.0, 999.0, 799.0]
+        clean_arms = ["off", "on", "on", "off", "on", "off", "off", "on"]
+        c_clean = correlate_telemetry(clean_lats, clean_samples, arm_labels=clean_arms, higher_is_better=False)
+        self.assertTrue(c_clean["available"])
+        self.assertFalse(c_clean["confound_warning"])
+        self.assertAlmostEqual(c_clean["raw_gain_pct"], 19.91, delta=0.5)
+        self.assertAlmostEqual(c_clean["clock_adjusted_gain_pct"], 19.91, delta=0.8)
+        self.assertEqual(c_clean["recommendations"], [])
+
+        # 3. Confounded scenario: thermal throttle + SM clock drop from 1920 -> 1480 MHz + x4 PCIe + P2 clamp + L2 cliff
+        conf_samples = []
+        conf_lats = []
+        conf_arms = []
+        # Pair 0..3: OFF happens at hot throttled state (or gradual cool->hot sag across sequential samples)
+        clks = [1920.0, 1890.0, 1780.0, 1710.0, 1620.0, 1550.0, 1490.0, 1450.0]
+        temps = [56.0, 61.0, 68.0, 74.0, 79.0, 83.0, 86.0, 88.0]
+        arms = ["on", "on", "on", "on", "off", "off", "off", "off"]
+        for i, (ck, tp, ar) in enumerate(zip(clks, temps, arms)):
+            # Pure clock/thermal effect: latency scales inversely with SM clock, ZERO real optimization gain!
+            lat = 1000.0 * (1920.0 / ck)
+            conf_lats.append(lat)
+            conf_arms.append(ar)
+            conf_samples.append(
+                {
+                    "t_ms": float(i * 100 + 50),
+                    "temp_c": tp,
+                    "power_w": 345.0,
+                    "clk_sm_mhz": ck,
+                    "clk_mem_mhz": 9501.0,
+                    "clk_mem_max_mhz": 9751.0,
+                    "pstate": 2,
+                    "throttle_reasons": "SW_THERMAL" if tp >= 80.0 else "None",
+                    "thermal_throttled": tp >= 80.0,
+                    "pcie_link_width": 4,
+                    "pcie_link_width_max": 16,
+                    "pcie_tx_mbps": 240.0,
+                    "pcie_rx_mbps": 180.0,
+                    "vram_used_mib": 16500.0,
+                    "vm_swap_kb": 0,
+                }
+            )
+        c_conf = correlate_telemetry(
+            conf_lats,
+            conf_samples,
+            arm_labels=conf_arms,
+            higher_is_better=False,
+            l2_cliff_mb=6.0,
+            working_set_mb=16.0,
+        )
+        self.assertTrue(c_conf["confound_warning"])
+        self.assertGreater(c_conf["raw_gain_pct"], 10.0)
+        self.assertLess(abs(c_conf["clock_adjusted_gain_pct"]), 5.0)
+        self.assertLess(c_conf["correlations"]["clk_sm_mhz_r"], -0.8)
+        self.assertGreater(c_conf["correlations"]["temp_c_r"], 0.8)
+        rec_codes = {r["code"] for r in c_conf["recommendations"]}
+        self.assertIn("PCIE_DOWNSIZE_ENABLE_BS_ARGMAX", rec_codes)
+        self.assertIn("P2_MEM_CLOCK_CLAMP", rec_codes)
+        self.assertIn("POWER_OR_THERMAL_THROTTLE", rec_codes)
+        self.assertIn("L2_CLIFF_SHRINK_TILE", rec_codes)
+
+        # 4. analyze_paired_ab & `rooflab stats ab --telemetry-log` integration
+        ab_res = analyze_paired_ab(
+            [1000.0, 1002.0, 999.0, 1001.0],
+            [800.0, 801.0, 799.0, 800.0],
+            higher_is_better=False,
+            pair_orders=["AB", "BA", "BA", "AB"],
+            telemetry_samples=clean_samples,
+        )
+        self.assertIsNotNone(ab_res.telemetry_correlation)
+        self.assertFalse(ab_res.telemetry_correlation["confound_warning"])
+
+        with tempfile.TemporaryDirectory() as td:
+            tlog = Path(td) / "tel.json"
+            tlog.write_text(json.dumps({"samples": clean_samples}), encoding="utf-8")
+            import io
+            from contextlib import redirect_stdout
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = cli.main([
+                    "stats",
+                    "ab",
+                    "--off",
+                    "1000,1002,999,1001",
+                    "--on",
+                    "800,801,799,800",
+                    "--orders",
+                    "AB,BA,BA,AB",
+                    "--lower-is-better",
+                    "--telemetry-log",
+                    str(tlog),
+                ])
+            self.assertEqual(rc, 0)
+            parsed = json.loads(buf.getvalue())
+            self.assertIn("telemetry_correlation", parsed)
+            self.assertFalse(parsed["telemetry_correlation"]["confound_warning"])
+
+        # 5. Idle-to-boost startup ramp (210->1980 MHz, P8->P2) + parametric sweep must not fire false throttle
+        ramp_samples = [
+            {
+                "t_ms": 10.0,
+                "temp_c": 34.0,
+                "power_w": 32.8,
+                "clk_sm_mhz": 210.0,
+                "clk_mem_mhz": 405.0,
+                "clk_mem_max_mhz": 9751.0,
+                "pstate": 8,
+                "throttle_reasons": "None",
+                "thermal_throttled": False,
+                "pcie_link_width": 4,
+                "pcie_link_width_max": 16,
+                "vm_swap_kb": 0,
+            },
+            {
+                "t_ms": 100.0,
+                "temp_c": 37.0,
+                "power_w": 110.0,
+                "clk_sm_mhz": 1980.0,
+                "clk_mem_mhz": 9501.0,
+                "clk_mem_max_mhz": 9751.0,
+                "pstate": 2,
+                "throttle_reasons": "None",
+                "thermal_throttled": False,
+                "pcie_link_width": 4,
+                "pcie_link_width_max": 16,
+                "vm_swap_kb": 0,
+            },
+        ]
+        sweep_lats = [
+            {"latency_us": 480.0, "t_start_ms": 50.0, "t_end_ms": 70.0},
+            {"latency_us": 520.0, "t_start_ms": 70.0, "t_end_ms": 90.0},
+            {"latency_us": 1190.0, "t_start_ms": 90.0, "t_end_ms": 110.0},
+            {"latency_us": 1210.0, "t_start_ms": 110.0, "t_end_ms": 130.0},
+        ]
+        c_ramp = correlate_telemetry(
+            sweep_lats,
+            ramp_samples,
+            higher_is_better=False,
+            l2_cliff_mb=9.745,
+            working_set_mb=256.0,
+            parametric_sweep=True,
+        )
+        self.assertFalse(c_ramp["confound_warning"])
+        ramp_codes = {r["code"] for r in c_ramp["recommendations"]}
+        self.assertNotIn("POWER_OR_THERMAL_THROTTLE", ramp_codes)
+        self.assertIn("P2_MEM_CLOCK_CLAMP", ramp_codes)
+        p2_rec = [r for r in c_ramp["recommendations"] if r["code"] == "P2_MEM_CLOCK_CLAMP"][0]
+        self.assertIn("9501/", p2_rec["signal"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -12,6 +12,7 @@ from __future__ import annotations
 import ctypes
 import http.server
 import json
+import os
 import pathlib
 import struct
 import sys
@@ -19,8 +20,9 @@ import tempfile
 import threading
 import time
 import unittest
+from dataclasses import asdict
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Callable
 from unittest import mock
 
 from orion_opt_lab.api_bench import (
@@ -37,6 +39,7 @@ from orion_opt_lab.dag_solver import SiliconModel
 from orion_opt_lab.model_fit import (
     FIT_HARDWARE_PROFILES,
     FitModelSpec,
+    evaluate_model_fit,
     fit_matrix_to_json,
     inspect_remote_hf_gguf,
     inspect_remote_hf_model,
@@ -951,6 +954,233 @@ class TestModelFitMatrix(unittest.TestCase):
             self.assertEqual(m["placement_mode"], "FULL_GPU")
             self.assertGreater(m["pred_tg_tps"], 0.0)
             self.assertGreater(m["pred_pp512_tps"], 0.0)
+
+    def test_lm_head_tied_untied_ple_dflash_and_safetensors_accounting(self) -> None:
+        from orion_opt_lab.layer_model import analyze_layer_xray, load_silicon_roofs
+
+        def _pack_str(s: str) -> bytes:
+            b = s.encode("utf-8")
+            return struct.pack("<Q", len(b)) + b
+
+        def _write_custom_gguf(
+            out_path: pathlib.Path,
+            kvs: list[tuple[str, int, bytes]],
+            tensors: list[tuple[str, tuple[int, ...], int]],
+        ) -> None:
+            buf = bytearray()
+            buf += b"GGUF"
+            buf += struct.pack("<IQQ", 3, len(tensors), len(kvs))
+            for k, vt, raw_v in kvs:
+                buf += _pack_str(k)
+                buf += struct.pack("<I", vt)
+                buf += raw_v
+            offset = 0
+            for tname, dims, tid in tensors:
+                buf += _pack_str(tname)
+                buf += struct.pack("<I", len(dims))
+                for d in dims:
+                    buf += struct.pack("<Q", d)
+                buf += struct.pack("<IQ", tid, offset)
+                offset += 64
+            out_path.write_bytes(bytes(buf))
+
+        # F16 (tid=1): 2 bytes/elem -> 524,288 elems = 1.0 MiB exact
+        elem_per_mib_f16 = 512 * 1024
+
+        with tempfile.TemporaryDirectory(prefix="orion_lm_head_fit_") as td:
+            td_p = pathlib.Path(td)
+
+            # 1. Tied GGUF (Gemma-4-26B pattern): token_embd.weight present, output.weight absent,
+            #    plus token_embd_norm.weight (8 KiB F32) which must stay in shared_weight_mib.
+            tied_p = td_p / "gemma4-tied-moe.gguf"
+            _write_custom_gguf(
+                tied_p,
+                [
+                    ("general.architecture", 8, _pack_str("gemma4")),
+                    ("general.name", 8, _pack_str("Gemma4-Tied-Test")),
+                    ("gemma4.block_count", 4, struct.pack("<I", 30)),
+                    ("gemma4.embedding_length", 4, struct.pack("<I", 2816)),
+                    ("gemma4.expert_count", 4, struct.pack("<I", 128)),
+                    ("gemma4.expert_used_count", 4, struct.pack("<I", 8)),
+                    ("gemma4.attention.head_count_kv", 4, struct.pack("<I", 8)),
+                    ("gemma4.attention.key_length", 4, struct.pack("<I", 256)),
+                ],
+                [
+                    ("token_embd.weight", (400 * elem_per_mib_f16,), 1),       # 400.0 MiB tied lm_head
+                    ("token_embd_norm.weight", (2048,), 0),                     # 8 KiB F32 (0.0078 MiB) -> shared
+                    ("blk.0.attn_q.weight", (1000 * elem_per_mib_f16,), 1),     # 1000.0 MiB shared
+                    ("blk.0.ffn_gate_exps.weight", (1600 * elem_per_mib_f16,), 1),  # 1600.0 MiB (100.0 active)
+                ],
+            )
+            tied_spec = load_gguf_fit_spec(tied_p)
+            self.assertTrue(tied_spec.tied_embeddings)
+            self.assertAlmostEqual(tied_spec.lm_head_mib, 400.0, places=2)
+            self.assertAlmostEqual(tied_spec.token_embd_mib, 0.0, places=2)
+            self.assertAlmostEqual(tied_spec.shared_weight_mib, 1000.01, places=2)
+            self.assertAlmostEqual(tied_spec.active_weight_mib, 1500.01, places=1)
+            self.assertAlmostEqual(
+                tied_spec.shared_weight_mib + tied_spec.expert_weight_mib + tied_spec.lm_head_mib + tied_spec.token_embd_mib,
+                tied_spec.total_weight_mib,
+                places=1,
+            )
+
+            # Verify evaluate_model_fit propagates lm_head_mib into ceiling and HYBRID_MOE_CACHE placement
+            rtx_env = resolve_fit_hardware("sm_86")
+            tied_fit = evaluate_model_fit(tied_spec, rtx_env)
+            self.assertAlmostEqual(tied_fit.active_weight_mib, round(tied_spec.active_weight_mib, 1), places=1)
+            exp_ceil_rtx = rtx_env.silicon.bw_gpu_gbps / ((tied_spec.active_weight_mib * 1024.0 * 1024.0) / 1e9)
+            self.assertAlmostEqual(tied_fit.silicon_ceiling_tg_tps, round(exp_ceil_rtx, 2), places=1)
+
+            # Verify evaluate_model_fit enforces lm_head_mib in HYBRID_MOE_CACHE eligibility & primary budget
+            min_kv = tied_spec.estimate_kv_mib(8192, "q8_0")
+            self.assertAlmostEqual(min_kv, 1020.0, places=1)
+            just_below_hyb = resolve_fit_hardware(
+                rtx_env.silicon,
+                vram_usable_mib=2500.0,  # > shared(1000)+200+1020+128=2348, < +lm_head(400)=2748
+                host_ram_usable_mib=16000.0,
+                graph_vram_floor_mib=0.0,
+                runtime_overhead_mib=200.0,
+            )
+            self.assertEqual(evaluate_model_fit(tied_spec, just_below_hyb).placement_mode, "CPU_ONLY")
+
+            tight_hyb_env = resolve_fit_hardware(
+                rtx_env.silicon,
+                vram_usable_mib=2900.0,
+                host_ram_usable_mib=16000.0,
+                graph_vram_floor_mib=0.0,
+                runtime_overhead_mib=200.0,
+            )
+            hyb_fit = evaluate_model_fit(tied_spec, tight_hyb_env)
+            self.assertEqual(hyb_fit.placement_mode, "HYBRID_MOE_CACHE")
+            self.assertGreaterEqual(hyb_fit.est_primary_mem_mib, tied_spec.shared_weight_mib + tied_spec.lm_head_mib + 200.0)
+
+            # 2. Untied GGUF (Qwen3.6-35B pattern): token_embd.weight + output.weight
+            untied_p = td_p / "qwen36-untied.gguf"
+            _write_custom_gguf(
+                untied_p,
+                [
+                    ("general.architecture", 8, _pack_str("qwen35moe")),
+                    ("general.name", 8, _pack_str("Qwen36-Untied-Test")),
+                    ("qwen35moe.block_count", 4, struct.pack("<I", 40)),
+                    ("qwen35moe.embedding_length", 4, struct.pack("<I", 2048)),
+                    ("qwen35moe.expert_count", 4, struct.pack("<I", 64)),
+                    ("qwen35moe.expert_used_count", 4, struct.pack("<I", 8)),
+                ],
+                [
+                    ("token_embd.weight", (512 * elem_per_mib_f16,), 1),        # 512.0 MiB lookup only
+                    ("output.weight", (384 * elem_per_mib_f16,), 1),            # 384.0 MiB active lm_head
+                    ("blk.0.attn_q.weight", (600 * elem_per_mib_f16,), 1),      # 600.0 MiB shared
+                    ("blk.0.ffn_gate_exps.weight", (800 * elem_per_mib_f16,), 1),   # 800.0 MiB (100.0 active)
+                ],
+            )
+            untied_spec = load_gguf_fit_spec(untied_p)
+            self.assertFalse(untied_spec.tied_embeddings)
+            self.assertAlmostEqual(untied_spec.lm_head_mib, 384.0, places=2)
+            self.assertAlmostEqual(untied_spec.token_embd_mib, 512.0, places=2)
+            self.assertAlmostEqual(untied_spec.shared_weight_mib, 600.0, places=2)
+            self.assertAlmostEqual(untied_spec.active_weight_mib, 600.0 + 384.0 + 100.0, places=2)
+
+            # 3. Gemma-4-E2B PLE GGUF: token_embd.weight is tied lm_head (active),
+            #    while per_layer_token_embd.weight stays lookup-only in token_embd_mib (excluded from active).
+            ple_p = td_p / "gemma4-e2b-ple.gguf"
+            _write_custom_gguf(
+                ple_p,
+                [
+                    ("general.architecture", 8, _pack_str("gemma4")),
+                    ("general.name", 8, _pack_str("Gemma4-E2B-PLE-Test")),
+                    ("gemma4.block_count", 4, struct.pack("<I", 35)),
+                    ("gemma4.embedding_length", 4, struct.pack("<I", 1536)),
+                ],
+                [
+                    ("token_embd.weight", (216 * elem_per_mib_f16,), 1),            # 216.0 MiB active tied lm_head
+                    ("per_layer_token_embd.weight", (1260 * elem_per_mib_f16,), 1), # 1260.0 MiB PLE lookup only
+                    ("blk.0.ffn_gate.weight", (1008 * elem_per_mib_f16,), 1),       # 1008.0 MiB shared
+                ],
+            )
+            ple_spec = load_gguf_fit_spec(ple_p)
+            self.assertTrue(ple_spec.tied_embeddings)
+            self.assertAlmostEqual(ple_spec.lm_head_mib, 216.0, places=2)
+            self.assertAlmostEqual(ple_spec.token_embd_mib, 1260.0, places=2)
+            self.assertAlmostEqual(ple_spec.shared_weight_mib, 1008.0, places=2)
+            self.assertAlmostEqual(ple_spec.active_weight_mib, 1008.0 + 216.0, places=2)
+            self.assertAlmostEqual(ple_spec.total_weight_mib, 1008.0 + 216.0 + 1260.0, places=2)
+
+            # 4. DFlash drafter GGUF: neither token_embd.weight nor output.weight -> lm_head_mib == 0
+            dft_p = td_p / "dflash-drafter.gguf"
+            _write_custom_gguf(
+                dft_p,
+                [
+                    ("general.architecture", 8, _pack_str("dflash")),
+                    ("general.name", 8, _pack_str("DFlash-Drafter-Test")),
+                    ("dflash.block_count", 4, struct.pack("<I", 6)),
+                    ("dflash.embedding_length", 4, struct.pack("<I", 2048)),
+                ],
+                [
+                    ("blk.0.attn_q.weight", (290 * elem_per_mib_f16,), 1),
+                ],
+            )
+            dft_spec = load_gguf_fit_spec(dft_p)
+            self.assertFalse(dft_spec.tied_embeddings)
+            self.assertEqual(dft_spec.lm_head_mib, 0.0)
+            self.assertEqual(dft_spec.token_embd_mib, 0.0)
+            self.assertAlmostEqual(dft_spec.active_weight_mib, dft_spec.shared_weight_mib, places=2)
+
+        # 5. Remote HF safetensors: tie_word_embeddings=True vs False + X-Ray embed_lm_head_mib bridge
+        def _st_fetcher(tied_flag: bool) -> Callable[[str], bytes]:
+            cfg_json = json.dumps(
+                {
+                    "model_type": "qwen3",
+                    "hidden_size": 2560,
+                    "num_hidden_layers": 32,
+                    "num_attention_heads": 20,
+                    "num_key_value_heads": 4,
+                    "intermediate_size": 6912,
+                    "vocab_size": 200000,
+                    "tie_word_embeddings": tied_flag,
+                }
+            )
+            idx_json = json.dumps(
+                {
+                    "metadata": {"total_size": 4000 * 1024 * 1024},
+                    "weight_map": {"model.layers.0.self_attn.q_proj.weight": "model-00001-of-00001.safetensors"},
+                }
+            )
+
+            def _fetch(url: str) -> bytes:
+                if url.endswith("config.json"):
+                    return cfg_json.encode("utf-8")
+                if url.endswith("model.safetensors.index.json"):
+                    return idx_json.encode("utf-8")
+                raise FileNotFoundError(url)
+
+            return _fetch
+
+        st_tied = inspect_remote_hf_safetensors("hf://org/qwen3-tied", http_fetcher=_st_fetcher(True))
+        st_untied = inspect_remote_hf_safetensors("hf://org/qwen3-untied", http_fetcher=_st_fetcher(False))
+        self.assertTrue(st_tied.tied_embeddings)
+        self.assertEqual(st_tied.token_embd_mib, 0.0)
+        self.assertGreater(st_tied.lm_head_mib, 100.0)
+        self.assertAlmostEqual(st_tied.active_weight_mib, st_tied.shared_weight_mib + st_tied.lm_head_mib, places=2)
+
+        self.assertFalse(st_untied.tied_embeddings)
+        self.assertGreater(st_untied.token_embd_mib, 100.0)
+        self.assertGreater(st_untied.lm_head_mib, 100.0)
+        self.assertAlmostEqual(st_untied.active_weight_mib, st_untied.shared_weight_mib + st_untied.lm_head_mib, places=2)
+
+        # Verify cli.py embed_lm_head_mib handoff preserves tied lm_head bytes into layer_model
+        md_tied = asdict(st_tied)
+        md_tied["is_sparse_moe"] = bool(st_tied.is_sparse_moe)
+        md_tied["embed_lm_head_mib"] = (
+            float(st_tied.lm_head_mib)
+            if st_tied.tied_embeddings
+            else (float(st_tied.token_embd_mib) + float(st_tied.lm_head_mib))
+        )
+        rep_xray = analyze_layer_xray(md_tied, load_silicon_roofs("rtx3090"))
+        self.assertAlmostEqual(
+            rep_xray.breakdown.embed_lm_head_mb_per_tok,
+            (st_tied.lm_head_mib * 1024.0 * 1024.0) / 1e6,
+            places=1,
+        )
 
 
 class TestApiBench(unittest.TestCase):
@@ -2085,6 +2315,149 @@ class TestHardeningRegressions(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_pcie_downgrade_vocab_d2h_p2_clock_and_tail_wave_diagnostics(self) -> None:
+        from orion_opt_lab.dag_solver import SiliconModel
+        from orion_opt_lab.doctor import run_doctor
+        from orion_opt_lab.model_fit import FitHardwareEnvelope, FitModelSpec
+        from orion_opt_lab.roofline_probe import detect_host_hardware, estimate_pcie_unidir_gbps
+
+        # 1. PCIe x4 downgrade scaling & idle ASPM gen1 -> max gen3 resolution
+        bw_x4 = estimate_pcie_unidir_gbps(1, 4, pcie_gen_max=3, pstate=8)
+        bw_x16 = estimate_pcie_unidir_gbps(3, 16, pcie_gen_max=3, pstate=0)
+        self.assertAlmostEqual(bw_x4, 3.25, places=2)
+        self.assertAlmostEqual(bw_x16, 13.0, places=2)
+
+        # 2. FitModelSpec + FitHardwareEnvelope detects >3% vocab D2H, P2 mem clock clamp, & small-K/tail-wave
+        sil = SiliconModel(
+            profile_id="sm_86",
+            bw_gpu_gbps=865.0,
+            bw_cpu_gbps=50.0,
+            beta_h2d_gbps=3.25,
+            beta_d2h_gbps=3.09,
+            gpu_cc_major=8,
+            gpu_sm_count=82,
+        )
+        env = FitHardwareEnvelope(
+            name="RTX 3090 Gen3 x4",
+            topology="discrete_cuda",
+            silicon=sil,
+            vram_usable_mib=23000.0,
+            host_ram_usable_mib=57344.0,
+            pcie_gen=3,
+            pcie_gen_max=3,
+            pcie_width=4,
+            pcie_width_max=16,
+            pstate=0,
+            mem_clock_mhz=9501.0,
+            max_mem_clock_mhz=9751.0,
+            pcie_downgraded=True,
+            p2_clamped=True,
+        )
+        g4_like = FitModelSpec(
+            model_name="Gemma-4-26B-Q4_0",
+            quant="Q4_0",
+            params_b=25.2,
+            total_weight_mib=13574.0,
+            shared_weight_mib=1673.0,
+            expert_weight_mib=11486.0,
+            lm_head_mib=415.0,
+            tied_embeddings=True,
+            architecture="gemma4",
+            expert_count=128,
+            experts_active=8,
+            n_layers=30,
+            n_kv_layers=30,
+            n_swa_layers=25,
+            sliding_window=1024,
+            kv_elems_per_layer_per_token=1024,
+            d_model=2816,
+            dense_ff_dim=2112,
+            expert_ff_dim=704,
+            vocab_size=262144,
+        )
+        rep = run_fit_matrix(env, catalog=[g4_like])
+        m = rep["models"][0]
+        expected_d2h_us = round((262144.0 * 4.0) / (3.09 * 1000.0), 2)
+        self.assertAlmostEqual(m["vocab_d2h_us"], expected_d2h_us, places=1)
+        self.assertGreater(m["vocab_d2h_pct_tpot"], 3.0)
+        warns = " ".join(m["diagnostic_warnings"])
+        hints = " ".join(m["diagnostic_hints"])
+        self.assertIn("PCIe link downgraded", warns)
+        self.assertIn("GPU-Argmax", warns)
+        self.assertIn("P2-clamped", warns)
+        self.assertIn("K=704", hints)
+        self.assertIn("Router tail-wave", hints)
+        tbl = render_fit_table(rep)
+        for line in tbl.splitlines():
+            self.assertLessEqual(len(line), 78)
+
+        # 3. Doctor detects P0 subtle clocks.mem < clocks.max.mem (9501 < 9751) & >3% vocab D2H on x4
+        doc = run_doctor(
+            host_info={
+                "system": "linux",
+                "cpu_model": "Mock",
+                "physical_cores": 8,
+                "ram_total_mib": 65536,
+                "ram_available_mib": 50000,
+                "swap_used_mib": 0,
+                "scaling_governor": "performance",
+                "rlimit_core": (0, 0),
+                "gpus": [
+                    {
+                        "vendor": "NVIDIA",
+                        "name": "NVIDIA GeForce RTX 3090",
+                        "cc_major": 8,
+                        "cc_minor": 6,
+                        "vram_total_mib": 24576,
+                        "vram_used_mib": 100,
+                        "pcie_gen": 3,
+                        "pcie_gen_max": 3,
+                        "pcie_width": 4,
+                        "pcie_width_max": 16,
+                        "pstate": 0,
+                        "pstate_label": "P0",
+                        "mem_clock_mhz": 9501.0,
+                        "max_mem_clock_mhz": 9751.0,
+                        "bar1_total_mib": 24576.0,
+                        "rebar_enabled": True,
+                    }
+                ],
+            }
+        )
+        cmap = {c["id"]: c for c in doc["checks"]}
+        self.assertEqual(cmap["nvidia_gpu0_p2_clamp"]["status"], "WARN")
+        self.assertEqual(cmap["nvidia_gpu0_vocab_d2h"]["status"], "WARN")
+        self.assertIn("-bs", cmap["nvidia_gpu0_vocab_d2h"]["fix_cmd"])
+
+        # 4. CUDA_VISIBLE_DEVICES selects target GPU UUID cleanly
+        def _fake_runner(cmd: Any, **_kw: Any) -> tuple[int, str]:
+            cmd_s = " ".join(cmd)
+            if "clocks.max.memory" in cmd_s:
+                return (
+                    0,
+                    "0, GPU-p1000, P8, 405, 3004, 1, 3, 16, 16\n"
+                    "1, GPU-rtx3090, P8, 405, 9751, 1, 3, 4, 16\n",
+                )
+            if "compute_cap" in cmd_s:
+                return (
+                    0,
+                    "Quadro P1000, 4096, 100, 3996, 6.1, 1, 16\n"
+                    "NVIDIA GeForce RTX 3090, 24576, 100, 24476, 8.6, 1, 4\n",
+                )
+            return (1, "")
+
+        with mock.patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "GPU-rtx3090"}):
+            from orion_opt_lab.roofline_probe import _profile_from_detected_host
+
+            host_det = detect_host_hardware(
+                bench_mem=False,
+                cmd_runner=_fake_runner,
+                which_fn=lambda n: "/usr/bin/nvidia-smi" if n == "nvidia-smi" else None,
+            )
+            prof, _ = _profile_from_detected_host(host_det)
+            self.assertEqual(prof.gpu_arch, "sm_86")
+            self.assertAlmostEqual(prof.pcie_bw_gbs, 3.25, places=2)
 
 
 if __name__ == "__main__":

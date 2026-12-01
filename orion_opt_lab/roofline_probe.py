@@ -435,6 +435,112 @@ def _run_probe_cmd(
         return 1, ""
 
 
+def _parse_int_opt(raw: Any) -> int | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    s = str(raw).strip()
+    if not s or s.startswith("["):
+        return None
+    try:
+        val = float(s)
+    except (TypeError, ValueError):
+        return None
+    return int(round(val)) if math.isfinite(val) else None
+
+
+def _parse_float_opt(raw: Any) -> float | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    s = str(raw).strip()
+    if not s or s.startswith("["):
+        return None
+    try:
+        val = float(s)
+    except (TypeError, ValueError):
+        return None
+    return val if math.isfinite(val) else None
+
+
+def estimate_pcie_unidir_gbps(
+    pcie_gen: Any,
+    pcie_width: Any,
+    *,
+    pcie_gen_max: Any = None,
+    pstate: Any = None,
+    fallback: float = 13.0,
+) -> float:
+    """Estimate sustained pinned unidirectional PCIe DMA BW (GB/s) from link gen & lane width.
+
+    When an idle GPU ASPM state drops link generation to Gen1 while max link generation
+    is >= 3 (e.g. P8 idle Gen1 x4 on a Gen3 x4 slot), use active link generation `gen_max`
+    alongside current physical width so decode/D2H latency matches active inference load.
+    """
+    gen = _parse_int_opt(pcie_gen)
+    gen_max = _parse_int_opt(pcie_gen_max)
+    width = _parse_int_opt(pcie_width)
+    ps = _parse_int_opt(pstate)
+    if gen is None and gen_max is None and width is None:
+        return round(float(fallback), 2)
+    eff_gen = gen if (gen is not None and gen > 0) else (gen_max or 3)
+    if gen == 1 and gen_max is not None and gen_max >= 3 and (ps is None or ps >= 3):
+        eff_gen = gen_max
+    eff_width = max(1, min(16, int(width if (width is not None and width > 0) else 16)))
+    # Sustained pinned DMA per lane (~81-83% wire protocol efficiency)
+    per_lane_gbps = {
+        1: 0.21,
+        2: 0.42,
+        3: 0.8125,
+        4: 1.5625,
+        5: 3.125,
+        6: 6.25,
+    }.get(eff_gen, 0.8125 if eff_gen <= 3 else 1.5625)
+    return round(max(0.2, per_lane_gbps * float(eff_width)), 2)
+
+
+def query_nvidia_smi_telemetry_extra(
+    cmd_runner: Callable[..., Any] | None = None,
+) -> dict[int, dict[str, Any]]:
+    """Query GPU UUID, P-state, memory clocks, and current/max PCIe link telemetry."""
+    if cmd_runner is None and not shutil.which("nvidia-smi"):
+        return {}
+    rc, out = _run_probe_cmd(
+        [
+            "nvidia-smi",
+            "--query-gpu=index,uuid,pstate,clocks.current.memory,clocks.max.memory,"
+            "pcie.link.gen.current,pcie.link.gen.max,pcie.link.width.current,pcie.link.width.max",
+            "--format=csv,noheader,nounits",
+        ],
+        cmd_runner=cmd_runner,
+    )
+    if rc != 0 or not out.strip():
+        return {}
+    parsed: dict[int, dict[str, Any]] = {}
+    for row_idx, line in enumerate(out.strip().splitlines()):
+        cols = [c.strip() for c in line.split(",")]
+        if len(cols) < 9:
+            continue
+        idx = _parse_int_opt(cols[0])
+        if idx is None:
+            idx = row_idx
+        ps_raw = cols[2].upper()
+        if not ps_raw.startswith("P") and not ps_raw.isdigit():
+            continue
+        ps_int = _parse_int_opt(ps_raw[1:]) if ps_raw.startswith("P") else _parse_int_opt(ps_raw)
+        parsed[idx] = {
+            "index": idx,
+            "uuid": cols[1] if cols[1] and not cols[1].startswith("[") else None,
+            "pstate": ps_int,
+            "pstate_label": f"P{ps_int}" if ps_int is not None else None,
+            "mem_clock_mhz": _parse_float_opt(cols[3]),
+            "max_mem_clock_mhz": _parse_float_opt(cols[4]),
+            "pcie_gen": _parse_int_opt(cols[5]) or cols[5],
+            "pcie_gen_max": _parse_int_opt(cols[6]),
+            "pcie_width": _parse_int_opt(cols[7]) or cols[7],
+            "pcie_width_max": _parse_int_opt(cols[8]),
+        }
+    return parsed
+
+
 def _parse_mib_int(raw: str) -> int | None:
     s = str(raw or "").strip()
     if not s or s.startswith("["):
@@ -690,6 +796,7 @@ def detect_host_hardware(
         )
         if rc_nv == 0 and out_nv.strip():
             info["backends_detected"]["cuda"] = True
+            smi_extra = query_nvidia_smi_telemetry_extra(cmd_runner=cmd_runner)
             for nv_idx, line in enumerate(out_nv.strip().splitlines()):
                 cols = [c.strip() for c in line.split(",")]
                 nv_extra: dict[str, Any] = {}
@@ -700,10 +807,17 @@ def detect_host_hardware(
                         nv_extra = {}
                 elif cmd_runner is None and which_fn is None:
                     nv_extra = probe_nvml_device_telemetry(nv_idx)
+                extra_row = smi_extra.get(nv_idx) or {}
                 nv_fields = {
+                    "index": nv_idx,
+                    "uuid": nv_extra.get("uuid") or extra_row.get("uuid"),
                     "memory_temp_c": nv_extra.get("memory_temp_c"),
-                    "pstate": nv_extra.get("pstate"),
-                    "pstate_label": nv_extra.get("pstate_label"),
+                    "pstate": nv_extra.get("pstate") if nv_extra.get("pstate") is not None else extra_row.get("pstate"),
+                    "pstate_label": nv_extra.get("pstate_label") or extra_row.get("pstate_label"),
+                    "mem_clock_mhz": extra_row.get("mem_clock_mhz"),
+                    "max_mem_clock_mhz": extra_row.get("max_mem_clock_mhz"),
+                    "pcie_gen_max": extra_row.get("pcie_gen_max"),
+                    "pcie_width_max": extra_row.get("pcie_width_max"),
                     "bar1_total_mib": nv_extra.get("bar1_total_mib"),
                     "bar1_used_mib": nv_extra.get("bar1_used_mib"),
                     "bar1_free_mib": nv_extra.get("bar1_free_mib"),
@@ -899,6 +1013,20 @@ def _is_strix_halo_apu(garch: str, gname_low: str, cpu_model_low: str, pci_id: s
     return bool(pci_clean == "1586" or re.search(r"(?<![0-9a-f])(?:0x)?1586(?![0-9a-f])", pci_id.lower()))
 
 
+def _select_primary_gpu(gpus: list[dict[str, Any]]) -> dict[str, Any]:
+    """Select active GPU, honoring CUDA_VISIBLE_DEVICES (index or GPU-... UUID) if set."""
+    raw = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
+    if raw:
+        sel = raw.split(",")[0].strip()
+        if sel and sel not in ("-1", "NoDevFiles", "void"):
+            for idx, g in enumerate(gpus):
+                gid = str(g.get("uuid") or "").strip()
+                gidx = g.get("index", idx)
+                if sel == gid or (sel.isdigit() and int(sel) == int(gidx)):
+                    return g
+    return gpus[0]
+
+
 def _profile_from_detected_host(host_info: dict[str, Any]) -> tuple[HardwareProfile, str]:
     """Map live detected host_info into a calibrated HardwareProfile (with live RAM/VRAM/GTT)."""
     gpus = host_info.get("gpus") or []
@@ -935,8 +1063,8 @@ def _profile_from_detected_host(host_info: dict[str, Any]) -> tuple[HardwareProf
             "cpu-only",
         )
 
-    # Pick primary GPU (prefer NVIDIA discrete, then AMD, then Apple Metal)
-    gpu = gpus[0]
+    # Pick primary GPU (prefer CUDA_VISIBLE_DEVICES pin, then first detected GPU)
+    gpu = _select_primary_gpu(gpus)
     vendor = str(gpu.get("vendor") or "").upper()
     gname = str(gpu.get("name") or "GPU")
     gname_low = gname.lower()
@@ -1015,7 +1143,13 @@ def _profile_from_detected_host(host_info: dict[str, Any]) -> tuple[HardwareProf
                         gpu_mem_bw_gbs=est_bw,
                         gpu_fp32_tflops=round(spec.sm_count * 128 * 2.0 * spec.clock_ghz / 1000.0, 2),
                         gpu_int8_or_fp16_tops=round(spec.sm_count * 128 * 2.0 * spec.clock_ghz / 1000.0 * 4.0, 2),
-                        pcie_bw_gbs=24.0 if str(gpu.get("pcie_gen")) in ("4", "5") else 13.0,
+                        pcie_bw_gbs=estimate_pcie_unidir_gbps(
+                            gpu.get("pcie_gen"),
+                            gpu.get("pcie_width"),
+                            pcie_gen_max=gpu.get("pcie_gen_max"),
+                            pstate=gpu.get("pstate"),
+                            fallback=24.0 if str(gpu.get("pcie_gen")) in ("4", "5") else 13.0,
+                        ),
                         is_unified_memory=False,
                         notes=list(base.notes),
                     ),
@@ -1038,7 +1172,13 @@ def _profile_from_detected_host(host_info: dict[str, Any]) -> tuple[HardwareProf
                 gpu_mem_bw_gbs=base.gpu_mem_bw_gbs,
                 gpu_fp32_tflops=base.gpu_fp32_tflops,
                 gpu_int8_or_fp16_tops=base.gpu_int8_or_fp16_tops,
-                pcie_bw_gbs=base.pcie_bw_gbs,
+                pcie_bw_gbs=estimate_pcie_unidir_gbps(
+                    gpu.get("pcie_gen"),
+                    gpu.get("pcie_width"),
+                    pcie_gen_max=gpu.get("pcie_gen_max"),
+                    pstate=gpu.get("pstate"),
+                    fallback=base.pcie_bw_gbs,
+                ),
                 is_unified_memory=False,
                 notes=list(base.notes),
             ),
@@ -1268,7 +1408,7 @@ def synthesize_silicon_profile_json(
         uma_alpha = 0.18 if is_uma else 0.0
         vram_tot = int(profile.gpu_vram_mib)
         vram_usable = int(profile.gpu_usable_vram_mib or int(vram_tot * 0.94))
-        live_gpu = (host_info.get("gpus") or [{}])[0] if host_info and host_info.get("gpus") else {}
+        live_gpu = _select_primary_gpu(list(host_info["gpus"])) if (host_info and host_info.get("gpus")) else {}
         gtt_tot = live_gpu.get("gtt_total_mib")
         gtt_free = live_gpu.get("gtt_free_mib")
 
@@ -1596,6 +1736,24 @@ def detect_host_silicon(
             "backend_recommendations": _build_backend_recommendations(topo, hw_prof, None),
             "os_warnings": os_warnings,
             "host_hardware": None,
+            "pcie_link": {
+                "gen": gdev.get("pcie_gen"),
+                "gen_max": gdev.get("pcie_gen_max"),
+                "width": gdev.get("pcie_width"),
+                "width_max": gdev.get("pcie_width_max"),
+                "downgraded": bool(
+                    gdev.get("pcie_width") is not None
+                    and gdev.get("pcie_width_max") is not None
+                    and int(gdev["pcie_width"]) < int(gdev["pcie_width_max"])
+                ),
+                "beta_d2h_gbps": round(float(sil_model.beta_d2h_gbps), 2),
+            },
+            "clock_state": {
+                "pstate": gdev.get("pstate"),
+                "mem_clock_mhz": gdev.get("mem_clock_mhz"),
+                "max_mem_clock_mhz": gdev.get("max_mem_clock_mhz"),
+                "p2_clamped": False,
+            },
         }
 
     use_override = profile_override is not None and str(profile_override).strip().lower() not in ("", "auto")
@@ -1639,7 +1797,43 @@ def detect_host_silicon(
     raw_sil = synthesize_silicon_profile_json(hw_prof, host_info=live_host, profile_id=canon_name)
     sil_model = SiliconModel.from_silicon_json(raw_sil)
 
-    live_gpu = (live_host.get("gpus") or [{}])[0] if (live_host and live_host.get("gpus")) else {}
+    live_gpus = list((live_host or {}).get("gpus") or [])
+    live_gpu = _select_primary_gpu(live_gpus) if live_gpus else {}
+    p_gen = _parse_int_opt(live_gpu.get("pcie_gen"))
+    p_gen_max = _parse_int_opt(live_gpu.get("pcie_gen_max"))
+    p_width = _parse_int_opt(live_gpu.get("pcie_width"))
+    p_width_max = _parse_int_opt(live_gpu.get("pcie_width_max"))
+    p_state = _parse_int_opt(live_gpu.get("pstate"))
+    m_clk = _parse_float_opt(live_gpu.get("mem_clock_mhz"))
+    m_clk_max = _parse_float_opt(live_gpu.get("max_mem_clock_mhz"))
+    pcie_downgraded = bool(
+        (p_width is not None and p_width_max is not None and p_width < p_width_max)
+        or (p_gen is not None and p_gen_max is not None and p_gen < p_gen_max and (p_state is None or p_state <= 2))
+    )
+    p2_clamped = bool(
+        (p_state == 2)
+        or (
+            m_clk is not None
+            and m_clk_max is not None
+            and m_clk_max > 0.0
+            and (p_state is None or p_state <= 2)
+            and m_clk < 0.99 * m_clk_max
+        )
+    )
+    pcie_link = {
+        "gen": p_gen,
+        "gen_max": p_gen_max,
+        "width": p_width,
+        "width_max": p_width_max,
+        "downgraded": pcie_downgraded,
+        "beta_d2h_gbps": round(float(sil_model.beta_d2h_gbps), 2),
+    }
+    clock_state = {
+        "pstate": p_state,
+        "mem_clock_mhz": m_clk,
+        "max_mem_clock_mhz": m_clk_max,
+        "p2_clamped": p2_clamped,
+    }
     v_tot = int(live_gpu.get("vram_total_mib") if live_gpu.get("vram_total_mib") is not None else hw_prof.gpu_vram_mib)
     v_free = int(live_gpu.get("vram_free_mib") if live_gpu.get("vram_free_mib") is not None else hw_prof.gpu_usable_vram_mib)
     v_used = int(live_gpu.get("vram_used_mib") if live_gpu.get("vram_used_mib") is not None else max(0, v_tot - v_free))
@@ -1677,6 +1871,8 @@ def detect_host_silicon(
         "backend_recommendations": _build_backend_recommendations(topo, hw_prof, live_host),
         "os_warnings": os_warnings,
         "host_hardware": live_host,
+        "pcie_link": pcie_link,
+        "clock_state": clock_state,
     }
 
 

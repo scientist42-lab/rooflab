@@ -193,6 +193,15 @@ class FitHardwareEnvelope:
     runtime_overhead_mib: float = 340.0
     description: str = ""
     provenance: str = "PRIOR"
+    pcie_gen: int | None = None
+    pcie_gen_max: int | None = None
+    pcie_width: int | None = None
+    pcie_width_max: int | None = None
+    pstate: int | None = None
+    mem_clock_mhz: float | None = None
+    max_mem_clock_mhz: float | None = None
+    pcie_downgraded: bool = False
+    p2_clamped: bool = False
 
 
 @dataclass(frozen=True)
@@ -222,6 +231,12 @@ class FitModelSpec:
     shard_count: int = 1
     is_mla: bool = False
     kv_lora_rank: int = 0
+    lm_head_mib: float = 0.0
+    tied_embeddings: bool = False
+    vocab_size: int = 0
+    dense_ff_dim: int = 0
+    expert_ff_dim: int = 0
+    local_paths: tuple[str, ...] = ()
 
     @property
     def n_experts(self) -> int:
@@ -244,7 +259,7 @@ class FitModelSpec:
 
     @property
     def active_weight_mib(self) -> float:
-        return self.shared_weight_mib + self.active_expert_weight_mib
+        return self.shared_weight_mib + self.lm_head_mib + self.active_expert_weight_mib
 
     def estimate_kv_mib(self, ctx_len: int, kv_dtype: str = "q8_0") -> float:
         if ctx_len <= 0 or self.n_kv_layers <= 0:
@@ -282,6 +297,11 @@ class FitResult:
     bottleneck: str
     reason: str
     vision_projector_mib: float = 0.0
+    vocab_size: int = 0
+    vocab_d2h_us: float = 0.0
+    vocab_d2h_pct_tpot: float = 0.0
+    diagnostic_warnings: list[str] = field(default_factory=list)
+    diagnostic_hints: list[str] = field(default_factory=list)
 
 
 def _make_builtin_envelopes() -> dict[str, FitHardwareEnvelope]:
@@ -496,7 +516,9 @@ REFERENCE_FIT_CATALOG: tuple[FitModelSpec, ...] = (
         params_b=2.6,
         total_weight_mib=2498.6,
         shared_weight_mib=1850.0,
-        token_embd_mib=648.6,
+        token_embd_mib=432.6,
+        lm_head_mib=216.0,
+        tied_embeddings=True,
         architecture="gemma4",
         n_layers=35,
         n_kv_layers=20,
@@ -583,7 +605,9 @@ REFERENCE_FIT_CATALOG: tuple[FitModelSpec, ...] = (
         total_weight_mib=12953.6,
         shared_weight_mib=1100.0,
         expert_weight_mib=11553.6,
-        token_embd_mib=300.0,
+        token_embd_mib=0.0,
+        lm_head_mib=300.0,
+        tied_embeddings=True,
         architecture="lfm2moe",
         expert_count=64,
         experts_active=4,
@@ -601,7 +625,9 @@ REFERENCE_FIT_CATALOG: tuple[FitModelSpec, ...] = (
         total_weight_mib=13588.5,
         shared_weight_mib=1900.0,
         expert_weight_mib=11288.5,
-        token_embd_mib=400.0,
+        token_embd_mib=0.0,
+        lm_head_mib=400.0,
+        tied_embeddings=True,
         architecture="gemma4moe",
         expert_count=128,
         experts_active=8,
@@ -635,7 +661,9 @@ REFERENCE_FIT_CATALOG: tuple[FitModelSpec, ...] = (
         total_weight_mib=19927.0,
         shared_weight_mib=1700.0,
         expert_weight_mib=17877.0,
-        token_embd_mib=350.0,
+        token_embd_mib=175.0,
+        lm_head_mib=175.0,
+        tied_embeddings=False,
         architecture="qwen35moe",
         expert_count=256,
         experts_active=8,
@@ -1039,16 +1067,14 @@ def resolve_fit_hardware(
     else:
         raise TypeError(f"Unsupported hardware target type: {type(target).__name__}")
 
-    return FitHardwareEnvelope(
-        name=env.name,
-        topology=env.topology,
-        silicon=env.silicon,
+    from dataclasses import replace as _dc_replace
+
+    return _dc_replace(
+        env,
         vram_usable_mib=float(env.vram_usable_mib if vram_usable_mib is None else max(0.0, vram_usable_mib)),
         host_ram_usable_mib=float(env.host_ram_usable_mib if host_ram_usable_mib is None else max(0.0, host_ram_usable_mib)),
         graph_vram_floor_mib=float(env.graph_vram_floor_mib if graph_vram_floor_mib is None else max(0.0, graph_vram_floor_mib)),
         runtime_overhead_mib=float(env.runtime_overhead_mib if runtime_overhead_mib is None else max(0.0, runtime_overhead_mib)),
-        description=env.description,
-        provenance=env.provenance,
     )
 
 
@@ -1158,8 +1184,12 @@ def _parse_gguf_stream(
 
     meta: dict[str, Any] = {}
     dtype_bytes: dict[str, int] = {}
-    total_b = emb_b = exp_b = proj_b = total_params = 0
+    total_b = token_embd_b = ple_emb_b = output_b = exp_b = proj_b = total_params = 0
+    vocab_size = 0
+    expert_ff_dim = 0
     partial_header = False
+    tensor_entries: list[tuple[str, str, int, int, int, int]] = []
+    data_offset: int | None = None
 
     try:
         for _ in range(kv_count):
@@ -1182,13 +1212,24 @@ def _parse_gguf_stream(
             nb = ((n_el + blk_sz - 1) // blk_sz) * t_sz if t_sz > 0 else 0
             total_b += nb
             dtype_bytes[t_label] = dtype_bytes.get(t_label, 0) + nb
+            tensor_entries.append((tname, t_label, int(_offset), nb, blk_sz, t_sz))
             low = tname.lower()
             if _is_projector_tensor(tname):
                 proj_b += nb
-            elif "token_embd" in low or "per_layer_embd" in low or "per_layer_token" in low or low.startswith("output."):
-                emb_b += nb
+            elif "per_layer_embd" in low or "per_layer_token" in low:
+                ple_emb_b += nb
+            elif "token_embd" in low and "norm" not in low:
+                token_embd_b += nb
+                if len(dims) == 2 and vocab_size == 0:
+                    vocab_size = int(max(dims[0], dims[1]))
+            elif low in ("output.weight", "lm_head.weight") or (low.startswith("output.") and "norm" not in low):
+                output_b += nb
+                if len(dims) == 2 and vocab_size == 0:
+                    vocab_size = int(max(dims[0], dims[1]))
             elif "_exps" in low:
                 exp_b += nb
+                if "ffn_down_exps" in low and len(dims) >= 2 and expert_ff_dim == 0:
+                    expert_ff_dim = int(dims[0])
     except EOFError:
         if (
             allow_partial_header
@@ -1201,6 +1242,15 @@ def _parse_gguf_stream(
         else:
             raise
 
+    if not partial_header:
+        try:
+            align = max(1, int(meta.get("general.alignment") or 32))
+            cur_pos = f.tell()
+            data_offset = ((cur_pos + align - 1) // align) * align
+        except Exception:
+            data_offset = None
+
+    emb_b = token_embd_b + ple_emb_b + output_b
     eff_file_bytes = int(
         remote_total_bytes
         if remote_total_bytes is not None
@@ -1212,11 +1262,18 @@ def _parse_gguf_stream(
         "dtype_bytes": dtype_bytes,
         "total_b": total_b,
         "emb_b": emb_b,
+        "token_embd_b": token_embd_b,
+        "ple_emb_b": ple_emb_b,
+        "output_b": output_b,
         "exp_b": exp_b,
         "proj_b": proj_b,
         "total_params": total_params,
         "file_bytes": eff_file_bytes,
         "partial_header": partial_header,
+        "vocab_size": vocab_size,
+        "expert_ff_dim": expert_ff_dim,
+        "tensor_entries": tensor_entries,
+        "data_offset": data_offset,
     }
 
 
@@ -1248,17 +1305,26 @@ def _build_fit_spec_from_parsed(
 
     meta: dict[str, Any] = {}
     dtype_bytes: dict[str, int] = {}
-    total_b = emb_b = exp_b = proj_b = total_params = total_file_bytes = 0
+    total_b = emb_b = token_embd_b = ple_emb_b = output_b = exp_b = proj_b = total_params = total_file_bytes = 0
+    any_partial = False
     for ps in parsed_shards:
         for k, v in ps["meta"].items():
             if k not in meta or meta[k] is None:
                 meta[k] = v
         total_b += int(ps["total_b"])
         emb_b += int(ps["emb_b"])
+        if "token_embd_b" in ps or "ple_emb_b" in ps or "output_b" in ps:
+            token_embd_b += int(ps.get("token_embd_b", 0))
+            ple_emb_b += int(ps.get("ple_emb_b", 0))
+            output_b += int(ps.get("output_b", 0))
+        else:
+            token_embd_b += int(ps["emb_b"])
         exp_b += int(ps["exp_b"])
         proj_b += int(ps["proj_b"])
         total_params += int(ps["total_params"])
         total_file_bytes += int(ps["file_bytes"])
+        if ps.get("partial_header"):
+            any_partial = True
         for t_lbl, nb in ps["dtype_bytes"].items():
             dtype_bytes[t_lbl] = dtype_bytes.get(t_lbl, 0) + int(nb)
 
@@ -1317,6 +1383,33 @@ def _build_fit_spec_from_parsed(
     exp_mib = exp_b / mib
     proj_mib = proj_b / mib
     shared_mib = max(1.0, total_mib - emb_mib - exp_mib - proj_mib)
+
+    tie_flag: bool | None = None
+    for tk in (f"{arch}.tie_word_embeddings", "general.tie_word_embeddings", "tie_word_embeddings"):
+        if tk in meta and meta[tk] is not None:
+            tie_flag = bool(meta[tk])
+            break
+
+    if output_b > 0:
+        tied = False
+        lm_head_b = output_b
+        lookup_emb_b = token_embd_b + ple_emb_b
+    elif token_embd_b > 0:
+        if any_partial and tie_flag is False:
+            tied = False
+            lm_head_b = 0
+            lookup_emb_b = token_embd_b + ple_emb_b
+        else:
+            tied = True
+            lm_head_b = token_embd_b
+            lookup_emb_b = ple_emb_b
+    else:
+        tied = bool(tie_flag) if tie_flag is not None else False
+        lm_head_b = 0
+        lookup_emb_b = ple_emb_b
+
+    lm_head_mib = lm_head_b / mib
+    lookup_emb_mib = lookup_emb_b / mib
     dom_quant = max(dtype_bytes.items(), key=lambda kv: kv[1])[0] if dtype_bytes else "Q4_K"
     if not dtype_bytes:
         ft = meta.get("general.file_type")
@@ -1357,6 +1450,12 @@ def _build_fit_spec_from_parsed(
         params_b = round(((total_mib * mib) / max(0.15, bpw_est)) / 1e9, 2)
     gamma = float(_EMPIRICAL_MRC_GAMMA.get(arch.lower(), 0.31))
 
+    vocab_from_shards = max((int(ps.get("vocab_size") or 0) for ps in parsed_shards), default=0)
+    expert_ff_from_shards = max((int(ps.get("expert_ff_dim") or 0) for ps in parsed_shards), default=0)
+    vocab_size = max(0, _arch_int("vocab_size", 0) or _meta_int("vocab_size", 0) or vocab_from_shards)
+    dense_ff_dim = max(0, _arch_int("feed_forward_length", 0))
+    expert_ff_dim = max(0, _arch_int("expert_feed_forward_length", 0) or expert_ff_from_shards)
+
     return FitModelSpec(
         model_name=model_name,
         quant=dom_quant,
@@ -1364,7 +1463,7 @@ def _build_fit_spec_from_parsed(
         total_weight_mib=round(total_mib, 2),
         shared_weight_mib=round(shared_mib, 2),
         expert_weight_mib=round(exp_mib, 2),
-        token_embd_mib=round(emb_mib, 2),
+        token_embd_mib=round(lookup_emb_mib, 2),
         architecture=arch,
         expert_count=n_exp,
         experts_active=k_act,
@@ -1381,6 +1480,12 @@ def _build_fit_spec_from_parsed(
         shard_count=int(shard_count_override if shard_count_override is not None else len(parsed_shards)),
         is_mla=is_mla,
         kv_lora_rank=kv_lora_rank,
+        lm_head_mib=round(lm_head_mib, 2),
+        tied_embeddings=tied,
+        vocab_size=vocab_size,
+        dense_ff_dim=dense_ff_dim,
+        expert_ff_dim=expert_ff_dim,
+        local_paths=tuple(str(ps["path"]) for ps in parsed_shards if ps.get("path") is not None),
     )
 
 
@@ -2364,6 +2469,12 @@ def inspect_remote_hf_safetensors(
     emb_frac = min(0.25, emb_params / float(max(1, total_params_est))) if has_explicit_vocab else 0.05
     emb_mib = round(min(max(0.0, total_mib - exp_mib - proj_mib), total_mib * emb_frac), 2)
     shared_mib = round(max(1.0, total_mib - emb_mib - exp_mib - proj_mib), 2)
+    if tied:
+        lm_head_mib = emb_mib
+        lookup_emb_mib = 0.0
+    else:
+        lm_head_mib = round(0.5 * emb_mib, 2)
+        lookup_emb_mib = round(max(0.0, emb_mib - lm_head_mib), 2)
     gamma = float(_EMPIRICAL_MRC_GAMMA.get(arch_low, 0.31))
 
     return FitModelSpec(
@@ -2373,7 +2484,7 @@ def inspect_remote_hf_safetensors(
         total_weight_mib=round(total_mib, 2),
         shared_weight_mib=shared_mib,
         expert_weight_mib=exp_mib,
-        token_embd_mib=emb_mib,
+        token_embd_mib=lookup_emb_mib,
         architecture=arch_raw,
         expert_count=n_exp,
         experts_active=k_act,
@@ -2390,6 +2501,8 @@ def inspect_remote_hf_safetensors(
         shard_count=shard_count,
         is_mla=is_mla,
         kv_lora_rank=kv_lora_rank,
+        lm_head_mib=lm_head_mib,
+        tied_embeddings=tied,
     )
 
 
@@ -2462,6 +2575,7 @@ def evaluate_model_fit(
     est_host_mib = 0.0
     reason = ""
 
+    gpu_shared_mib = model.shared_weight_mib + model.lm_head_mib
     full_req_base = model.total_weight_mib + overhead
     if not is_cpu_only and (full_req_base + min_kv_mib) <= primary_cap:
         placement = "FULL_UMA" if is_uma else "FULL_GPU"
@@ -2475,21 +2589,21 @@ def evaluate_model_fit(
         and not is_uma
         and model.is_sparse_moe
         and (model.total_weight_mib + min_kv_mib + overhead) <= host_cap
-        and (model.shared_weight_mib + overhead + min_kv_mib + 128.0) <= primary_cap
+        and (gpu_shared_mib + overhead + min_kv_mib + 128.0) <= primary_cap
     ):
         placement = "HYBRID_MOE_CACHE"
         # Reserve at least 256 MiB (or 15% of primary_cap) for MoE expert cache when picking safe ctx
         min_cache_reserve = min(max(128.0, 0.15 * primary_cap), model.expert_weight_mib)
-        free_for_kv = primary_cap - (model.shared_weight_mib + overhead + min_cache_reserve)
+        free_for_kv = primary_cap - (gpu_shared_mib + overhead + min_cache_reserve)
         max_ctx = _max_safe_ctx_for_budget(model, max(min_kv_mib, free_for_kv), kv_dtype)
         if max_ctx == 0:
             max_ctx = CTX_LADDER[0]
         kv_at_ctx = model.estimate_kv_mib(max_ctx, kv_dtype)
-        avail_cache = max(0.0, primary_cap - (model.shared_weight_mib + overhead + kv_at_ctx))
+        avail_cache = max(0.0, primary_cap - (gpu_shared_mib + overhead + kv_at_ctx))
         moe_cache_mib = round(min(model.expert_weight_mib, avail_cache), 1)
         cache_frac = max(0.0, min(1.0, moe_cache_mib / max(1.0, model.expert_weight_mib)))
         hit_rate = round(cache_frac ** max(0.15, min(0.85, model.mrc_gamma)), 4)
-        est_primary_mib = round(model.shared_weight_mib + kv_at_ctx + moe_cache_mib + overhead, 1)
+        est_primary_mib = round(gpu_shared_mib + kv_at_ctx + moe_cache_mib + overhead, 1)
         est_host_mib = round(model.total_weight_mib + overhead, 1)
         reason = f"Shared+KV on GPU, {moe_cache_mib:.0f} MiB MoE cache (~{hit_rate * 100.0:.0f}% hit), cold experts on CPU."
     elif (model.total_weight_mib + min_kv_mib + overhead) <= host_cap:
@@ -2527,10 +2641,11 @@ def evaluate_model_fit(
             bottleneck="MEMORY_CAPACITY",
             reason=reason,
             vision_projector_mib=round(model.vision_projector_mib, 2),
+            vocab_size=int(model.vocab_size),
         )
 
     # 2. Von-Neumann Layer-0/1 step prediction for tg (B=1) and pp512 (B=512)
-    active_shared_b = model.shared_weight_mib * mib_to_b
+    active_shared_b = (model.shared_weight_mib + model.lm_head_mib) * mib_to_b
     active_exp_b = model.active_expert_weight_mib * mib_to_b
     kv_eval_b = model.estimate_kv_mib(min(max_ctx, 2048), kv_dtype) * mib_to_b
     free_vram_after = max(0.0, hardware.vram_usable_mib - est_primary_mib) if not is_cpu_only else None
@@ -2653,6 +2768,85 @@ def evaluate_model_fit(
     else:
         bottleneck = "UMA_BW" if is_uma else "VRAM_BW"
 
+    diag_warnings: list[str] = []
+    diag_hints: list[str] = []
+
+    bw_d2h = max(0.2, float(sil.beta_d2h_gbps))
+    has_discrete_gpu = placement in ("FULL_GPU", "HYBRID_MOE_CACHE") and not is_uma and not is_cpu_only
+    vocab_n = max(0, int(model.vocab_size))
+    vocab_d2h_us = round((float(vocab_n) * 4.0) / (bw_d2h * 1000.0), 2) if (has_discrete_gpu and vocab_n > 0) else 0.0
+    vocab_d2h_pct_tpot = round(100.0 * vocab_d2h_us / max(1.0, tg_us), 2) if vocab_d2h_us > 0.0 else 0.0
+
+    width_down = (
+        hardware.pcie_width is not None
+        and hardware.pcie_width_max is not None
+        and int(hardware.pcie_width) < int(hardware.pcie_width_max)
+    )
+    gen_down = (
+        hardware.pcie_gen is not None
+        and hardware.pcie_gen_max is not None
+        and int(hardware.pcie_gen) < int(hardware.pcie_gen_max)
+        and (hardware.pstate is None or int(hardware.pstate) <= 2)
+    )
+    if has_discrete_gpu and (hardware.pcie_downgraded or width_down or gen_down):
+        link_cur = f"Gen{hardware.pcie_gen or '?'} x{hardware.pcie_width or '?'}"
+        link_max = f"Gen{hardware.pcie_gen_max or '?'} x{hardware.pcie_width_max or '?'}"
+        diag_warnings.append(
+            f"PCIe link downgraded ({link_cur} < max {link_max}, D2H~{bw_d2h:.2f} GB/s)."
+        )
+    if has_discrete_gpu and vocab_d2h_pct_tpot > 3.0:
+        diag_warnings.append(
+            f"Logits D2H ~{vocab_d2h_us:.1f} us ({vocab_d2h_pct_tpot:.1f}% of {tg_us:.0f} us TPOT > 3%) "
+            f"for vocab={vocab_n} @ {bw_d2h:.2f} GB/s; use -bs / GPU-Argmax to cut D2H copy."
+        )
+
+    p2_active = (
+        hardware.p2_clamped
+        or hardware.pstate == 2
+        or (
+            hardware.mem_clock_mhz is not None
+            and hardware.max_mem_clock_mhz is not None
+            and float(hardware.max_mem_clock_mhz) > 0.0
+            and (hardware.pstate is None or int(hardware.pstate) <= 2)
+            and float(hardware.mem_clock_mhz) < 0.99 * float(hardware.max_mem_clock_mhz)
+        )
+    )
+    if has_discrete_gpu and p2_active:
+        clk_s = (
+            f" ({hardware.mem_clock_mhz:.0f}/{hardware.max_mem_clock_mhz:.0f} MHz)"
+            if (hardware.mem_clock_mhz is not None and hardware.max_mem_clock_mhz is not None)
+            else ""
+        )
+        diag_warnings.append(
+            f"GPU memory clock P2-clamped{clk_s}; verify P0 peak clocks.mem under load."
+        )
+
+    # Tail-wave & small-K kernel alignment diagnostics
+    q_up = model.quant.upper()
+    if q_up in ("Q4_0", "IQ4_NL", "NVFP4") or q_norm in ("Q4_0",):
+        dims_checked: list[int] = []
+        for kdim in (model.expert_ff_dim, model.dense_ff_dim, model.d_model):
+            if kdim > 0 and kdim not in dims_checked:
+                dims_checked.append(kdim)
+        small_k = [k for k in dims_checked if k % 512 != 0]
+        if small_k:
+            parts = []
+            for k in small_k[:3]:
+                n_blk = k // 32
+                tail_blk = n_blk % 16
+                parts.append(f"K={k}({n_blk}blks,tail={tail_blk})")
+            diag_hints.append(
+                f"Small-K/tail-block {q_up} dims {', '.join(parts)}: prefer width-16/uint4 tail-peel MMVQ over K=512-padded path."
+            )
+
+    if model.is_sparse_moe and sil.gpu_sm_count > 0 and has_discrete_gpu:
+        router_blks = max(1, (int(model.expert_count) + 3) // 4)
+        if router_blks < sil.gpu_sm_count:
+            wave_pct = round(100.0 * float(router_blks) / float(max(1, sil.gpu_sm_count)), 1)
+            diag_hints.append(
+                f"Router tail-wave underfill: {model.expert_count} experts -> ~{router_blks}/{sil.gpu_sm_count} SMs ({wave_pct}% wave); use deterministic split-K."
+            )
+
     return FitResult(
         model_name=model.model_name,
         quant=model.quant,
@@ -2675,7 +2869,206 @@ def evaluate_model_fit(
         bottleneck=bottleneck,
         reason=reason,
         vision_projector_mib=round(model.vision_projector_mib, 2),
+        vocab_size=vocab_n,
+        vocab_d2h_us=vocab_d2h_us,
+        vocab_d2h_pct_tpot=vocab_d2h_pct_tpot,
+        diagnostic_warnings=diag_warnings,
+        diagnostic_hints=diag_hints,
     )
+
+
+def analyze_gguf_entropy(
+    paths: Sequence[str | Path] | str | Path,
+    *,
+    max_tensors: int = 40,
+    max_bytes_per_tensor: int = 65536,
+    time_budget_s: float = 1.8,
+) -> dict[str, Any]:
+    """Fast <= 2s pure-stdlib GGUF weight Shannon entropy probe & Go/No-Go compression gate."""
+    import time
+
+    t0 = time.monotonic()
+    path_list = [Path(paths)] if isinstance(paths, (str, Path)) else [Path(p) for p in paths]
+    byte_counts = [0] * 256
+    total_sampled_bytes = 0
+    tensors_sampled = 0
+    sampled_files: list[str] = []
+    qtype_bytes: dict[str, int] = {}
+
+    for p in path_list:
+        if not p.is_file() or (time.monotonic() - t0) >= float(time_budget_s):
+            continue
+        sampled_files.append(p.name)
+        fsize = p.stat().st_size
+        with p.open("rb") as fh:
+            parsed = _parse_gguf_stream(fh, total_len=fsize, source_label=p.name, file_bytes=fsize)
+            data_off = parsed.get("data_offset")
+            entries = list(parsed.get("tensor_entries") or ())
+            if data_off is None or not entries:
+                continue
+            # Prioritize quantized matrix tensors (.weight excluding small 1D norms)
+            weight_entries = [
+                ent for ent in entries
+                if ent[3] >= 4096 and "norm" not in ent[0].lower() and (int(data_off) + int(ent[2]) < fsize)
+            ]
+            if not weight_entries:
+                weight_entries = [ent for ent in entries if ent[3] > 0 and (int(data_off) + int(ent[2]) < fsize)]
+            step = max(1, len(weight_entries) // max(1, int(max_tensors)))
+            for ent in weight_entries[::step][: int(max_tensors)]:
+                if (time.monotonic() - t0) >= float(time_budget_s):
+                    break
+                _tname, t_label, rel_off, nb, _blk_sz, t_sz = ent
+                abs_off = int(data_off) + int(rel_off)
+                avail = max(0, fsize - abs_off)
+                read_len = min(int(nb), int(max_bytes_per_tensor), avail)
+                if t_sz > 1 and read_len >= t_sz:
+                    read_len = (read_len // t_sz) * t_sz
+                if read_len <= 0:
+                    continue
+                fh.seek(abs_off, os.SEEK_SET)
+                buf = fh.read(read_len)
+                if not buf:
+                    continue
+                for b in buf:
+                    byte_counts[b] += 1
+                nbuf = len(buf)
+                total_sampled_bytes += nbuf
+                tensors_sampled += 1
+                qtype_bytes[t_label] = qtype_bytes.get(t_label, 0) + nbuf
+
+    elapsed_ms = round((time.monotonic() - t0) * 1000.0, 2)
+    if total_sampled_bytes <= 0:
+        return {
+            "status": "NO_PAYLOAD_SAMPLED",
+            "sampled_files": sampled_files,
+            "tensors_sampled": 0,
+            "bytes_sampled": 0,
+            "elapsed_ms": elapsed_ms,
+            "byte_entropy_bits": None,
+            "nibble_entropy_bits": None,
+            "ideal_saving_pct": 0.0,
+            "realistic_gpu_saving_pct": 0.0,
+            "compression_verdict": "NO-GO",
+            "recommendation": "Use Speculative Decoding (MTP/DFlash/N-gram) or Megakernel fusion.",
+        }
+
+    inv_tot = 1.0 / float(total_sampled_bytes)
+    h_byte = 0.0
+    for c in byte_counts:
+        if c > 0:
+            prob = float(c) * inv_tot
+            h_byte -= prob * math.log2(prob)
+
+    nibble_counts = [0] * 16
+    for bv, c in enumerate(byte_counts):
+        if c > 0:
+            nibble_counts[bv & 0x0F] += c
+            nibble_counts[(bv >> 4) & 0x0F] += c
+    inv_nib = 0.5 * inv_tot
+    h_nibble = 0.0
+    for c in nibble_counts:
+        if c > 0:
+            prob = float(c) * inv_nib
+            h_nibble -= prob * math.log2(prob)
+
+    ideal_saving_pct = max(0.0, (1.0 - (h_byte / 8.0)) * 100.0)
+    # Subtract realistic ~7.5% GPU entropy-table/metadata decode tax before break-even
+    realistic_gpu_saving_pct = max(0.0, ideal_saving_pct - 7.5)
+    verdict = "GO" if realistic_gpu_saving_pct >= 20.0 else "NO-GO"
+    dom_q = max(qtype_bytes.items(), key=lambda kv: kv[1])[0] if qtype_bytes else "UNKNOWN"
+    recommendation = (
+        "Skewed weight distribution exceeds 20% GPU break-even; entropy compression viable."
+        if verdict == "GO"
+        else f"Ideal {ideal_saving_pct:.2f}% / realistic {realistic_gpu_saving_pct:.2f}% (<20% GPU break-even for {dom_q}); use Speculative Decoding (MTP/DFlash/N-gram) or Megakernel fusion."
+    )
+
+    return {
+        "status": "SAMPLED",
+        "sampled_files": sampled_files,
+        "dominant_sampled_quant": dom_q,
+        "tensors_sampled": tensors_sampled,
+        "bytes_sampled": total_sampled_bytes,
+        "elapsed_ms": elapsed_ms,
+        "byte_entropy_bits": round(h_byte, 4),
+        "nibble_entropy_bits": round(h_nibble, 4),
+        "ideal_saving_pct": round(ideal_saving_pct, 2),
+        "realistic_gpu_saving_pct": round(realistic_gpu_saving_pct, 2),
+        "compression_verdict": verdict,
+        "recommendation": recommendation,
+    }
+
+
+def compute_deep_batch_diagnostics(
+    model: FitModelSpec,
+    hardware: FitHardwareEnvelope,
+    result: FitResult,
+) -> dict[str, Any]:
+    """Compute MMVQ->MMQ/mmq-few crossover and exact B=1,8,16 PCIe D2H cost table."""
+    sil = hardware.silicon
+    is_cpu_only = hardware.topology == "cpu_only" or hardware.vram_usable_mib <= 0.0
+    is_uma = bool(sil.is_uma or hardware.topology in ("uma_amd_apu", "uma_apple_metal"))
+    discrete_gpu = (not is_uma) and (not is_cpu_only) and result.placement_mode in ("FULL_GPU", "HYBRID_MOE_CACHE")
+
+    q_up = model.quant.upper()
+    vocab_n = int(model.vocab_size) if int(model.vocab_size) > 0 else 128256
+    vocab_source = "gguf_or_catalog" if int(model.vocab_size) > 0 else "fallback_128k"
+    bw_d2h = max(0.2, float(sil.beta_d2h_gbps))
+    base_step_us = max(1.0, (1e6 / float(result.pred_tg_tps)) if result.pred_tg_tps > 0.0 else 5000.0)
+
+    # Arithmetic vs bandwidth balance estimates when MMQ TensorCore/DP4A beats MMVQ
+    bw_gpu = max(1.0, float(sil.bw_gpu_gbps))
+    dp4a_tops = max(1.0, float(getattr(sil, "gpu_dp4a_tops", 0.0) or (bw_gpu * 0.04)))
+    ridge_b = max(2, int(round((dp4a_tops * 1e3) / max(1.0, bw_gpu))))
+    if q_up.startswith("Q4_0"):
+        crossover_b = min(12, max(8, ridge_b // 4 if ridge_b >= 16 else 8))
+        crossover_note = f"Q4_0 prefers MMVQ at B=1..{crossover_b}, switching to MMQ TensorCore above B={crossover_b}."
+    elif q_up.startswith(("Q4_K", "Q5_K", "Q6_K", "IQ4_XS")):
+        crossover_b = 3
+        crossover_note = f"{q_up} enters mmq-few regime at B>=3 and full MMQ at B>=8."
+    else:
+        crossover_b = min(16, max(4, ridge_b // 6 if ridge_b >= 12 else 6))
+        crossover_note = f"{q_up} shifts from MMVQ to mmq-few/MMQ around B={crossover_b}."
+
+    pcie_table: list[dict[str, Any]] = []
+    for b in (1, 8, 16):
+        d2h_bytes = b * vocab_n * 4
+        d2h_us = round(float(d2h_bytes) / (bw_d2h * 1000.0), 2) if discrete_gpu else 0.0
+        d2h_ms = round(d2h_us / 1000.0, 3)
+        step_compute_us = base_step_us * (1.0 + 0.035 * float(b - 1))
+        pct_tax = round(100.0 * d2h_us / max(1.0, step_compute_us + d2h_us), 2) if d2h_us > 0.0 else 0.0
+        if is_cpu_only:
+            regime = "CPU_GEMV" if b == 1 else "CPU_GEMM"
+        elif b == 1:
+            regime = "MMVQ"
+        elif b < crossover_b:
+            regime = "MMVQ_wide" if q_up.startswith("Q4_0") else "mmq-few"
+        elif b < 16:
+            regime = "mmq-few"
+        else:
+            regime = "MMQ_TensorCore"
+        pcie_table.append(
+            {
+                "batch_size": b,
+                "kernel_regime": regime,
+                "vocab_d2h_bytes": int(d2h_bytes),
+                "vocab_d2h_mib": round(float(d2h_bytes) / (1024.0 * 1024.0), 3),
+                "pcie_d2h_us": d2h_us,
+                "pcie_d2h_ms": d2h_ms,
+                "pct_step_without_gpu_argmax": pct_tax,
+            }
+        )
+
+    return {
+        "batch_crossover": {
+            "quant": model.quant,
+            "mmvq_to_mmq_crossover_b": int(crossover_b),
+            "note": crossover_note,
+        },
+        "vocab_size_used": vocab_n,
+        "vocab_source": vocab_source,
+        "pcie_d2h_gbps": round(bw_d2h, 2) if discrete_gpu else None,
+        "pcie_d2h_table": pcie_table,
+    }
 
 
 def _normalize_hf_uris(hf_uris: Sequence[str] | str | None) -> list[str]:
@@ -2706,6 +3099,7 @@ def run_fit_matrix(
     graph_vram_floor_mib: float | None = None,
     runtime_overhead_mib: float | None = None,
     recursive: bool = True,
+    deep: bool = False,
 ) -> dict[str, Any]:
     """Evaluate local GGUF models, remote hf:// repos/GGUFs, or reference catalog against target hardware."""
     env = resolve_fit_hardware(
@@ -2768,10 +3162,38 @@ def run_fit_matrix(
     best_speed = max(runnable, key=lambda r: r.pred_tg_tps) if runnable else None
     best_large = max(runnable, key=lambda r: (r.params_b, r.pred_tg_tps)) if runnable else None
 
-    return {
+    model_dicts: list[dict[str, Any]] = []
+    for spec, res in zip(models, results):
+        row = asdict(res)
+        if deep:
+            batch_diag = compute_deep_batch_diagnostics(spec, env, res)
+            if spec.local_paths:
+                ent = analyze_gguf_entropy(spec.local_paths)
+            else:
+                ent = {
+                    "status": "CATALOG_OR_REMOTE_PRIOR",
+                    "sampled_files": [],
+                    "tensors_sampled": 0,
+                    "bytes_sampled": 0,
+                    "elapsed_ms": 0.0,
+                    "byte_entropy_bits": None,
+                    "nibble_entropy_bits": None,
+                    "ideal_saving_pct": 0.0,
+                    "realistic_gpu_saving_pct": 0.0,
+                    "compression_verdict": "NO-GO",
+                    "recommendation": "Empirical prior for Q4/Q5 (<4%..8% net < 20%): prefer Speculative Decoding or Megakernel fusion.",
+                }
+            row["deep_analysis"] = {
+                **batch_diag,
+                "entropy_analysis": ent,
+            }
+        model_dicts.append(row)
+
+    out_rep: dict[str, Any] = {
         "schema_version": MODEL_FIT_SCHEMA_VERSION,
         "source_kind": source_kind,
         "kv_dtype": kv_dtype,
+        "deep": bool(deep),
         "hardware": {
             "name": env.name,
             "topology": env.topology,
@@ -2779,6 +3201,15 @@ def run_fit_matrix(
             "is_uma": env.silicon.is_uma,
             "bw_gpu_gbps": env.silicon.bw_gpu_gbps,
             "bw_cpu_gbps": env.silicon.bw_cpu_gbps,
+            "beta_d2h_gbps": env.silicon.beta_d2h_gbps,
+            "pcie_gen": env.pcie_gen,
+            "pcie_gen_max": env.pcie_gen_max,
+            "pcie_width": env.pcie_width,
+            "pcie_width_max": env.pcie_width_max,
+            "pcie_downgraded": bool(env.pcie_downgraded),
+            "p2_clamped": bool(env.p2_clamped),
+            "mem_clock_mhz": env.mem_clock_mhz,
+            "max_mem_clock_mhz": env.max_mem_clock_mhz,
             "vram_usable_mib": env.vram_usable_mib,
             "host_ram_usable_mib": env.host_ram_usable_mib,
             "graph_vram_floor_mib": env.graph_vram_floor_mib,
@@ -2790,8 +3221,9 @@ def run_fit_matrix(
             "fastest_runnable": best_speed.model_name if best_speed else None,
             "largest_runnable": best_large.model_name if best_large else None,
         },
-        "models": [asdict(r) for r in results],
+        "models": model_dicts,
     }
+    return out_rep
 
 
 def _fmt_ctx(ctx: int) -> str:
@@ -2881,6 +3313,34 @@ def render_fit_table(report: dict[str, Any], *, max_width: int = 78) -> str:
             f"Largest Fit: {recs.get('largest_runnable') or 'none'}"
         )
     )
+    # Surface up to 2 unique hardware/model diagnostic warnings cleanly within 78 cols
+    seen_diags: list[str] = []
+    for m in report["models"]:
+        for w_msg in (m.get("diagnostic_warnings") or []):
+            s_msg = f"[{m.get('model_name', '')[:12]}] {w_msg}"
+            if s_msg not in seen_diags:
+                seen_diags.append(s_msg)
+    if seen_diags:
+        lines.append(bar)
+        for d_line in seen_diags[:2]:
+            lines.append(_box_row(f"WARN: {d_line}"))
+    if report.get("deep"):
+        lines.append(bar)
+        lines.append(_box_row("DEEP DIAGNOSTICS (Shannon Entropy | MMVQ->MMQ | PCIe D2H B=1/8/16)"))
+        for m in (report.get("models") or [])[:4]:
+            da = m.get("deep_analysis") or {}
+            ea = da.get("entropy_analysis") or {}
+            bc = da.get("batch_crossover") or {}
+            tbl = da.get("pcie_d2h_table") or ()
+            d2h_s = "/".join(f"B{row['batch_size']}={row['pcie_d2h_ms']:.2f}ms" for row in tbl)
+            lines.append(
+                _box_row(
+                    f"{str(m.get('model_name') or '')[:16]}: Ent={ea.get('compression_verdict', 'NO-GO')} "
+                    f"({float(ea.get('realistic_gpu_saving_pct') or 0.0):.1f}% net) | XOver B={bc.get('mmvq_to_mmq_crossover_b', '?')}"
+                )
+            )
+            if d2h_s:
+                lines.append(_box_row(f"  PCIe D2H ({da.get('vocab_size_used', 0)}v): {d2h_s}"))
     lines.append(bar)
     return "\n".join(lines) + "\n"
 

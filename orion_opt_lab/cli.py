@@ -15,6 +15,7 @@ import argparse
 import json
 import os
 import re
+import subprocess
 import sys
 import textwrap
 from pathlib import Path
@@ -436,6 +437,10 @@ def cmd_stats(args: argparse.Namespace) -> int:
     if args.stats_cmd == "ab":
         off_v = _parse_float_list(args.off)
         on_v = _parse_float_list(args.on)
+        tel_samples = None
+        if getattr(args, "telemetry_log", None):
+            raw_tel = json.loads(Path(args.telemetry_log).read_text(encoding="utf-8"))
+            tel_samples = raw_tel.get("samples") if isinstance(raw_tel, dict) else raw_tel
         st = analyze_paired_ab(
             off_v,
             on_v,
@@ -443,6 +448,7 @@ def cmd_stats(args: argparse.Namespace) -> int:
             noise_floor_pct=args.noise_floor,
             pair_orders=_parse_str_list(getattr(args, "orders", None)),
             position_bias_warn_pct=float(getattr(args, "bias_warn_pct", 1.0)),
+            telemetry_samples=tel_samples,
         )
         if args.md:
             print(ab_stats_to_markdown(st, label=args.label))
@@ -745,7 +751,10 @@ def cmd_cuda_bench(args: argparse.Namespace) -> int:
         parse_amdgcn_disasm,
         parse_cuobjdump_resource_usage,
         parse_cuobjdump_sass,
+        parse_layer_probe_stdout,
         parse_ptxas_output,
+        render_layer_probe_ascii,
+        run_layer_probe,
     )
 
     if args.cb_cmd == "export-header":
@@ -810,6 +819,30 @@ def cmd_cuda_bench(args: argparse.Namespace) -> int:
         if args.out:
             _atomic_write_text(args.out, json.dumps(rep, indent=2, allow_nan=False) + "\n", mode=0o644)
         print(payload)
+        return 0
+    if args.cb_cmd == "layer-probe":
+        try:
+            if getattr(args, "parse_log", None):
+                txt = sys.stdin.read() if args.parse_log == "-" else Path(args.parse_log).read_text(encoding="utf-8")
+                rep = parse_layer_probe_stdout(txt)
+            else:
+                rep = run_layer_probe(
+                    arch=getattr(args, "arch", None),
+                    cache_dir=getattr(args, "cache_dir", None),
+                    timeout_s=float(getattr(args, "timeout", 20.0) or 20.0),
+                    force_rebuild=bool(getattr(args, "force_rebuild", False)),
+                )
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+
+        payload = json.dumps(rep, indent=2, allow_nan=False)
+        if getattr(args, "out", None):
+            _atomic_write_text(args.out, payload + "\n", mode=0o644)
+        if getattr(args, "json", False):
+            print(payload)
+        else:
+            print(render_layer_probe_ascii(rep), end="")
         return 0
     return 1
 
@@ -1475,6 +1508,8 @@ def _envelope_from_detected(det: dict[str, Any]) -> Any:
     host_usable = max(1024.0, ram_tot * 0.86)
     floor_mib = 0.0 if (is_cpu or is_uma) else (72.0 if garch == "sm_61" else 144.0)
     overhead_mib = 800.0 if topo == "uma_amd_apu" else (340.0 if garch == "sm_61" else 650.0)
+    pcie_l = dict(det.get("pcie_link") or {})
+    clk_s = dict(det.get("clock_state") or {})
     return FitHardwareEnvelope(
         name=str(hw_prof.description or hw_prof.name),
         topology=topo,
@@ -1485,6 +1520,15 @@ def _envelope_from_detected(det: dict[str, Any]) -> Any:
         runtime_overhead_mib=overhead_mib,
         description=str(hw_prof.description or ""),
         provenance=str(det.get("provenance") or "PRIOR"),
+        pcie_gen=pcie_l.get("gen"),
+        pcie_gen_max=pcie_l.get("gen_max"),
+        pcie_width=pcie_l.get("width"),
+        pcie_width_max=pcie_l.get("width_max"),
+        pstate=clk_s.get("pstate"),
+        mem_clock_mhz=clk_s.get("mem_clock_mhz"),
+        max_mem_clock_mhz=clk_s.get("max_mem_clock_mhz"),
+        pcie_downgraded=bool(pcie_l.get("downgraded", False)),
+        p2_clamped=bool(clk_s.get("p2_clamped", False)),
     )
 
 
@@ -1553,13 +1597,47 @@ def cmd_fit(args: argparse.Namespace) -> int:
             det = detect_host_silicon()
             target = _envelope_from_detected(det)
         else:
-            target = profile_arg
+            from dataclasses import replace as _dc_replace
+
+            from .model_fit import resolve_fit_hardware
+
+            target = resolve_fit_hardware(profile_arg)
+            if profile_arg in ("rtx3090", "rtx-3090", "rtx-3090-discrete", "sm_86", "p52", "orion-p52", "orion-p52-p1000", "sm_61"):
+                try:
+                    from .roofline_probe import detect_host_silicon
+
+                    det = detect_host_silicon()
+                    det_arch = str(det.get("gpu_arch") or "").lower()
+                    want_arch = str(target.silicon.profile_id or "").lower()
+                    if det_arch and want_arch and det_arch == want_arch:
+                        det_env = _envelope_from_detected(det)
+                        sil_upd = _dc_replace(
+                            target.silicon,
+                            beta_h2d_gbps=det_env.silicon.beta_h2d_gbps,
+                            beta_d2h_gbps=det_env.silicon.beta_d2h_gbps,
+                        )
+                        target = _dc_replace(
+                            target,
+                            silicon=sil_upd,
+                            pcie_gen=det_env.pcie_gen,
+                            pcie_gen_max=det_env.pcie_gen_max,
+                            pcie_width=det_env.pcie_width,
+                            pcie_width_max=det_env.pcie_width_max,
+                            pstate=det_env.pstate,
+                            mem_clock_mhz=det_env.mem_clock_mhz,
+                            max_mem_clock_mhz=det_env.max_mem_clock_mhz,
+                            pcie_downgraded=det_env.pcie_downgraded,
+                            p2_clamped=det_env.p2_clamped,
+                        )
+                except Exception:
+                    pass
         hf_uris = getattr(args, "hf_uris", None)
         report = run_fit_matrix(
             target,
             models_dir=getattr(args, "models_dir", None),
             hf_uris=hf_uris,
             kv_dtype=str(getattr(args, "kv_dtype", "q8_0")),
+            deep=bool(getattr(args, "deep", False)),
         )
 
         engine_pref = str(getattr(args, "engine", "auto") or "auto").strip().lower()
@@ -1642,7 +1720,12 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     from .doctor import doctor_to_json, render_doctor_ascii, run_doctor
 
     try:
-        report = run_doctor()
+        report = run_doctor(
+            check_flags=getattr(args, "check_flags", None),
+            kv_dtype=getattr(args, "kv_dtype", None),
+            proposal_text=getattr(args, "proposal", None),
+            calibration_ledger=getattr(args, "calibration_ledger", None),
+        )
     except (OSError, ValueError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
@@ -1911,6 +1994,11 @@ def cmd_layer_xray(args: argparse.Namespace) -> int:
                 spec = inspect_remote_hf_model(ms)
                 model_d = asdict(spec)
                 model_d["is_sparse_moe"] = bool(spec.is_sparse_moe)
+                model_d["embed_lm_head_mib"] = (
+                    float(spec.lm_head_mib)
+                    if spec.tied_embeddings
+                    else (float(spec.token_embd_mib) + float(spec.lm_head_mib))
+                )
                 model_d["context_len"] = int(ctx_len) if ctx_len is not None else min(32768, int(spec.native_ctx or 8192))
                 preset_id = str(spec.model_name)
             else:
@@ -1982,6 +2070,216 @@ def cmd_layer_xray(args: argparse.Namespace) -> int:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
     return 0
+
+
+def cmd_parity_gate(args: argparse.Namespace) -> int:
+    from .parity_gate import evaluate_parity_from_payload, parity_gate_to_json, render_parity_gate_ascii
+
+    try:
+        payload = _load_json_dict(str(args.input))
+        report = evaluate_parity_from_payload(
+            payload,
+            kl_tol=getattr(args, "kl_tol", None),
+            router_tie_eps=getattr(args, "router_tie_eps", None),
+            ppl_tol=getattr(args, "ppl_tol", None),
+            top_k=getattr(args, "top_k", None),
+            ppl_off=getattr(args, "ppl_off", None),
+            ppl_on=getattr(args, "ppl_on", None),
+        )
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    out_txt = parity_gate_to_json(report)
+    if getattr(args, "out", None):
+        _atomic_write_text(args.out, out_txt, mode=0o644)
+    if getattr(args, "json", False):
+        print(out_txt, end="")
+    else:
+        print(render_parity_gate_ascii(report), end="")
+    return 0 if report.get("passed") else 2
+
+
+def cmd_contract_smoke(args: argparse.Namespace) -> int:
+    from .contract_smoke import contract_smoke_to_json, render_contract_smoke_ascii, run_contract_smoke
+
+    try:
+        report = run_contract_smoke(
+            url=str(args.url),
+            model=getattr(args, "model", None),
+            api_key=getattr(args, "api_key", None),
+            prompt=str(getattr(args, "prompt", "Write the next two integers after 41, 42:")),
+            max_tokens=int(getattr(args, "max_tokens", 4)),
+            timeout_s=float(getattr(args, "timeout", 5.0)),
+            max_total_s=float(getattr(args, "max_total_s", 5.0)),
+            endpoint_kind=str(getattr(args, "endpoint_kind", "completions")),
+            full_matrix=bool(getattr(args, "full", False)),
+            require_probs_field=bool(getattr(args, "require_probs", False)),
+            allow_insecure_http=bool(getattr(args, "allow_insecure_http", False)),
+        )
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    out_txt = contract_smoke_to_json(report)
+    if getattr(args, "out", None):
+        _atomic_write_text(args.out, out_txt, mode=0o644)
+    if getattr(args, "json", False):
+        print(out_txt, end="")
+    else:
+        print(render_contract_smoke_ascii(report), end="")
+    return 0 if report.get("all_passed") else 2
+
+
+def cmd_engine_compare(args: argparse.Namespace) -> int:
+    from .engine_compare import (
+        aggregate_engine_reports,
+        engine_compare_to_json,
+        render_engine_compare_ascii,
+        run_engine_compare,
+    )
+
+    try:
+        tel_samples = None
+        if getattr(args, "telemetry_log", None):
+            raw_tel = json.loads(Path(args.telemetry_log).read_text(encoding="utf-8"))
+            tel_samples = raw_tel.get("samples") if isinstance(raw_tel, dict) else raw_tel
+
+        targets_arg = list(getattr(args, "targets", None) or ())
+        input_paths: list[str] = list(getattr(args, "inputs", None) or ())
+        if getattr(args, "inputs_csv", None):
+            input_paths.extend(tok.strip() for tok in str(args.inputs_csv).split(",") if tok.strip())
+
+        if targets_arg:
+            parsed_targets: list[dict[str, Any]] = []
+            for spec in targets_arg:
+                if "=" not in spec:
+                    raise ValueError(f"Expected ENGINE=URL for --target, got {spec!r}")
+                eng, url_s = spec.split("=", 1)
+                parsed_targets.append(
+                    {
+                        "engine": eng.strip(),
+                        "label": eng.strip(),
+                        "url": url_s.strip(),
+                        "model": getattr(args, "model", None),
+                        "max_tokens": int(getattr(args, "max_tokens", 64)),
+                        "rounds": int(getattr(args, "rounds", 2)),
+                    }
+                )
+            report = run_engine_compare(
+                parsed_targets,
+                baseline_engine=str(getattr(args, "baseline", "llamacpp")),
+                telemetry_interval_ms=float(getattr(args, "telemetry_ms", 100.0)),
+                cer_tol=float(getattr(args, "cer_tol", 0.0)),
+                require_parity=not bool(getattr(args, "no_require_parity", False)),
+                allow_swap=bool(getattr(args, "allow_swap", False)),
+            )
+        else:
+            if len(input_paths) < 2:
+                raise ValueError("Provide at least 2 report JSON files (--inputs) or >= 2 --target ENGINE=URL entries")
+            loaded = [_load_json_dict(p) for p in input_paths]
+            report = aggregate_engine_reports(
+                loaded,
+                baseline_engine=str(getattr(args, "baseline", "llamacpp")),
+                telemetry_samples=tel_samples,
+                cer_tol=float(getattr(args, "cer_tol", 0.0)),
+                require_parity=not bool(getattr(args, "no_require_parity", False)),
+                allow_swap=bool(getattr(args, "allow_swap", False)),
+            )
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    out_txt = engine_compare_to_json(report)
+    if getattr(args, "out", None):
+        _atomic_write_text(args.out, out_txt, mode=0o644)
+    if getattr(args, "json", False):
+        print(out_txt, end="")
+    else:
+        print(render_engine_compare_ascii(report), end="")
+    return 2 if report.get("void") else 0
+
+
+def cmd_falsifications(args: argparse.Namespace) -> int:
+    from .falsification_ledger import (
+        check_known_falsifications,
+        load_falsification_registry,
+        render_falsifications_ascii,
+    )
+
+    try:
+        reg_path = getattr(args, "registry", None)
+        if args.fals_cmd == "list":
+            reg = load_falsification_registry(reg_path)
+            cat = getattr(args, "category", None)
+            entries = list(reg["entries"])
+            if cat:
+                entries = [e for e in entries if str(e.get("category") or "").lower() == cat.lower()]
+                reg = {**reg, "entries": entries, "count": len(entries)}
+            if getattr(args, "json", False):
+                print(json.dumps(reg, indent=2, allow_nan=False))
+            else:
+                print(render_falsifications_ascii(reg, registry_entries=entries), end="")
+            return 0
+        if args.fals_cmd == "check":
+            rep = check_known_falsifications(
+                flags=getattr(args, "flags", None),
+                kv_dtype=getattr(args, "kv_dtype", None),
+                cache_op=getattr(args, "cache_op", None),
+                proposal_text=getattr(args, "proposal", None),
+                realistic_entropy_saving_pct=getattr(args, "realistic_saving", None),
+                category=getattr(args, "category", None),
+                registry_path=reg_path,
+            )
+            if getattr(args, "json", False):
+                print(json.dumps(rep, indent=2, allow_nan=False))
+            else:
+                print(render_falsifications_ascii(rep), end="")
+            if bool(getattr(args, "strict", False)) and rep.get("flagged_count", 0) > 0:
+                return 2
+            return 0
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    return 2
+
+
+def cmd_calibration(args: argparse.Namespace) -> int:
+    from .falsification_ledger import (
+        append_calibration_entry,
+        render_calibration_ascii,
+        summarize_calibration_ledger,
+    )
+
+    try:
+        if args.cal_cmd == "add":
+            rec = append_calibration_entry(
+                args.path,
+                model_name=str(args.model),
+                quant=str(args.quant),
+                hardware_profile=str(args.hardware),
+                operation=str(args.op),
+                predicted_us=float(args.predicted_us),
+                measured_us=float(args.measured_us),
+                batch_size=int(args.batch_size),
+                notes=str(args.notes or ""),
+            )
+            print(json.dumps(rec, indent=2, allow_nan=False))
+            return 0
+        if args.cal_cmd == "report":
+            summary = summarize_calibration_ledger(args.path)
+            out_txt = json.dumps(summary, indent=2, allow_nan=False) + "\n"
+            if getattr(args, "out", None):
+                _atomic_write_text(args.out, out_txt, mode=0o644)
+            if getattr(args, "json", False):
+                print(out_txt, end="")
+            else:
+                print(render_calibration_ascii(summary), end="")
+            return 0
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    return 2
 
 
 def _resolve_prog_name() -> str:
@@ -2136,6 +2434,7 @@ def build_parser() -> argparse.ArgumentParser:
     sab.add_argument("--bias-warn-pct", type=float, default=1.0, help="First-arm position bias warning threshold pct")
     sab.add_argument("--lower-is-better", action="store_true", help="Set for latency metrics (ms, us)")
     sab.add_argument("--noise-floor", type=float, help="Calibrated A/A noise floor in percent")
+    sab.add_argument("--telemetry-log", default=None, help="Optional JSON telemetry log for OLS clock/thermal adjustment")
     sab.add_argument("--label", default="A/B Gate")
     sab.add_argument("--md", action="store_true", help="Print Markdown report instead of JSON")
     ssched = ssub.add_parser("schedule", help="Generate symmetric counterbalanced AB/BA/BA/AB schedule")
@@ -2335,6 +2634,14 @@ def build_parser() -> argparse.ArgumentParser:
     cbs.add_argument("--cuobjdump", default=None, help="Explicit path to cuobjdump binary")
     cbs.add_argument("--include-all", action="store_true", help="Include all_kernels array in stdout JSON")
     cbs.add_argument("--out", default=None, help="Optional path to save full JSON audit report")
+    cblp = cbsub.add_parser("layer-probe", help="Inside-Out Layer 0..3 Empirical GPU Micro-Probe & Coupling Report")
+    cblp.add_argument("--arch", default=None, help="Optional CUDA arch override (e.g. sm_86, sm_89)")
+    cblp.add_argument("--parse-log", default=None, help="Offline stdout log path (or '-') from layer-probe binary")
+    cblp.add_argument("--cache-dir", default=None, help="Optional compiled probe cache directory")
+    cblp.add_argument("--timeout", type=float, default=20.0, help="Execution timeout in seconds (default: 20)")
+    cblp.add_argument("--force-rebuild", action="store_true", help="Force nvcc recompile even if cached")
+    cblp.add_argument("--json", action="store_true", help="Print strict finite JSON report to stdout")
+    cblp.add_argument("--out", default=None, help="Optional path to save full JSON layer-probe report")
     pcb.set_defaults(func=cmd_cuda_bench)
 
     pev = sub.add_parser("evolve", help="OpenEvolve/AutoKernel MAP-Elites archive & 5-stage anti-cheat gate")
@@ -2657,6 +2964,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     pfit.add_argument("--silicon-json", help="Optional Layer-0 silicon_profile.json overriding hardware discovery")
     pfit.add_argument("--kv-dtype", choices=["q8_0", "f16", "q4_0"], default="q8_0", help="KV cache dtype (default: q8_0)")
+    pfit.add_argument("--deep", action="store_true", help="Include ~2s GGUF Shannon-entropy Go/No-Go, MMVQ->MMQ crossover, and B=1/8/16 PCIe D2H table")
     pfit.add_argument("--json", action="store_true", help="Print strict finite JSON report to stdout")
     pfit.add_argument("--out", help="Optional path to save strict finite JSON report")
     pfit.set_defaults(func=cmd_fit)
@@ -2695,6 +3003,10 @@ def build_parser() -> argparse.ArgumentParser:
         "doctor",
         help="Zero-root 5-second system pitfall scanner (AMD TTM, NVIDIA P2/Field-82/ReBAR, Apple wired limit, Linux host)",
     )
+    pdoc.add_argument("--check-flag", action="append", dest="check_flags", help="Optional inference CLI flag to screen against known falsifications")
+    pdoc.add_argument("--kv-dtype", default=None, help="Optional KV cache dtype to screen against falsification registry")
+    pdoc.add_argument("--proposal", default=None, help="Optional hypothesis/proposal string to screen against falsification registry")
+    pdoc.add_argument("--calibration-ledger", default=None, help="Optional calibration JSONL path for MAPE health check")
     pdoc.add_argument("--json", action="store_true", help="Print strict finite JSON report to stdout")
     pdoc.add_argument("--out", help="Optional path to save strict finite JSON report")
     pdoc.set_defaults(func=cmd_doctor)
@@ -2768,6 +3080,102 @@ def build_parser() -> argparse.ArgumentParser:
 
     _add_xray_parser("explain", "5-Layer Physical Model explanation for a model, preset, or --demo")
     _add_xray_parser("xray", "5-Layer Physical X-Ray + measured residual attribution & offline HTML+SVG export")
+
+    ppg = sub.add_parser(
+        "parity-gate",
+        help="3-stage MoE-aware parity gate (op NMSE, Step-0 KL, near-tie router flip -> Delta PPL)",
+    )
+    ppg.add_argument("--input", required=True, help="JSON file with op_checks, step0_checks, router_events, ppl_off/on")
+    ppg.add_argument("--kl-tol", type=float, default=None, help="Override KL(P_off||P_on) tolerance (default: 1e-4)")
+    ppg.add_argument("--router-tie-eps", type=float, default=None, help="Top-K near-tie threshold (default: 1e-5)")
+    ppg.add_argument("--ppl-tol", type=float, default=None, help="Max allowed |Delta PPL| (default: 0.005)")
+    ppg.add_argument("--top-k", type=int, default=None, help="Default MoE Top-K expert count (default: 8)")
+    ppg.add_argument("--ppl-off", type=float, default=None, help="Override baseline PPL")
+    ppg.add_argument("--ppl-on", type=float, default=None, help="Override candidate PPL")
+    ppg.add_argument("--json", action="store_true", help="Print strict finite JSON report to stdout")
+    ppg.add_argument("--out", default=None, help="Optional path to save JSON report")
+    ppg.set_defaults(func=cmd_parity_gate)
+
+    pcs = sub.add_parser(
+        "contract-smoke",
+        help="Fast 5s contract smoke suite across ignore_eos, n_probs, top_k, temperature, np=1/4",
+    )
+    pcs.add_argument("--url", default="http://127.0.0.1:8081/v1", help="Target server base URL")
+    pcs.add_argument("--model", default=None, help="Model ID override (auto-detected via GET /models if omitted)")
+    pcs.add_argument("--api-key", default=None, help="Optional Bearer API key")
+    pcs.add_argument("--prompt", default="Write the next two integers after 41, 42:", help="Contract test prompt")
+    pcs.add_argument("--max-tokens", type=int, default=4, help="Tokens per contract request (default: 4)")
+    pcs.add_argument("--timeout", type=float, default=5.0, help="Per-request HTTP timeout in seconds (default: 5.0)")
+    pcs.add_argument("--max-total-s", type=float, default=5.0, help="Suite duration budget in seconds (default: 5.0)")
+    pcs.add_argument("--endpoint-kind", choices=["completions", "chat"], default="completions", help="Target endpoint flavor")
+    pcs.add_argument("--full", action="store_true", help="Run full Cartesian product instead of compact 7-case covering suite")
+    pcs.add_argument("--require-probs", action="store_true", help="Require probability/logprobs payload when n_probs > 0")
+    pcs.add_argument("--allow-insecure-http", action="store_true", help="Allow Bearer key on plain HTTP")
+    pcs.add_argument("--json", action="store_true", help="Print strict finite JSON report to stdout")
+    pcs.add_argument("--out", default=None, help="Optional path to save JSON report")
+    pcs.set_defaults(func=cmd_contract_smoke)
+
+    pec = sub.add_parser(
+        "engine-compare",
+        help="Apples-to-apples llama.cpp vs vLLM vs SGLang comparator (t/s, ppm, VRAM, J/tok, parity, 100ms telemetry)",
+    )
+    pec.add_argument("--input", action="append", dest="inputs", help="Engine benchmark JSON file (repeatable)")
+    pec.add_argument("--inputs", dest="inputs_csv", help="Comma-separated engine benchmark JSON paths")
+    pec.add_argument("--target", action="append", dest="targets", help="Live ENGINE=URL pair (repeatable, e.g. llamacpp=http://127.0.0.1:8081/v1)")
+    pec.add_argument("--baseline", default="llamacpp", help="Baseline reference engine name (default: llamacpp)")
+    pec.add_argument("--model", default=None, help="Model override for live --target runs")
+    pec.add_argument("--max-tokens", type=int, default=64, help="Max tokens per live --target request")
+    pec.add_argument("--rounds", type=int, default=2, help="Rounds per live --target engine")
+    pec.add_argument("--telemetry-log", default=None, help="Optional TelemetrySampler JSON log path")
+    pec.add_argument("--telemetry-ms", type=float, default=100.0, help="TelemetrySampler cadence in ms for live runs (default: 100)")
+    pec.add_argument("--cer-tol", type=float, default=0.0, help="Max allowed Character Error Rate vs baseline (default: 0.0)")
+    pec.add_argument("--no-require-parity", action="store_true", help="Do not fail engines missing explicit parity metadata")
+    pec.add_argument("--allow-swap", action="store_true", help="Do not VOID runs with VmSwap > 0")
+    pec.add_argument("--json", action="store_true", help="Print strict finite JSON report to stdout")
+    pec.add_argument("--out", default=None, help="Optional path to save JSON report")
+    pec.set_defaults(func=cmd_engine_compare)
+
+    pfal = sub.add_parser(
+        "falsifications",
+        help="Inspect and screen proposed configs against machine-readable disproven optimization registry",
+    )
+    fals_sub = pfal.add_subparsers(dest="fals_cmd", required=True)
+    flist = fals_sub.add_parser("list", help="List known disproven optimization paths")
+    flist.add_argument("--category", default=None)
+    flist.add_argument("--registry", default=None)
+    flist.add_argument("--json", action="store_true")
+    fchk = fals_sub.add_parser("check", help="Screen proposed flags/kv/proposal against disproven registry")
+    fchk.add_argument("--flag", action="append", dest="flags")
+    fchk.add_argument("--kv-dtype", default=None)
+    fchk.add_argument("--cache-op", default=None)
+    fchk.add_argument("--proposal", default=None)
+    fchk.add_argument("--realistic-saving", type=float, default=None)
+    fchk.add_argument("--category", default=None)
+    fchk.add_argument("--registry", default=None)
+    fchk.add_argument("--strict", action="store_true", help="Return exit code 2 if any disproven rule matches")
+    fchk.add_argument("--json", action="store_true")
+    pfal.set_defaults(func=cmd_falsifications)
+
+    pcal = sub.add_parser(
+        "calibration",
+        help="Track predicted_us vs measured_us roofline calibration MAPE ledger",
+    )
+    cal_sub = pcal.add_subparsers(dest="cal_cmd", required=True)
+    cadd = cal_sub.add_parser("add", help="Append one predicted_us vs measured_us calibration entry")
+    cadd.add_argument("path", help="Path to JSONL calibration ledger")
+    cadd.add_argument("--model", required=True)
+    cadd.add_argument("--predicted-us", type=float, required=True)
+    cadd.add_argument("--measured-us", type=float, required=True)
+    cadd.add_argument("--quant", default="Q4_0")
+    cadd.add_argument("--hardware", default="generic")
+    cadd.add_argument("--op", default="decode_step")
+    cadd.add_argument("--batch", dest="batch_size", type=int, default=1)
+    cadd.add_argument("--notes", default="")
+    crep = cal_sub.add_parser("report", help="Compute MAPE, bias, and calibration scale factors")
+    crep.add_argument("path", help="Path to JSONL calibration ledger")
+    crep.add_argument("--json", action="store_true")
+    crep.add_argument("--out", default=None)
+    pcal.set_defaults(func=cmd_calibration)
 
     return p
 

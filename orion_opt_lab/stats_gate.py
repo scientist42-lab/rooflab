@@ -31,7 +31,9 @@ import subprocess
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Mapping, Sequence
+
+from .live_monitor import TelemetrySampler, correlate_telemetry
 
 
 def _is_scalar_num(val: Any) -> bool:
@@ -471,6 +473,7 @@ class PairedABStats:
     first_arm_imbalance_warning: bool = False
     position_bias: dict[str, Any] = field(default_factory=dict)
     autocorrelation: dict[str, Any] = field(default_factory=dict)
+    telemetry_correlation: dict[str, Any] | None = None
 
 
 @dataclass
@@ -498,6 +501,7 @@ def analyze_paired_ab(
     seed: int = 42,
     pair_orders: Sequence[str] | None = None,
     position_bias_warn_pct: float = 1.0,
+    telemetry_samples: Sequence[Mapping[str, Any]] | None = None,
 ) -> PairedABStats:
     """Compute rigorous uncertainty bounds and verdict for paired alternating AB/BA runs."""
     off = _as_finite_float_list(
@@ -622,6 +626,26 @@ def analyze_paired_ab(
         f"wins {wins}/{n}, MDE95={effective_mde:.2f}%, p_perm={perm_p:.3f}) -> {verdict}"
     )
 
+    tel_corr: dict[str, Any] | None = None
+    if telemetry_samples is not None:
+        from .live_monitor import correlate_telemetry
+
+        seq_vals: list[float] = []
+        seq_arms: list[str] = []
+        for idx, ord_tok in enumerate(eff_orders):
+            if ord_tok == "AB":
+                seq_vals.extend((off[idx], on[idx]))
+                seq_arms.extend(("off", "on"))
+            else:
+                seq_vals.extend((on[idx], off[idx]))
+                seq_arms.extend(("on", "off"))
+        tel_corr = correlate_telemetry(
+            seq_vals,
+            telemetry_samples,
+            arm_labels=seq_arms,
+            higher_is_better=higher_is_better,
+        )
+
     return PairedABStats(
         n_pairs=n,
         higher_is_better=higher_is_better,
@@ -657,6 +681,7 @@ def analyze_paired_ab(
         first_arm_imbalance_warning=first_arm_imbalance_warning,
         position_bias=pos_bias,
         autocorrelation=ac_report,
+        telemetry_correlation=tel_corr,
     )
 
 
@@ -2187,3 +2212,14 @@ def check_first_arm_position_bias(
             else ("Position effect detected but cancelled by balanced 50/50 schedule." if bias_warn else "Position effect within threshold.")
         ),
     }
+
+
+from .parity_gate import (  # noqa: E402,F401
+    compute_op_nmse,
+    compute_step0_logits_kl,
+    detect_moe_router_nearties,
+    evaluate_parity_from_payload,
+    evaluate_three_stage_parity,
+    parity_gate_to_json,
+    render_parity_gate_ascii,
+)

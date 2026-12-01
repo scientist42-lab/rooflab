@@ -28,7 +28,7 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, Sequence
 
 resource: Any = None
 try:
@@ -38,6 +38,10 @@ try:
 except ImportError:
     resource = None
 
+from .falsification_ledger import (
+    check_known_falsifications,
+    summarize_calibration_ledger,
+)
 from .roofline_probe import (
     NVML_FI_DEV_MEMORY_TEMP,
     detect_host_hardware,
@@ -557,27 +561,32 @@ def _check_nvidia_gpus(
                 )
             )
         elif ps == 2 or ps_lbl.upper() == "P2":
+            clk_delta = ""
+            if mem_clk is not None and max_mem_clk is not None and max_mem_clk > 0 and mem_clk < max_mem_clk:
+                drop_pct = 100.0 * (max_mem_clk - mem_clk) / max_mem_clk
+                clk_delta = f" (-{drop_pct:.1f}% vs max)"
             checks.append(
                 _make_check(
                     f"{pfx}_p2_clamp",
                     status="WARN",
                     category="nvidia_gpu",
                     title=f"{tag} P2 memory clock clamp",
-                    measured=f"P2{clk_note}",
-                    detail="CUDA Force P2 State clamps GDDR6/GDDR6X memory clock below P0 peak, cutting bandwidth-bound decode t/s.",
+                    measured=f"P2{clk_note}{clk_delta}",
+                    detail="CUDA Force P2 State clamps GDDR6/GDDR6X memory clock (clocks.mem < clocks.max.mem), cutting bandwidth-bound decode t/s.",
                     fix_cmd=f"nvidia-smi -i {idx} -q -d CLOCK  # verify P0 vs P2 under load; disable CUDA Force P2 State if clamped",
                 )
             )
         elif ps in (0, 1):
-            if mem_clk is not None and max_mem_clk is not None and max_mem_clk > 0 and mem_clk < 0.90 * max_mem_clk:
+            if mem_clk is not None and max_mem_clk is not None and max_mem_clk > 0 and mem_clk < 0.99 * max_mem_clk:
+                drop_pct = 100.0 * (max_mem_clk - mem_clk) / max_mem_clk
                 checks.append(
                     _make_check(
                         f"{pfx}_p2_clamp",
                         status="WARN",
                         category="nvidia_gpu",
                         title=f"{tag} P2 memory clock clamp",
-                        measured=f"{ps_lbl}{clk_note}",
-                        detail="Memory clock is more than 10% below maximum rated clock in active state.",
+                        measured=f"{ps_lbl}{clk_note} (-{drop_pct:.1f}% vs P0 max)",
+                        detail="Memory clock is below P0 maximum (clocks.mem < clocks.max.mem) in active state, cutting effective VRAM bandwidth.",
                         fix_cmd=f"nvidia-smi -i {idx} -q -d CLOCK,PERFORMANCE",
                     )
                 )
@@ -600,7 +609,7 @@ def _check_nvidia_gpus(
                     category="nvidia_gpu",
                     title=f"{tag} P2 memory clock clamp",
                     measured=f"{ps_lbl} (idle/low-power){clk_note}",
-                    detail="GPU is idle in low-power P-state; re-check under CUDA load to verify P0 vs P2.",
+                    detail="GPU is idle in low-power P-state; verify clocks.mem == clocks.max.mem (P0 vs P2) under active CUDA load.",
                 )
             )
 
@@ -701,6 +710,41 @@ def _check_nvidia_gpus(
                         title=f"{tag} PCIe link gen/width",
                         measured=measured,
                         detail="PCIe link negotiated at expected generation and lane width.",
+                    )
+                )
+
+            # 3b. Logits D2H tax relative to TPOT on current PCIe lane width/gen
+            from .roofline_probe import estimate_pcie_unidir_gbps
+
+            bw_h2d = estimate_pcie_unidir_gbps(p_gen, p_width, pcie_gen_max=p_gen_max, pstate=ps, fallback=13.0)
+            bw_d2h = _to_float(merged.get("pcie_d2h_gbps")) or round(bw_h2d * 0.95, 2)
+            vocab_n = _to_int(merged.get("vocab_size")) or 262144
+            ref_tpot_us = _to_float(merged.get("pred_tpot_us")) or 5000.0
+            vocab_d2h_us = (float(vocab_n) * 4.0) / (max(0.2, float(bw_d2h)) * 1000.0)
+            pct_tpot = 100.0 * vocab_d2h_us / max(1.0, float(ref_tpot_us))
+            d2h_measured = f"~{vocab_d2h_us:.1f} us ({pct_tpot:.1f}% of {ref_tpot_us:.0f} us TPOT @ {vocab_n} vocab, {bw_d2h:.2f} GB/s)"
+            has_explicit_vocab = merged.get("vocab_size") is not None
+            if (width_down or gen_down or abs_low or has_explicit_vocab) and pct_tpot > 3.0:
+                checks.append(
+                    _make_check(
+                        f"{pfx}_vocab_d2h",
+                        status="WARN",
+                        category="pcie_bus",
+                        title=f"{tag} logits D2H tax (vocab={vocab_n})",
+                        measured=d2h_measured,
+                        detail="FP32 logits D2H exceeds 3% of decode TPOT due to PCIe bandwidth/downgrade; CPU sampling stalls every token.",
+                        fix_cmd="Pass --backend-sampling (-bs) with GPU-Argmax or run `rooflab fit` to inspect model-level D2H impact.",
+                    )
+                )
+            else:
+                checks.append(
+                    _make_check(
+                        f"{pfx}_vocab_d2h",
+                        status="PASS",
+                        category="pcie_bus",
+                        title=f"{tag} logits D2H tax (vocab={vocab_n})",
+                        measured=d2h_measured,
+                        detail="FP32 logits D2H transfer stays <= 3% of decode TPOT or link runs at full lane width.",
                     )
                 )
         else:
@@ -1133,6 +1177,11 @@ def run_doctor(
     sys_root: str | Path | None = None,
     cmd_runner: Callable[..., Any] | None = None,
     out_path: str | Path | None = None,
+    check_flags: Sequence[str] | None = None,
+    kv_dtype: str | None = None,
+    proposal_text: str | None = None,
+    calibration_ledger: str | Path | None = None,
+    falsification_registry_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Run zero-root system pitfall checks across AMD UMA, NVIDIA, Apple UMA, and Linux host.
 
@@ -1224,6 +1273,63 @@ def run_doctor(
 
     checks.extend(_check_general_host(host, sys_name=sys_name, sys_base=sys_base, read_sysfs=read_sysfs))
 
+    fals_guard = check_known_falsifications(
+        flags=check_flags,
+        kv_dtype=kv_dtype,
+        proposal_text=proposal_text,
+        registry_path=falsification_registry_path,
+    )
+    if fals_guard["flagged_count"] > 0:
+        matched_ids = ", ".join(str(m["id"]) for m in fals_guard["matches"])
+        first_alt = str(fals_guard["matches"][0].get("recommended_alternative") or "")
+        checks.append(
+            _make_check(
+                "falsification_guard",
+                status="WARN",
+                category="advisor",
+                title=f"Disproven path(s) flagged: {matched_ids}",
+                measured=f"{fals_guard['flagged_count']} / {fals_guard['registry_count']} disproven rules matched",
+                detail="Empirically disproven flags or settings avoid known losses / quality regressions.",
+                fix_cmd=first_alt,
+            )
+        )
+    else:
+        checks.append(
+            _make_check(
+                "falsification_guard",
+                status="PASS",
+                category="advisor",
+                title="Known falsification registry screen",
+                measured=f"0 / {fals_guard['registry_count']} disproven rules triggered",
+                detail="Screening candidate configs against disproven optimization history prevents regressions.",
+            )
+        )
+
+    cal_summary: dict[str, Any] | None = None
+    if calibration_ledger is not None:
+        cal_summary = summarize_calibration_ledger(calibration_ledger)
+        n_cal = int(cal_summary.get("n_entries") or 0)
+        mape = cal_summary.get("mape_pct")
+        cal_status = "WARN" if (mape is not None and float(mape) > 15.0) else "PASS"
+        cal_meas = (
+            f"n={n_cal}, MAPE={mape}%, scale={cal_summary.get('calibration_scale_factor')}"
+            if n_cal > 0
+            else "n=0 entries"
+        )
+        checks.append(
+            _make_check(
+                "roofline_calibration",
+                status=cal_status,
+                category="advisor",
+                title="Roofline prediction calibration MAPE",
+                measured=cal_meas,
+                detail="Tracks predicted_us vs measured_us MAPE across hardware profiles.",
+                fix_cmd="Run rooflines with --calibration-ledger calibration.jsonl to update scale factors."
+                if cal_status == "WARN"
+                else "",
+            )
+        )
+
     counts = {"PASS": 0, "WARN": 0, "FAIL": 0, "UNKNOWN": 0}
     for chk in checks:
         counts[chk["status"]] = counts.get(chk["status"], 0) + 1
@@ -1265,6 +1371,8 @@ def run_doctor(
         },
         "checks": checks,
         "recommendations": recommendations,
+        "falsification_guard": fals_guard,
+        "calibration_summary": cal_summary,
     }
     if out_path is not None:
         write_doctor_json(report, out_path)

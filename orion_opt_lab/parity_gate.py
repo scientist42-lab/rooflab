@@ -1,0 +1,483 @@
+"""3-Stage MoE-Aware Parity Gate for Zero-Quality-Loss Kernel Verification.
+
+Pure Python >= 3.10 standard library implementation (zero external dependencies).
+Distinguishes benign 1-ULP IEEE FP associativity near-tie MoE router flips
+from genuine kernel bugs across three progressive stages:
+
+  Stage 1: Single-op NMSE vs CPU FP32 reference (<= upstream tolerance).
+  Stage 2: Teacher-forced Step-0 logits cosine / max-diff + KL(P_off || P_on).
+  Stage 3: Automatic Top-K MoE near-tie router-flip detection
+           (|logit_k - logit_{k+1}| < 1e-5) that cleanly routes to
+           |Delta PPL| <= 0.005 zero-quality-loss verification instead of
+           false-failing on benign associative rounding differences.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import re
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+PARITY_GATE_SCHEMA_VERSION = "1.0.0"
+
+
+def _clean_ascii(text: Any) -> str:
+    s = str(text).replace("\u2014", "-").replace("\u2013", "-")
+    s = re.sub(r"[\x00-\x1f\x7f]+", " ", s)
+    return s.encode("ascii", errors="replace").decode("ascii").strip()
+
+
+def _to_float_seq(vals: Sequence[Any], label: str) -> list[float]:
+    out: list[float] = []
+    for i, x in enumerate(vals):
+        v = float(x)
+        if not math.isfinite(v):
+            raise ValueError(f"Non-finite value in {label}[{i}]: {x!r}")
+        out.append(v)
+    return out
+
+
+def _dot(a: Sequence[float], b: Sequence[float]) -> float:
+    return math.fsum(x * y for x, y in zip(a, b))
+
+
+def _cosine_similarity(a: Sequence[float], b: Sequence[float]) -> float:
+    na = math.sqrt(math.fsum(x * x for x in a))
+    nb = math.sqrt(math.fsum(y * y for y in b))
+    if na <= 0.0 and nb <= 0.0:
+        return 1.0
+    if na <= 0.0 or nb <= 0.0:
+        return 0.0
+    cos = _dot(a, b) / (na * nb)
+    return max(-1.0, min(1.0, cos))
+
+
+def _log_softmax(logits: Sequence[float]) -> list[float]:
+    if not logits:
+        raise ValueError("Logits vector must be non-empty")
+    m = max(logits)
+    shifted = [x - m for x in logits]
+    lse = math.log(math.fsum(math.exp(v) for v in shifted))
+    return [v - lse for v in shifted]
+
+
+def compute_op_nmse(
+    ref_fp32: Sequence[float],
+    cand: Sequence[float],
+    *,
+    name: str = "op",
+    upstream: Sequence[float] | None = None,
+    upstream_nmse: float | None = None,
+    margin_factor: float = 1.05,
+    abs_floor_nmse: float = 1e-6,
+) -> dict[str, Any]:
+    """Check Stage-1 single-op NMSE against CPU FP32 reference and upstream kernel."""
+    ref = _to_float_seq(ref_fp32, f"{name}.ref_fp32")
+    got = _to_float_seq(cand, f"{name}.cand")
+    if not ref or len(ref) != len(got):
+        raise ValueError(f"{name}: ref_fp32 and cand must have equal non-zero lengths")
+
+    ref_sq = math.fsum(r * r for r in ref)
+    diffs = [g - r for r, g in zip(ref, got)]
+    err_sq = math.fsum(d * d for d in diffs)
+    denom = ref_sq if ref_sq > 1e-30 else 1.0
+    nmse = err_sq / denom
+    max_abs = max(abs(d) for d in diffs)
+    cos = _cosine_similarity(ref, got)
+
+    up_nmse: float | None = float(upstream_nmse) if upstream_nmse is not None else None
+    if upstream is not None:
+        up = _to_float_seq(upstream, f"{name}.upstream")
+        if len(up) != len(ref):
+            raise ValueError(f"{name}: upstream length {len(up)} != ref length {len(ref)}")
+        up_err = math.fsum((u - r) ** 2 for r, u in zip(ref, up))
+        up_nmse = up_err / denom
+    if up_nmse is not None and not math.isfinite(up_nmse):
+        raise ValueError(f"{name}: upstream_nmse must be finite")
+
+    margin = max(1.0, float(margin_factor))
+    floor = max(0.0, float(abs_floor_nmse))
+    tol = max(floor, (up_nmse * margin) if up_nmse is not None else floor)
+    passed = bool(nmse <= tol)
+
+    return {
+        "name": _clean_ascii(name),
+        "n_elems": len(ref),
+        "nmse": float(nmse),
+        "upstream_nmse": float(up_nmse) if up_nmse is not None else None,
+        "threshold_nmse": float(tol),
+        "max_abs_diff": float(max_abs),
+        "cosine_similarity": round(cos, 8),
+        "passed": passed,
+    }
+
+
+def compute_step0_logits_kl(
+    logits_off: Sequence[float],
+    logits_on: Sequence[float],
+    *,
+    prompt_id: str = "prompt_0",
+    kl_tol: float = 1e-4,
+    max_diff_tol: float | None = None,
+) -> dict[str, Any]:
+    """Compute Stage-2 teacher-forced Step-0 logits parity & KL(P_off || P_on)."""
+    v_off = _to_float_seq(logits_off, f"{prompt_id}.logits_off")
+    v_on = _to_float_seq(logits_on, f"{prompt_id}.logits_on")
+    if not v_off or len(v_off) != len(v_on):
+        raise ValueError(f"{prompt_id}: logits_off and logits_on must have equal non-zero lengths")
+
+    log_p = _log_softmax(v_off)
+    log_q = _log_softmax(v_on)
+    kl_pq = max(0.0, math.fsum(math.exp(lp) * (lp - lq) for lp, lq in zip(log_p, log_q)))
+    kl_qp = max(0.0, math.fsum(math.exp(lq) * (lq - lp) for lp, lq in zip(log_p, log_q)))
+
+    top1_off = max(range(len(v_off)), key=lambda idx: v_off[idx])
+    top1_on = max(range(len(v_on)), key=lambda idx: v_on[idx])
+    max_abs = max(abs(a - b) for a, b in zip(v_off, v_on))
+    cos = _cosine_similarity(v_off, v_on)
+
+    kl_ok = bool(kl_pq <= float(kl_tol))
+    diff_ok = True if max_diff_tol is None else bool(max_abs <= float(max_diff_tol))
+    return {
+        "prompt_id": _clean_ascii(prompt_id),
+        "vocab_n": len(v_off),
+        "kl_off_to_on": float(kl_pq),
+        "kl_on_to_off": float(kl_qp),
+        "kl_tol": float(kl_tol),
+        "max_abs_logit_diff": float(max_abs),
+        "cosine_similarity": round(cos, 8),
+        "top1_off": int(top1_off),
+        "top1_on": int(top1_on),
+        "top1_match": bool(top1_off == top1_on),
+        "passed": bool(kl_ok and diff_ok),
+    }
+
+
+def detect_moe_router_nearties(
+    router_events: Sequence[Mapping[str, Any]],
+    *,
+    default_top_k: int = 8,
+    eps: float = 1e-5,
+) -> dict[str, Any]:
+    """Detect Top-K MoE boundary near-ties (|logit_k - logit_{k+1}| < eps) across layers/tokens."""
+    tol = max(0.0, float(eps))
+    analyzed: list[dict[str, Any]] = []
+    near_tie_count = 0
+    router_flip_count = 0
+    explained_flips = 0
+    unexplained_flips = 0
+    min_margin: float | None = None
+
+    for idx, ev in enumerate(router_events):
+        layer = int(ev.get("layer", idx))
+        token_pos = int(ev.get("token_pos", 0))
+        top_k = max(1, int(ev.get("top_k", default_top_k)))
+        raw_logits = ev.get("logits_off", ev.get("logits"))
+        if raw_logits is None:
+            raise ValueError(f"router_events[{idx}] missing 'logits' / 'logits_off'")
+        logits_off = _to_float_seq(raw_logits, f"router_events[{idx}].logits_off")
+        if len(logits_off) <= top_k:
+            raise ValueError(f"router_events[{idx}] has {len(logits_off)} experts <= top_k={top_k}")
+
+        ranked_off = sorted(enumerate(logits_off), key=lambda pair: (-pair[1], pair[0]))
+        kth_val = ranked_off[top_k - 1][1]
+        k1_val = ranked_off[top_k][1]
+        margin = abs(kth_val - k1_val)
+        is_near_tie = bool(margin < tol)
+        if min_margin is None or margin < min_margin:
+            min_margin = margin
+
+        ids_off_raw = ev.get("selected_off", ev.get("ids_off"))
+        ids_off = [int(x) for x in ids_off_raw] if ids_off_raw is not None else [p[0] for p in ranked_off[:top_k]]
+
+        ids_on_raw = ev.get("selected_on", ev.get("ids_on"))
+        if ids_on_raw is not None:
+            ids_on = [int(x) for x in ids_on_raw]
+        elif ev.get("logits_on") is not None:
+            logits_on = _to_float_seq(ev["logits_on"], f"router_events[{idx}].logits_on")
+            ranked_on = sorted(enumerate(logits_on), key=lambda pair: (-pair[1], pair[0]))
+            ids_on = [p[0] for p in ranked_on[:top_k]]
+        else:
+            ids_on = list(ids_off)
+
+        flipped = bool(set(ids_off) != set(ids_on) or ids_off != ids_on or ev.get("router_flipped", False))
+        if is_near_tie:
+            near_tie_count += 1
+        if flipped:
+            router_flip_count += 1
+            if is_near_tie:
+                explained_flips += 1
+            else:
+                unexplained_flips += 1
+
+        analyzed.append(
+            {
+                "layer": layer,
+                "token_pos": token_pos,
+                "top_k": top_k,
+                "kth_expert_id": int(ranked_off[top_k - 1][0]),
+                "k1_expert_id": int(ranked_off[top_k][0]),
+                "boundary_margin": float(margin),
+                "near_tie": is_near_tie,
+                "ids_off": ids_off,
+                "ids_on": ids_on,
+                "router_flipped": flipped,
+            }
+        )
+
+    return {
+        "n_events": len(analyzed),
+        "eps": tol,
+        "near_tie_detected": bool(near_tie_count > 0),
+        "near_tie_count": near_tie_count,
+        "router_flip_count": router_flip_count,
+        "explained_flips": explained_flips,
+        "unexplained_flips": unexplained_flips,
+        "min_boundary_margin": float(min_margin) if min_margin is not None else None,
+        "affected_layers": sorted({int(e["layer"]) for e in analyzed if e["near_tie"]}),
+        "events": analyzed,
+    }
+
+
+def evaluate_three_stage_parity(
+    *,
+    op_checks: Sequence[Mapping[str, Any]] | None = None,
+    step0_checks: Sequence[Mapping[str, Any]] | None = None,
+    router_events: Sequence[Mapping[str, Any]] | None = None,
+    token_exact_match: bool | None = None,
+    ppl_off: float | None = None,
+    ppl_on: float | None = None,
+    nmse_margin_factor: float = 1.05,
+    abs_floor_nmse: float = 1e-6,
+    kl_tol: float = 1e-4,
+    router_tie_eps: float = 1e-5,
+    ppl_tol: float = 0.005,
+    top_k: int = 8,
+) -> dict[str, Any]:
+    """Run unified 3-stage MoE-aware parity evaluation and return structured verdict."""
+    stage1_results: list[dict[str, Any]] = []
+    for idx, item in enumerate(op_checks or ()):
+        stage1_results.append(
+            compute_op_nmse(
+                item["ref_fp32"],
+                item["cand"],
+                name=str(item.get("name", f"op_{idx}")),
+                upstream=item.get("upstream"),
+                upstream_nmse=item.get("upstream_nmse"),
+                margin_factor=float(item.get("margin_factor", nmse_margin_factor)),
+                abs_floor_nmse=float(item.get("abs_floor_nmse", abs_floor_nmse)),
+            )
+        )
+    stage1_pass = all(r["passed"] for r in stage1_results)
+
+    stage2_results: list[dict[str, Any]] = []
+    for idx, item in enumerate(step0_checks or ()):
+        stage2_results.append(
+            compute_step0_logits_kl(
+                item["logits_off"],
+                item["logits_on"],
+                prompt_id=str(item.get("prompt_id", f"prompt_{idx}")),
+                kl_tol=float(item.get("kl_tol", kl_tol)),
+                max_diff_tol=item.get("max_diff_tol"),
+            )
+        )
+    stage2_kl_pass = all(r["passed"] for r in stage2_results)
+    stage2_top1_all_match = all(r["top1_match"] for r in stage2_results)
+
+    stage3_router = detect_moe_router_nearties(
+        router_events or (),
+        default_top_k=top_k,
+        eps=router_tie_eps,
+    )
+
+    ppl_delta: float | None = None
+    ppl_pass: bool | None = None
+    if ppl_off is not None and ppl_on is not None:
+        po = float(ppl_off)
+        pn = float(ppl_on)
+        if not (math.isfinite(po) and math.isfinite(pn)):
+            raise ValueError("ppl_off and ppl_on must be finite numbers")
+        ppl_delta = round(pn - po, 6)
+        ppl_pass = bool(abs(pn - po) <= float(ppl_tol))
+
+    has_mismatch = (
+        (token_exact_match is False)
+        or (not stage2_top1_all_match)
+        or (stage3_router["router_flip_count"] > 0)
+    )
+    explained_near_tie = bool(
+        stage3_router["near_tie_detected"] and stage3_router["unexplained_flips"] == 0
+    )
+
+    routed_to_ppl = False
+    stage_failed: str | None = None
+    if not stage1_pass:
+        verdict = "FAIL_OP_NMSE"
+        passed = False
+        stage_failed = "stage1_op_nmse"
+        summary = "Stage-1 single-op NMSE vs CPU FP32 exceeded upstream tolerance."
+    elif stage3_router["unexplained_flips"] > 0:
+        verdict = "FAIL_UNEXPLAINED_ROUTER_FLIP"
+        passed = False
+        stage_failed = "stage3_moe_router"
+        summary = (
+            f"Detected {stage3_router['unexplained_flips']} MoE router flip(s) with margin "
+            f">= {float(router_tie_eps):.1e} (not attributable to near-tie rounding)."
+        )
+    elif not stage2_kl_pass:
+        verdict = "FAIL_STEP0_LOGITS"
+        passed = False
+        stage_failed = "stage2_step0_logits"
+        summary = f"Stage-2 Step-0 KL(P_off || P_on) exceeded kl_tol={float(kl_tol):.1e}."
+    elif has_mismatch and explained_near_tie:
+        routed_to_ppl = True
+        if ppl_pass is True:
+            verdict = "ROUTED_TO_PPL_PASS"
+            passed = True
+            summary = (
+                f"MoE Top-K near-tie (<{float(router_tie_eps):.1e} at layer(s) "
+                f"{stage3_router['affected_layers']}) triggered router flip; "
+                f"|Delta PPL|={abs(ppl_delta):.5f} <= {float(ppl_tol):.3f} verified ZERO quality loss."
+            )
+        elif ppl_pass is False:
+            verdict = "FAIL_PPL_DRIFT"
+            passed = False
+            stage_failed = "stage3_ppl_gate"
+            summary = (
+                f"Near-tie router flip escalated to PPL gate and FAILED: "
+                f"|Delta PPL|={abs(ppl_delta):.5f} > {float(ppl_tol):.3f}."
+            )
+        else:
+            verdict = "NEEDS_PPL_VERIFICATION"
+            passed = False
+            stage_failed = "stage3_ppl_required"
+            summary = (
+                f"MoE Top-K near-tie (<{float(router_tie_eps):.1e}) detected; run "
+                f"|Delta PPL| <= {float(ppl_tol):.3f} verification to certify zero quality loss."
+            )
+    elif has_mismatch:
+        verdict = "FAIL_TOKEN_MISMATCH"
+        passed = False
+        stage_failed = "stage2_step0_logits"
+        summary = "Token or Top-1 mismatch without an explained near-tie router boundary."
+    elif ppl_pass is False:
+        verdict = "FAIL_PPL_DRIFT"
+        passed = False
+        stage_failed = "stage3_ppl_gate"
+        summary = f"|Delta PPL|={abs(ppl_delta):.5f} > {float(ppl_tol):.3f}."
+    else:
+        verdict = "PASS_EXACT"
+        passed = True
+        summary = "All parity stages passed cleanly with zero unexplained divergence."
+
+    max_nmse = max((r["nmse"] for r in stage1_results), default=0.0)
+    max_kl = max((r["kl_off_to_on"] for r in stage2_results), default=0.0)
+
+    return {
+        "schema_version": PARITY_GATE_SCHEMA_VERSION,
+        "verdict": verdict,
+        "passed": passed,
+        "routed_to_ppl": routed_to_ppl,
+        "stage_failed": stage_failed,
+        "summary": summary,
+        "thresholds": {
+            "nmse_margin_factor": float(nmse_margin_factor),
+            "abs_floor_nmse": float(abs_floor_nmse),
+            "kl_tol": float(kl_tol),
+            "router_tie_eps": float(router_tie_eps),
+            "ppl_tol": float(ppl_tol),
+            "top_k": int(top_k),
+        },
+        "stage1_op_nmse": {
+            "n_ops": len(stage1_results),
+            "passed": stage1_pass,
+            "max_nmse": float(max_nmse),
+            "ops": stage1_results,
+        },
+        "stage2_step0_logits": {
+            "n_prompts": len(stage2_results),
+            "kl_passed": stage2_kl_pass,
+            "top1_all_match": stage2_top1_all_match,
+            "token_exact_match": token_exact_match,
+            "max_kl": float(max_kl),
+            "prompts": stage2_results,
+        },
+        "stage3_moe_router_and_ppl": {
+            **stage3_router,
+            "ppl_off": float(ppl_off) if ppl_off is not None else None,
+            "ppl_on": float(ppl_on) if ppl_on is not None else None,
+            "delta_ppl": ppl_delta,
+            "abs_delta_ppl": round(abs(ppl_delta), 6) if ppl_delta is not None else None,
+            "ppl_passed": ppl_pass,
+        },
+    }
+
+
+def evaluate_parity_from_payload(payload: Mapping[str, Any], **overrides: Any) -> dict[str, Any]:
+    """Convenience adapter accepting a JSON payload dict with optional CLI threshold overrides."""
+    kwargs: dict[str, Any] = {
+        "op_checks": payload.get("op_checks") or payload.get("ops") or (),
+        "step0_checks": payload.get("step0_checks") or payload.get("step0_logits") or (),
+        "router_events": payload.get("router_events") or payload.get("moe_router_events") or (),
+        "token_exact_match": payload.get("token_exact_match"),
+        "ppl_off": payload.get("ppl_off"),
+        "ppl_on": payload.get("ppl_on"),
+    }
+    for key in ("nmse_margin_factor", "abs_floor_nmse", "kl_tol", "router_tie_eps", "ppl_tol", "top_k"):
+        if overrides.get(key) is not None:
+            kwargs[key] = overrides[key]
+        elif payload.get(key) is not None:
+            kwargs[key] = payload[key]
+    return evaluate_three_stage_parity(**kwargs)
+
+
+def parity_gate_to_json(report: Mapping[str, Any]) -> str:
+    """Serialize 3-stage parity report as strict finite JSON (allow_nan=False)."""
+    return json.dumps(report, indent=2, allow_nan=False) + "\n"
+
+
+def render_parity_gate_ascii(report: Mapping[str, Any], *, max_width: int = 78) -> str:
+    """Render concise pure-ASCII 3-Stage MoE-Aware Parity Gate table (<= 78 cols)."""
+    w = max(64, min(78, int(max_width)))
+    inner = w - 4
+    bar = "+" + "-" * (w - 2) + "+"
+
+    def _row(txt: str) -> str:
+        c = _clean_ascii(txt)
+        if len(c) > inner:
+            c = c[: inner - 3] + "..."
+        return f"| {c:<{inner}} |"
+
+    s1 = report.get("stage1_op_nmse") or {}
+    s2 = report.get("stage2_step0_logits") or {}
+    s3 = report.get("stage3_moe_router_and_ppl") or {}
+    status = "PASS" if report.get("passed") else "FAIL"
+    lines = [
+        bar,
+        _row(f"ORION 3-STAGE MOE PARITY GATE | {status}: {report.get('verdict', 'UNKNOWN')}"),
+        bar,
+        _row(
+            f"Stage 1 (Op NMSE) : ops={s1.get('n_ops', 0)} pass={s1.get('passed')} "
+            f"max_nmse={float(s1.get('max_nmse') or 0.0):.2e}"
+        ),
+        _row(
+            f"Stage 2 (Step-0)  : prompts={s2.get('n_prompts', 0)} kl_pass={s2.get('kl_passed')} "
+            f"max_KL={float(s2.get('max_kl') or 0.0):.2e}"
+        ),
+        _row(
+            f"Stage 3 (MoE Tie) : events={s3.get('n_events', 0)} ties={s3.get('near_tie_count', 0)} "
+            f"flips={s3.get('router_flip_count', 0)} unexp={s3.get('unexplained_flips', 0)}"
+        ),
+    ]
+    if s3.get("delta_ppl") is not None:
+        lines.append(
+            _row(
+                f"PPL Verification  : off={s3.get('ppl_off')} on={s3.get('ppl_on')} "
+                f"delta={float(s3.get('delta_ppl')):+.5f} pass={s3.get('ppl_passed')}"
+            )
+        )
+    lines.append(_row(f"Note: {report.get('summary', '')}"))
+    lines.append(bar)
+    return "\n".join(lines) + "\n"

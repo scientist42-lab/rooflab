@@ -144,7 +144,18 @@ def find_nvcc() -> str | None:
     found = shutil.which("nvcc")
     if found:
         return found
-    for cand in ("/opt/cuda/bin/nvcc", "/usr/local/cuda/bin/nvcc"):
+    for env_key in ("CUDA_HOME", "CUDA_PATH"):
+        cuda_dir = os.environ.get(env_key, "").strip()
+        if cuda_dir:
+            env_cand = Path(cuda_dir) / "bin" / "nvcc"
+            if env_cand.is_file():
+                return str(env_cand)
+    candidates = [
+        "/opt/cuda/bin/nvcc",
+        "/usr/local/cuda/bin/nvcc",
+        str(Path.home() / "ai-stack" / "inference" / ".cuda12" / "bin" / "nvcc"),
+    ]
+    for cand in candidates:
         if Path(cand).is_file():
             return cand
     return None
@@ -181,19 +192,44 @@ def find_cxx() -> str | None:
     return None
 
 
+def _first_visible_cuda_selector() -> str | None:
+    """Return the first GPU selector from CUDA_VISIBLE_DEVICES when explicitly pinned."""
+    raw = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
+    if not raw:
+        return None
+    first = raw.split(",")[0].strip()
+    if not first or first in ("-1", "NoDevFiles", "void"):
+        return None
+    return first
+
+
 def detect_cuda_arch() -> str | None:
     """Detect local NVIDIA GPU compute capability as 'sm_XX' via nvidia-smi."""
     if not shutil.which("nvidia-smi"):
         return None
+    selector = _first_visible_cuda_selector()
+    cmd = ["nvidia-smi"]
+    if selector is not None:
+        cmd.extend(["-i", selector])
+    cmd.extend(["--query-gpu=compute_cap", "--format=csv,noheader"])
     try:
         res = subprocess.run(
-            ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"],
+            cmd,
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=3,
             check=False,
         )
+        if (res.returncode != 0 or not res.stdout.strip()) and selector is not None:
+            res = subprocess.run(
+                ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
         if res.returncode == 0 and res.stdout.strip():
             first = res.stdout.strip().splitlines()[0].strip()
             digits = first.replace(".", "")

@@ -1,0 +1,96 @@
+{
+  "schema_version": "1.0.0",
+  "entries": [
+    {
+      "id": "FALS-ENTROPY-GGUF-Q4Q5",
+      "category": "weight_compression",
+      "status": "DISPROVEN",
+      "title": "Lossless GPU entropy compression of Q4/Q5 GGUF weights",
+      "match_keywords": [
+        "weight_entropy",
+        "huffman_q4",
+        "ans_q4",
+        "zstd_weights",
+        "lossless_weight_compression"
+      ],
+      "trigger_rules": {
+        "max_realistic_saving_pct": 20.0
+      },
+      "measured_evidence": "Empirical Shannon entropy audit across Q4_K_M/Q4_0 weights yields <4% ideal / <1% realistic GPU saving (Qwen3.8-27B Q4_K_M: 3.98% ideal, 0.03% realistic; Gemma-4-26B Q4_0: 7.52% realistic), far below the 20% minimum needed to amortize GPU entropy decode overhead.",
+      "recommended_alternative": "Use Speculative Decoding (MTP, DFlash, suffix N-gram) or register-level Megakernel fusion."
+    },
+    {
+      "id": "FALS-DENSE-LAYERSKIP-SPEC",
+      "category": "speculative_decoding",
+      "status": "DISPROVEN",
+      "title": "Training-free Dense layer-skip or LoopSpec self-speculation",
+      "match_keywords": [
+        "layer_skip",
+        "early_exit_spec",
+        "loopspec",
+        "w7_loopspec",
+        "self_speculation_untrained"
+      ],
+      "trigger_rules": {
+        "speedup_lt": 1.0
+      },
+      "measured_evidence": "Pretrained Dense layer-skipping without LayerSkip fine-tuning and training-free LoopSpec yield <1.0x end-to-end throughput due to low draft acceptance and verify overhead.",
+      "recommended_alternative": "Use trained external/MTP/DFlash drafters, zero-overhead N-gram/suffix draft, or offline-merged domain LoRA drafters."
+    },
+    {
+      "id": "FALS-RUNTIME-LORA-DRAFT",
+      "category": "speculative_decoding",
+      "status": "DISPROVEN",
+      "title": "Runtime --lora-draft evaluation on latency-sensitive decode",
+      "match_flags": [
+        "--lora-draft"
+      ],
+      "match_keywords": [
+        "lora_draft",
+        "runtime_lora_draft"
+      ],
+      "measured_evidence": "Runtime --lora-draft adds -14% to -18% per-step dispatch and LoRA multiply latency compared to offline adapter merging.",
+      "recommended_alternative": "Merge domain LoRA into the drafter GGUF weights offline with llama-export-lora for 0.000 ms runtime tax."
+    },
+    {
+      "id": "FALS-KV-Q4_0-QUALITY",
+      "category": "kv_cache",
+      "status": "DISPROVEN",
+      "title": "Unqualified q4_0 KV cache quantization for zero-loss serving",
+      "match_kv_dtypes": [
+        "q4_0",
+        "q4_1"
+      ],
+      "match_keywords": [
+        "kv_q4_0",
+        "cache_type_q4_0"
+      ],
+      "measured_evidence": "q4_0 KV cache degrades long-context NoLiMa accuracy by -4.2 percentage points relative to f16 baseline.",
+      "recommended_alternative": "Use f16 KV for strict bit-exact baselines or benchmarked q8_0 KV where VRAM capacity requires compression."
+    },
+    {
+      "id": "FALS-L2-PROBE-LDG-POISON",
+      "category": "cuda_microbench",
+      "status": "DISPROVEN",
+      "title": "Measuring L2 cache bandwidth using __ldg() read-only loads",
+      "match_keywords": [
+        "l2_probe_ldg",
+        "__ldg"
+      ],
+      "measured_evidence": "__ldg() compiles to ld.global.nc and hits L1 data/texture cache, inflating apparent L2 bandwidth to ~7.7 TB/s instead of true L2 bandwidth (~2.2 TB/s via __ldcg).",
+      "recommended_alternative": "Use separate 3-path probes: __ldg (L1+L2), __ldcg (L2-only), and __ldcs (streaming VRAM evict-first)."
+    },
+    {
+      "id": "FALS-MOE-1ULP-PARITY-FAIL",
+      "category": "verification",
+      "status": "DISPROVEN",
+      "title": "Strict token-only parity rejection on benign 1-ULP MoE near-tie router flips",
+      "match_keywords": [
+        "strict_token_only_moe_parity",
+        "ignore_neartie_router_flip"
+      ],
+      "measured_evidence": "Reordering associative FP reductions inside fused MoE kernels can flip expert choice when |logit_k - logit_{k+1}| < 1e-5 (e.g. Layer 8) with |Delta PPL| <= 0.005 zero quality loss.",
+      "recommended_alternative": "Run 3-stage MoE-aware parity-gate (op NMSE + Step-0 KL + near-tie router-flip detection routing to |Delta PPL| <= 0.005)."
+    }
+  ]
+}

@@ -434,6 +434,246 @@ class TestSassAndAmdgcnAuditor(unittest.TestCase):
                 rc_err = cli.main(["cuda-bench", "sass-audit"])
             self.assertEqual(rc_err, 2)
 
+    def test_sass_instruction_mix_audit_and_ratios(self) -> None:
+        mix_sass = """
+\tcode for sm_86
+\t\tFunction : _Z22test_mixed_kernel_sm86PKvPf
+\t/*0000*/                   IMAD.MOV.U32 R1, RZ, RZ, c[0x0][0x28] ;
+\t/*0010*/                   FFMA.FTZ R4, R2, R3, R4 ;
+\t/*0020*/              @PT  DFMA R6, R8, R10, R6 ;
+\t/*0030*/                   HFMA2 R12, R14, R16, R12 ;
+\t/*0040*/                   IDP.4A.S8.S8 R18, R20, R22, R18 ;
+\t/*0050*/                   HMMA.16816.F32 R24, R26, R28, R24 ;
+\t/*0060*/                   IMMA.16832.S8.S8 R30, R32, R34, R30 ;
+\t/*0070*/                   FADD.FTZ R4, R4, R5 ;
+\t/*0080*/                   DADD R6, R6, R8 ;
+\t/*0090*/                   HADD2.F32 R12, R12, R14 ;
+\t/*00a0*/                   IADD R1, R1, 0x4 ;
+\t/*00b0*/                   IADD3.X R2, R2, R3, RZ ;
+\t/*00c0*/                   FMUL.FTZ R4, R4, R5 ;
+\t/*00d0*/                   DMUL R6, R6, R8 ;
+\t/*00e0*/                   HMUL2 R12, R12, R14 ;
+\t/*00f0*/                   IMUL R2, R2, 0x10 ;
+\t/*0100*/                   SHFL.BFLY PT, R4, R4, 0x10, 0x1f ;
+\t/*0110*/             @!PT  SHFL.BFLY PT, R4, R4, 0x8, 0x1f ;
+\t/*0120*/                   PRMT R5, R4, 0x3210, RZ ;
+\t/*0130*/                   LOP3.LUT R6, R6, 0xf0, RZ, 0xc0, !PT ;
+\t/*0140*/                   MOV R7, R4 ;
+\t/*0150*/                   EXIT ;
+
+\t\tFunction : _Z20test_zero_ops_kernelv
+\t/*0000*/                   NOP ;
+\t/*0010*/                   EXIT ;
+"""
+        parsed = cuda_microbench.parse_cuobjdump_sass(mix_sass)
+        k = parsed["_Z22test_mixed_kernel_sm86PKvPf"]
+        self.assertEqual(k["fma_ops"], 6)
+        self.assertEqual(k["unfused_add_ops"], 5)
+        self.assertEqual(k["unfused_mul_ops"], 4)
+        self.assertEqual(k["shfl_ops"], 2)
+        self.assertEqual(k["data_move_overhead_ops"], 5)
+        # fma_efficiency_ratio = 6 / (6 + 5 + 4) = 0.4
+        self.assertAlmostEqual(k["fma_efficiency_ratio"], 0.4, places=4)
+        # compute_ops = FFMA(1)+DFMA(1)+HFMA2(1)+IDP4A(1)+HMMA(1)+IMMA(1)+FADD(1)+HADD2(1)+FMUL(1)+HMUL2(1) = 10; shfl=2 -> 5.0
+        self.assertEqual(k["compute_ops"], 10)
+        self.assertAlmostEqual(k["compute_to_shuffle_ratio"], 5.0, places=4)
+
+        z = parsed["_Z20test_zero_ops_kernelv"]
+        self.assertEqual(z["fma_ops"], 0)
+        self.assertEqual(z["fma_efficiency_ratio"], 0.0)
+        self.assertEqual(z["compute_to_shuffle_ratio"], 0.0)
+
+        rep = cuda_microbench.analyze_sass_hot_windows(list(parsed.values()), arch="sm_86", top_k=2)
+        mix_rep = [row for row in rep["all_kernels"] if "test_mixed_kernel" in row["name"]][0]
+        self.assertEqual(mix_rep["fma_ops"], 6)
+        self.assertEqual(mix_rep["unfused_add_ops"], 5)
+        self.assertEqual(mix_rep["unfused_mul_ops"], 4)
+        self.assertEqual(mix_rep["data_move_overhead_ops"], 5)
+        self.assertEqual(mix_rep["shfl_ops"], 2)
+        self.assertAlmostEqual(mix_rep["fma_efficiency_ratio"], 0.4, places=4)
+        self.assertAlmostEqual(mix_rep["compute_to_shuffle_ratio"], 5.0, places=4)
+
+    def test_layer_probe_cu_gen_parser_couplings_and_cli_offline(self) -> None:
+        cu_src = cuda_microbench.generate_layer_probe_cu()
+        self.assertIn("cudaOccupancyMaxActiveBlocksPerMultiprocessor", cu_src)
+        self.assertIn("probe_atomic_barrier_kernel", cu_src)
+        self.assertIn("max_spin_cycles", cu_src)
+        self.assertIn("__ldg(", cu_src)
+        self.assertIn("__ldcg(", cu_src)
+        self.assertIn("__ldcs(", cu_src)
+        self.assertIn("--warmup-only", cu_src)
+        self.assertIn("l2_sweep_curve", cu_src)
+        self.assertIn("l1_l2_ldg_curve", cu_src)
+        self.assertIn("kernel_us", cu_src)
+        self.assertIn("passes", cu_src)
+        self.assertNotIn("\u2014", cu_src)
+        self.assertNotIn("\u2013", cu_src)
+
+        sample_probe = {
+            "mode": "layer_probe",
+            "gpu_name": "NVIDIA GeForce RTX 3090",
+            "cc_major": 8,
+            "cc_minor": 6,
+            "sm_count": 82,
+            "l2_hw_mb": 6.0,
+            "smem_per_sm_bytes": 102400,
+            "smem_optin_bytes": 101376,
+            "vram_total_mib": 24576.0,
+            "vram_free_mib": 24200.0,
+            "nominal_sm_ghz": 1.695,
+            "measured_sm_ghz": 1.875,
+            "cycles_fma_per_op": 0.25,
+            "cycles_add_shfl_per_op": 0.62,
+            "alpha_fma_vs_add_shfl": 2.48,
+            "max_co_resident_blocks": 1312,
+            "L1_bw_gbps": 7680.0,
+            "L1_cliff_mb": 0.125,
+            "L2_cliff_mb": 5.8,
+            "L2_bw_gbps": 2840.0,
+            "vram_stream_gbps": 883.2,
+            "vram_stream_ldg_gbps": 881.5,
+            "vram_stream_ldcs_gbps": 885.4,
+            "cache_paths": {
+                "ldg_l1_l2": {"peak_gbps": 7680.0, "cliff_mb": 0.125, "stream_gbps": 881.5},
+                "ldcg_l2_only": {"peak_gbps": 2840.0, "cliff_mb": 5.8, "stream_gbps": 883.2},
+                "ldcs_streaming": {"stream_gbps": 885.4, "ws_2mb_gbps": 892.0},
+            },
+            "cuda_graph_launch_overhead_us": 2.4,
+            "cuda_graph_us_per_node": 0.42,
+            "atomic_grid_barrier_us": 1.85,
+            "barrier_safe_grid": 82,
+            "barrier_max_blocks_per_sm": 8,
+            "barrier_timed_out": False,
+            "threadfence_us": 0.085,
+            "pcie_d2h_gbps": 3.12,
+            "pcie_h2d_gbps": 3.05,
+            "pcie_logits_1mb_d2h_us": 336.1,
+            "occupancy_matrix": [
+                {"profile": "low_reg", "regs": 20, "local_bytes": 0, "smem_bytes": 0, "blocks_per_sm_128": 12, "blocks_per_sm_256": 6, "grid_blocks_128": 984, "grid_blocks_256": 492},
+                {"profile": "low_reg", "regs": 20, "local_bytes": 0, "smem_bytes": 65536, "blocks_per_sm_128": 1, "blocks_per_sm_256": 1, "grid_blocks_128": 82, "grid_blocks_256": 82},
+                {"profile": "med_reg", "regs": 56, "local_bytes": 0, "smem_bytes": 0, "blocks_per_sm_128": 8, "blocks_per_sm_256": 4, "grid_blocks_128": 656, "grid_blocks_256": 328},
+                {"profile": "high_reg", "regs": 96, "local_bytes": 0, "smem_bytes": 0, "blocks_per_sm_128": 4, "blocks_per_sm_256": 2, "grid_blocks_128": 328, "grid_blocks_256": 164},
+            ],
+            "l2_sweep_curve": [
+                {"ws_mb": 2.0, "gbps": 2840.0, "passes": 512, "kernel_us": 378.15},
+                {"ws_mb": 8.0, "gbps": 910.0, "passes": 128, "kernel_us": 1179.91},
+            ],
+        }
+        stdout_txt = "noise line\n" + json.dumps(sample_probe) + "\n"
+        rep = cuda_microbench.parse_layer_probe_stdout(stdout_txt)
+        self.assertTrue(rep["ok"])
+        self.assertAlmostEqual(rep["l2_sweep_curve"][0]["kernel_us"], 378.15, places=2)
+        pv = rep["probe_vector"]
+        self.assertAlmostEqual(pv["alpha_fma_vs_add_shfl"], 2.48, places=2)
+        self.assertAlmostEqual(pv["L2_cliff_mb"], 5.8, places=2)
+        self.assertAlmostEqual(pv["vram_stream_gbps"], 883.2, places=1)
+        self.assertAlmostEqual(pv["pcie_d2h_gbps"], 3.12, places=2)
+        couplings = rep["cross_layer_couplings"]["couplings"]
+        self.assertIn("regs_to_occupancy_to_vram_bw", couplings)
+        self.assertIn("smem_to_co_residency_and_spills", couplings)
+        self.assertIn("batch_b_to_moe_mmvq_mmq_and_pcie_d2h", couplings)
+        self.assertIn("graph_cap_to_gpu_starvation", couplings)
+        self.assertEqual(couplings["smem_to_co_residency_and_spills"]["single_block_cliff_bytes"], 65536)
+        b8 = [x for x in couplings["batch_b_to_moe_mmvq_mmq_and_pcie_d2h"]["batch_sweep"] if x["batch_size"] == 8][0]
+        self.assertGreater(b8["est_pcie_d2h_us"], 2000.0)
+
+        with tempfile.TemporaryDirectory() as td:
+            log_p = Path(td) / "lp.log"
+            out_p = Path(td) / "lp.json"
+            log_p.write_text(stdout_txt, encoding="utf-8")
+
+            buf_json = io.StringIO()
+            with redirect_stdout(buf_json):
+                rc = cli.main(["cuda-bench", "layer-probe", "--parse-log", str(log_p), "--json", "--out", str(out_p)])
+            self.assertEqual(rc, 0)
+            parsed_cli = json.loads(buf_json.getvalue())
+            self.assertEqual(parsed_cli["probe_vector"]["max_co_resident_blocks"], 1312)
+            self.assertTrue(out_p.is_file())
+
+            buf_ascii = io.StringIO()
+            with redirect_stdout(buf_ascii):
+                rc_txt = cli.main(["cuda-bench", "layer-probe", "--parse-log", str(log_p)])
+            self.assertEqual(rc_txt, 0)
+            ascii_out = buf_ascii.getvalue()
+            self.assertNotIn("\u2014", ascii_out)
+            self.assertNotIn("\u2013", ascii_out)
+            for line in ascii_out.splitlines():
+                self.assertLessEqual(len(line), 78)
+
+    def test_run_layer_probe_multipass_iter_lats_offline(self) -> None:
+        from unittest import mock
+
+        sample_probe = {
+            "mode": "layer_probe",
+            "gpu_name": "Mock RTX 3090",
+            "cc_major": 8,
+            "cc_minor": 6,
+            "sm_count": 82,
+            "l2_hw_mb": 6.0,
+            "L2_cliff_mb": 5.8,
+            "L2_bw_gbps": 2840.0,
+            "vram_stream_gbps": 862.3,
+            "pcie_logits_1mb_d2h_us": 379.2,
+            "l2_sweep_curve": [
+                {"ws_mb": 2.0, "gbps": 2840.0, "passes": 512, "kernel_us": 378.15},
+                {"ws_mb": 8.0, "gbps": 910.0, "passes": 128, "kernel_us": 1179.91},
+            ],
+        }
+        seen_lats: list[float] = []
+        seen_cmds: list[list[str]] = []
+
+        class _FakeSampler:
+            def __init__(self, *args: object, **kwargs: object) -> None:
+                self.samples: list[dict[str, object]] = []
+
+            def __enter__(self) -> "_FakeSampler":
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+        class _FakeCP:
+            returncode = 0
+            stdout = json.dumps(sample_probe) + "\n"
+            stderr = ""
+
+        def _spy_run(cmd: list[str], *args: object, **kwargs: object) -> _FakeCP:
+            seen_cmds.append(list(cmd))
+            return _FakeCP()
+
+        def _spy_corr(iter_lats: list[float], *args: object, **kwargs: object) -> dict[str, object]:
+            seen_lats.extend(iter_lats)
+            return {"sensor_summary": {}, "recommendations": []}
+
+        with tempfile.TemporaryDirectory() as td:
+            cdir = Path(td)
+            nvcc_p = cdir / "nvcc"
+            nvcc_p.write_text("#!/bin/sh\n", encoding="utf-8")
+            with (
+                mock.patch("orion_opt_lab.hw_probe.find_nvcc", return_value=str(nvcc_p)),
+                mock.patch("orion_opt_lab.hw_probe.detect_cuda_arch", return_value="sm_86"),
+                mock.patch("orion_opt_lab.cuda_microbench.TelemetrySampler", _FakeSampler),
+                mock.patch("orion_opt_lab.cuda_microbench.subprocess.run", side_effect=_spy_run),
+                mock.patch("orion_opt_lab.cuda_microbench.correlate_telemetry", side_effect=_spy_corr),
+            ):
+                # Force cached binary creation skip by pre-populating the cached executable path
+                import hashlib
+
+                sig = hashlib.sha256(
+                    f"{hashlib.sha256(cuda_microbench.generate_layer_probe_cu().encode('utf-8')).hexdigest()}|{nvcc_p}|sm_86".encode("utf-8")
+                ).hexdigest()[:16]
+                bin_p = cdir / f"orion_layer_probe_sm_86_{sig}"
+                bin_p.write_text("#!/bin/sh\n", encoding="utf-8")
+                bin_p.chmod(0o755)
+                rep = cuda_microbench.run_layer_probe(arch="sm_86", cache_dir=cdir)
+
+        self.assertTrue(rep["warmup_performed"])
+        self.assertEqual(len(seen_cmds), 2)
+        self.assertEqual(seen_cmds[0][-1], "--warmup-only")
+        self.assertEqual(len(seen_lats), 2)
+        self.assertAlmostEqual(seen_lats[0], 378.15, places=2)
+        self.assertAlmostEqual(seen_lats[1], 1179.91, places=2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -29,6 +29,7 @@ import math
 import os
 import platform
 import re
+import shutil
 import socket
 import socketserver
 import struct
@@ -920,10 +921,13 @@ class NvmlSampler:
         self,
         device_index: int = 0,
         *,
+        cuda_selector: str | None = None,
         lib_loader: Callable[[str], Any] | None = None,
         cmd_runner: Callable[..., Any] | None = None,
     ) -> None:
         self.device_index = int(device_index)
+        env_sel = os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",")[0].strip()
+        self.cuda_selector = cuda_selector if cuda_selector is not None else (env_sel or None)
         self._lib_loader = lib_loader or ctypes.CDLL
         self._cmd_runner = cmd_runner
         self._lib: Any = None
@@ -963,16 +967,21 @@ class NvmlSampler:
                 return False
             self._lib = lib
             self._initialized = True
-            get_h = getattr(lib, "nvmlDeviceGetHandleByIndex_v2", None) or getattr(
-                lib, "nvmlDeviceGetHandleByIndex", None
-            )
-            if get_h is None:
-                self.close()
-                return False
             handle = ctypes.c_void_p()
-            if get_h(ctypes.c_uint(self.device_index), ctypes.byref(handle)) != 0:
-                self.close()
-                return False
+            got = False
+            sel = str(self.cuda_selector or "").strip()
+            if sel.startswith("GPU-"):
+                get_uuid = getattr(lib, "nvmlDeviceGetHandleByUUID", None)
+                if get_uuid is not None and get_uuid(sel.encode("ascii", errors="ignore"), ctypes.byref(handle)) == 0:
+                    got = True
+            if not got:
+                idx = int(sel) if sel.isdigit() else self.device_index
+                get_h = getattr(lib, "nvmlDeviceGetHandleByIndex_v2", None) or getattr(
+                    lib, "nvmlDeviceGetHandleByIndex", None
+                )
+                if get_h is None or get_h(ctypes.c_uint(max(0, idx)), ctypes.byref(handle)) != 0:
+                    self.close()
+                    return False
             self._handle = handle
             self.available = True
             return True
@@ -997,7 +1006,15 @@ class NvmlSampler:
             "throttle_reasons": "None",
             "pcie_tx_kbps": None,
             "pcie_rx_kbps": None,
+            "pcie_tx_mbps": None,
+            "pcie_rx_mbps": None,
             "measured_pcie_gbps": None,
+            "clk_sm_mhz": None,
+            "clk_mem_mhz": None,
+            "clk_mem_max_mhz": None,
+            "pstate": None,
+            "pcie_link_width": None,
+            "pcie_link_width_max": None,
         }
         if self.available and self._lib is not None and self._handle is not None:
             out["available"] = True
@@ -1070,11 +1087,46 @@ class NvmlSampler:
                     got_rx = pcie_fn(self._handle, ctypes.c_int(1), ctypes.byref(rx_val)) == 0
                     if got_tx:
                         out["pcie_tx_kbps"] = int(tx_val.value)
+                        out["pcie_tx_mbps"] = round(float(tx_val.value) * 8.0 / 1000.0, 3)
                     if got_rx:
                         out["pcie_rx_kbps"] = int(rx_val.value)
+                        out["pcie_rx_mbps"] = round(float(rx_val.value) * 8.0 / 1000.0, 3)
                     if got_tx or got_rx:
                         tot_kbps = float(out["pcie_tx_kbps"] or 0) + float(out["pcie_rx_kbps"] or 0)
                         out["measured_pcie_gbps"] = round(tot_kbps * 1024.0 / 1e9, 4)
+
+                clk_fn = getattr(self._lib, "nvmlDeviceGetClockInfo", None)
+                if clk_fn is not None:
+                    sm_c = ctypes.c_uint(0)
+                    mem_c = ctypes.c_uint(0)
+                    if clk_fn(self._handle, ctypes.c_int(0), ctypes.byref(sm_c)) == 0:
+                        out["clk_sm_mhz"] = float(sm_c.value)
+                    if clk_fn(self._handle, ctypes.c_int(2), ctypes.byref(mem_c)) == 0:
+                        out["clk_mem_mhz"] = float(mem_c.value)
+
+                max_clk_fn = getattr(self._lib, "nvmlDeviceGetMaxClockInfo", None)
+                if max_clk_fn is not None:
+                    mem_max_c = ctypes.c_uint(0)
+                    if max_clk_fn(self._handle, ctypes.c_int(2), ctypes.byref(mem_max_c)) == 0:
+                        out["clk_mem_max_mhz"] = float(mem_max_c.value)
+
+                ps_fn = getattr(self._lib, "nvmlDeviceGetPerformanceState", None)
+                if ps_fn is not None:
+                    ps_v = ctypes.c_int(0)
+                    if ps_fn(self._handle, ctypes.byref(ps_v)) == 0:
+                        out["pstate"] = int(ps_v.value)
+
+                lw_fn = getattr(self._lib, "nvmlDeviceGetCurrPcieLinkWidth", None)
+                if lw_fn is not None:
+                    lw_v = ctypes.c_uint(0)
+                    if lw_fn(self._handle, ctypes.byref(lw_v)) == 0:
+                        out["pcie_link_width"] = int(lw_v.value)
+
+                mlw_fn = getattr(self._lib, "nvmlDeviceGetMaxPcieLinkWidth", None)
+                if mlw_fn is not None:
+                    mlw_v = ctypes.c_uint(0)
+                    if mlw_fn(self._handle, ctypes.byref(mlw_v)) == 0:
+                        out["pcie_link_width_max"] = int(mlw_v.value)
             except (OSError, AttributeError, ValueError, TypeError, ctypes.ArgumentError):
                 return out
             return out
@@ -4028,6 +4080,688 @@ def run_live_web(
     finally:
         srv.shutdown_live()
     return 0
+
+
+# ---------------------------------------------------------------------------
+# 8b. Background TelemetrySampler & Closed-Loop Covariate Correlation (Upgrade 3)
+# ---------------------------------------------------------------------------
+
+
+def _read_vm_swap_kb(
+    target_pid: int | None = None,
+    *,
+    proc_root: str | Path = "/proc",
+    baseline_sys_swap_kb: int | None = None,
+) -> int:
+    """Read target process VmSwap (or delta host SwapUsed from baseline if PID omitted) in kB."""
+    pdir = Path(proc_root)
+    if target_pid is not None:
+        st_p = pdir / str(int(target_pid)) / "status"
+        if st_p.is_file():
+            try:
+                _, sw = _parse_proc_pid_status(st_p.read_text(encoding="utf-8", errors="replace"))
+                if sw is not None:
+                    return max(0, int(sw))
+            except OSError:
+                pass
+    else:
+        self_p = pdir / "self" / "status"
+        if self_p.is_file():
+            try:
+                _, sw = _parse_proc_pid_status(self_p.read_text(encoding="utf-8", errors="replace"))
+                if sw is not None and baseline_sys_swap_kb is None:
+                    return max(0, int(sw))
+            except OSError:
+                pass
+    minfo_p = pdir / "meminfo"
+    if minfo_p.is_file():
+        try:
+            minfo = _parse_proc_meminfo(minfo_p.read_text(encoding="utf-8", errors="replace"))
+            tot = max(0, int(minfo.get("SwapTotal", 0)))
+            free = max(0, int(minfo.get("SwapFree", 0)))
+            used = max(0, tot - free)
+            if baseline_sys_swap_kb is not None:
+                return max(0, used - int(baseline_sys_swap_kb))
+            return used
+        except OSError:
+            pass
+    return 0
+
+
+def _query_nvidia_smi_snapshot(
+    gpu_selector: str | int = 0,
+    *,
+    cmd_runner: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """Single-shot nvidia-smi fallback capturing clocks, pstate, temp, power, PCIe width, and VRAM."""
+    if cmd_runner is None and not shutil.which("nvidia-smi"):
+        return {}
+    cmd = ["nvidia-smi"]
+    sel_s = str(gpu_selector).strip()
+    if sel_s:
+        cmd.extend(["-i", sel_s])
+    cmd.extend([
+        "--query-gpu=temperature.gpu,power.draw,clocks.current.sm,clocks.current.memory,"
+        "clocks.max.memory,pstate,clocks_throttle_reasons.active,"
+        "pcie.link.width.current,pcie.link.width.max,memory.used",
+        "--format=csv,noheader,nounits",
+    ])
+    runner = cmd_runner or subprocess.run
+    try:
+        try:
+            res = runner(cmd, capture_output=True, text=True, timeout=1.0, check=False)
+        except TypeError:
+            res = runner(cmd)
+        if isinstance(res, tuple):
+            rc = int(res[0]) if len(res) >= 1 else 1
+            out = str(res[1]) if len(res) >= 2 and res[1] is not None else ""
+        else:
+            rc = int(getattr(res, "returncode", 1))
+            out = str(getattr(res, "stdout", "") or "")
+    except Exception:
+        return {}
+    if rc != 0 or not out.strip():
+        return {}
+    cols = [c.strip() for c in out.strip().splitlines()[0].split(",")]
+    if len(cols) < 10:
+        return {}
+    ps_raw = cols[5].upper()
+    ps_v: int | None = None
+    if ps_raw.startswith("P") and ps_raw[1:].isdigit():
+        ps_v = int(ps_raw[1:])
+    elif ps_raw.isdigit():
+        ps_v = int(ps_raw)
+    throttled, reason_txt = parse_throttle_reasons(cols[6])
+    pw = _parse_nvidia_float(cols[1])
+    w_cur = _parse_nvidia_float(cols[7])
+    w_max = _parse_nvidia_float(cols[8])
+    return {
+        "available": True,
+        "temp_c": _parse_nvidia_float(cols[0]),
+        "power_w": round(pw, 2) if (pw is not None and pw > 0.0) else None,
+        "clk_sm_mhz": _parse_nvidia_float(cols[2]),
+        "clk_mem_mhz": _parse_nvidia_float(cols[3]),
+        "clk_mem_max_mhz": _parse_nvidia_float(cols[4]),
+        "pstate": ps_v,
+        "thermal_throttled": throttled,
+        "throttle_reasons": reason_txt,
+        "pcie_link_width": int(round(w_cur)) if w_cur is not None else None,
+        "pcie_link_width_max": int(round(w_max)) if w_max is not None else None,
+        "vram_used_mib": _parse_nvidia_float(cols[9]),
+    }
+
+
+class TelemetrySampler:
+    """Lightweight 50-100 ms background hardware telemetry sampler (NVML with nvidia-smi fallback)."""
+
+    def __init__(
+        self,
+        interval_ms: float = 50.0,
+        *,
+        device_index: int = 0,
+        cuda_selector: str | None = None,
+        target_pid: int | None = None,
+        proc_root: str | Path = "/proc",
+        sample_fn: Callable[[], Mapping[str, Any]] | None = None,
+        clock_fn: Callable[[], float] | None = None,
+        lib_loader: Callable[[str], Any] | None = None,
+        cmd_runner: Callable[..., Any] | None = None,
+        max_samples: int = 20000,
+    ) -> None:
+        self.interval_ms = _clamp(_finite(interval_ms, 50.0), 10.0, 5000.0)
+        self.device_index = int(device_index)
+        env_sel = os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",")[0].strip()
+        self.cuda_selector = cuda_selector if cuda_selector is not None else (env_sel or None)
+        self.target_pid = target_pid
+        self.proc_root = Path(proc_root)
+        self._sample_fn = sample_fn
+        self._clock_fn = clock_fn or time.monotonic
+        self._lib_loader = lib_loader
+        self._cmd_runner = cmd_runner
+        self._max_samples = max(16, int(max_samples))
+        self._nvml: NvmlSampler | None = None
+        self._lock = threading.Lock()
+        self._stop_ev = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._t0: float | None = None
+        self._baseline_sys_swap_kb: int | None = None
+        self._samples: list[dict[str, Any]] = []
+
+    def __enter__(self) -> TelemetrySampler:
+        self.start()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        _ = (exc_type, exc, tb)
+        self.stop()
+
+    @property
+    def samples(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [dict(s) for s in self._samples]
+
+    def _collect_one(self) -> dict[str, Any]:
+        now = float(self._clock_fn())
+        if self._t0 is None:
+            self._t0 = now
+        t_ms = round(max(0.0, (now - self._t0) * 1000.0), 3)
+
+        if self._sample_fn is not None:
+            raw = dict(self._sample_fn() or {})
+        else:
+            raw = {}
+            if self._nvml is not None and self._nvml.available:
+                raw = self._nvml.sample(fallback_smi=False)
+            if not raw.get("available"):
+                sel: str | int = self.cuda_selector if self.cuda_selector else self.device_index
+                raw = _query_nvidia_smi_snapshot(sel, cmd_runner=self._cmd_runner)
+                if not raw.get("available"):
+                    raw = sample_nvidia_gpu(
+                        self.device_index,
+                        cmd_runner=self._cmd_runner,
+                        enable_nvml_pcie=False,
+                    )
+
+        vm_swap = raw.get("vm_swap_kb")
+        if vm_swap is None:
+            vm_swap = _read_vm_swap_kb(
+                self.target_pid,
+                proc_root=self.proc_root,
+                baseline_sys_swap_kb=self._baseline_sys_swap_kb,
+            )
+
+        tx_mbps = raw.get("pcie_tx_mbps")
+        if tx_mbps is None and raw.get("pcie_tx_kbps") is not None:
+            tx_mbps = round(float(raw["pcie_tx_kbps"]) * 8.0 / 1000.0, 3)
+        rx_mbps = raw.get("pcie_rx_mbps")
+        if rx_mbps is None and raw.get("pcie_rx_kbps") is not None:
+            rx_mbps = round(float(raw["pcie_rx_kbps"]) * 8.0 / 1000.0, 3)
+
+        throttled = bool(raw.get("thermal_throttled", False))
+        reasons = _ascii_no_dashes(str(raw.get("throttle_reasons") or "None"))
+        if reasons.lower() not in ("none", "") and not throttled:
+            t_flag, reasons = parse_throttle_reasons(reasons)
+            throttled = t_flag
+
+        sample: dict[str, Any] = {
+            "t_ms": float(raw["t_ms"]) if raw.get("t_ms") is not None else t_ms,
+            "temp_c": raw.get("temp_c"),
+            "power_w": raw.get("power_w"),
+            "clk_sm_mhz": raw.get("clk_sm_mhz"),
+            "clk_mem_mhz": raw.get("clk_mem_mhz"),
+            "clk_mem_max_mhz": raw.get("clk_mem_max_mhz"),
+            "pstate": raw.get("pstate"),
+            "throttle_reasons": reasons,
+            "thermal_throttled": throttled,
+            "pcie_link_width": raw.get("pcie_link_width"),
+            "pcie_link_width_max": raw.get("pcie_link_width_max"),
+            "pcie_tx_mbps": tx_mbps,
+            "pcie_rx_mbps": rx_mbps,
+            "vram_used_mib": raw.get("vram_used_mib"),
+            "vm_swap_kb": int(vm_swap),
+        }
+        return sample
+
+    def record_once(self) -> dict[str, Any]:
+        """Collect and store one telemetry sample synchronously."""
+        s = self._collect_one()
+        with self._lock:
+            if len(self._samples) < self._max_samples:
+                self._samples.append(s)
+        return s
+
+    def _worker_loop(self) -> None:
+        step_s = self.interval_ms / 1000.0
+        while not self._stop_ev.wait(step_s):
+            self.record_once()
+
+    def start(self) -> None:
+        """Open NVML (if available) and launch lightweight background sampling thread."""
+        self.stop()
+        self._stop_ev.clear()
+        with self._lock:
+            self._samples = []
+        self._t0 = float(self._clock_fn())
+        if self.target_pid is None and self._sample_fn is None:
+            self._baseline_sys_swap_kb = _read_vm_swap_kb(None, proc_root=self.proc_root, baseline_sys_swap_kb=0)
+        else:
+            self._baseline_sys_swap_kb = None
+        if self._sample_fn is None:
+            self._nvml = NvmlSampler(
+                device_index=self.device_index,
+                cuda_selector=self.cuda_selector,
+                lib_loader=self._lib_loader,
+                cmd_runner=self._cmd_runner,
+            )
+            self._nvml.open()
+        self.record_once()
+        self._thread = threading.Thread(target=self._worker_loop, name="orion-telemetry", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> list[dict[str, Any]]:
+        """Stop background thread, capture final sample if needed, close NVML, and return samples."""
+        self._stop_ev.set()
+        th = self._thread
+        self._thread = None
+        if th is not None and th.is_alive():
+            th.join(timeout=1.5)
+        if self._t0 is not None and not self._samples:
+            self.record_once()
+        if self._nvml is not None:
+            self._nvml.close()
+            self._nvml = None
+        return self.samples
+
+
+def _pearson_r(xs: Sequence[float | None], ys: Sequence[float]) -> float | None:
+    pairs = [(float(x), float(y)) for x, y in zip(xs, ys) if x is not None and math.isfinite(float(x)) and math.isfinite(float(y))]
+    if len(pairs) < 3:
+        return None
+    n = float(len(pairs))
+    mx = sum(x for x, _ in pairs) / n
+    my = sum(y for _, y in pairs) / n
+    sxx = sum((x - mx) ** 2 for x, _ in pairs)
+    syy = sum((y - my) ** 2 for _, y in pairs)
+    if sxx <= 1e-12 or syy <= 1e-12:
+        return None
+    sxy = sum((x - mx) * (y - my) for x, y in pairs)
+    r = sxy / math.sqrt(sxx * syy)
+    return round(_clamp(r, -1.0, 1.0), 4)
+
+
+def _solve_linear_system(a: list[list[float]], b: list[float]) -> list[float] | None:
+    """Solve small k x k linear system via Gauss-Jordan elimination (pure stdlib)."""
+    k = len(b)
+    if k == 0:
+        return []
+    aug = [list(map(float, a[i])) + [float(b[i])] for i in range(k)]
+    for col in range(k):
+        piv = max(range(col, k), key=lambda r: abs(aug[r][col]))
+        if abs(aug[piv][col]) < 1e-12:
+            return None
+        aug[col], aug[piv] = aug[piv], aug[col]
+        div = aug[col][col]
+        for j in range(col, k + 1):
+            aug[col][j] /= div
+        for r in range(k):
+            if r == col:
+                continue
+            factor = aug[r][col]
+            if factor != 0.0:
+                for j in range(col, k + 1):
+                    aug[r][j] -= factor * aug[col][j]
+    return [aug[i][k] for i in range(k)]
+
+
+def _ols_fit_covariates(
+    ys: Sequence[float],
+    clk_sm: Sequence[float | None],
+    temp_c: Sequence[float | None],
+    *,
+    arm_labels: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """Fit pooled within-arm (or global) OLS of latency on (clk_sm_mhz, temp_c) & adjust."""
+    n = len(ys)
+    valid_clk = [c for c in clk_sm if c is not None and math.isfinite(float(c))]
+    valid_tmp = [t for t in temp_c if t is not None and math.isfinite(float(t))]
+    ref_clk = sum(valid_clk) / len(valid_clk) if valid_clk else None
+    ref_tmp = sum(valid_tmp) / len(valid_tmp) if valid_tmp else None
+
+    use_clk = len(valid_clk) == n and (max(valid_clk) - min(valid_clk)) > 1e-6
+    use_tmp = len(valid_tmp) == n and (max(valid_tmp) - min(valid_tmp)) > 1e-6
+
+    # Demean within each arm when >=2 distinct arms exist so true intervention gain is preserved
+    arm_groups: dict[str, list[int]] = {}
+    if arm_labels is not None and len(arm_labels) == n:
+        for idx, lbl in enumerate(arm_labels):
+            arm_groups.setdefault(str(lbl), []).append(idx)
+    within_arm = len(arm_groups) >= 2 and all(len(idxs) >= 2 for idxs in arm_groups.values())
+
+    def _demean(arr: Sequence[float]) -> list[float]:
+        if not within_arm:
+            m = sum(arr) / float(n)
+            return [float(v) - m for v in arr]
+        out = [0.0] * n
+        for idxs in arm_groups.values():
+            m = sum(arr[i] for i in idxs) / float(len(idxs))
+            for i in idxs:
+                out[i] = float(arr[i]) - m
+        return out
+
+    dy = _demean(ys) if n >= 2 else [0.0] * n
+    d_clk = _demean([float(c) for c in clk_sm]) if use_clk else [0.0] * n
+    d_tmp = _demean([float(t) for t in temp_c]) if use_tmp else [0.0] * n
+
+    if use_clk and sum(v * v for v in d_clk) <= 1e-9:
+        use_clk = False
+    if use_tmp and sum(v * v for v in d_tmp) <= 1e-9:
+        use_tmp = False
+
+    slope_clk = 0.0
+    slope_tmp = 0.0
+    predictors: list[str] = []
+    if use_clk and use_tmp and n >= 4:
+        x1, x2 = d_clk, d_tmp
+        a = [
+            [sum(u * u for u in x1), sum(u * v for u, v in zip(x1, x2))],
+            [sum(u * v for u, v in zip(x1, x2)), sum(v * v for v in x2)],
+        ]
+        b = [sum(u * y for u, y in zip(x1, dy)), sum(v * y for v, y in zip(x2, dy))]
+        sol = _solve_linear_system(a, b)
+        if sol is not None:
+            slope_clk, slope_tmp = sol[0], sol[1]
+            predictors = ["clk_sm_mhz", "temp_c"]
+    if not predictors and use_clk:
+        sxx = sum(u * u for u in d_clk)
+        if sxx > 1e-9:
+            slope_clk = sum(u * y for u, y in zip(d_clk, dy)) / sxx
+            predictors = ["clk_sm_mhz"]
+    elif not predictors and use_tmp:
+        sxx = sum(u * u for u in d_tmp)
+        if sxx > 1e-9:
+            slope_tmp = sum(u * y for u, y in zip(d_tmp, dy)) / sxx
+            predictors = ["temp_c"]
+
+    ss_tot = sum(y * y for y in dy)
+    ss_res = sum((dy[i] - slope_clk * d_clk[i] - slope_tmp * d_tmp[i]) ** 2 for i in range(n))
+    r2 = round(_clamp(1.0 - (ss_res / ss_tot), 0.0, 1.0), 4) if ss_tot > 1e-12 else 0.0
+
+    adjusted: list[float] = []
+    for i in range(n):
+        adj = float(ys[i])
+        if "clk_sm_mhz" in predictors and ref_clk is not None and clk_sm[i] is not None:
+            adj -= slope_clk * (float(clk_sm[i]) - ref_clk)
+        if "temp_c" in predictors and ref_tmp is not None and temp_c[i] is not None:
+            adj -= slope_tmp * (float(temp_c[i]) - ref_tmp)
+        adjusted.append(round(max(1e-6, adj), 3))
+
+    def _cv_pct(vals: Sequence[float]) -> float:
+        if len(vals) < 2:
+            return 0.0
+        m = sum(vals) / float(len(vals))
+        if abs(m) < 1e-12:
+            return 0.0
+        sd = math.sqrt(sum((v - m) ** 2 for v in vals) / float(len(vals) - 1))
+        return round((sd / abs(m)) * 100.0, 3)
+
+    return {
+        "predictors": predictors,
+        "within_arm_ols": bool(within_arm),
+        "slope_clk_sm_us_per_mhz": round(slope_clk, 5),
+        "slope_temp_us_per_c": round(slope_tmp, 5),
+        "r2_explained": r2,
+        "ref_clk_sm_mhz": round(ref_clk, 2) if ref_clk is not None else None,
+        "ref_temp_c": round(ref_tmp, 2) if ref_tmp is not None else None,
+        "raw_cv_pct": _cv_pct(ys),
+        "adjusted_cv_pct": _cv_pct(adjusted),
+        "clock_adjusted_latencies_us": adjusted,
+    }
+
+
+def correlate_telemetry(
+    iter_latencies_us: Sequence[float | Mapping[str, Any]],
+    telemetry_samples: Sequence[Mapping[str, Any]],
+    *,
+    arm_labels: Sequence[str] | None = None,
+    higher_is_better: bool = False,
+    l2_cliff_mb: float | None = None,
+    working_set_mb: float | None = None,
+    vocab_d2h_pct_tpot: float | None = None,
+    parametric_sweep: bool = False,
+) -> dict[str, Any]:
+    """Align sensor windows to iteration latencies, adjust covariates via OLS, and emit closed-loop advice."""
+    latencies: list[float] = []
+    windows: list[tuple[float, float] | None] = []
+    parsed_arms: list[str] = []
+    for item in iter_latencies_us:
+        if isinstance(item, Mapping):
+            val = _finite(item.get("latency_us", item.get("value", 0.0)), 0.0)
+            ts = item.get("t_start_ms")
+            te = item.get("t_end_ms")
+            windows.append((float(ts), float(te)) if (ts is not None and te is not None) else None)
+            if "arm" in item and item["arm"] is not None:
+                parsed_arms.append(str(item["arm"]))
+        else:
+            val = _finite(item, 0.0)
+            windows.append(None)
+        if val <= 0.0:
+            raise ValueError(f"All iteration values must be > 0, got {item!r}")
+        latencies.append(val)
+
+    n = len(latencies)
+    if n == 0:
+        raise ValueError("iter_latencies_us must be non-empty")
+
+    eff_arms: list[str] | None = None
+    if arm_labels is not None:
+        if len(arm_labels) != n:
+            raise ValueError("arm_labels length must match iter_latencies_us")
+        eff_arms = [str(a).strip().lower() for a in arm_labels]
+    elif len(parsed_arms) == n:
+        eff_arms = [a.strip().lower() for a in parsed_arms]
+
+    samples = sorted((dict(s) for s in telemetry_samples), key=lambda s: float(s.get("t_ms") or 0.0))
+
+    def _compute_gain(vals: Sequence[float]) -> float | None:
+        if eff_arms is not None and "off" in eff_arms and "on" in eff_arms:
+            offs = [v for v, a in zip(vals, eff_arms) if a == "off"]
+            ons = [v for v, a in zip(vals, eff_arms) if a == "on"]
+            if offs and ons:
+                m_off = sum(offs) / float(len(offs))
+                m_on = sum(ons) / float(len(ons))
+                if m_off > 0.0:
+                    delta = ((m_on - m_off) / m_off) * 100.0 if higher_is_better else ((m_off - m_on) / m_off) * 100.0
+                    return round(delta, 3)
+        elif n >= 4:
+            half = n // 2
+            m1 = sum(vals[:half]) / float(half)
+            m2 = sum(vals[half:]) / float(n - half)
+            if m1 > 0.0:
+                delta = ((m2 - m1) / m1) * 100.0 if higher_is_better else ((m1 - m2) / m1) * 100.0
+                return round(delta, 3)
+        return None
+
+    raw_gain = _compute_gain(latencies)
+    if not samples:
+        return {
+            "available": False,
+            "n_iterations": n,
+            "n_samples": 0,
+            "correlations": {},
+            "ols_adjustment": None,
+            "raw_gain_pct": raw_gain,
+            "clock_adjusted_gain_pct": raw_gain,
+            "confound_warning": False,
+            "confound_reasons": [],
+            "recommendations": [],
+        }
+
+    t_min = float(samples[0].get("t_ms") or 0.0)
+    t_max = float(samples[-1].get("t_ms") or t_min)
+    t_span = max(1e-6, t_max - t_min)
+
+    aligned: list[dict[str, Any]] = []
+    temp_series: list[float | None] = []
+    clk_sm_series: list[float | None] = []
+    clk_mem_series: list[float | None] = []
+    power_series: list[float | None] = []
+    thr_series: list[float] = []
+
+    def _avg_field(bucket: Sequence[Mapping[str, Any]], key: str) -> float | None:
+        vals = [float(s[key]) for s in bucket if s.get(key) is not None and math.isfinite(float(s[key]))]
+        return round(sum(vals) / float(len(vals)), 3) if vals else None
+
+    for idx in range(n):
+        win = windows[idx]
+        if win is not None:
+            ws, we = win
+        else:
+            ws = t_min + (float(idx) / float(n)) * t_span
+            we = t_min + (float(idx + 1) / float(n)) * t_span
+        bucket = [
+            s for s in samples
+            if (ws <= float(s.get("t_ms") or 0.0) <= we) or (idx == n - 1 and float(s.get("t_ms") or 0.0) == t_max)
+        ]
+        if not bucket:
+            mid = 0.5 * (ws + we)
+            bucket = [min(samples, key=lambda s: abs(float(s.get("t_ms") or 0.0) - mid))]
+
+        t_avg = _avg_field(bucket, "temp_c")
+        sm_avg = _avg_field(bucket, "clk_sm_mhz")
+        mem_avg = _avg_field(bucket, "clk_mem_mhz")
+        pwr_avg = _avg_field(bucket, "power_w")
+        thr_any = any(bool(s.get("thermal_throttled")) or str(s.get("throttle_reasons") or "None").lower() not in ("none", "") for s in bucket)
+
+        temp_series.append(t_avg)
+        clk_sm_series.append(sm_avg)
+        clk_mem_series.append(mem_avg)
+        power_series.append(pwr_avg)
+        thr_series.append(1.0 if thr_any else 0.0)
+        aligned.append({
+            "iter": idx,
+            "latency_us": round(latencies[idx], 3),
+            "arm": eff_arms[idx] if eff_arms is not None else None,
+            "temp_c": t_avg,
+            "clk_sm_mhz": sm_avg,
+            "clk_mem_mhz": mem_avg,
+            "power_w": pwr_avg,
+            "throttled": thr_any,
+        })
+
+    ols = _ols_fit_covariates(latencies, clk_sm_series, temp_series, arm_labels=eff_arms)
+    adj_lats = ols["clock_adjusted_latencies_us"]
+    adj_gain = _compute_gain(adj_lats)
+
+    corrs = {
+        "temp_c_r": _pearson_r(temp_series, latencies),
+        "clk_sm_mhz_r": _pearson_r(clk_sm_series, latencies),
+        "clk_mem_mhz_r": _pearson_r(clk_mem_series, latencies),
+        "power_w_r": _pearson_r(power_series, latencies),
+        "throttle_r": _pearson_r(thr_series, latencies),
+    }
+
+    # Exclude pre-warmup idle P-states (>= P4, e.g. P8 210/405 MHz) when active samples exist.
+    active_samples = [
+        s for s in samples
+        if s.get("pstate") is None or int(s["pstate"]) <= 3
+    ] or samples
+
+    all_temps = [float(s["temp_c"]) for s in active_samples if s.get("temp_c") is not None]
+    all_clks = [float(s["clk_sm_mhz"]) for s in active_samples if s.get("clk_sm_mhz") is not None]
+    all_mems = [float(s["clk_mem_mhz"]) for s in active_samples if s.get("clk_mem_mhz") is not None]
+    all_mem_max = [float(s["clk_mem_max_mhz"]) for s in active_samples if s.get("clk_mem_max_mhz") is not None]
+    all_pwrs = [float(s["power_w"]) for s in active_samples if s.get("power_w") is not None]
+    all_swaps = [int(s["vm_swap_kb"]) for s in samples if s.get("vm_swap_kb") is not None]
+    all_widths = [int(s["pcie_link_width"]) for s in samples if s.get("pcie_link_width") is not None]
+    all_wmax = [int(s["pcie_link_width_max"]) for s in samples if s.get("pcie_link_width_max") is not None]
+    all_pstates = [int(s["pstate"]) for s in active_samples if s.get("pstate") is not None]
+    thr_events = [
+        str(s.get("throttle_reasons"))
+        for s in active_samples
+        if bool(s.get("thermal_throttled")) or str(s.get("throttle_reasons") or "None").lower() not in ("none", "")
+    ]
+
+    # Measure downward SM clock sag after peak boost so idle->boost ramps never trigger false throttle alerts.
+    if len(all_clks) >= 2:
+        peak_idx = max(range(len(all_clks)), key=lambda i: all_clks[i])
+        post_peak_min = min(all_clks[peak_idx:])
+        clk_drop_pct = ((all_clks[peak_idx] - post_peak_min) / max(1.0, all_clks[peak_idx])) * 100.0
+    else:
+        clk_drop_pct = 0.0
+    temp_rise_c = (max(all_temps) - min(all_temps)) if len(all_temps) >= 2 else 0.0
+    max_corr = max((abs(float(v)) for v in corrs.values() if v is not None), default=0.0)
+
+    confound_reasons: list[str] = []
+    if thr_events:
+        confound_reasons.append(f"Thermal/power throttling observed ({sorted(set(thr_events))[:3]}).")
+    if clk_drop_pct >= 5.0 and max_corr >= 0.65:
+        confound_reasons.append(f"SM clock sagged {clk_drop_pct:.1f}% correlating strongly with latency (|r|={max_corr:.2f}).")
+    if temp_rise_c >= 8.0 and corrs["temp_c_r"] is not None and abs(corrs["temp_c_r"]) >= 0.65:
+        confound_reasons.append(f"GPU temp rose +{temp_rise_c:.1f} C (r={corrs['temp_c_r']:+.2f}).")
+    if not parametric_sweep and raw_gain is not None and adj_gain is not None:
+        if abs(raw_gain - adj_gain) >= 1.5 and (ols["r2_explained"] >= 0.35 or clk_drop_pct >= 5.0):
+            confound_reasons.append(
+                f"Covariate adjustment shifts gain from {raw_gain:+.2f}% to {adj_gain:+.2f}% (R2={ols['r2_explained']:.2f})."
+            )
+    if not parametric_sweep and eff_arms is not None and "off" in eff_arms and "on" in eff_arms:
+        off_clks = [c for c, a in zip(clk_sm_series, eff_arms) if a == "off" and c is not None]
+        on_clks = [c for c, a in zip(clk_sm_series, eff_arms) if a == "on" and c is not None]
+        if off_clks and on_clks:
+            moff_c, mon_c = sum(off_clks) / len(off_clks), sum(on_clks) / len(on_clks)
+            if abs(moff_c - mon_c) / max(1.0, max(moff_c, mon_c)) >= 0.05:
+                confound_reasons.append(
+                    f"Arm clock mismatch between OFF ({moff_c:.0f} MHz) and ON ({mon_c:.0f} MHz)."
+                )
+    confound_warning = len(confound_reasons) > 0
+
+    recs: list[dict[str, str]] = []
+    pcie_w = min(all_widths) if all_widths else None
+    pcie_wmax = max(all_wmax) if all_wmax else None
+    if (pcie_w is not None and pcie_w <= 4) or (pcie_w is not None and pcie_wmax is not None and pcie_w < pcie_wmax) or (vocab_d2h_pct_tpot is not None and vocab_d2h_pct_tpot > 3.0):
+        recs.append({
+            "code": "PCIE_DOWNSIZE_ENABLE_BS_ARGMAX",
+            "signal": f"pcie_width=x{pcie_w or '?'}" + (f"/x{pcie_wmax}" if pcie_wmax else ""),
+            "action": "Enable -bs (backend sampling) with 1-kernel GPU-Argmax to eliminate PCIe logits D2H copy.",
+        })
+    if all_mems and all_mem_max and min(all_mems) < 0.99 * max(all_mem_max):
+        active_or_p2 = (not all_pstates) or any(p <= 2 for p in all_pstates)
+        if active_or_p2 or (2 in all_pstates):
+            recs.append({
+                "code": "P2_MEM_CLOCK_CLAMP",
+                "signal": f"clk_mem={min(all_mems):.0f}/{max(all_mem_max):.0f} MHz",
+                "action": "Memory clock below P0 peak (CUDA Force P2 State); verify P0 under load.",
+            })
+    elif 2 in all_pstates:
+        recs.append({
+            "code": "P2_MEM_CLOCK_CLAMP",
+            "signal": "pstate=P2",
+            "action": "GPU entered P2 state; verify clocks.mem == clocks.max.mem.",
+        })
+    if thr_events or (clk_drop_pct >= 5.0 and all_pwrs and max(all_pwrs) > 0.0):
+        recs.append({
+            "code": "POWER_OR_THERMAL_THROTTLE",
+            "signal": ", ".join(sorted(set(thr_events))[:2]) or f"clk_drop={clk_drop_pct:.1f}%",
+            "action": "Power/thermal throttle detected; optimize Energy/Byte (uint4 packed loads, FMA fusion) and cut register spills.",
+        })
+    if l2_cliff_mb is not None and working_set_mb is not None and working_set_mb > l2_cliff_mb:
+        recs.append({
+            "code": "L2_CLIFF_SHRINK_TILE",
+            "signal": f"ws={working_set_mb:.1f} MB > L2_cliff={l2_cliff_mb:.2f} MB",
+            "action": "Working set exceeds L2 cliff; shrink K/N tile working set below L2 capacity.",
+        })
+    if all_swaps and max(all_swaps) > 0:
+        recs.append({
+            "code": "VMSWAP_NONZERO_CONTAMINATION",
+            "signal": f"vm_swap_kb={max(all_swaps)} kB",
+            "action": "Non-zero swap invalidates run; reclaim RAM and restore VmSwap = 0.",
+        })
+
+    return {
+        "available": True,
+        "n_iterations": n,
+        "n_samples": len(samples),
+        "correlations": corrs,
+        "ols_adjustment": ols,
+        "raw_gain_pct": raw_gain,
+        "clock_adjusted_gain_pct": adj_gain,
+        "confound_warning": confound_warning,
+        "confound_reasons": confound_reasons,
+        "sensor_summary": {
+            "temp_min_c": round(min(all_temps), 1) if all_temps else None,
+            "temp_max_c": round(max(all_temps), 1) if all_temps else None,
+            "power_max_w": round(max(all_pwrs), 1) if all_pwrs else None,
+            "clk_sm_min_mhz": round(min(all_clks), 1) if all_clks else None,
+            "clk_sm_max_mhz": round(max(all_clks), 1) if all_clks else None,
+            "clk_mem_min_mhz": round(min(all_mems), 1) if all_mems else None,
+            "clk_mem_max_mhz": round(max(all_mem_max), 1) if all_mem_max else None,
+            "pcie_link_width": pcie_w,
+            "pcie_link_width_max": pcie_wmax,
+            "max_vm_swap_kb": max(all_swaps) if all_swaps else 0,
+            "throttled_sample_count": len(thr_events),
+        },
+        "recommendations": recs,
+        "aligned_iterations": aligned,
+    }
 
 
 # ---------------------------------------------------------------------------
