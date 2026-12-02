@@ -1,0 +1,3392 @@
+{
+  "ab_config": {
+    "n_pairs": 6,
+    "orion_bs": 1,
+    "pattern": "AB_BA_alternating",
+    "reps": 2,
+    "stock_bs": 0
+  },
+  "arch": "sm_89",
+  "build_s": 798.71,
+  "elapsed_s": 4153.75,
+  "gpu": {
+    "compute_cap": "8.9",
+    "driver_version": "595.112.07",
+    "max_mem_mhz": 10501.0,
+    "max_sm_mhz": 3105.0,
+    "mem_mhz": 405.0,
+    "name": "NVIDIA GeForce RTX 4090",
+    "power_w": 22.62,
+    "sm_mhz": 210.0,
+    "temp_c": 35.0,
+    "vram_total_mib": 23028.0,
+    "vram_used_mib": 1.0
+  },
+  "gpu_end": {
+    "compute_cap": "8.9",
+    "driver_version": "595.112.07",
+    "max_mem_mhz": 10501.0,
+    "max_sm_mhz": 3105.0,
+    "mem_mhz": 10251.0,
+    "name": "NVIDIA GeForce RTX 4090",
+    "power_w": 199.47,
+    "sm_mhz": 2745.0,
+    "temp_c": 45.0,
+    "vram_total_mib": 23028.0,
+    "vram_used_mib": 1.0
+  },
+  "manifest": {
+    "git_head": "e300919cc704ddde3a8a8346a8714f57eeeee71b",
+    "orion_disable_flags": [
+      "ORION_DISABLE_2STREAM_MOE",
+      "ORION_DISABLE_ASYNC_H2D_STAGE",
+      "ORION_DISABLE_ATTN_RES_FUSE",
+      "ORION_DISABLE_BUNDLE_F",
+      "ORION_DISABLE_C7_DSPARK_CLEANUP",
+      "ORION_DISABLE_C7_LFM_SHORTCONV",
+      "ORION_DISABLE_CAND4_Q4K_Q6K_GEMM",
+      "ORION_DISABLE_CAND6_SET_ROWS_WARP",
+      "ORION_DISABLE_CLIP_FUSE",
+      "ORION_DISABLE_CONV_REV_CACHE",
+      "ORION_DISABLE_CPU_FA_CONTIG",
+      "ORION_DISABLE_CPU_FA_Q8",
+      "ORION_DISABLE_CPU_FA_Q8_D256",
+      "ORION_DISABLE_CPU_MOE_FUSE",
+      "ORION_DISABLE_D512_Q80_FATTN",
+      "ORION_DISABLE_DEFERRED_MOE_UPLOAD",
+      "ORION_DISABLE_DFLY",
+      "ORION_DISABLE_F1_NORM_Q8",
+      "ORION_DISABLE_F1_SIDE_MIXED",
+      "ORION_DISABLE_F2_POSTNORM_JOIN",
+      "ORION_DISABLE_F3_OCC_TUNE",
+      "ORION_DISABLE_FA_SHORT",
+      "ORION_DISABLE_FA_SHORT_Q8",
+      "ORION_DISABLE_FA_SHORT_Q8_FWHT",
+      "ORION_DISABLE_G4_MEGA",
+      "ORION_DISABLE_G4_S2_SOA128",
+      "ORION_DISABLE_G4_STAGE1_GRAPH",
+      "ORION_DISABLE_INKLING_BF16_MM",
+      "ORION_DISABLE_INKLING_CTRL",
+      "ORION_DISABLE_INKLING_FA",
+      "ORION_DISABLE_INKLING_MOE",
+      "ORION_DISABLE_INKLING_NORM_GEMV",
+      "ORION_DISABLE_INKLING_OPT",
+      "ORION_DISABLE_INKLING_RELSUB",
+      "ORION_DISABLE_INKLING_UGEMV",
+      "ORION_DISABLE_IQ3S_SM86",
+      "ORION_DISABLE_K3_FA",
+      "ORION_DISABLE_L2_CPU_MOE_REDUCE",
+      "ORION_DISABLE_L2_SHARED_OVERLAP",
+      "ORION_DISABLE_LOOP_CTRL_FUSE",
+      "ORION_DISABLE_LOOP_CTRL_Q8",
+      "ORION_DISABLE_M12_DDR4",
+      "ORION_DISABLE_M6B_Q80_MMVQ",
+      "ORION_DISABLE_M6C_QK_MMVQ",
+      "ORION_DISABLE_M6_Q40_MMVQ",
+      "ORION_DISABLE_M7_EXPERT_FUSE",
+      "ORION_DISABLE_M7_OMP_BARRIER",
+      "ORION_DISABLE_M7_TOPK_NORM_EPS",
+      "ORION_DISABLE_M9_TAILWAVE",
+      "ORION_DISABLE_MMQ_FEW_Q40",
+      "ORION_DISABLE_MMVF_SPLITK",
+      "ORION_DISABLE_MOE_INTRA_OVERLAP",
+      "ORION_DISABLE_MOE_REDUCE8",
+      "ORION_DISABLE_NVFP4_4ROW",
+      "ORION_DISABLE_NVFP4_LOHI",
+      "ORION_DISABLE_PARTIAL_SLOTMAP",
+      "ORION_DISABLE_PURE_ARGMAX_TOPO_FIX",
+      "ORION_DISABLE_Q1_AVX2",
+      "ORION_DISABLE_Q8_LDG32",
+      "ORION_DISABLE_Q8_WARP_ROWS",
+      "ORION_DISABLE_QGR_FUSE",
+      "ORION_DISABLE_QKV_PREP",
+      "ORION_DISABLE_QKV_PREP_Q8",
+      "ORION_DISABLE_QK_SUBWARP16",
+      "ORION_DISABLE_QWEN35_FUSE",
+      "ORION_DISABLE_QWEN35_SOA32",
+      "ORION_DISABLE_R1_Q40_OPT",
+      "ORION_DISABLE_R1_SM86",
+      "ORION_DISABLE_R2_SM86",
+      "ORION_DISABLE_R3_SM86",
+      "ORION_DISABLE_R5_SM86",
+      "ORION_DISABLE_R5_TB_THRESH",
+      "ORION_DISABLE_R6_SM86",
+      "ORION_DISABLE_R7_SM86",
+      "ORION_DISABLE_R8_SM86",
+      "ORION_DISABLE_REPLAY_BYPASS",
+      "ORION_DISABLE_S1B_ASYNC_PREFETCH",
+      "ORION_DISABLE_S1_BORROW_SCRATCH",
+      "ORION_DISABLE_S2_GATE_UP_FUSE",
+      "ORION_DISABLE_SERVER_HOST_GAP",
+      "ORION_DISABLE_SHARED_EXPERT_OVERLAP",
+      "ORION_DISABLE_SHORTCONV_DYN_FUSE",
+      "ORION_DISABLE_SHORTCONV_FUSE",
+      "ORION_DISABLE_SOA128",
+      "ORION_DISABLE_SPLIT_MOE_REDUCE",
+      "ORION_DISABLE_SUBWARP16",
+      "ORION_DISABLE_T1_TILE_REL",
+      "ORION_DISABLE_T2_ADAPTIVE_MIN_BATCH",
+      "ORION_DISABLE_T3_NT_COPY",
+      "ORION_DISABLE_T4_Q6K_WR",
+      "ORION_DISABLE_U1_MMVQ",
+      "ORION_DISABLE_U2_GDN",
+      "ORION_DISABLE_U4A_MOE_Q40",
+      "ORION_DISABLE_U4B_MMQ_J8",
+      "ORION_DISABLE_V1_CUDA_GRAPH",
+      "ORION_DISABLE_V6_CPU_FUSE",
+      "ORION_DISABLE_V7_MMQ",
+      "ORION_DISABLE_V8_FATTN_GQA",
+      "ORION_DISABLE_VEC_TANH",
+      "ORION_DISABLE_W1_REPLAYSSM",
+      "ORION_DISABLE_W3_ASYNC_COPY",
+      "ORION_DISABLE_W3_DFLASH_CAP",
+      "ORION_DISABLE_W3_DFLY",
+      "ORION_DISABLE_W3_FATTN_VEC_D512",
+      "ORION_DISABLE_W3_HYBRID_GRAPHS",
+      "ORION_DISABLE_W3_LOOP_MOE_POLICY",
+      "ORION_DISABLE_W3_ROUTER_F32",
+      "ORION_DISABLE_W4_CONCAT_SMALL",
+      "ORION_DISABLE_W4_INKLING2_SC_RB",
+      "ORION_DISABLE_W4_MOE_ADMISSION_GUARD",
+      "ORION_DISABLE_W5_E2B_LONGCTX_FA",
+      "ORION_DISABLE_W5_LONGCTX_SPLITKV",
+      "ORION_DISABLE_W5_MMQ",
+      "ORION_DISABLE_W5_PENALTY_OPT"
+    ],
+    "wave": "wave3_4b_00_08"
+  },
+  "models": {
+    "Gemma-4-26B": {
+      "configs": {
+        "kv_f16_d0_p512_n128": {
+          "depth": 0,
+          "kv": "f16",
+          "n": 128,
+          "orion_telemetry": [
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 194.85,
+              "sm_mhz": 2745.0,
+              "temp_c": 39.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 212.59,
+              "sm_mhz": 2730.0,
+              "temp_c": 42.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 208.54,
+              "sm_mhz": 2745.0,
+              "temp_c": 43.0
+            },
+            {
+              "mem_mhz": 10501.0,
+              "power_w": 194.84,
+              "sm_mhz": 2745.0,
+              "temp_c": 40.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 217.79,
+              "sm_mhz": 2730.0,
+              "temp_c": 43.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 208.31,
+              "sm_mhz": 2745.0,
+              "temp_c": 41.0
+            }
+          ],
+          "p": 512,
+          "pp": {
+            "delta_pct": 82.01,
+            "delta_tps": 1713.89,
+            "n_pairs": 6,
+            "orion_med_tps": 3803.8,
+            "orion_runs": [
+              3785.18,
+              3750.12,
+              5235.82,
+              3822.42,
+              3522.38,
+              3993.19
+            ],
+            "p_perm": 0.015625,
+            "stock_med_tps": 2089.91,
+            "stock_runs": [
+              2377.95,
+              2702.94,
+              1918.63,
+              2099.32,
+              1931.18,
+              2080.49
+            ],
+            "wins": 6
+          },
+          "stock_telemetry": [
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 210.04,
+              "sm_mhz": 2745.0,
+              "temp_c": 39.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 245.52,
+              "sm_mhz": 2745.0,
+              "temp_c": 44.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 243.0,
+              "sm_mhz": 2745.0,
+              "temp_c": 41.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 233.98,
+              "sm_mhz": 2730.0,
+              "temp_c": 42.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 240.0,
+              "sm_mhz": 2730.0,
+              "temp_c": 44.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 222.21,
+              "sm_mhz": 2745.0,
+              "temp_c": 41.0
+            }
+          ],
+          "tg": {
+            "delta_pct": 32.69,
+            "delta_tps": 69.3,
+            "n_pairs": 6,
+            "orion_med_tps": 281.29,
+            "orion_runs": [
+              276.82,
+              282.05,
+              281.83,
+              280.24,
+              280.74,
+              283.28
+            ],
+            "p_perm": 0.015625,
+            "stock_med_tps": 211.98,
+            "stock_runs": [
+              213.56,
+              209.78,
+              212.01,
+              212.02,
+              211.95,
+              210.85
+            ],
+            "wins": 6
+          }
+        },
+        "kv_f16_d1024_p0_n128": {
+          "depth": 1024,
+          "kv": "f16",
+          "n": 128,
+          "orion_telemetry": [
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 193.38,
+              "sm_mhz": 2745.0,
+              "temp_c": 41.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 217.66,
+              "sm_mhz": 2745.0,
+              "temp_c": 42.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 206.61,
+              "sm_mhz": 2745.0,
+              "temp_c": 41.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 215.44,
+              "sm_mhz": 2745.0,
+              "temp_c": 41.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 224.01,
+              "sm_mhz": 2745.0,
+              "temp_c": 41.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 219.27,
+              "sm_mhz": 2745.0,
+              "temp_c": 43.0
+            }
+          ],
+          "p": 0,
+          "stock_telemetry": [
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 249.43,
+              "sm_mhz": 2745.0,
+              "temp_c": 46.0
+            },
+            {
+              "mem_mhz": 10501.0,
+              "power_w": 193.73,
+              "sm_mhz": 2745.0,
+              "temp_c": 41.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 197.75,
+              "sm_mhz": 2745.0,
+              "temp_c": 41.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 231.36,
+              "sm_mhz": 2745.0,
+              "temp_c": 41.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 247.58,
+              "sm_mhz": 2745.0,
+              "temp_c": 43.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 217.35,
+              "sm_mhz": 2745.0,
+              "temp_c": 41.0
+            }
+          ],
+          "tg": {
+            "delta_pct": 24.7,
+            "delta_tps": 49.5,
+            "n_pairs": 6,
+            "orion_med_tps": 249.86,
+            "orion_runs": [
+              247.99,
+              250.45,
+              250.29,
+              248.64,
+              249.43,
+              250.98
+            ],
+            "p_perm": 0.015625,
+            "stock_med_tps": 200.37,
+            "stock_runs": [
+              201.51,
+              201.23,
+              199.51,
+              199.07,
+              199.24,
+              201.62
+            ],
+            "wins": 6
+          }
+        },
+        "kv_q8_0_d0_p512_n128": {
+          "depth": 0,
+          "kv": "q8_0",
+          "n": 128,
+          "orion_telemetry": [
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 202.85,
+              "sm_mhz": 2745.0,
+              "temp_c": 41.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 201.4,
+              "sm_mhz": 2745.0,
+              "temp_c": 41.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 196.79,
+              "sm_mhz": 2745.0,
+              "temp_c": 41.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 205.06,
+              "sm_mhz": 2745.0,
+              "temp_c": 44.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 207.84,
+              "sm_mhz": 2745.0,
+              "temp_c": 44.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 202.11,
+              "sm_mhz": 2745.0,
+              "temp_c": 41.0
+            }
+          ],
+          "p": 512,
+          "pp": {
+            "delta_pct": 87.01,
+            "delta_tps": 1795.77,
+            "n_pairs": 6,
+            "orion_med_tps": 3859.57,
+            "orion_runs": [
+              3537.08,
+              4135.1,
+              4515.43,
+              3852.33,
+              3866.8,
+              3425.5
+            ],
+            "p_perm": 0.015625,
+            "stock_med_tps": 2063.8,
+            "stock_runs": [
+              2384.94,
+              1963.94,
+              2237.92,
+              2087.72,
+              2039.88,
+              1960.1
+            ],
+            "wins": 6
+          },
+          "stock_telemetry": [
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 197.36,
+              "sm_mhz": 2745.0,
+              "temp_c": 41.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 173.99,
+              "sm_mhz": 2745.0,
+              "temp_c": 41.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 189.64,
+              "sm_mhz": 2745.0,
+              "temp_c": 41.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 212.98,
+              "sm_mhz": 2745.0,
+              "temp_c": 42.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 231.88,
+              "sm_mhz": 2745.0,
+              "temp_c": 45.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 192.46,
+              "sm_mhz": 2745.0,
+              "temp_c": 41.0
+            }
+          ],
+          "tg": {
+            "delta_pct": 48.03,
+            "delta_tps": 90.33,
+            "n_pairs": 6,
+            "orion_med_tps": 278.4,
+            "orion_runs": [
+              276.75,
+              279.02,
+              278.63,
+              278.53,
+              278.15,
+              278.26
+            ],
+            "p_perm": 0.015625,
+            "stock_med_tps": 188.06,
+            "stock_runs": [
+              187.17,
+              188.52,
+              182.82,
+              188.28,
+              188.04,
+              188.09
+            ],
+            "wins": 6
+          }
+        },
+        "kv_q8_0_d1024_p0_n128": {
+          "depth": 1024,
+          "kv": "q8_0",
+          "n": 128,
+          "orion_telemetry": [
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 191.11,
+              "sm_mhz": 2730.0,
+              "temp_c": 41.0
+            },
+            {
+              "mem_mhz": 10501.0,
+              "power_w": 189.79,
+              "sm_mhz": 2745.0,
+              "temp_c": 41.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 220.02,
+              "sm_mhz": 2730.0,
+              "temp_c": 42.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 219.41,
+              "sm_mhz": 2745.0,
+              "temp_c": 44.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 220.49,
+              "sm_mhz": 2745.0,
+              "temp_c": 41.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 216.77,
+              "sm_mhz": 2745.0,
+              "temp_c": 44.0
+            }
+          ],
+          "p": 0,
+          "stock_telemetry": [
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 228.05,
+              "sm_mhz": 2745.0,
+              "temp_c": 42.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 212.06,
+              "sm_mhz": 2745.0,
+              "temp_c": 41.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 229.01,
+              "sm_mhz": 2745.0,
+              "temp_c": 42.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 59.53,
+              "sm_mhz": 2745.0,
+              "temp_c": 40.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 214.15,
+              "sm_mhz": 2745.0,
+              "temp_c": 41.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 240.28,
+              "sm_mhz": 2745.0,
+              "temp_c": 45.0
+            }
+          ],
+          "tg": {
+            "delta_pct": 42.32,
+            "delta_tps": 76.8,
+            "n_pairs": 6,
+            "orion_med_tps": 258.28,
+            "orion_runs": [
+              256.23,
+              258.5,
+              255.52,
+              258.58,
+              258.06,
+              259.12
+            ],
+            "p_perm": 0.015625,
+            "stock_med_tps": 181.48,
+            "stock_runs": [
+              179.78,
+              181.45,
+              181.5,
+              179.96,
+              182.12,
+              181.53
+            ],
+            "wins": 6
+          }
+        },
+        "kv_q8_0_d4096_p0_n128": {
+          "depth": 4096,
+          "kv": "q8_0",
+          "n": 128,
+          "orion_telemetry": [
+            {
+              "mem_mhz": 10501.0,
+              "power_w": 177.42,
+              "sm_mhz": 2745.0,
+              "temp_c": 41.0
+            },
+            {
+              "mem_mhz": 10501.0,
+              "power_w": 176.64,
+              "sm_mhz": 2745.0,
+              "temp_c": 41.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 208.16,
+              "sm_mhz": 2745.0,
+              "temp_c": 44.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 205.56,
+              "sm_mhz": 2745.0,
+              "temp_c": 41.0
+            },
+            {
+              "mem_mhz": 10501.0,
+              "power_w": 182.78,
+              "sm_mhz": 2745.0,
+              "temp_c": 41.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 212.01,
+              "sm_mhz": 2745.0,
+              "temp_c": 43.0
+            }
+          ],
+          "p": 0,
+          "stock_telemetry": [
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 238.89,
+              "sm_mhz": 2745.0,
+              "temp_c": 46.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 231.47,
+              "sm_mhz": 2745.0,
+              "temp_c": 46.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 215.09,
+              "sm_mhz": 2745.0,
+              "temp_c": 42.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 239.61,
+              "sm_mhz": 2745.0,
+              "temp_c": 46.0
+            },
+            {
+              "mem_mhz": 10501.0,
+              "power_w": 190.35,
+              "sm_mhz": 2745.0,
+              "temp_c": 41.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 237.85,
+              "sm_mhz": 2745.0,
+              "temp_c": 46.0
+            }
+          ],
+          "tg": {
+            "delta_pct": 35.71,
+            "delta_tps": 62.12,
+            "n_pairs": 6,
+            "orion_med_tps": 236.08,
+            "orion_runs": [
+              237.65,
+              235.9,
+              238.7,
+              236.19,
+              235.96,
+              234.53
+            ],
+            "p_perm": 0.015625,
+            "stock_med_tps": 173.96,
+            "stock_runs": [
+              172.73,
+              173.39,
+              174.6,
+              174.01,
+              173.91,
+              174.4
+            ],
+            "wins": 6
+          }
+        }
+      },
+      "download_s": 65.9,
+      "file": "gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf",
+      "repo": "unsloth/gemma-4-26B-A4B-it-qat-GGUF",
+      "size_gib": 13.27
+    },
+    "Gemma-4-E4B": {
+      "configs": {
+        "kv_f16_d0_p512_n128": {
+          "depth": 0,
+          "kv": "f16",
+          "n": 128,
+          "orion_telemetry": [
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 204.91,
+              "sm_mhz": 2745.0,
+              "temp_c": 41.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 237.29,
+              "sm_mhz": 2745.0,
+              "temp_c": 42.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 225.79,
+              "sm_mhz": 2745.0,
+              "temp_c": 41.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 240.2,
+              "sm_mhz": 2745.0,
+              "temp_c": 45.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 243.37,
+              "sm_mhz": 2745.0,
+              "temp_c": 45.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 241.52,
+              "sm_mhz": 2745.0,
+              "temp_c": 45.0
+            }
+          ],
+          "p": 512,
+          "pp": {
+            "delta_pct": 58.33,
+            "delta_tps": 1014.5,
+            "n_pairs": 6,
+            "orion_med_tps": 2753.9,
+            "orion_runs": [
+              2891.0,
+              2771.4,
+              2736.4,
+              3054.39,
+              2547.31,
+              2621.26
+            ],
+            "p_perm": 0.015625,
+            "stock_med_tps": 1739.39,
+            "stock_runs": [
+              2064.9,
+              1737.76,
+              1801.18,
+              1645.88,
+              1690.2,
+              1741.02
+            ],
+            "wins": 6
+          },
+          "stock_telemetry": [
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 154.78,
+              "sm_mhz": 2745.0,
+              "temp_c": 40.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 246.13,
+              "sm_mhz": 2745.0,
+              "temp_c": 45.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 244.92,
+              "sm_mhz": 2745.0,
+              "temp_c": 45.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 221.47,
+              "sm_mhz": 2745.0,
+              "temp_c": 42.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 234.52,
+              "sm_mhz": 2745.0,
+              "temp_c": 44.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 245.88,
+              "sm_mhz": 2745.0,
+              "temp_c": 46.0
+            }
+          ],
+          "tg": {
+            "delta_pct": 5.66,
+            "delta_tps": 11.0,
+            "n_pairs": 6,
+            "orion_med_tps": 205.46,
+            "orion_runs": [
+              204.92,
+              204.84,
+              205.1,
+              206.97,
+              205.85,
+              205.83
+            ],
+            "p_perm": 0.015625,
+            "stock_med_tps": 194.46,
+            "stock_runs": [
+              194.47,
+              195.04,
+              194.48,
+              194.18,
+              194.28,
+              194.45
+            ],
+            "wins": 6
+          }
+        },
+        "kv_q8_0_d0_p512_n128": {
+          "depth": 0,
+          "kv": "q8_0",
+          "n": 128,
+          "orion_telemetry": [
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 202.92,
+              "sm_mhz": 2745.0,
+              "temp_c": 42.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 197.6,
+              "sm_mhz": 2745.0,
+              "temp_c": 42.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 198.23,
+              "sm_mhz": 2745.0,
+              "temp_c": 42.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 227.84,
+              "sm_mhz": 2745.0,
+              "temp_c": 43.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 214.62,
+              "sm_mhz": 2745.0,
+              "temp_c": 42.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 233.4,
+              "sm_mhz": 2730.0,
+              "temp_c": 42.0
+            }
+          ],
+          "p": 512,
+          "pp": {
+            "delta_pct": 56.39,
+            "delta_tps": 1001.93,
+            "n_pairs": 6,
+            "orion_med_tps": 2778.58,
+            "orion_runs": [
+              2688.2,
+              2797.86,
+              2921.39,
+              2694.21,
+              2759.29,
+              2800.36
+            ],
+            "p_perm": 0.015625,
+            "stock_med_tps": 1776.65,
+            "stock_runs": [
+              1771.57,
+              1771.82,
+              2132.16,
+              2249.72,
+              1781.47,
+              1770.5
+            ],
+            "wins": 6
+          },
+          "stock_telemetry": [
+            {
+              "mem_mhz": 10501.0,
+              "power_w": 170.39,
+              "sm_mhz": 2745.0,
+              "temp_c": 42.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 213.95,
+              "sm_mhz": 2745.0,
+              "temp_c": 43.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 230.35,
+              "sm_mhz": 2745.0,
+              "temp_c": 46.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 188.79,
+              "sm_mhz": 2745.0,
+              "temp_c": 42.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 201.52,
+              "sm_mhz": 2745.0,
+              "temp_c": 42.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 215.87,
+              "sm_mhz": 2745.0,
+              "temp_c": 42.0
+            }
+          ],
+          "tg": {
+            "delta_pct": 17.36,
+            "delta_tps": 30.08,
+            "n_pairs": 6,
+            "orion_med_tps": 203.36,
+            "orion_runs": [
+              201.35,
+              202.59,
+              203.24,
+              204.39,
+              204.16,
+              203.47
+            ],
+            "p_perm": 0.015625,
+            "stock_med_tps": 173.28,
+            "stock_runs": [
+              173.58,
+              172.41,
+              173.33,
+              173.55,
+              171.37,
+              173.23
+            ],
+            "wins": 6
+          }
+        },
+        "kv_q8_0_d1024_p0_n128": {
+          "depth": 1024,
+          "kv": "q8_0",
+          "n": 128,
+          "orion_telemetry": [
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 241.19,
+              "sm_mhz": 2745.0,
+              "temp_c": 46.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 236.95,
+              "sm_mhz": 2745.0,
+              "temp_c": 46.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 231.83,
+              "sm_mhz": 2745.0,
+              "temp_c": 43.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 240.75,
+              "sm_mhz": 2745.0,
+              "temp_c": 46.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 172.23,
+              "sm_mhz": 2745.0,
+              "temp_c": 42.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 217.48,
+              "sm_mhz": 2745.0,
+              "temp_c": 43.0
+            }
+          ],
+          "p": 0,
+          "stock_telemetry": [
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 179.15,
+              "sm_mhz": 2745.0,
+              "temp_c": 42.0
+            },
+            {
+              "mem_mhz": 10501.0,
+              "power_w": 179.68,
+              "sm_mhz": 2745.0,
+              "temp_c": 42.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 194.77,
+              "sm_mhz": 2745.0,
+              "temp_c": 42.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 210.24,
+              "sm_mhz": 2745.0,
+              "temp_c": 43.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 195.94,
+              "sm_mhz": 2745.0,
+              "temp_c": 43.0
+            },
+            {
+              "mem_mhz": 10501.0,
+              "power_w": 227.11,
+              "sm_mhz": 2745.0,
+              "temp_c": 43.0
+            }
+          ],
+          "tg": {
+            "delta_pct": 17.05,
+            "delta_tps": 28.6,
+            "n_pairs": 6,
+            "orion_med_tps": 196.37,
+            "orion_runs": [
+              196.47,
+              196.27,
+              195.3,
+              196.16,
+              196.53,
+              197.04
+            ],
+            "p_perm": 0.015625,
+            "stock_med_tps": 167.77,
+            "stock_runs": [
+              167.49,
+              169.22,
+              167.88,
+              167.83,
+              167.18,
+              167.71
+            ],
+            "wins": 6
+          }
+        }
+      },
+      "download_s": 17.1,
+      "file": "gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf",
+      "repo": "unsloth/gemma-4-E4B-it-qat-GGUF",
+      "size_gib": 3.93
+    },
+    "LFM2.5-24B": {
+      "configs": {
+        "kv_f16_d0_p512_n128": {
+          "depth": 0,
+          "kv": "f16",
+          "n": 128,
+          "orion_telemetry": [
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 205.25,
+              "sm_mhz": 2745.0,
+              "temp_c": 42.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 193.92,
+              "sm_mhz": 2745.0,
+              "temp_c": 39.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 194.07,
+              "sm_mhz": 2745.0,
+              "temp_c": 43.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 198.49,
+              "sm_mhz": 2745.0,
+              "temp_c": 41.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 186.43,
+              "sm_mhz": 2745.0,
+              "temp_c": 44.0
+            },
+            {
+              "mem_mhz": 10501.0,
+              "power_w": 188.75,
+              "sm_mhz": 2745.0,
+              "temp_c": 40.0
+            }
+          ],
+          "p": 512,
+          "pp": {
+            "delta_pct": 78.44,
+            "delta_tps": 1801.03,
+            "n_pairs": 6,
+            "orion_med_tps": 4097.21,
+            "orion_runs": [
+              5922.79,
+              3341.0,
+              4442.82,
+              4433.05,
+              3761.37,
+              3459.81
+            ],
+            "p_perm": 0.015625,
+            "stock_med_tps": 2296.18,
+            "stock_runs": [
+              2044.76,
+              2716.12,
+              2083.22,
+              2254.09,
+              2338.27,
+              3028.73
+            ],
+            "wins": 6
+          },
+          "stock_telemetry": [
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 198.1,
+              "sm_mhz": 2745.0,
+              "temp_c": 39.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 197.49,
+              "sm_mhz": 2745.0,
+              "temp_c": 44.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 201.06,
+              "sm_mhz": 2745.0,
+              "temp_c": 40.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 201.14,
+              "sm_mhz": 2745.0,
+              "temp_c": 44.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 189.98,
+              "sm_mhz": 2745.0,
+              "temp_c": 40.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 207.91,
+              "sm_mhz": 2745.0,
+              "temp_c": 45.0
+            }
+          ],
+          "tg": {
+            "delta_pct": 2.06,
+            "delta_tps": 6.91,
+            "n_pairs": 6,
+            "orion_med_tps": 341.81,
+            "orion_runs": [
+              341.39,
+              333.81,
+              342.52,
+              334.41,
+              342.22,
+              348.5
+            ],
+            "p_perm": 0.0625,
+            "stock_med_tps": 334.9,
+            "stock_runs": [
+              326.78,
+              338.47,
+              334.06,
+              335.74,
+              326.29,
+              341.05
+            ],
+            "wins": 4
+          }
+        },
+        "kv_q8_0_d0_p512_n128": {
+          "depth": 0,
+          "kv": "q8_0",
+          "n": 128,
+          "orion_telemetry": [
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 197.72,
+              "sm_mhz": 2745.0,
+              "temp_c": 41.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 201.6,
+              "sm_mhz": 2745.0,
+              "temp_c": 44.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 203.4,
+              "sm_mhz": 2745.0,
+              "temp_c": 44.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 197.93,
+              "sm_mhz": 2745.0,
+              "temp_c": 44.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 198.47,
+              "sm_mhz": 2745.0,
+              "temp_c": 41.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 189.9,
+              "sm_mhz": 2745.0,
+              "temp_c": 41.0
+            }
+          ],
+          "p": 512,
+          "pp": {
+            "delta_pct": 46.27,
+            "delta_tps": 1083.54,
+            "n_pairs": 6,
+            "orion_med_tps": 3425.42,
+            "orion_runs": [
+              3354.59,
+              3590.36,
+              3437.63,
+              3214.93,
+              3413.22,
+              3492.99
+            ],
+            "p_perm": 0.015625,
+            "stock_med_tps": 2341.88,
+            "stock_runs": [
+              2050.48,
+              2177.26,
+              2691.06,
+              2090.09,
+              2506.5,
+              2769.43
+            ],
+            "wins": 6
+          },
+          "stock_telemetry": [
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 196.44,
+              "sm_mhz": 2745.0,
+              "temp_c": 43.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 191.23,
+              "sm_mhz": 2745.0,
+              "temp_c": 41.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 200.48,
+              "sm_mhz": 2745.0,
+              "temp_c": 45.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 196.18,
+              "sm_mhz": 2745.0,
+              "temp_c": 45.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 200.12,
+              "sm_mhz": 2745.0,
+              "temp_c": 41.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 200.44,
+              "sm_mhz": 2745.0,
+              "temp_c": 41.0
+            }
+          ],
+          "tg": {
+            "delta_pct": 5.69,
+            "delta_tps": 18.28,
+            "n_pairs": 6,
+            "orion_med_tps": 339.56,
+            "orion_runs": [
+              337.86,
+              339.34,
+              340.69,
+              338.54,
+              340.35,
+              339.79
+            ],
+            "p_perm": 0.015625,
+            "stock_med_tps": 321.29,
+            "stock_runs": [
+              324.07,
+              318.24,
+              321.4,
+              321.18,
+              323.11,
+              314.78
+            ],
+            "wins": 6
+          }
+        },
+        "kv_q8_0_d1024_p0_n128": {
+          "depth": 1024,
+          "kv": "q8_0",
+          "n": 128,
+          "orion_telemetry": [
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 202.65,
+              "sm_mhz": 2730.0,
+              "temp_c": 41.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 207.5,
+              "sm_mhz": 2745.0,
+              "temp_c": 42.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 210.35,
+              "sm_mhz": 2745.0,
+              "temp_c": 41.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 210.07,
+              "sm_mhz": 2745.0,
+              "temp_c": 41.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 177.37,
+              "sm_mhz": 2730.0,
+              "temp_c": 44.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 210.88,
+              "sm_mhz": 2745.0,
+              "temp_c": 41.0
+            }
+          ],
+          "p": 0,
+          "stock_telemetry": [
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 219.35,
+              "sm_mhz": 2745.0,
+              "temp_c": 45.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 214.05,
+              "sm_mhz": 2745.0,
+              "temp_c": 44.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 212.74,
+              "sm_mhz": 2745.0,
+              "temp_c": 41.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 220.28,
+              "sm_mhz": 2745.0,
+              "temp_c": 41.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 223.2,
+              "sm_mhz": 2730.0,
+              "temp_c": 45.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 199.47,
+              "sm_mhz": 2745.0,
+              "temp_c": 45.0
+            }
+          ],
+          "tg": {
+            "delta_pct": 3.03,
+            "delta_tps": 9.83,
+            "n_pairs": 6,
+            "orion_med_tps": 334.14,
+            "orion_runs": [
+              334.25,
+              336.56,
+              338.35,
+              334.02,
+              330.62,
+              333.79
+            ],
+            "p_perm": 0.015625,
+            "stock_med_tps": 324.31,
+            "stock_runs": [
+              309.84,
+              317.16,
+              321.54,
+              327.49,
+              327.07,
+              329.57
+            ],
+            "wins": 6
+          }
+        }
+      },
+      "download_s": 92.4,
+      "file": "LFM2.5-24B-A2B-QAD-Q4_0.gguf",
+      "repo": "LiquidAI/LFM2.5-24B-A2B-GGUF",
+      "size_gib": 12.65
+    },
+    "Qwen3.8-35B-IQ3_M": {
+      "configs": {
+        "kv_f16_d0_p512_n128": {
+          "depth": 0,
+          "kv": "f16",
+          "n": 128,
+          "orion_telemetry": [
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 201.62,
+              "sm_mhz": 2745.0,
+              "temp_c": 39.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 205.84,
+              "sm_mhz": 2745.0,
+              "temp_c": 40.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 208.06,
+              "sm_mhz": 2745.0,
+              "temp_c": 41.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 192.06,
+              "sm_mhz": 2745.0,
+              "temp_c": 40.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 204.64,
+              "sm_mhz": 2745.0,
+              "temp_c": 44.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 213.08,
+              "sm_mhz": 2745.0,
+              "temp_c": 44.0
+            }
+          ],
+          "p": 512,
+          "pp": {
+            "delta_pct": 96.28,
+            "delta_tps": 1904.72,
+            "n_pairs": 6,
+            "orion_med_tps": 3883.05,
+            "orion_runs": [
+              3629.89,
+              3413.69,
+              3860.42,
+              5707.26,
+              3905.67,
+              4246.08
+            ],
+            "p_perm": 0.015625,
+            "stock_med_tps": 1978.33,
+            "stock_runs": [
+              1898.63,
+              2058.03,
+              1872.64,
+              2105.19,
+              1876.31,
+              2738.31
+            ],
+            "wins": 6
+          },
+          "stock_telemetry": [
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 243.22,
+              "sm_mhz": 2745.0,
+              "temp_c": 41.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 253.23,
+              "sm_mhz": 2745.0,
+              "temp_c": 41.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 232.36,
+              "sm_mhz": 2730.0,
+              "temp_c": 40.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 226.65,
+              "sm_mhz": 2730.0,
+              "temp_c": 41.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 247.68,
+              "sm_mhz": 2730.0,
+              "temp_c": 42.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 214.56,
+              "sm_mhz": 2730.0,
+              "temp_c": 41.0
+            }
+          ],
+          "tg": {
+            "delta_pct": 29.11,
+            "delta_tps": 62.42,
+            "n_pairs": 6,
+            "orion_med_tps": 276.84,
+            "orion_runs": [
+              276.51,
+              278.89,
+              277.22,
+              268.44,
+              273.09,
+              277.17
+            ],
+            "p_perm": 0.015625,
+            "stock_med_tps": 214.42,
+            "stock_runs": [
+              216.71,
+              214.32,
+              215.4,
+              213.87,
+              212.8,
+              214.53
+            ],
+            "wins": 6
+          }
+        },
+        "kv_f16_d0_p7_n0": {
+          "depth": 0,
+          "kv": "f16",
+          "n": 0,
+          "orion_telemetry": [
+            {
+              "mem_mhz": 10501.0,
+              "power_w": 88.03,
+              "sm_mhz": 2745.0,
+              "temp_c": 40.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 84.15,
+              "sm_mhz": 2745.0,
+              "temp_c": 40.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 78.86,
+              "sm_mhz": 2745.0,
+              "temp_c": 41.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 87.83,
+              "sm_mhz": 2745.0,
+              "temp_c": 39.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 84.25,
+              "sm_mhz": 2745.0,
+              "temp_c": 41.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 85.88,
+              "sm_mhz": 2745.0,
+              "temp_c": 39.0
+            }
+          ],
+          "p": 7,
+          "pp": {
+            "delta_pct": 11.56,
+            "delta_tps": 77.66,
+            "n_pairs": 6,
+            "orion_med_tps": 749.57,
+            "orion_runs": [
+              715.47,
+              746.59,
+              693.3,
+              764.83,
+              752.56,
+              761.39
+            ],
+            "p_perm": 0.015625,
+            "stock_med_tps": 671.91,
+            "stock_runs": [
+              688.58,
+              682.23,
+              659.13,
+              664.32,
+              679.51,
+              611.11
+            ],
+            "wins": 6
+          },
+          "stock_telemetry": [
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 71.55,
+              "sm_mhz": 2745.0,
+              "temp_c": 42.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 79.21,
+              "sm_mhz": 2745.0,
+              "temp_c": 39.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 71.23,
+              "sm_mhz": 2745.0,
+              "temp_c": 39.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 80.4,
+              "sm_mhz": 2745.0,
+              "temp_c": 39.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 80.12,
+              "sm_mhz": 2745.0,
+              "temp_c": 39.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 70.91,
+              "sm_mhz": 2745.0,
+              "temp_c": 39.0
+            }
+          ]
+        },
+        "kv_f16_d1024_p0_n128": {
+          "depth": 1024,
+          "kv": "f16",
+          "n": 128,
+          "orion_telemetry": [
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 211.43,
+              "sm_mhz": 2745.0,
+              "temp_c": 43.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 199.26,
+              "sm_mhz": 2745.0,
+              "temp_c": 40.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 208.01,
+              "sm_mhz": 2730.0,
+              "temp_c": 44.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 207.74,
+              "sm_mhz": 2745.0,
+              "temp_c": 41.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 193.94,
+              "sm_mhz": 2745.0,
+              "temp_c": 40.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 220.2,
+              "sm_mhz": 2745.0,
+              "temp_c": 44.0
+            }
+          ],
+          "p": 0,
+          "stock_telemetry": [
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 244.5,
+              "sm_mhz": 2730.0,
+              "temp_c": 45.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 230.74,
+              "sm_mhz": 2730.0,
+              "temp_c": 41.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 217.19,
+              "sm_mhz": 2730.0,
+              "temp_c": 41.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 251.62,
+              "sm_mhz": 2730.0,
+              "temp_c": 43.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 254.89,
+              "sm_mhz": 2730.0,
+              "temp_c": 46.0
+            },
+            {
+              "mem_mhz": 10251.0,
+              "power_w": 223.2,
+              "sm_mhz": 2745.0,
+              "temp_c": 41.0
+            }
+          ],
+          "tg": {
+            "delta_pct": 25.97,
+            "delta_tps": 55.9,
+            "n_pairs": 6,
+            "orion_med_tps": 271.12,
+            "orion_runs": [
+              270.43,
+              266.8,
+              265.74,
+              271.81,
+              272.38,
+              273.08
+            ],
+            "p_perm": 0.015625,
+            "stock_med_tps": 215.22,
+            "stock_runs": [
+              215.24,
+              215.21,
+              215.64,
+              212.95,
+              216.28,
+              215.05
+            ],
+            "wins": 6
+          }
+        }
+      },
+      "download_s": 125.4,
+      "file": "Qwen3.8-35B-A3B-IQ3_M.gguf",
+      "repo": "empero-ai/Qwen3.8-35B-A3B-Distill-GGUF",
+      "size_gib": 15.22
+    }
+  },
+  "process_vm_swap_kb": 0,
+  "ptxas_cuobjdump_sass_audit": {
+    "cuobjdump_all_spills_count": 2758,
+    "cuobjdump_orion_kernels_count": 604,
+    "cuobjdump_orion_spills": [
+      {
+        "kernel": "_ZN29ggml_cuda_gated_delta_net_mma10gdn_singleILi16ELi128ELi1EEEv22ggml_cuda_gdn_mma_args",
+        "local": 0,
+        "obj": "gated-delta-net-mma.cu.o",
+        "reg": 255,
+        "shared": 0,
+        "stack": 32
+      },
+      {
+        "kernel": "_ZN29ggml_cuda_gated_delta_net_mma10gdn_singleILi16ELi32ELi2EEEv22ggml_cuda_gdn_mma_args",
+        "local": 0,
+        "obj": "gated-delta-net-mma.cu.o",
+        "reg": 128,
+        "shared": 0,
+        "stack": 24
+      },
+      {
+        "kernel": "_Z13topk_moe_cudaILi576ELb0ELb0EEvPKfPfPiS2_iiff15topk_moe_config",
+        "local": 0,
+        "obj": "topk-moe.cu.o",
+        "reg": 64,
+        "shared": 0,
+        "stack": 144
+      },
+      {
+        "kernel": "_Z13topk_moe_cudaILi512ELb0ELb0EEvPKfPfPiS2_iiff15topk_moe_config",
+        "local": 0,
+        "obj": "topk-moe.cu.o",
+        "reg": 56,
+        "shared": 0,
+        "stack": 128
+      },
+      {
+        "kernel": "_Z13topk_moe_cudaILi384ELb0ELb0EEvPKfPfPiS2_iiff15topk_moe_config",
+        "local": 0,
+        "obj": "topk-moe.cu.o",
+        "reg": 48,
+        "shared": 0,
+        "stack": 96
+      },
+      {
+        "kernel": "_Z13topk_moe_cudaILi288ELb0ELb0EEvPKfPfPiS2_iiff15topk_moe_config",
+        "local": 0,
+        "obj": "topk-moe.cu.o",
+        "reg": 47,
+        "shared": 0,
+        "stack": 72
+      },
+      {
+        "kernel": "_Z13topk_moe_cudaILi256ELb0ELb0EEvPKfPfPiS2_iiff15topk_moe_config",
+        "local": 0,
+        "obj": "topk-moe.cu.o",
+        "reg": 40,
+        "shared": 0,
+        "stack": 64
+      },
+      {
+        "kernel": "_Z13topk_moe_cudaILi128ELb0ELb0EEvPKfPfPiS2_iiff15topk_moe_config",
+        "local": 0,
+        "obj": "topk-moe.cu.o",
+        "reg": 30,
+        "shared": 0,
+        "stack": 32
+      },
+      {
+        "kernel": "_Z13topk_moe_cudaILi64ELb0ELb0EEvPKfPfPiS2_iiff15topk_moe_config",
+        "local": 0,
+        "obj": "topk-moe.cu.o",
+        "reg": 33,
+        "shared": 0,
+        "stack": 16
+      },
+      {
+        "kernel": "_Z13topk_moe_cudaILi512ELb0ELb1EEvPKfPfPiS2_iiff15topk_moe_config",
+        "local": 0,
+        "obj": "topk-moe.cu.o",
+        "reg": 138,
+        "shared": 0,
+        "stack": 128
+      },
+      {
+        "kernel": "_Z13topk_moe_cudaILi256ELb0ELb1EEvPKfPfPiS2_iiff15topk_moe_config",
+        "local": 0,
+        "obj": "topk-moe.cu.o",
+        "reg": 72,
+        "shared": 0,
+        "stack": 64
+      },
+      {
+        "kernel": "_Z13topk_moe_cudaILi128ELb0ELb1EEvPKfPfPiS2_iiff15topk_moe_config",
+        "local": 0,
+        "obj": "topk-moe.cu.o",
+        "reg": 40,
+        "shared": 0,
+        "stack": 32
+      },
+      {
+        "kernel": "_Z13topk_moe_cudaILi64ELb0ELb1EEvPKfPfPiS2_iiff15topk_moe_config",
+        "local": 0,
+        "obj": "topk-moe.cu.o",
+        "reg": 31,
+        "shared": 0,
+        "stack": 16
+      },
+      {
+        "kernel": "_Z13topk_moe_cudaILi576ELb1ELb0EEvPKfPfPiS2_iiff15topk_moe_config",
+        "local": 0,
+        "obj": "topk-moe.cu.o",
+        "reg": 79,
+        "shared": 0,
+        "stack": 144
+      },
+      {
+        "kernel": "_Z13topk_moe_cudaILi512ELb1ELb0EEvPKfPfPiS2_iiff15topk_moe_config",
+        "local": 0,
+        "obj": "topk-moe.cu.o",
+        "reg": 71,
+        "shared": 0,
+        "stack": 128
+      }
+    ],
+    "cuobjdump_orion_spills_count": 24,
+    "cuobjdump_total_objects": 155,
+    "ptxas_all_spills_count": 0,
+    "ptxas_orion_spills": [],
+    "ptxas_orion_spills_count": 0,
+    "ptxas_total_entries": 9887,
+    "sass_audits": {
+      "fattn-vec-instance-f16-f16.cu.o": {
+        "n_kernels_audited": 48,
+        "n_spilling_kernels": 0,
+        "top_hot_windows": [
+          {
+            "active_warps_per_sm": 8,
+            "arch": "sm_89",
+            "bar_count": 5,
+            "call_ops": 1,
+            "compute_ops": 3460,
+            "compute_to_shuffle_ratio": 5.1642,
+            "data_move_overhead_ops": 778,
+            "ffma_ops": 1539,
+            "flags": [
+              "REGISTER_SPILL",
+              "NARROW_LDG_U16",
+              "BARRIER_SMEM_OVERHEAD",
+              "LOW_OCCUPANCY_REG",
+              "UNINLINED_CALL"
+            ],
+            "fma_efficiency_ratio": 0.4188,
+            "fma_ops": 1539,
+            "hmma_ops": 0,
+            "hot_score": 207.0,
+            "idp_ops": 0,
+            "isa": "nvidia_sass",
+            "ldg_per_compute": 0.048,
+            "ldg_per_idp": null,
+            "ldg_total_count": 166,
+            "ldg_u16_count": 64,
+            "ldg_wide_count": 102,
+            "limiter": "regs",
+            "local_bytes": 0,
+            "name": "_Z18flash_attn_ext_vecILi256ELi2EL9ggml_type1ELS0_1ELb0ELi1EEvPKcS2_S2_S2_S2_PKiS4_PfP6float2ffffjfi5uint3iiiiiiiiiiiliiliiiill",
+            "occupancy_pct": 16.7,
+            "recommendations": [
+              "Eliminate local memory spill (STL/LDL=39, STACK=80B, LOCAL=0B).",
+              "Replace 64 narrow 16-bit LDG.U16 loads with aligned 32/64/128-bit vector loads.",
+              "Eliminate BAR.SYNC (5) + SMEM (4608B) via warp-shuffle reduction or warp-per-row tile.",
+              "Reduce register pressure (REG=254, occ=16.7%) to <= 64 regs.",
+              "Force-inline 1 device CALL instruction(s) in hot path."
+            ],
+            "regs": 254,
+            "s_waitcnt_count": 0,
+            "shfl_ops": 670,
+            "smem_bytes": 4608,
+            "spill_ops": 39,
+            "stack_bytes": 80,
+            "total_insns": 5416,
+            "unfused_add_ops": 2001,
+            "unfused_mul_ops": 135
+          },
+          {
+            "active_warps_per_sm": 8,
+            "arch": "sm_89",
+            "bar_count": 5,
+            "call_ops": 1,
+            "compute_ops": 2802,
+            "compute_to_shuffle_ratio": 4.1821,
+            "data_move_overhead_ops": 809,
+            "ffma_ops": 1027,
+            "flags": [
+              "REGISTER_SPILL",
+              "NARROW_LDG_U16",
+              "BARRIER_SMEM_OVERHEAD",
+              "LOW_OCCUPANCY_REG",
+              "UNINLINED_CALL"
+            ],
+            "fma_efficiency_ratio": 0.3461,
+            "fma_ops": 1027,
+            "hmma_ops": 0,
+            "hot_score": 207.0,
+            "idp_ops": 0,
+            "isa": "nvidia_sass",
+            "ldg_per_compute": 0.048,
+            "ldg_per_idp": null,
+            "ldg_total_count": 134,
+            "ldg_u16_count": 64,
+            "ldg_wide_count": 70,
+            "limiter": "regs",
+            "local_bytes": 0,
+            "name": "_Z18flash_attn_ext_vecILi256ELi2EL9ggml_type1ELS0_1ELb1ELi1EEvPKcS2_S2_S2_S2_PKiS4_PfP6float2ffffjfi5uint3iiiiiiiiiiiliiliiiill",
+            "occupancy_pct": 16.7,
+            "recommendations": [
+              "Eliminate local memory spill (STL/LDL=39, STACK=80B, LOCAL=0B).",
+              "Replace 64 narrow 16-bit LDG.U16 loads with aligned 32/64/128-bit vector loads.",
+              "Eliminate BAR.SYNC (5) + SMEM (4608B) via warp-shuffle reduction or warp-per-row tile.",
+              "Reduce register pressure (REG=254, occ=16.7%) to <= 64 regs.",
+              "Force-inline 1 device CALL instruction(s) in hot path."
+            ],
+            "regs": 254,
+            "s_waitcnt_count": 0,
+            "shfl_ops": 670,
+            "smem_bytes": 4608,
+            "spill_ops": 39,
+            "stack_bytes": 80,
+            "total_insns": 4976,
+            "unfused_add_ops": 1677,
+            "unfused_mul_ops": 263
+          },
+          {
+            "active_warps_per_sm": 8,
+            "arch": "sm_89",
+            "bar_count": 5,
+            "call_ops": 1,
+            "compute_ops": 3350,
+            "compute_to_shuffle_ratio": 5.0,
+            "data_move_overhead_ops": 720,
+            "ffma_ops": 1603,
+            "flags": [
+              "REGISTER_SPILL",
+              "NARROW_LDG_U16",
+              "BARRIER_SMEM_OVERHEAD",
+              "LOW_OCCUPANCY_REG",
+              "UNINLINED_CALL"
+            ],
+            "fma_efficiency_ratio": 0.4498,
+            "fma_ops": 1603,
+            "hmma_ops": 0,
+            "hot_score": 206.0,
+            "idp_ops": 0,
+            "isa": "nvidia_sass",
+            "ldg_per_compute": 0.04,
+            "ldg_per_idp": null,
+            "ldg_total_count": 134,
+            "ldg_u16_count": 32,
+            "ldg_wide_count": 102,
+            "limiter": "regs",
+            "local_bytes": 0,
+            "name": "_Z18flash_attn_ext_vecILi256ELi1EL9ggml_type1ELS0_1ELb0ELi2EEvPKcS2_S2_S2_S2_PKiS4_PfP6float2ffffjfi5uint3iiiiiiiiiiiliiliiiill",
+            "occupancy_pct": 16.7,
+            "recommendations": [
+              "Eliminate local memory spill (STL/LDL=38, STACK=80B, LOCAL=0B).",
+              "Replace 32 narrow 16-bit LDG.U16 loads with aligned 32/64/128-bit vector loads.",
+              "Eliminate BAR.SYNC (5) + SMEM (4608B) via warp-shuffle reduction or warp-per-row tile.",
+              "Reduce register pressure (REG=236, occ=16.7%) to <= 64 regs.",
+              "Force-inline 1 device CALL instruction(s) in hot path."
+            ],
+            "regs": 236,
+            "s_waitcnt_count": 0,
+            "shfl_ops": 670,
+            "smem_bytes": 4608,
+            "spill_ops": 38,
+            "stack_bytes": 80,
+            "total_insns": 5200,
+            "unfused_add_ops": 1890,
+            "unfused_mul_ops": 71
+          },
+          {
+            "active_warps_per_sm": 12,
+            "arch": "sm_89",
+            "bar_count": 5,
+            "call_ops": 1,
+            "compute_ops": 1190,
+            "compute_to_shuffle_ratio": 9.1538,
+            "data_move_overhead_ops": 201,
+            "ffma_ops": 515,
+            "flags": [
+              "REGISTER_SPILL",
+              "NARROW_LDG_U16",
+              "BARRIER_SMEM_OVERHEAD",
+              "LOW_OCCUPANCY_REG",
+              "UNINLINED_CALL"
+            ],
+            "fma_efficiency_ratio": 0.4221,
+            "fma_ops": 515,
+            "hmma_ops": 0,
+            "hot_score": 194.0,
+            "idp_ops": 0,
+            "isa": "nvidia_sass",
+            "ldg_per_compute": 0.049,
+            "ldg_per_idp": null,
+            "ldg_total_count": 58,
+            "ldg_u16_count": 16,
+            "ldg_wide_count": 42,
+            "limiter": "regs",
+            "local_bytes": 0,
+            "name": "_Z18flash_attn_ext_vecILi128ELi2EL9ggml_type1ELS0_1ELb0ELi1EEvPKcS2_S2_S2_S2_PKiS4_PfP6float2ffffjfi5uint3iiiiiiiiiiiliiliiiill",
+            "occupancy_pct": 25.0,
+            "recommendations": [
+              "Eliminate local memory spill (STL/LDL=59, STACK=144B, LOCAL=0B).",
+              "Replace 16 narrow 16-bit LDG.U16 loads with aligned 32/64/128-bit vector loads.",
+              "Eliminate BAR.SYNC (5) + SMEM (8704B) via warp-shuffle reduction or warp-per-row tile.",
+              "Reduce register pressure (REG=167, occ=25.0%) to <= 64 regs.",
+              "Force-inline 1 device CALL instruction(s) in hot path."
+            ],
+            "regs": 167,
+            "s_waitcnt_count": 0,
+            "shfl_ops": 130,
+            "smem_bytes": 8704,
+            "spill_ops": 59,
+            "stack_bytes": 144,
+            "total_insns": 2048,
+            "unfused_add_ops": 564,
+            "unfused_mul_ops": 141
+          }
+        ]
+      },
+      "fattn-vec-instance-q8_0-q8_0.cu.o": {
+        "n_kernels_audited": 51,
+        "n_spilling_kernels": 0,
+        "top_hot_windows": [
+          {
+            "active_warps_per_sm": 8,
+            "arch": "sm_89",
+            "bar_count": 5,
+            "call_ops": 13,
+            "compute_ops": 1579,
+            "compute_to_shuffle_ratio": 4.9968,
+            "data_move_overhead_ops": 949,
+            "ffma_ops": 322,
+            "flags": [
+              "REGISTER_SPILL",
+              "NARROW_LDG_U16",
+              "WEIGHT_RELOAD_BUG",
+              "BARRIER_SMEM_OVERHEAD",
+              "LOW_OCCUPANCY_REG",
+              "UNINLINED_CALL"
+            ],
+            "fma_efficiency_ratio": 0.2251,
+            "fma_ops": 386,
+            "hmma_ops": 0,
+            "hot_score": 264.0,
+            "idp_ops": 64,
+            "isa": "nvidia_sass",
+            "ldg_per_compute": 0.229,
+            "ldg_per_idp": 5.656,
+            "ldg_total_count": 362,
+            "ldg_u16_count": 288,
+            "ldg_wide_count": 74,
+            "limiter": "regs",
+            "local_bytes": 0,
+            "name": "_Z18flash_attn_ext_vecILi256ELi1EL9ggml_type8ELS0_8ELb0ELi1EEvPKcS2_S2_S2_S2_PKiS4_PfP6float2ffffjfi5uint3iiiiiiiiiiiliiliiiill",
+            "occupancy_pct": 16.7,
+            "recommendations": [
+              "Eliminate local memory spill (STL/LDL=105, STACK=200B, LOCAL=0B).",
+              "Replace 288 narrow 16-bit LDG.U16 loads with aligned 32/64/128-bit vector loads.",
+              "High load/compute ratio (5.66 > 1.50): fuse/reuse weights across batch rows in registers.",
+              "Eliminate BAR.SYNC (5) + SMEM (4352B) via warp-shuffle reduction or warp-per-row tile.",
+              "Reduce register pressure (REG=255, occ=16.7%) to <= 64 regs.",
+              "Force-inline 13 device CALL instruction(s) in hot path."
+            ],
+            "regs": 255,
+            "s_waitcnt_count": 0,
+            "shfl_ops": 316,
+            "smem_bytes": 4352,
+            "spill_ops": 105,
+            "stack_bytes": 200,
+            "total_insns": 5040,
+            "unfused_add_ops": 926,
+            "unfused_mul_ops": 403
+          },
+          {
+            "active_warps_per_sm": 8,
+            "arch": "sm_89",
+            "bar_count": 5,
+            "call_ops": 13,
+            "compute_ops": 1610,
+            "compute_to_shuffle_ratio": 5.0949,
+            "data_move_overhead_ops": 949,
+            "ffma_ops": 322,
+            "flags": [
+              "REGISTER_SPILL",
+              "NARROW_LDG_U16",
+              "WEIGHT_RELOAD_BUG",
+              "BARRIER_SMEM_OVERHEAD",
+              "LOW_OCCUPANCY_REG",
+              "UNINLINED_CALL"
+            ],
+            "fma_efficiency_ratio": 0.221,
+            "fma_ops": 386,
+            "hmma_ops": 0,
+            "hot_score": 264.0,
+            "idp_ops": 64,
+            "isa": "nvidia_sass",
+            "ldg_per_compute": 0.225,
+            "ldg_per_idp": 5.656,
+            "ldg_total_count": 362,
+            "ldg_u16_count": 288,
+            "ldg_wide_count": 74,
+            "limiter": "regs",
+            "local_bytes": 0,
+            "name": "_Z18flash_attn_ext_vecILi256ELi1EL9ggml_type8ELS0_8ELb1ELi1EEvPKcS2_S2_S2_S2_PKiS4_PfP6float2ffffjfi5uint3iiiiiiiiiiiliiliiiill",
+            "occupancy_pct": 16.7,
+            "recommendations": [
+              "Eliminate local memory spill (STL/LDL=105, STACK=200B, LOCAL=0B).",
+              "Replace 288 narrow 16-bit LDG.U16 loads with aligned 32/64/128-bit vector loads.",
+              "High load/compute ratio (5.66 > 1.50): fuse/reuse weights across batch rows in registers.",
+              "Eliminate BAR.SYNC (5) + SMEM (4352B) via warp-shuffle reduction or warp-per-row tile.",
+              "Reduce register pressure (REG=255, occ=16.7%) to <= 64 regs.",
+              "Force-inline 13 device CALL instruction(s) in hot path."
+            ],
+            "regs": 255,
+            "s_waitcnt_count": 0,
+            "shfl_ops": 316,
+            "smem_bytes": 4352,
+            "spill_ops": 105,
+            "stack_bytes": 200,
+            "total_insns": 5104,
+            "unfused_add_ops": 926,
+            "unfused_mul_ops": 435
+          },
+          {
+            "active_warps_per_sm": 8,
+            "arch": "sm_89",
+            "bar_count": 7,
+            "call_ops": 7,
+            "compute_ops": 1758,
+            "compute_to_shuffle_ratio": 2.3725,
+            "data_move_overhead_ops": 1146,
+            "ffma_ops": 323,
+            "flags": [
+              "REGISTER_SPILL",
+              "NARROW_LDG_U16",
+              "WEIGHT_RELOAD_BUG",
+              "BARRIER_SMEM_OVERHEAD",
+              "LOW_OCCUPANCY_REG",
+              "UNINLINED_CALL"
+            ],
+            "fma_efficiency_ratio": 0.1823,
+            "fma_ops": 387,
+            "hmma_ops": 0,
+            "hot_score": 264.0,
+            "idp_ops": 64,
+            "isa": "nvidia_sass",
+            "ldg_per_compute": 0.131,
+            "ldg_per_idp": 3.594,
+            "ldg_total_count": 230,
+            "ldg_u16_count": 192,
+            "ldg_wide_count": 38,
+            "limiter": "regs",
+            "local_bytes": 0,
+            "name": "_Z18flash_attn_ext_vecILi128ELi2EL9ggml_type8ELS0_8ELb0ELi1EEvPKcS2_S2_S2_S2_PKiS4_PfP6float2ffffjfi5uint3iiiiiiiiiiiliiliiiill",
+            "occupancy_pct": 16.7,
+            "recommendations": [
+              "Eliminate local memory spill (STL/LDL=29, STACK=48B, LOCAL=0B).",
+              "Replace 192 narrow 16-bit LDG.U16 loads with aligned 32/64/128-bit vector loads.",
+              "High load/compute ratio (3.59 > 1.50): fuse/reuse weights across batch rows in registers.",
+              "Eliminate BAR.SYNC (7) + SMEM (2560B) via warp-shuffle reduction or warp-per-row tile.",
+              "Reduce register pressure (REG=196, occ=16.7%) to <= 64 regs.",
+              "Force-inline 7 device CALL instruction(s) in hot path."
+            ],
+            "regs": 196,
+            "s_waitcnt_count": 0,
+            "shfl_ops": 741,
+            "smem_bytes": 2560,
+            "spill_ops": 29,
+            "stack_bytes": 48,
+            "total_insns": 5064,
+            "unfused_add_ops": 1438,
+            "unfused_mul_ops": 298
+          },
+          {
+            "active_warps_per_sm": 8,
+            "arch": "sm_89",
+            "bar_count": 7,
+            "call_ops": 7,
+            "compute_ops": 1874,
+            "compute_to_shuffle_ratio": 2.529,
+            "data_move_overhead_ops": 1178,
+            "ffma_ops": 323,
+            "flags": [
+              "REGISTER_SPILL",
+              "NARROW_LDG_U16",
+              "WEIGHT_RELOAD_BUG",
+              "BARRIER_SMEM_OVERHEAD",
+              "LOW_OCCUPANCY_REG",
+              "UNINLINED_CALL"
+            ],
+            "fma_efficiency_ratio": 0.1709,
+            "fma_ops": 387,
+            "hmma_ops": 0,
+            "hot_score": 264.0,
+            "idp_ops": 64,
+            "isa": "nvidia_sass",
+            "ldg_per_compute": 0.123,
+            "ldg_per_idp": 3.594,
+            "ldg_total_count": 230,
+            "ldg_u16_count": 192,
+            "ldg_wide_count": 38,
+            "limiter": "regs",
+            "local_bytes": 0,
+            "name": "_Z18flash_attn_ext_vecILi128ELi2EL9ggml_type8ELS0_8ELb1ELi1EEvPKcS2_S2_S2_S2_PKiS4_PfP6float2ffffjfi5uint3iiiiiiiiiiiliiliiiill",
+            "occupancy_pct": 16.7,
+            "recommendations": [
+              "Eliminate local memory spill (STL/LDL=29, STACK=48B, LOCAL=0B).",
+              "Replace 192 narrow 16-bit LDG.U16 loads with aligned 32/64/128-bit vector loads.",
+              "High load/compute ratio (3.59 > 1.50): fuse/reuse weights across batch rows in registers.",
+              "Eliminate BAR.SYNC (7) + SMEM (2560B) via warp-shuffle reduction or warp-per-row tile.",
+              "Reduce register pressure (REG=196, occ=16.7%) to <= 64 regs.",
+              "Force-inline 7 device CALL instruction(s) in hot path."
+            ],
+            "regs": 196,
+            "s_waitcnt_count": 0,
+            "shfl_ops": 741,
+            "smem_bytes": 2560,
+            "spill_ops": 29,
+            "stack_bytes": 48,
+            "total_insns": 5320,
+            "unfused_add_ops": 1451,
+            "unfused_mul_ops": 426
+          }
+        ]
+      },
+      "fattn.cu.o": {
+        "n_kernels_audited": 64,
+        "n_spilling_kernels": 0,
+        "top_hot_windows": [
+          {
+            "active_warps_per_sm": 20,
+            "arch": "sm_89",
+            "bar_count": 11,
+            "call_ops": 92,
+            "compute_ops": 678,
+            "compute_to_shuffle_ratio": 4.6122,
+            "data_move_overhead_ops": 362,
+            "ffma_ops": 117,
+            "flags": [
+              "REGISTER_SPILL",
+              "NARROW_LDG_U16",
+              "WEIGHT_RELOAD_BUG",
+              "BARRIER_SMEM_OVERHEAD",
+              "LOW_OCCUPANCY_REG",
+              "UNINLINED_CALL"
+            ],
+            "fma_efficiency_ratio": 0.2088,
+            "fma_ops": 133,
+            "hmma_ops": 0,
+            "hot_score": 256.4,
+            "idp_ops": 16,
+            "isa": "nvidia_sass",
+            "ldg_per_compute": 0.198,
+            "ldg_per_idp": 8.375,
+            "ldg_total_count": 134,
+            "ldg_u16_count": 96,
+            "ldg_wide_count": 38,
+            "limiter": "regs",
+            "local_bytes": 0,
+            "name": "_Z22flash_attn_ext_vec_relILi128ELi4EL9ggml_type2ELS0_2EEvPKcS2_S2_S2_S2_PKiPKfS4_iPfP6float2ffffji5uint3iiiiiiiiiiiliiliiiill",
+            "occupancy_pct": 41.7,
+            "recommendations": [
+              "Eliminate local memory spill (STL/LDL=49, STACK=96B, LOCAL=0B).",
+              "Replace 96 narrow 16-bit LDG.U16 loads with aligned 32/64/128-bit vector loads.",
+              "High load/compute ratio (8.38 > 1.50): fuse/reuse weights across batch rows in registers.",
+              "Eliminate BAR.SYNC (11) + SMEM (3072B) via warp-shuffle reduction or warp-per-row tile.",
+              "Reduce register pressure (REG=96, occ=41.7%) to <= 64 regs.",
+              "Force-inline 92 device CALL instruction(s) in hot path."
+            ],
+            "regs": 96,
+            "s_waitcnt_count": 0,
+            "shfl_ops": 147,
+            "smem_bytes": 3072,
+            "spill_ops": 49,
+            "stack_bytes": 96,
+            "total_insns": 3040,
+            "unfused_add_ops": 420,
+            "unfused_mul_ops": 84
+          },
+          {
+            "active_warps_per_sm": 20,
+            "arch": "sm_89",
+            "bar_count": 7,
+            "call_ops": 51,
+            "compute_ops": 389,
+            "compute_to_shuffle_ratio": 5.0519,
+            "data_move_overhead_ops": 245,
+            "ffma_ops": 59,
+            "flags": [
+              "REGISTER_SPILL",
+              "NARROW_LDG_U16",
+              "WEIGHT_RELOAD_BUG",
+              "BARRIER_SMEM_OVERHEAD",
+              "LOW_OCCUPANCY_REG",
+              "UNINLINED_CALL"
+            ],
+            "fma_efficiency_ratio": 0.1816,
+            "fma_ops": 67,
+            "hmma_ops": 0,
+            "hot_score": 254.6,
+            "idp_ops": 8,
+            "isa": "nvidia_sass",
+            "ldg_per_compute": 0.195,
+            "ldg_per_idp": 9.5,
+            "ldg_total_count": 76,
+            "ldg_u16_count": 54,
+            "ldg_wide_count": 22,
+            "limiter": "regs",
+            "local_bytes": 0,
+            "name": "_Z22flash_attn_ext_vec_relILi128ELi2EL9ggml_type2ELS0_2EEvPKcS2_S2_S2_S2_PKiPKfS4_iPfP6float2ffffji5uint3iiiiiiiiiiiliiliiiill",
+            "occupancy_pct": 41.7,
+            "recommendations": [
+              "Eliminate local memory spill (STL/LDL=29, STACK=48B, LOCAL=0B).",
+              "Replace 54 narrow 16-bit LDG.U16 loads with aligned 32/64/128-bit vector loads.",
+              "High load/compute ratio (9.50 > 1.50): fuse/reuse weights across batch rows in registers.",
+              "Eliminate BAR.SYNC (7) + SMEM (2560B) via warp-shuffle reduction or warp-per-row tile.",
+              "Reduce register pressure (REG=92, occ=41.7%) to <= 64 regs.",
+              "Force-inline 51 device CALL instruction(s) in hot path."
+            ],
+            "regs": 92,
+            "s_waitcnt_count": 0,
+            "shfl_ops": 77,
+            "smem_bytes": 2560,
+            "spill_ops": 29,
+            "stack_bytes": 48,
+            "total_insns": 1672,
+            "unfused_add_ops": 244,
+            "unfused_mul_ops": 58
+          },
+          {
+            "active_warps_per_sm": 20,
+            "arch": "sm_89",
+            "bar_count": 11,
+            "call_ops": 124,
+            "compute_ops": 761,
+            "compute_to_shuffle_ratio": 4.2044,
+            "data_move_overhead_ops": 529,
+            "ffma_ops": 101,
+            "flags": [
+              "REGISTER_SPILL",
+              "NARROW_LDG_U16",
+              "WEIGHT_RELOAD_BUG",
+              "BARRIER_SMEM_OVERHEAD",
+              "LOW_OCCUPANCY_REG",
+              "UNINLINED_CALL"
+            ],
+            "fma_efficiency_ratio": 0.1744,
+            "fma_ops": 117,
+            "hmma_ops": 0,
+            "hot_score": 254.6,
+            "idp_ops": 16,
+            "isa": "nvidia_sass",
+            "ldg_per_compute": 0.155,
+            "ldg_per_idp": 7.375,
+            "ldg_total_count": 118,
+            "ldg_u16_count": 64,
+            "ldg_wide_count": 54,
+            "limiter": "regs",
+            "local_bytes": 0,
+            "name": "_Z22flash_attn_ext_vec_relILi128ELi4EL9ggml_type8ELS0_2EEvPKcS2_S2_S2_S2_PKiPKfS4_iPfP6float2ffffji5uint3iiiiiiiiiiiliiliiiill",
+            "occupancy_pct": 41.7,
+            "recommendations": [
+              "Eliminate local memory spill (STL/LDL=49, STACK=96B, LOCAL=0B).",
+              "Replace 64 narrow 16-bit LDG.U16 loads with aligned 32/64/128-bit vector loads.",
+              "High load/compute ratio (7.38 > 1.50): fuse/reuse weights across batch rows in registers.",
+              "Eliminate BAR.SYNC (11) + SMEM (3072B) via warp-shuffle reduction or warp-per-row tile.",
+              "Reduce register pressure (REG=92, occ=41.7%) to <= 64 regs.",
+              "Force-inline 124 device CALL instruction(s) in hot path."
+            ],
+            "regs": 92,
+            "s_waitcnt_count": 0,
+            "shfl_ops": 181,
+            "smem_bytes": 3072,
+            "spill_ops": 49,
+            "stack_bytes": 96,
+            "total_insns": 3728,
+            "unfused_add_ops": 454,
+            "unfused_mul_ops": 100
+          },
+          {
+            "active_warps_per_sm": 20,
+            "arch": "sm_89",
+            "bar_count": 11,
+            "call_ops": 123,
+            "compute_ops": 759,
+            "compute_to_shuffle_ratio": 4.1934,
+            "data_move_overhead_ops": 508,
+            "ffma_ops": 101,
+            "flags": [
+              "REGISTER_SPILL",
+              "NARROW_LDG_U16",
+              "WEIGHT_RELOAD_BUG",
+              "BARRIER_SMEM_OVERHEAD",
+              "LOW_OCCUPANCY_REG",
+              "UNINLINED_CALL"
+            ],
+            "fma_efficiency_ratio": 0.1751,
+            "fma_ops": 117,
+            "hmma_ops": 0,
+            "hot_score": 254.6,
+            "idp_ops": 16,
+            "isa": "nvidia_sass",
+            "ldg_per_compute": 0.155,
+            "ldg_per_idp": 7.375,
+            "ldg_total_count": 118,
+            "ldg_u16_count": 64,
+            "ldg_wide_count": 54,
+            "limiter": "regs",
+            "local_bytes": 0,
+            "name": "_Z22flash_attn_ext_vec_relILi128ELi4EL9ggml_type8ELS0_8EEvPKcS2_S2_S2_S2_PKiPKfS4_iPfP6float2ffffji5uint3iiiiiiiiiiiliiliiiill",
+            "occupancy_pct": 41.7,
+            "recommendations": [
+              "Eliminate local memory spill (STL/LDL=49, STACK=96B, LOCAL=0B).",
+              "Replace 64 narrow 16-bit LDG.U16 loads with aligned 32/64/128-bit vector loads.",
+              "High load/compute ratio (7.38 > 1.50): fuse/reuse weights across batch rows in registers.",
+              "Eliminate BAR.SYNC (11) + SMEM (3072B) via warp-shuffle reduction or warp-per-row tile.",
+              "Reduce register pressure (REG=92, occ=41.7%) to <= 64 regs.",
+              "Force-inline 123 device CALL instruction(s) in hot path."
+            ],
+            "regs": 92,
+            "s_waitcnt_count": 0,
+            "shfl_ops": 181,
+            "smem_bytes": 3072,
+            "spill_ops": 49,
+            "stack_bytes": 96,
+            "total_insns": 3680,
+            "unfused_add_ops": 451,
+            "unfused_mul_ops": 100
+          }
+        ]
+      },
+      "gated_delta_net.cu.o": {
+        "n_kernels_audited": 26,
+        "n_spilling_kernels": 0,
+        "top_hot_windows": [
+          {
+            "active_warps_per_sm": 32,
+            "arch": "sm_89",
+            "bar_count": 3,
+            "call_ops": 2,
+            "compute_ops": 295,
+            "compute_to_shuffle_ratio": 12.2917,
+            "data_move_overhead_ops": 52,
+            "ffma_ops": 78,
+            "flags": [
+              "BARRIER_SMEM_OVERHEAD",
+              "UNINLINED_CALL"
+            ],
+            "fma_efficiency_ratio": 0.2407,
+            "fma_ops": 78,
+            "hmma_ops": 0,
+            "hot_score": 48.0,
+            "idp_ops": 0,
+            "isa": "nvidia_sass",
+            "ldg_per_compute": 0.108,
+            "ldg_per_idp": null,
+            "ldg_total_count": 32,
+            "ldg_u16_count": 0,
+            "ldg_wide_count": 32,
+            "limiter": "regs",
+            "local_bytes": 0,
+            "name": "_Z37gated_delta_net_cuda_pascal_2cpw_smemILb0ELb1EEvPKfS1_S1_S1_S1_S1_PfS2_lllllllllll5uint3S3_fliS2_PKillliibb",
+            "occupancy_pct": 66.7,
+            "recommendations": [
+              "Eliminate BAR.SYNC (3) + SMEM (4152B) via warp-shuffle reduction or warp-per-row tile.",
+              "Force-inline 2 device CALL instruction(s) in hot path."
+            ],
+            "regs": 64,
+            "s_waitcnt_count": 0,
+            "shfl_ops": 24,
+            "smem_bytes": 4152,
+            "spill_ops": 0,
+            "stack_bytes": 0,
+            "total_insns": 1048,
+            "unfused_add_ops": 200,
+            "unfused_mul_ops": 46
+          },
+          {
+            "active_warps_per_sm": 20,
+            "arch": "sm_89",
+            "bar_count": 0,
+            "call_ops": 1,
+            "compute_ops": 227,
+            "compute_to_shuffle_ratio": 25.2222,
+            "data_move_overhead_ops": 23,
+            "ffma_ops": 82,
+            "flags": [
+              "LOW_OCCUPANCY_REG",
+              "UNINLINED_CALL"
+            ],
+            "fma_efficiency_ratio": 0.3504,
+            "fma_ops": 82,
+            "hmma_ops": 0,
+            "hot_score": 45.4,
+            "idp_ops": 0,
+            "isa": "nvidia_sass",
+            "ldg_per_compute": 0.441,
+            "ldg_per_idp": null,
+            "ldg_total_count": 100,
+            "ldg_u16_count": 0,
+            "ldg_wide_count": 100,
+            "limiter": "regs",
+            "local_bytes": 0,
+            "name": "_Z20gated_delta_net_cudaILi128ELb0ELb0ELi4ELb1EEvPKfS1_S1_S1_S1_S1_PfS2_llllllllllll5uint3S3_fliS2_PKillliibbS1_S5_l",
+            "occupancy_pct": 41.7,
+            "recommendations": [
+              "Reduce register pressure (REG=96, occ=41.7%) to <= 64 regs.",
+              "Force-inline 1 device CALL instruction(s) in hot path."
+            ],
+            "regs": 96,
+            "s_waitcnt_count": 0,
+            "shfl_ops": 9,
+            "smem_bytes": 0,
+            "spill_ops": 0,
+            "stack_bytes": 0,
+            "total_insns": 960,
+            "unfused_add_ops": 115,
+            "unfused_mul_ops": 37
+          },
+          {
+            "active_warps_per_sm": 32,
+            "arch": "sm_89",
+            "bar_count": 2,
+            "call_ops": 1,
+            "compute_ops": 143,
+            "compute_to_shuffle_ratio": 8.9375,
+            "data_move_overhead_ops": 37,
+            "ffma_ops": 46,
+            "flags": [
+              "BARRIER_SMEM_OVERHEAD",
+              "UNINLINED_CALL"
+            ],
+            "fma_efficiency_ratio": 0.284,
+            "fma_ops": 46,
+            "hmma_ops": 0,
+            "hot_score": 43.06,
+            "idp_ops": 0,
+            "isa": "nvidia_sass",
+            "ldg_per_compute": 0.154,
+            "ldg_per_idp": null,
+            "ldg_total_count": 22,
+            "ldg_u16_count": 0,
+            "ldg_wide_count": 22,
+            "limiter": "regs",
+            "local_bytes": 0,
+            "name": "_Z37gated_delta_net_cuda_pascal_2cpw_smemILb1ELb0EEvPKfS1_S1_S1_S1_S1_PfS2_lllllllllll5uint3S3_fliS2_PKillliibb",
+            "occupancy_pct": 66.7,
+            "recommendations": [
+              "Eliminate BAR.SYNC (2) + SMEM (4128B) via warp-shuffle reduction or warp-per-row tile.",
+              "Force-inline 1 device CALL instruction(s) in hot path."
+            ],
+            "regs": 64,
+            "s_waitcnt_count": 0,
+            "shfl_ops": 16,
+            "smem_bytes": 4128,
+            "spill_ops": 0,
+            "stack_bytes": 0,
+            "total_insns": 496,
+            "unfused_add_ops": 91,
+            "unfused_mul_ops": 25
+          },
+          {
+            "active_warps_per_sm": 32,
+            "arch": "sm_89",
+            "bar_count": 2,
+            "call_ops": 1,
+            "compute_ops": 134,
+            "compute_to_shuffle_ratio": 8.375,
+            "data_move_overhead_ops": 36,
+            "ffma_ops": 46,
+            "flags": [
+              "BARRIER_SMEM_OVERHEAD",
+              "UNINLINED_CALL"
+            ],
+            "fma_efficiency_ratio": 0.3026,
+            "fma_ops": 46,
+            "hmma_ops": 0,
+            "hot_score": 43.06,
+            "idp_ops": 0,
+            "isa": "nvidia_sass",
+            "ldg_per_compute": 0.164,
+            "ldg_per_idp": null,
+            "ldg_total_count": 22,
+            "ldg_u16_count": 0,
+            "ldg_wide_count": 22,
+            "limiter": "regs",
+            "local_bytes": 0,
+            "name": "_Z37gated_delta_net_cuda_pascal_2cpw_smemILb0ELb0EEvPKfS1_S1_S1_S1_S1_PfS2_lllllllllll5uint3S3_fliS2_PKillliibb",
+            "occupancy_pct": 66.7,
+            "recommendations": [
+              "Eliminate BAR.SYNC (2) + SMEM (4128B) via warp-shuffle reduction or warp-per-row tile.",
+              "Force-inline 1 device CALL instruction(s) in hot path."
+            ],
+            "regs": 63,
+            "s_waitcnt_count": 0,
+            "shfl_ops": 16,
+            "smem_bytes": 4128,
+            "spill_ops": 0,
+            "stack_bytes": 0,
+            "total_insns": 496,
+            "unfused_add_ops": 81,
+            "unfused_mul_ops": 25
+          }
+        ]
+      },
+      "gemma4-mega.cu.o": {
+        "n_kernels_audited": 20,
+        "n_spilling_kernels": 0,
+        "top_hot_windows": [
+          {
+            "active_warps_per_sm": 32,
+            "arch": "sm_89",
+            "bar_count": 110,
+            "call_ops": 670,
+            "compute_ops": 2006,
+            "compute_to_shuffle_ratio": 2.6464,
+            "data_move_overhead_ops": 2911,
+            "ffma_ops": 323,
+            "flags": [
+              "WEIGHT_RELOAD_BUG",
+              "BARRIER_SMEM_OVERHEAD",
+              "UNINLINED_CALL"
+            ],
+            "fma_efficiency_ratio": 0.1886,
+            "fma_ops": 403,
+            "hmma_ops": 0,
+            "hot_score": 102.0,
+            "idp_ops": 80,
+            "isa": "nvidia_sass",
+            "ldg_per_compute": 0.16,
+            "ldg_per_idp": 4.013,
+            "ldg_total_count": 321,
+            "ldg_u16_count": 18,
+            "ldg_wide_count": 303,
+            "limiter": "regs",
+            "local_bytes": 0,
+            "name": "_ZN47_GLOBAL__N__af1651b7_14_gemma4_mega_cu_4f6dbd7c15k_mega_full_30LILb0ELb0EEEvPKNS_13G4LayerParamsENS_12G4TailParamsENS_13G4MegaScratchE",
+            "occupancy_pct": 66.7,
+            "recommendations": [
+              "High load/compute ratio (4.01 > 1.50): fuse/reuse weights across batch rows in registers.",
+              "Eliminate BAR.SYNC (110) + SMEM (12540B) via warp-shuffle reduction or warp-per-row tile.",
+              "Force-inline 670 device CALL instruction(s) in hot path."
+            ],
+            "regs": 64,
+            "s_waitcnt_count": 0,
+            "shfl_ops": 758,
+            "smem_bytes": 12540,
+            "spill_ops": 0,
+            "stack_bytes": 0,
+            "total_insns": 13048,
+            "unfused_add_ops": 1324,
+            "unfused_mul_ops": 410
+          },
+          {
+            "active_warps_per_sm": 32,
+            "arch": "sm_89",
+            "bar_count": 109,
+            "call_ops": 593,
+            "compute_ops": 1912,
+            "compute_to_shuffle_ratio": 2.8076,
+            "data_move_overhead_ops": 2645,
+            "ffma_ops": 325,
+            "flags": [
+              "WEIGHT_RELOAD_BUG",
+              "BARRIER_SMEM_OVERHEAD",
+              "UNINLINED_CALL"
+            ],
+            "fma_efficiency_ratio": 0.1959,
+            "fma_ops": 397,
+            "hmma_ops": 0,
+            "hot_score": 102.0,
+            "idp_ops": 72,
+            "isa": "nvidia_sass",
+            "ldg_per_compute": 0.168,
+            "ldg_per_idp": 4.458,
+            "ldg_total_count": 321,
+            "ldg_u16_count": 18,
+            "ldg_wide_count": 303,
+            "limiter": "regs",
+            "local_bytes": 0,
+            "name": "_ZN47_GLOBAL__N__af1651b7_14_gemma4_mega_cu_4f6dbd7c15k_mega_full_30LILb1ELb0EEEvPKNS_13G4LayerParamsENS_12G4TailParamsENS_13G4MegaScratchE",
+            "occupancy_pct": 66.7,
+            "recommendations": [
+              "High load/compute ratio (4.46 > 1.50): fuse/reuse weights across batch rows in registers.",
+              "Eliminate BAR.SYNC (109) + SMEM (12540B) via warp-shuffle reduction or warp-per-row tile.",
+              "Force-inline 593 device CALL instruction(s) in hot path."
+            ],
+            "regs": 64,
+            "s_waitcnt_count": 0,
+            "shfl_ops": 681,
+            "smem_bytes": 12540,
+            "spill_ops": 0,
+            "stack_bytes": 0,
+            "total_insns": 11888,
+            "unfused_add_ops": 1277,
+            "unfused_mul_ops": 353
+          },
+          {
+            "active_warps_per_sm": 48,
+            "arch": "sm_89",
+            "bar_count": 5,
+            "call_ops": 6,
+            "compute_ops": 121,
+            "compute_to_shuffle_ratio": 0.9758,
+            "data_move_overhead_ops": 188,
+            "ffma_ops": 12,
+            "flags": [
+              "WEIGHT_RELOAD_BUG",
+              "BARRIER_SMEM_OVERHEAD",
+              "UNINLINED_CALL"
+            ],
+            "fma_efficiency_ratio": 0.1791,
+            "fma_ops": 24,
+            "hmma_ops": 0,
+            "hot_score": 91.0,
+            "idp_ops": 12,
+            "isa": "nvidia_sass",
+            "ldg_per_compute": 0.264,
+            "ldg_per_idp": 2.667,
+            "ldg_total_count": 32,
+            "ldg_u16_count": 3,
+            "ldg_wide_count": 29,
+            "limiter": "threads",
+            "local_bytes": 0,
+            "name": "_ZN47_GLOBAL__N__af1651b7_14_gemma4_mega_cu_4f6dbd7c23k_g4_s1v9_p1_router_dguENS_19G4Stage1LayerParamsENS_15G4Stage1ScratchE",
+            "occupancy_pct": 100.0,
+            "recommendations": [
+              "High load/compute ratio (2.67 > 1.50): fuse/reuse weights across batch rows in registers.",
+              "Eliminate BAR.SYNC (5) + SMEM (33B) via warp-shuffle reduction or warp-per-row tile.",
+              "Force-inline 6 device CALL instruction(s) in hot path."
+            ],
+            "regs": 40,
+            "s_waitcnt_count": 0,
+            "shfl_ops": 124,
+            "smem_bytes": 33,
+            "spill_ops": 0,
+            "stack_bytes": 0,
+            "total_insns": 1096,
+            "unfused_add_ops": 88,
+            "unfused_mul_ops": 22
+          },
+          {
+            "active_warps_per_sm": 48,
+            "arch": "sm_89",
+            "bar_count": 43,
+            "call_ops": 224,
+            "compute_ops": 550,
+            "compute_to_shuffle_ratio": 2.0221,
+            "data_move_overhead_ops": 872,
+            "ffma_ops": 51,
+            "flags": [
+              "WEIGHT_RELOAD_BUG",
+              "BARRIER_SMEM_OVERHEAD",
+              "UNINLINED_CALL"
+            ],
+            "fma_efficiency_ratio": 0.1837,
+            "fma_ops": 99,
+            "hmma_ops": 0,
+            "hot_score": 83.75,
+            "idp_ops": 48,
+            "isa": "nvidia_sass",
+            "ldg_per_compute": 0.18,
+            "ldg_per_idp": 2.062,
+            "ldg_total_count": 99,
+            "ldg_u16_count": 12,
+            "ldg_wide_count": 87,
+            "limiter": "threads",
+            "local_bytes": 0,
+            "name": "_ZN47_GLOBAL__N__af1651b7_14_gemma4_mega_cu_4f6dbd7c21k_g4_s1v10_persist_wqENS_19G4Stage1LayerParamsENS_15G4Stage1ScratchE",
+            "occupancy_pct": 100.0,
+            "recommendations": [
+              "High load/compute ratio (2.06 > 1.50): fuse/reuse weights across batch rows in registers.",
+              "Eliminate BAR.SYNC (43) + SMEM (3277B) via warp-shuffle reduction or warp-per-row tile.",
+              "Force-inline 224 device CALL instruction(s) in hot path."
+            ],
+            "regs": 40,
+            "s_waitcnt_count": 0,
+            "shfl_ops": 272,
+            "smem_bytes": 3277,
+            "spill_ops": 0,
+            "stack_bytes": 0,
+            "total_insns": 4480,
+            "unfused_add_ops": 360,
+            "unfused_mul_ops": 80
+          }
+        ]
+      },
+      "mmq.cu.o": {
+        "n_kernels_audited": 0,
+        "n_spilling_kernels": 0,
+        "top_hot_windows": []
+      },
+      "mmvq.cu.o": {
+        "n_kernels_audited": 64,
+        "n_spilling_kernels": 0,
+        "top_hot_windows": [
+          {
+            "active_warps_per_sm": 16,
+            "arch": "sm_89",
+            "bar_count": 1,
+            "call_ops": 1,
+            "compute_ops": 789,
+            "compute_to_shuffle_ratio": 9.8625,
+            "data_move_overhead_ops": 1219,
+            "ffma_ops": 16,
+            "flags": [
+              "NARROW_LDG_U16",
+              "WEIGHT_RELOAD_BUG",
+              "BARRIER_SMEM_OVERHEAD",
+              "LOW_OCCUPANCY_REG",
+              "UNINLINED_CALL"
+            ],
+            "fma_efficiency_ratio": 0.2567,
+            "fma_ops": 144,
+            "hmma_ops": 0,
+            "hot_score": 165.35,
+            "idp_ops": 128,
+            "isa": "nvidia_sass",
+            "ldg_per_compute": 0.527,
+            "ldg_per_idp": 3.25,
+            "ldg_total_count": 416,
+            "ldg_u16_count": 128,
+            "ldg_wide_count": 256,
+            "limiter": "regs",
+            "local_bytes": 0,
+            "name": "_Z13mul_mat_vec_qIL9ggml_type21ELi8ELb0ELb0ELb0ELi0EEvPKvS2_PKi31ggml_cuda_mm_fusion_args_devicePfj5uint3jjjjS7_jjjS7_jjjj",
+            "occupancy_pct": 33.3,
+            "recommendations": [
+              "Replace 128 narrow 16-bit LDG.U16 loads with aligned 32/64/128-bit vector loads.",
+              "High load/compute ratio (3.25 > 1.50): fuse/reuse weights across batch rows in registers.",
+              "Eliminate BAR.SYNC (1) + SMEM (2048B) via warp-shuffle reduction or warp-per-row tile.",
+              "Reduce register pressure (REG=107, occ=33.3%) to <= 64 regs.",
+              "Force-inline 1 device CALL instruction(s) in hot path."
+            ],
+            "regs": 107,
+            "s_waitcnt_count": 0,
+            "shfl_ops": 80,
+            "smem_bytes": 2048,
+            "spill_ops": 0,
+            "stack_bytes": 0,
+            "total_insns": 3304,
+            "unfused_add_ops": 401,
+            "unfused_mul_ops": 16
+          },
+          {
+            "active_warps_per_sm": 16,
+            "arch": "sm_89",
+            "bar_count": 1,
+            "call_ops": 1,
+            "compute_ops": 692,
+            "compute_to_shuffle_ratio": 9.8857,
+            "data_move_overhead_ops": 1067,
+            "ffma_ops": 14,
+            "flags": [
+              "NARROW_LDG_U16",
+              "WEIGHT_RELOAD_BUG",
+              "BARRIER_SMEM_OVERHEAD",
+              "LOW_OCCUPANCY_REG",
+              "UNINLINED_CALL"
+            ],
+            "fma_efficiency_ratio": 0.2566,
+            "fma_ops": 126,
+            "hmma_ops": 0,
+            "hot_score": 163.95,
+            "idp_ops": 112,
+            "isa": "nvidia_sass",
+            "ldg_per_compute": 0.526,
+            "ldg_per_idp": 3.25,
+            "ldg_total_count": 364,
+            "ldg_u16_count": 112,
+            "ldg_wide_count": 224,
+            "limiter": "regs",
+            "local_bytes": 0,
+            "name": "_Z13mul_mat_vec_qIL9ggml_type21ELi7ELb0ELb0ELb0ELi0EEvPKvS2_PKi31ggml_cuda_mm_fusion_args_devicePfj5uint3jjjjS7_jjjS7_jjjj",
+            "occupancy_pct": 33.3,
+            "recommendations": [
+              "Replace 112 narrow 16-bit LDG.U16 loads with aligned 32/64/128-bit vector loads.",
+              "High load/compute ratio (3.25 > 1.50): fuse/reuse weights across batch rows in registers.",
+              "Eliminate BAR.SYNC (1) + SMEM (1792B) via warp-shuffle reduction or warp-per-row tile.",
+              "Reduce register pressure (REG=105, occ=33.3%) to <= 64 regs.",
+              "Force-inline 1 device CALL instruction(s) in hot path."
+            ],
+            "regs": 105,
+            "s_waitcnt_count": 0,
+            "shfl_ops": 70,
+            "smem_bytes": 1792,
+            "spill_ops": 0,
+            "stack_bytes": 0,
+            "total_insns": 2904,
+            "unfused_add_ops": 351,
+            "unfused_mul_ops": 14
+          },
+          {
+            "active_warps_per_sm": 20,
+            "arch": "sm_89",
+            "bar_count": 1,
+            "call_ops": 1,
+            "compute_ops": 596,
+            "compute_to_shuffle_ratio": 9.9333,
+            "data_move_overhead_ops": 915,
+            "ffma_ops": 12,
+            "flags": [
+              "NARROW_LDG_U16",
+              "WEIGHT_RELOAD_BUG",
+              "BARRIER_SMEM_OVERHEAD",
+              "LOW_OCCUPANCY_REG",
+              "UNINLINED_CALL"
+            ],
+            "fma_efficiency_ratio": 0.2553,
+            "fma_ops": 108,
+            "hmma_ops": 0,
+            "hot_score": 158.95,
+            "idp_ops": 96,
+            "isa": "nvidia_sass",
+            "ldg_per_compute": 0.523,
+            "ldg_per_idp": 3.25,
+            "ldg_total_count": 312,
+            "ldg_u16_count": 96,
+            "ldg_wide_count": 192,
+            "limiter": "regs",
+            "local_bytes": 0,
+            "name": "_Z13mul_mat_vec_qIL9ggml_type21ELi6ELb0ELb0ELb0ELi0EEvPKvS2_PKi31ggml_cuda_mm_fusion_args_devicePfj5uint3jjjjS7_jjjS7_jjjj",
+            "occupancy_pct": 41.7,
+            "recommendations": [
+              "Replace 96 narrow 16-bit LDG.U16 loads with aligned 32/64/128-bit vector loads.",
+              "High load/compute ratio (3.25 > 1.50): fuse/reuse weights across batch rows in registers.",
+              "Eliminate BAR.SYNC (1) + SMEM (1536B) via warp-shuffle reduction or warp-per-row tile.",
+              "Reduce register pressure (REG=95, occ=41.7%) to <= 64 regs.",
+              "Force-inline 1 device CALL instruction(s) in hot path."
+            ],
+            "regs": 95,
+            "s_waitcnt_count": 0,
+            "shfl_ops": 60,
+            "smem_bytes": 1536,
+            "spill_ops": 0,
+            "stack_bytes": 0,
+            "total_insns": 2512,
+            "unfused_add_ops": 303,
+            "unfused_mul_ops": 12
+          },
+          {
+            "active_warps_per_sm": 16,
+            "arch": "sm_89",
+            "bar_count": 1,
+            "call_ops": 1,
+            "compute_ops": 643,
+            "compute_to_shuffle_ratio": 8.0375,
+            "data_move_overhead_ops": 1073,
+            "ffma_ops": 16,
+            "flags": [
+              "NARROW_LDG_U16",
+              "WEIGHT_RELOAD_BUG",
+              "BARRIER_SMEM_OVERHEAD",
+              "LOW_OCCUPANCY_REG",
+              "UNINLINED_CALL"
+            ],
+            "fma_efficiency_ratio": 0.2571,
+            "fma_ops": 144,
+            "hmma_ops": 0,
+            "hot_score": 158.75,
+            "idp_ops": 128,
+            "isa": "nvidia_sass",
+            "ldg_per_compute": 0.597,
+            "ldg_per_idp": 3.0,
+            "ldg_total_count": 384,
+            "ldg_u16_count": 128,
+            "ldg_wide_count": 256,
+            "limiter": "regs",
+            "local_bytes": 0,
+            "name": "_Z13mul_mat_vec_qIL9ggml_type18ELi8ELb0ELb0ELb0ELi0EEvPKvS2_PKi31ggml_cuda_mm_fusion_args_devicePfj5uint3jjjjS7_jjjS7_jjjj",
+            "occupancy_pct": 33.3,
+            "recommendations": [
+              "Replace 128 narrow 16-bit LDG.U16 loads with aligned 32/64/128-bit vector loads.",
+              "High load/compute ratio (3.00 > 1.50): fuse/reuse weights across batch rows in registers.",
+              "Eliminate BAR.SYNC (1) + SMEM (2048B) via warp-shuffle reduction or warp-per-row tile.",
+              "Reduce register pressure (REG=99, occ=33.3%) to <= 64 regs.",
+              "Force-inline 1 device CALL instruction(s) in hot path."
+            ],
+            "regs": 99,
+            "s_waitcnt_count": 0,
+            "shfl_ops": 80,
+            "smem_bytes": 2048,
+            "spill_ops": 0,
+            "stack_bytes": 0,
+            "total_insns": 3160,
+            "unfused_add_ops": 400,
+            "unfused_mul_ops": 16
+          }
+        ]
+      },
+      "rope.cu.o": {
+        "n_kernels_audited": 64,
+        "n_spilling_kernels": 0,
+        "top_hot_windows": [
+          {
+            "active_warps_per_sm": 48,
+            "arch": "sm_89",
+            "bar_count": 12,
+            "call_ops": 160,
+            "compute_ops": 688,
+            "compute_to_shuffle_ratio": 3.0852,
+            "data_move_overhead_ops": 586,
+            "ffma_ops": 64,
+            "flags": [
+              "BARRIER_SMEM_OVERHEAD",
+              "UNINLINED_CALL"
+            ],
+            "fma_efficiency_ratio": 0.089,
+            "fma_ops": 64,
+            "hmma_ops": 0,
+            "hot_score": 52.0,
+            "idp_ops": 0,
+            "isa": "nvidia_sass",
+            "ldg_per_compute": 0.083,
+            "ldg_per_idp": null,
+            "ldg_total_count": 57,
+            "ldg_u16_count": 0,
+            "ldg_wide_count": 57,
+            "limiter": "threads",
+            "local_bytes": 0,
+            "name": "_Z24k_orion_qkv_prep_q8_fwhtILi256ELb0ELi0EEvPKfS1_S1_S1_S1_PKiS1_PKlS5_PfPcS7_iiiillllllllllfffifff14rope_corr_dimsfbi",
+            "occupancy_pct": 100.0,
+            "recommendations": [
+              "Eliminate BAR.SYNC (12) + SMEM (2240B) via warp-shuffle reduction or warp-per-row tile.",
+              "Force-inline 160 device CALL instruction(s) in hot path."
+            ],
+            "regs": 40,
+            "s_waitcnt_count": 0,
+            "shfl_ops": 223,
+            "smem_bytes": 2240,
+            "spill_ops": 0,
+            "stack_bytes": 0,
+            "total_insns": 2976,
+            "unfused_add_ops": 470,
+            "unfused_mul_ops": 185
+          },
+          {
+            "active_warps_per_sm": 48,
+            "arch": "sm_89",
+            "bar_count": 13,
+            "call_ops": 195,
+            "compute_ops": 830,
+            "compute_to_shuffle_ratio": 3.2171,
+            "data_move_overhead_ops": 750,
+            "ffma_ops": 64,
+            "flags": [
+              "BARRIER_SMEM_OVERHEAD",
+              "UNINLINED_CALL"
+            ],
+            "fma_efficiency_ratio": 0.0713,
+            "fma_ops": 64,
+            "hmma_ops": 0,
+            "hot_score": 52.0,
+            "idp_ops": 0,
+            "isa": "nvidia_sass",
+            "ldg_per_compute": 0.069,
+            "ldg_per_idp": null,
+            "ldg_total_count": 57,
+            "ldg_u16_count": 0,
+            "ldg_wide_count": 57,
+            "limiter": "threads",
+            "local_bytes": 0,
+            "name": "_Z24k_orion_qkv_prep_q8_fwhtILi256ELb0ELi128EEvPKfS1_S1_S1_S1_PKiS1_PKlS5_PfPcS7_iiiillllllllllfffifff14rope_corr_dimsfbi",
+            "occupancy_pct": 100.0,
+            "recommendations": [
+              "Eliminate BAR.SYNC (13) + SMEM (2240B) via warp-shuffle reduction or warp-per-row tile.",
+              "Force-inline 195 device CALL instruction(s) in hot path."
+            ],
+            "regs": 40,
+            "s_waitcnt_count": 0,
+            "shfl_ops": 258,
+            "smem_bytes": 2240,
+            "spill_ops": 0,
+            "stack_bytes": 0,
+            "total_insns": 3224,
+            "unfused_add_ops": 628,
+            "unfused_mul_ops": 205
+          },
+          {
+            "active_warps_per_sm": 48,
+            "arch": "sm_89",
+            "bar_count": 25,
+            "call_ops": 160,
+            "compute_ops": 789,
+            "compute_to_shuffle_ratio": 2.9114,
+            "data_move_overhead_ops": 683,
+            "ffma_ops": 64,
+            "flags": [
+              "BARRIER_SMEM_OVERHEAD",
+              "UNINLINED_CALL"
+            ],
+            "fma_efficiency_ratio": 0.0767,
+            "fma_ops": 64,
+            "hmma_ops": 0,
+            "hot_score": 52.0,
+            "idp_ops": 0,
+            "isa": "nvidia_sass",
+            "ldg_per_compute": 0.072,
+            "ldg_per_idp": null,
+            "ldg_total_count": 57,
+            "ldg_u16_count": 0,
+            "ldg_wide_count": 57,
+            "limiter": "threads",
+            "local_bytes": 0,
+            "name": "_Z24k_orion_qkv_prep_q8_fwhtILi256ELb0ELi256EEvPKfS1_S1_S1_S1_PKiS1_PKlS5_PfPcS7_iiiillllllllllfffifff14rope_corr_dimsfbi",
+            "occupancy_pct": 100.0,
+            "recommendations": [
+              "Eliminate BAR.SYNC (25) + SMEM (2240B) via warp-shuffle reduction or warp-per-row tile.",
+              "Force-inline 160 device CALL instruction(s) in hot path."
+            ],
+            "regs": 40,
+            "s_waitcnt_count": 0,
+            "shfl_ops": 271,
+            "smem_bytes": 2240,
+            "spill_ops": 0,
+            "stack_bytes": 0,
+            "total_insns": 3264,
+            "unfused_add_ops": 573,
+            "unfused_mul_ops": 197
+          },
+          {
+            "active_warps_per_sm": 48,
+            "arch": "sm_89",
+            "bar_count": 17,
+            "call_ops": 160,
+            "compute_ops": 747,
+            "compute_to_shuffle_ratio": 2.8842,
+            "data_move_overhead_ops": 666,
+            "ffma_ops": 64,
+            "flags": [
+              "BARRIER_SMEM_OVERHEAD",
+              "UNINLINED_CALL"
+            ],
+            "fma_efficiency_ratio": 0.0798,
+            "fma_ops": 64,
+            "hmma_ops": 0,
+            "hot_score": 52.0,
+            "idp_ops": 0,
+            "isa": "nvidia_sass",
+            "ldg_per_compute": 0.076,
+            "ldg_per_idp": null,
+            "ldg_total_count": 57,
+            "ldg_u16_count": 0,
+            "ldg_wide_count": 57,
+            "limiter": "threads",
+            "local_bytes": 0,
+            "name": "_Z24k_orion_qkv_prep_q8_fwhtILi256ELb0ELi512EEvPKfS1_S1_S1_S1_PKiS1_PKlS5_PfPcS7_iiiillllllllllfffifff14rope_corr_dimsfbi",
+            "occupancy_pct": 100.0,
+            "recommendations": [
+              "Eliminate BAR.SYNC (17) + SMEM (2240B) via warp-shuffle reduction or warp-per-row tile.",
+              "Force-inline 160 device CALL instruction(s) in hot path."
+            ],
+            "regs": 40,
+            "s_waitcnt_count": 0,
+            "shfl_ops": 259,
+            "smem_bytes": 2240,
+            "spill_ops": 0,
+            "stack_bytes": 0,
+            "total_insns": 3160,
+            "unfused_add_ops": 545,
+            "unfused_mul_ops": 193
+          }
+        ]
+      }
+    }
+  },
+  "schema_version": "1.0.0",
+  "test_backend_ops": {
+    "elapsed_s": 1137.65,
+    "pass1_full": {
+      "failed_matches": [],
+      "passed_matches": [
+        [
+          "21095",
+          "21097"
+        ]
+      ],
+      "tail": [
+        "  21095/21097 tests passed",
+        "",
+        "Failing tests:",
+        "  GATED_DELTA_NET(type=f32,head_count=16,head_size=128,n_seq_tokens=300,n_seqs=1,v_repeat=3,permuted=0,kda=0,K=5,correlated=0,padded_v=0,padded_q=0,permuted_k=0,g_min=-0.050000)",
+        "  GATED_DELTA_NET(type=f32,head_count=16,head_size=128,n_seq_tokens=2048,n_seqs=1,v_repeat=3,permuted=0,kda=0,K=5,correlated=0,padded_v=0,padded_q=0,permuted_k=0,g_min=-0.050000)",
+        "  Backend CUDA0: \u001b[1;31mFAIL\u001b[0m",
+        "Backend 2/2: CPU",
+        "  Skipping",
+        "1/2 backends passed",
+        "\u001b[1;31mFAIL\u001b[0m"
+      ]
+    },
+    "pass2_wave34b": {
+      "failed_matches": [],
+      "passed_matches": [
+        [
+          "10543",
+          "10545"
+        ]
+      ],
+      "tail": [
+        "  10543/10545 tests passed",
+        "",
+        "Failing tests:",
+        "  GATED_DELTA_NET(type=f32,head_count=16,head_size=128,n_seq_tokens=300,n_seqs=1,v_repeat=3,permuted=0,kda=0,K=5,correlated=0,padded_v=0,padded_q=0,permuted_k=0,g_min=-0.050000)",
+        "  GATED_DELTA_NET(type=f32,head_count=16,head_size=128,n_seq_tokens=2048,n_seqs=1,v_repeat=3,permuted=0,kda=0,K=5,correlated=0,padded_v=0,padded_q=0,permuted_k=0,g_min=-0.050000)",
+        "  Backend CUDA0: \u001b[1;31mFAIL\u001b[0m",
+        "Backend 2/2: CPU",
+        "  Skipping",
+        "1/2 backends passed",
+        "\u001b[1;31mFAIL\u001b[0m"
+      ]
+    },
+    "passed": false,
+    "rc_pass1_full": 1,
+    "rc_pass2_wave34b": 1
+  }
+}

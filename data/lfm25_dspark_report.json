@@ -1,0 +1,402 @@
+{
+  "alt_dev_run": null,
+  "architecture": {
+    "block_size": 9,
+    "lm_head_tied": true,
+    "mask_token_id": 125017,
+    "rope_is_neox_style_hf": false,
+    "rope_permuted_for_gguf": true,
+    "sample_from_anchor": true,
+    "target_layer_ids_gguf": [
+      3,
+      11,
+      19,
+      27,
+      35
+    ],
+    "target_layer_ids_hf": [
+      2,
+      10,
+      18,
+      26,
+      34
+    ]
+  },
+  "corpus": {
+    "batch_gen_exact": false,
+    "dev_shards": 30,
+    "easy_anchored_shards": 112,
+    "eff_gen_batch_size": 16,
+    "extract_elapsed_s": 902.13,
+    "hard_mined_shards": 1025,
+    "mean_greedy_align_rate": 0.969094,
+    "ood_domains": 10,
+    "ood_shards": 200,
+    "source": "science_corpus_v1",
+    "train_shards": 1499
+  },
+  "dev_trajectory": [
+    {
+      "delta_tau": 0.0,
+      "dev_tau": 4.9093,
+      "min_dom_delta": 0.0,
+      "step": 0
+    },
+    {
+      "delta_tau": 0.0105,
+      "dev_tau": 4.9198,
+      "min_dom_delta": -0.1383,
+      "step": 93
+    },
+    {
+      "delta_tau": -0.0824,
+      "dev_tau": 4.8269,
+      "min_dom_delta": -0.3718,
+      "step": 186
+    },
+    {
+      "delta_tau": -0.0635,
+      "dev_tau": 4.8458,
+      "min_dom_delta": -0.4882,
+      "step": 279
+    },
+    {
+      "delta_tau": -0.0808,
+      "dev_tau": 4.8285,
+      "min_dom_delta": -0.4882,
+      "step": 372
+    },
+    {
+      "delta_tau": -0.0631,
+      "dev_tau": 4.8462,
+      "min_dom_delta": -0.4882,
+      "step": 465
+    },
+    {
+      "delta_tau": -0.0258,
+      "dev_tau": 4.8835,
+      "min_dom_delta": -0.3718,
+      "step": 558
+    },
+    {
+      "delta_tau": -0.0456,
+      "dev_tau": 4.8637,
+      "min_dom_delta": -0.3718,
+      "step": 651
+    },
+    {
+      "delta_tau": -0.0465,
+      "dev_tau": 4.8628,
+      "min_dom_delta": -0.3718,
+      "step": 744
+    },
+    {
+      "delta_tau": -0.0262,
+      "dev_tau": 4.8831,
+      "min_dom_delta": -0.3718,
+      "step": 750
+    }
+  ],
+  "exports": {},
+  "f16_neox_roundtrip_max_diff": null,
+  "gate_pass": false,
+  "gpu": "NVIDIA H100 80GB HBM3",
+  "merge_max_abs_diff": 1.430511474609375e-05,
+  "model": "LFM2.5-24B-A2B-DSpark-BroadScience-r32",
+  "ood_gates_by_k": {
+    "K4": {
+      "baseline_overall_tau": 3.5561,
+      "domains_improved": 2,
+      "domains_total": 10,
+      "gate_pass": false,
+      "min_domain_delta": -0.1044,
+      "overall_delta_tau": -0.0382,
+      "per_domain_delta": {
+        "biomedical_clinical": -0.0062,
+        "chat_markdown": -0.014,
+        "code_refactor": -0.048,
+        "de_prose": -0.1043,
+        "en_prose": -0.1044,
+        "git_diff_patch": 0.0083,
+        "json_agent": -0.0563,
+        "long_ctx_rag": 0.0571,
+        "math": -0.0982,
+        "stem_science": -0.0164
+      },
+      "trained_overall_tau": 3.5178
+    },
+    "K6": {
+      "baseline_overall_tau": 4.1861,
+      "domains_improved": 1,
+      "domains_total": 10,
+      "gate_pass": false,
+      "min_domain_delta": -0.1332,
+      "overall_delta_tau": -0.0376,
+      "per_domain_delta": {
+        "biomedical_clinical": -0.0197,
+        "chat_markdown": -0.0043,
+        "code_refactor": -0.0105,
+        "de_prose": -0.1298,
+        "en_prose": -0.1332,
+        "git_diff_patch": -0.0015,
+        "json_agent": -0.059,
+        "long_ctx_rag": 0.1015,
+        "math": -0.0601,
+        "stem_science": -0.059
+      },
+      "trained_overall_tau": 4.1486
+    },
+    "K8": {
+      "baseline_overall_tau": 4.5863,
+      "domains_improved": 1,
+      "domains_total": 10,
+      "gate_pass": false,
+      "min_domain_delta": -0.1802,
+      "overall_delta_tau": -0.0601,
+      "per_domain_delta": {
+        "biomedical_clinical": -0.0625,
+        "chat_markdown": -0.0249,
+        "code_refactor": -0.0223,
+        "de_prose": -0.1376,
+        "en_prose": -0.1749,
+        "git_diff_patch": -0.0255,
+        "json_agent": -0.1141,
+        "long_ctx_rag": 0.1928,
+        "math": -0.1802,
+        "stem_science": -0.0513
+      },
+      "trained_overall_tau": 4.5262
+    },
+    "K9": {
+      "baseline_overall_tau": 4.7267,
+      "domains_improved": 1,
+      "domains_total": 10,
+      "gate_pass": false,
+      "min_domain_delta": -0.2307,
+      "overall_delta_tau": -0.0796,
+      "per_domain_delta": {
+        "biomedical_clinical": -0.0967,
+        "chat_markdown": -0.0654,
+        "code_refactor": -0.074,
+        "de_prose": -0.1602,
+        "en_prose": -0.1084,
+        "git_diff_patch": -0.1221,
+        "json_agent": -0.1197,
+        "long_ctx_rag": 0.2386,
+        "math": -0.2307,
+        "stem_science": -0.0573
+      },
+      "trained_overall_tau": 4.6471
+    }
+  },
+  "primary_gate": {
+    "baseline_overall_tau": 4.7267,
+    "domains_improved": 1,
+    "domains_total": 10,
+    "gate_pass": false,
+    "min_domain_delta": -0.2307,
+    "overall_delta_tau": -0.0796,
+    "per_domain_delta": {
+      "biomedical_clinical": -0.0967,
+      "chat_markdown": -0.0654,
+      "code_refactor": -0.074,
+      "de_prose": -0.1602,
+      "en_prose": -0.1084,
+      "git_diff_patch": -0.1221,
+      "json_agent": -0.1197,
+      "long_ctx_rag": 0.2386,
+      "math": -0.2307,
+      "stem_science": -0.0573
+    },
+    "trained_overall_tau": 4.6471
+  },
+  "q8_0_neox_roundtrip_eval": null,
+  "recommended_export": "stock_retained",
+  "runpod_lifecycle": {
+    "account_balance_after_usd": 42.456,
+    "dc": "US-MO-1",
+    "delete_http_status": 204,
+    "gpu_id": "NVIDIA H100 80GB HBM3",
+    "hourly_rate": 4.39,
+    "pod_deleted_verified": true,
+    "pod_id": "yberp7n458zktc",
+    "verify_get_http_status": 404
+  },
+  "schema_version": "1.0.0",
+  "step0_verification": {
+    "probe_4prompt_stock_tau": 4.6959,
+    "probe_cos_h_blk_vs_final_norm": 0.2775,
+    "step0_hidden_diff": 0.0,
+    "step0_logit_diff": 0.0,
+    "step0_ood_tau_diff": 0.0
+  },
+  "stock_drafter_repo": "LiquidAI/LFM2.5-24B-A2B-DSpark",
+  "stock_ood_eval": {
+    "by_k": {
+      "K4": {
+        "by_domain": {
+          "biomedical_clinical": 3.2111,
+          "chat_markdown": 3.6399,
+          "code_refactor": 3.5087,
+          "de_prose": 3.5329,
+          "en_prose": 3.3373,
+          "git_diff_patch": 3.8032,
+          "json_agent": 3.8778,
+          "long_ctx_rag": 3.2168,
+          "math": 3.95,
+          "stem_science": 3.4831
+        },
+        "overall_tau": 3.5561
+      },
+      "K6": {
+        "by_domain": {
+          "biomedical_clinical": 3.7493,
+          "chat_markdown": 4.3103,
+          "code_refactor": 4.0614,
+          "de_prose": 4.1436,
+          "en_prose": 3.7922,
+          "git_diff_patch": 4.6468,
+          "json_agent": 4.7166,
+          "long_ctx_rag": 3.7347,
+          "math": 4.6446,
+          "stem_science": 4.0618
+        },
+        "overall_tau": 4.1861
+      },
+      "K8": {
+        "by_domain": {
+          "biomedical_clinical": 3.9734,
+          "chat_markdown": 4.7205,
+          "code_refactor": 4.4238,
+          "de_prose": 4.437,
+          "en_prose": 4.0874,
+          "git_diff_patch": 5.1966,
+          "json_agent": 5.2112,
+          "long_ctx_rag": 4.037,
+          "math": 5.3457,
+          "stem_science": 4.4303
+        },
+        "overall_tau": 4.5863
+      },
+      "K9": {
+        "by_domain": {
+          "biomedical_clinical": 4.1272,
+          "chat_markdown": 4.8302,
+          "code_refactor": 4.4803,
+          "de_prose": 4.5599,
+          "en_prose": 4.1492,
+          "git_diff_patch": 5.4402,
+          "json_agent": 5.4777,
+          "long_ctx_rag": 4.1386,
+          "math": 5.5184,
+          "stem_science": 4.5453
+        },
+        "overall_tau": 4.7267
+      }
+    },
+    "confidence_eval": {
+      "auroc": 0.8737,
+      "brier_score": 0.1716,
+      "mean_conf": 0.6156,
+      "mean_hit_rate": 0.4604,
+      "n_slots": 36509
+    },
+    "slot0_top1": 0.7875
+  },
+  "stock_safetensors_sha256": "7d06a78556b0b1f386134508f09b00a3a7e0e5e0ec2cc73119229f4ef7c9b299",
+  "stock_vs_official_f16_gguf_max_diff": 0.0,
+  "teacher_repo": "LiquidAI/LFM2.5-24B-A2B",
+  "total_wall_s": 1936.3,
+  "train_config": {
+    "anchors_per_shard": 4,
+    "dpace_rho": 0.5,
+    "epochs": 2,
+    "grad_accum": 16,
+    "hard_ce_weight": 0.15,
+    "hidden_align_weight": 0.0,
+    "lambda_frob": 1e-05,
+    "lora_alpha": 64.0,
+    "lora_modules": 36,
+    "lora_rank": 32,
+    "ref_kl_weight": 0.5,
+    "selected_checkpoint": "primary_final_step_750",
+    "selected_lr": 3e-05,
+    "total_opt_steps": 750,
+    "train_markov": false,
+    "train_wall_s": 682.68,
+    "trainable_params": 6455296,
+    "use_self_feedback": false
+  },
+  "trained_ood_eval": {
+    "by_k": {
+      "K4": {
+        "by_domain": {
+          "biomedical_clinical": 3.2049,
+          "chat_markdown": 3.6259,
+          "code_refactor": 3.4607,
+          "de_prose": 3.4286,
+          "en_prose": 3.2329,
+          "git_diff_patch": 3.8115,
+          "json_agent": 3.8215,
+          "long_ctx_rag": 3.2739,
+          "math": 3.8518,
+          "stem_science": 3.4667
+        },
+        "overall_tau": 3.5178
+      },
+      "K6": {
+        "by_domain": {
+          "biomedical_clinical": 3.7296,
+          "chat_markdown": 4.306,
+          "code_refactor": 4.0509,
+          "de_prose": 4.0138,
+          "en_prose": 3.659,
+          "git_diff_patch": 4.6453,
+          "json_agent": 4.6576,
+          "long_ctx_rag": 3.8362,
+          "math": 4.5845,
+          "stem_science": 4.0028
+        },
+        "overall_tau": 4.1486
+      },
+      "K8": {
+        "by_domain": {
+          "biomedical_clinical": 3.9109,
+          "chat_markdown": 4.6956,
+          "code_refactor": 4.4015,
+          "de_prose": 4.2994,
+          "en_prose": 3.9125,
+          "git_diff_patch": 5.1711,
+          "json_agent": 5.0971,
+          "long_ctx_rag": 4.2298,
+          "math": 5.1655,
+          "stem_science": 4.379
+        },
+        "overall_tau": 4.5262
+      },
+      "K9": {
+        "by_domain": {
+          "biomedical_clinical": 4.0305,
+          "chat_markdown": 4.7648,
+          "code_refactor": 4.4063,
+          "de_prose": 4.3997,
+          "en_prose": 4.0408,
+          "git_diff_patch": 5.3181,
+          "json_agent": 5.358,
+          "long_ctx_rag": 4.3772,
+          "math": 5.2877,
+          "stem_science": 4.488
+        },
+        "overall_tau": 4.6471
+      }
+    },
+    "confidence_eval": {
+      "auroc": 0.8681,
+      "brier_score": 0.1688,
+      "mean_conf": 0.5894,
+      "mean_hit_rate": 0.4519,
+      "n_slots": 37028
+    },
+    "slot0_top1": 0.785
+  }
+}

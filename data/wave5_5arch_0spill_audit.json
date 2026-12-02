@@ -1,0 +1,94 @@
+{
+  "wave_stack": "wave5_frozen_00_20",
+  "gpu": {
+    "name": "NVIDIA GeForce RTX 4090",
+    "vram_total_mib": 24564.0,
+    "vram_used_mib": 1076.0,
+    "temp_c": 43.0,
+    "power_w": 66.55,
+    "sm_mhz": 2520.0,
+    "mem_mhz": 10251.0,
+    "compute_cap": "8.9"
+  },
+  "native_arch": "sm_89",
+  "nvcc_version": "Build cuda_12.8.r12.8/compiler.35583870_0",
+  "build_s": 624.61,
+  "orion_disable_flags_count": 155,
+  "arch5_ptxas_audit": {
+    "tus_audited": [
+      "gemma4-mega.cu",
+      "gemma4-e2b-e4b.cu",
+      "soa128-q40.cu",
+      "soa32-qwen.cu",
+      "inkling2-opt.cu",
+      "lfm25-mega.cu",
+      "mmq-few.cu",
+      "topk-moe.cu",
+      "moe-weighted-reduction.cu",
+      "gated_delta_net.cu",
+      "fattn.cu",
+      "ggml-cuda.cu",
+      "argmax.cu",
+      "norm.cu",
+      "rope.cu",
+      "ssm-conv.cu",
+      "quantize.cu"
+    ],
+    "requested_arches": [
+      "sm_80",
+      "sm_86",
+      "sm_89",
+      "sm_90",
+      "sm_120"
+    ],
+    "supported_arches": [
+      "sm_80",
+      "sm_86",
+      "sm_89",
+      "sm_90",
+      "sm_120"
+    ],
+    "skipped_arches": {},
+    "elapsed_s": 95.72,
+    "by_arch": {
+      "sm_80": {
+        "total_kernels": 1110,
+        "orion_kernels": 777,
+        "orion_spill_count": 0,
+        "max_orion_regs": 255,
+        "spills": []
+      },
+      "sm_86": {
+        "total_kernels": 1110,
+        "orion_kernels": 777,
+        "orion_spill_count": 0,
+        "max_orion_regs": 255,
+        "spills": []
+      },
+      "sm_89": {
+        "total_kernels": 1110,
+        "orion_kernels": 777,
+        "orion_spill_count": 0,
+        "max_orion_regs": 255,
+        "spills": []
+      },
+      "sm_90": {
+        "total_kernels": 1110,
+        "orion_kernels": 777,
+        "orion_spill_count": 0,
+        "max_orion_regs": 255,
+        "spills": []
+      },
+      "sm_120": {
+        "total_kernels": 1110,
+        "orion_kernels": 777,
+        "orion_spill_count": 0,
+        "max_orion_regs": 255,
+        "spills": []
+      }
+    },
+    "compile_errors": [],
+    "zero_orion_spills_all_arches": true
+  },
+  "vmswap_kb": 0
+}

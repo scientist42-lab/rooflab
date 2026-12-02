@@ -1,0 +1,166 @@
+{
+  "tag": "w34b_plus_3p",
+  "model_key": "qwen38_35b",
+  "display_name": "Qwen3.8-35B",
+  "hf_repo": "empero-ai/Qwen3.8-35B-A3B-Distill-GGUF",
+  "gguf_file": "Qwen3.8-35B-A3B-IQ3_M.gguf",
+  "gguf_size_gib": 15.22,
+  "download_s": 29.03,
+  "total_elapsed_s": 592.8,
+  "applied_stack_commits": [
+    "c354751 apply_11_wave4d_qwen_gdn_superfusion",
+    "fdfdeb1 apply_09_wave4a_lfm25_g4_megakernel",
+    "1685cdc reapply_10_wave4c_inkling_superfusion",
+    "a22e4e7 wave34b_live"
+  ],
+  "gpu": {
+    "name": "NVIDIA GeForce RTX 4090",
+    "vram_total_mib": 24564.0,
+    "vram_used_mib": 1.0,
+    "temp_c": 47.0,
+    "power_w": 121.4,
+    "sm_mhz": 2685.0,
+    "mem_mhz": 10251.0,
+    "compute_cap": "8.9"
+  },
+  "full_vocab_kld": {
+    "f16": {
+      "stock_ub256_vs_ub1_floor": {
+        "ppl_cand": 9.775349,
+        "ppl_base": 9.64025,
+        "ppl_corr_pct": 99.89,
+        "kld_mean": 0.013211,
+        "kld_se": 0.010451,
+        "kld_max": 2.667103,
+        "kld_median": 0.001603,
+        "rms_dp_pct": 3.19,
+        "same_top1_pct": 96.078,
+        "has_nan": false
+      },
+      "orion_vs_stock_decode_ub1": {
+        "ppl_cand": 9.734118,
+        "ppl_base": 9.64025,
+        "ppl_corr_pct": 99.95,
+        "kld_mean": 0.004292,
+        "kld_se": 0.001596,
+        "kld_max": 0.406524,
+        "kld_median": 0.001607,
+        "rms_dp_pct": 2.294,
+        "same_top1_pct": 96.471,
+        "has_nan": false
+      },
+      "orion_vs_stock_prefill_ub256": {
+        "ppl_cand": 9.734511,
+        "ppl_base": 9.775347,
+        "ppl_corr_pct": 99.94,
+        "kld_mean": 0.003511,
+        "kld_se": 0.000638,
+        "kld_max": 0.120066,
+        "kld_median": 0.001677,
+        "rms_dp_pct": 1.492,
+        "same_top1_pct": 97.255,
+        "has_nan": false
+      }
+    }
+  },
+  "quality_564": {
+    "kv_mode": "f16",
+    "budget_truncated": false,
+    "arm_meta": {
+      "stock": {
+        "elapsed_s": 288.36,
+        "active_np": 8,
+        "nan_count": 0,
+        "vmswap_kb": 0,
+        "gpu": {
+          "name": "NVIDIA GeForce RTX 4090",
+          "vram_total_mib": 24564.0,
+          "vram_used_mib": 15846.0,
+          "temp_c": 50.0,
+          "power_w": 188.89,
+          "sm_mhz": 2685.0,
+          "mem_mhz": 10251.0,
+          "compute_cap": "8.9"
+        }
+      },
+      "orion": {
+        "elapsed_s": 224.54,
+        "active_np": 8,
+        "nan_count": 0,
+        "vmswap_kb": 0,
+        "gpu": {
+          "name": "NVIDIA GeForce RTX 4090",
+          "vram_total_mib": 24564.0,
+          "vram_used_mib": 16090.0,
+          "temp_c": 52.0,
+          "power_w": 266.22,
+          "sm_mhz": 2685.0,
+          "mem_mhz": 10251.0,
+          "compute_cap": "8.9"
+        }
+      }
+    },
+    "benchmarks": {
+      "gsm8k": {
+        "n": 100,
+        "stock_correct": 95,
+        "orion_correct": 94,
+        "stock_acc_pct": 95.0,
+        "orion_acc_pct": 94.0,
+        "delta_acc_pct": -1.0,
+        "exact_text_match": "42/100",
+        "exact_verdict_match": "95/100",
+        "stock_mean_tps": 53.66,
+        "orion_mean_tps": 74.09
+      },
+      "humaneval": {
+        "n": 164,
+        "stock_correct": 145,
+        "orion_correct": 147,
+        "stock_acc_pct": 88.41,
+        "orion_acc_pct": 89.63,
+        "delta_acc_pct": 1.22,
+        "exact_text_match": "138/164",
+        "exact_verdict_match": "160/164",
+        "stock_mean_tps": 50.85,
+        "orion_mean_tps": 66.47
+      },
+      "mmlu": {
+        "n": 200,
+        "stock_correct": 168,
+        "orion_correct": 166,
+        "stock_acc_pct": 84.0,
+        "orion_acc_pct": 83.0,
+        "delta_acc_pct": -1.0,
+        "exact_text_match": "198/200",
+        "exact_verdict_match": "198/200",
+        "stock_mean_tps": 37.12,
+        "orion_mean_tps": 69.82
+      },
+      "scibench": {
+        "n": 100,
+        "stock_correct": 23,
+        "orion_correct": 27,
+        "stock_acc_pct": 23.0,
+        "orion_acc_pct": 27.0,
+        "delta_acc_pct": 4.0,
+        "exact_text_match": "12/100",
+        "exact_verdict_match": "92/100",
+        "stock_mean_tps": 62.4,
+        "orion_mean_tps": 86.15
+      }
+    },
+    "overall": {
+      "total_prompts": 564,
+      "stock_correct": 431,
+      "orion_correct": 434,
+      "stock_acc_pct": 76.42,
+      "orion_acc_pct": 76.95,
+      "delta_acc_pct": 0.53,
+      "exact_text_match": "390/564",
+      "exact_verdict_match": "545/564",
+      "total_nan_count": 0
+    }
+  },
+  "vmswap_kb": 0
+}

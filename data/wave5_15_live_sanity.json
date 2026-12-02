@@ -1,0 +1,345 @@
+{
+  "patch": "15_wave5_cpasync_lop3_verify_soa32.patch",
+  "patch_bytes": 44369,
+  "patch_sha256": "5f98840434b851be58bcf7eb1c8226aee2223e7b4bb84b1d66df00aed83bda94",
+  "gpu": "RTX 3090 sm_86",
+  "test_backend_ops_mul_mat": {
+    "rc": 0,
+    "passed": 2819,
+    "total": 2819,
+    "ok": true,
+    "elapsed_s": 84.55
+  },
+  "abba_qwen38_27b": {
+    "runs": [
+      {
+        "arm": "OFF",
+        "vals": {
+          "pp7": 172.59,
+          "pp8": 187.52,
+          "pp12": 295.17,
+          "tg128": 45.4
+        },
+        "telem": {
+          "temp_c": 40,
+          "sm_mhz": 1965,
+          "mem_mhz": 10001,
+          "vram_mib": 1
+        }
+      },
+      {
+        "arm": "ON",
+        "vals": {
+          "pp7": 244.77,
+          "pp8": 284.55,
+          "pp12": 387.76,
+          "tg128": 46.12
+        },
+        "telem": {
+          "temp_c": 43,
+          "sm_mhz": 1950,
+          "mem_mhz": 10001,
+          "vram_mib": 1
+        }
+      },
+      {
+        "arm": "ON",
+        "vals": {
+          "pp7": 244.12,
+          "pp8": 283.71,
+          "pp12": 387.16,
+          "tg128": 45.86
+        },
+        "telem": {
+          "temp_c": 44,
+          "sm_mhz": 1950,
+          "mem_mhz": 10001,
+          "vram_mib": 1
+        }
+      },
+      {
+        "arm": "OFF",
+        "vals": {
+          "pp7": 254.53,
+          "pp8": 285.61,
+          "pp12": 389.78,
+          "tg128": 45.98
+        },
+        "telem": {
+          "temp_c": 46,
+          "sm_mhz": 1950,
+          "mem_mhz": 10001,
+          "vram_mib": 1
+        }
+      }
+    ],
+    "summary": {
+      "pp7": {
+        "off_runs": [
+          172.59,
+          254.53
+        ],
+        "on_runs": [
+          244.77,
+          244.12
+        ],
+        "off_mean": 213.56,
+        "on_mean": 244.44,
+        "delta_tps": 30.88,
+        "delta_pct": 14.46
+      },
+      "pp8": {
+        "off_runs": [
+          187.52,
+          285.61
+        ],
+        "on_runs": [
+          284.55,
+          283.71
+        ],
+        "off_mean": 236.56,
+        "on_mean": 284.13,
+        "delta_tps": 47.56,
+        "delta_pct": 20.11
+      },
+      "pp12": {
+        "off_runs": [
+          295.17,
+          389.78
+        ],
+        "on_runs": [
+          387.76,
+          387.16
+        ],
+        "off_mean": 342.48,
+        "on_mean": 387.46,
+        "delta_tps": 44.99,
+        "delta_pct": 13.14
+      },
+      "tg128": {
+        "off_runs": [
+          45.4,
+          45.98
+        ],
+        "on_runs": [
+          46.12,
+          45.86
+        ],
+        "off_mean": 45.69,
+        "on_mean": 45.99,
+        "delta_tps": 0.3,
+        "delta_pct": 0.66
+      }
+    }
+  },
+  "abba_qwen38_35b": {
+    "runs": [
+      {
+        "arm": "OFF",
+        "vals": {
+          "pp7": 644.65,
+          "pp8": 707.25,
+          "pp12": 707.81,
+          "tg128": 278.44
+        },
+        "telem": {
+          "temp_c": 46,
+          "sm_mhz": 1950,
+          "mem_mhz": 10001,
+          "vram_mib": 1
+        }
+      },
+      {
+        "arm": "ON",
+        "vals": {
+          "pp7": 677.54,
+          "pp8": 746.91,
+          "pp12": 736.18,
+          "tg128": 278.4
+        },
+        "telem": {
+          "temp_c": 46,
+          "sm_mhz": 1950,
+          "mem_mhz": 10001,
+          "vram_mib": 1
+        }
+      },
+      {
+        "arm": "ON",
+        "vals": {
+          "pp7": 631.89,
+          "pp8": 756.22,
+          "pp12": 741.95,
+          "tg128": 277.91
+        },
+        "telem": {
+          "temp_c": 46,
+          "sm_mhz": 1950,
+          "mem_mhz": 10001,
+          "vram_mib": 1
+        }
+      },
+      {
+        "arm": "OFF",
+        "vals": {
+          "pp7": 655.35,
+          "pp8": 679.16,
+          "pp12": 679.34,
+          "tg128": 279.1
+        },
+        "telem": {
+          "temp_c": 46,
+          "sm_mhz": 1950,
+          "mem_mhz": 10001,
+          "vram_mib": 1
+        }
+      }
+    ],
+    "summary": {
+      "pp7": {
+        "off_runs": [
+          644.65,
+          655.35
+        ],
+        "on_runs": [
+          677.54,
+          631.89
+        ],
+        "off_mean": 650.0,
+        "on_mean": 654.71,
+        "delta_tps": 4.71,
+        "delta_pct": 0.73
+      },
+      "pp8": {
+        "off_runs": [
+          707.25,
+          679.16
+        ],
+        "on_runs": [
+          746.91,
+          756.22
+        ],
+        "off_mean": 693.2,
+        "on_mean": 751.57,
+        "delta_tps": 58.36,
+        "delta_pct": 8.42
+      },
+      "pp12": {
+        "off_runs": [
+          707.81,
+          679.34
+        ],
+        "on_runs": [
+          736.18,
+          741.95
+        ],
+        "off_mean": 693.58,
+        "on_mean": 739.07,
+        "delta_tps": 45.49,
+        "delta_pct": 6.56
+      },
+      "tg128": {
+        "off_runs": [
+          278.44,
+          279.1
+        ],
+        "on_runs": [
+          278.4,
+          277.91
+        ],
+        "off_mean": 278.77,
+        "on_mean": 278.15,
+        "delta_tps": -0.62,
+        "delta_pct": -0.22
+      }
+    }
+  },
+  "server_qwen38_27b_mtp_k6": {
+    "exact_prompts": 3,
+    "total_prompts": 3,
+    "per_prompt": {
+      "math": {
+        "n_tokens": 45,
+        "exact_prefix": 45,
+        "bit_exact": true,
+        "off_tps": 60.92,
+        "on_tps": 61.25,
+        "draft_acc_on": 0.6429,
+        "math_391": true
+      },
+      "code": {
+        "n_tokens": 128,
+        "exact_prefix": 128,
+        "bit_exact": true,
+        "off_tps": 72.17,
+        "on_tps": 79.07,
+        "draft_acc_on": 0.6547,
+        "math_391": null
+      },
+      "algo": {
+        "n_tokens": 128,
+        "exact_prefix": 128,
+        "bit_exact": true,
+        "off_tps": 74.16,
+        "on_tps": 73.7,
+        "draft_acc_on": 0.6277,
+        "math_391": null
+      }
+    },
+    "off_mean_tps": 69.08,
+    "on_mean_tps": 71.34,
+    "delta_tps": 2.26,
+    "delta_pct": 3.27,
+    "off_nan": 0,
+    "on_nan": 0,
+    "off_vmswap_kb": 0,
+    "on_vmswap_kb": 0,
+    "off_vram_mib": 17732,
+    "on_vram_mib": 17732,
+    "vram_delta_mib": 0
+  },
+  "server_qwen38_35b_parity": {
+    "exact_prompts": 3,
+    "total_prompts": 3,
+    "per_prompt": {
+      "math": {
+        "n_tokens": 42,
+        "exact_prefix": 42,
+        "bit_exact": true,
+        "off_tps": 149.36,
+        "on_tps": 148.4,
+        "draft_acc_on": null,
+        "math_391": true
+      },
+      "code": {
+        "n_tokens": 64,
+        "exact_prefix": 64,
+        "bit_exact": true,
+        "off_tps": 161.26,
+        "on_tps": 170.9,
+        "draft_acc_on": null,
+        "math_391": null
+      },
+      "algo": {
+        "n_tokens": 64,
+        "exact_prefix": 64,
+        "bit_exact": true,
+        "off_tps": 162.5,
+        "on_tps": 166.63,
+        "draft_acc_on": null,
+        "math_391": null
+      }
+    },
+    "off_mean_tps": 157.71,
+    "on_mean_tps": 161.98,
+    "delta_tps": 4.27,
+    "delta_pct": 2.71,
+    "off_nan": 0,
+    "on_nan": 0,
+    "off_vmswap_kb": 0,
+    "on_vmswap_kb": 0,
+    "off_vram_mib": 15278,
+    "on_vram_mib": 15278,
+    "vram_delta_mib": 0
+  }
+}

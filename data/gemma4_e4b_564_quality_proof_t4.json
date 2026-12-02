@@ -1,0 +1,92 @@
+{
+  "schema_version": "1.0.0",
+  "arch": "sm_75",
+  "gpu": {
+    "name": "Tesla T4",
+    "cc": "7.5",
+    "vram_mib": 15360.0
+  },
+  "build": "live_wave2_e300919",
+  "applied_staged_patches": [],
+  "model": {
+    "name": "Gemma-4-E4B",
+    "repo": "unsloth/gemma-4-E4B-it-qat-GGUF",
+    "file": "gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf"
+  },
+  "comparison": {
+    "stock_arm": "all_121_ORION_DISABLE_flags=1 + --no-backend-sampling",
+    "wave_arm": "live_wave2_ON + ORION_DISABLE_R2_SM86=1 + -bs",
+    "sampling": {
+      "temperature": 0.0,
+      "top_k": 1,
+      "seed": 42,
+      "enable_thinking": false
+    }
+  },
+  "totals": {
+    "n_prompts": 564,
+    "exact_text_match": "564/564",
+    "exact_match_pct": 100.0,
+    "max_abs_acc_delta_pct": 0.0,
+    "lossless_verdict": "PASS_100PCT_BIT_EXACT_564_OF_564"
+  },
+  "benchmarks": {
+    "gsm8k": {
+      "n": 100,
+      "stock_acc_pct": 86.0,
+      "wave_acc_pct": 86.0,
+      "delta_acc_pct": 0.0,
+      "exact_text_match": "100/100",
+      "exact_match_pct": 100.0,
+      "stock_mean_tps": 50.18,
+      "wave_mean_tps": 51.42
+    },
+    "humaneval": {
+      "n": 164,
+      "stock_acc_pct": 78.05,
+      "wave_acc_pct": 78.05,
+      "delta_acc_pct": 0.0,
+      "exact_text_match": "164/164",
+      "exact_match_pct": 100.0,
+      "stock_mean_tps": 49.62,
+      "wave_mean_tps": 51.32
+    },
+    "mmlu": {
+      "n": 200,
+      "stock_acc_pct": 65.5,
+      "wave_acc_pct": 65.5,
+      "delta_acc_pct": 0.0,
+      "exact_text_match": "200/200",
+      "exact_match_pct": 100.0,
+      "stock_mean_tps": 46.33,
+      "wave_mean_tps": 49.15
+    },
+    "scibench": {
+      "n": 100,
+      "stock_acc_pct": 14.0,
+      "wave_acc_pct": 14.0,
+      "delta_acc_pct": 0.0,
+      "exact_text_match": "100/100",
+      "exact_match_pct": 100.0,
+      "stock_mean_tps": 49.56,
+      "wave_mean_tps": 51.18
+    }
+  },
+  "server_logs": {
+    "srv_Gemma-4-E4B_stock.log": {
+      "size_bytes": 635101,
+      "sha256": "e4993201716f34cb389b6d0a1bbbb1bc2f9f9d46255d8dd2eb53f63e99c0ca93"
+    },
+    "srv_Gemma-4-E4B_wave.log": {
+      "size_bytes": 623566,
+      "sha256": "32483a4a7d10b6e12a9d2ca524d8d754c7d630c090803063cee1b70c76d965a9"
+    }
+  },
+  "raw_summary_lines": [
+    "[quality] Gemma-4-E4B gsm8k: stock=86.00% vs wave=86.00% (exact=100/100, tps=50.18->51.42)",
+    "[quality] Gemma-4-E4B humaneval: stock=78.05% vs wave=78.05% (exact=164/164, tps=49.62->51.32)",
+    "[quality] Gemma-4-E4B mmlu: stock=65.50% vs wave=65.50% (exact=200/200, tps=46.33->49.15)",
+    "[quality] Gemma-4-E4B scibench: stock=14.00% vs wave=14.00% (exact=100/100, tps=49.56->51.18)"
+  ],
+  "notes": "Qwen3.8-4B 564-prompt parity and Native 1L-MTP handed off to colab-h100-turbo per board #1364; neon-q1 T4 session terminated immediately upon Gemma-4-E4B 564/564 completion."
+}

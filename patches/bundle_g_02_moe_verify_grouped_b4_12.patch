@@ -1,0 +1,857 @@
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -6225,18 +6225,120 @@
+ static constexpr int MOE_WEIGHTED_REDUCTION_MAX_EXPERTS = 15;
+ 
+ struct ggml_cuda_moe_weighted_reduction_match {
+-    const ggml_tensor * experts      = nullptr;
+-    const ggml_tensor * expert_scale = nullptr;
+-    const ggml_tensor * weights      = nullptr;
+-    ggml_tensor *       dst          = nullptr;
+-    int                 node_count   = 0;
++    const ggml_tensor * experts            = nullptr;
++    const ggml_tensor * expert_scale       = nullptr;
++    const ggml_tensor * weights            = nullptr;
++    const ggml_tensor * ids                = nullptr;
++    ggml_tensor *       dst                = nullptr;
++    int                 node_count         = 0;
++    bool                expert_scale_by_id = false;
+ };
+ 
++static bool ggml_cuda_match_moe_scale_prefix(
++        const ggml_cgraph * cgraph,
++        int node_idx,
++        const ggml_tensor * expected_ids,
++        int64_t expected_n_expert,
++        int & prefix_nodes,
++        const ggml_tensor *& scale_raw,
++        const ggml_tensor *& scale_getrows,
++        const ggml_tensor *& scale_ids) {
++    prefix_nodes  = 0;
++    scale_raw     = nullptr;
++    scale_getrows = nullptr;
++    scale_ids     = nullptr;
++    if (node_idx >= cgraph->n_nodes) {
++        return false;
++    }
++
++    auto is_valid_raw = [&](const ggml_tensor * raw) {
++        return raw && raw->op == GGML_OP_NONE && raw->type == GGML_TYPE_F32 && ggml_is_contiguous(raw) &&
++               raw->ne[0] > 0 && (expected_n_expert <= 0 || raw->ne[0] == expected_n_expert) &&
++               raw->ne[1] == 1 && raw->ne[2] == 1 && raw->ne[3] == 1 &&
++               raw->buffer && ggml_backend_buffer_get_usage(raw->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
++               (raw->flags & GGML_TENSOR_FLAG_PARAM) == 0;
++    };
++    auto is_valid_reshape = [&](const ggml_tensor * res, const ggml_tensor *& out_raw) {
++        const ggml_tensor * raw = (res && res->view_src) ? res->view_src : res;
++        if (!is_valid_raw(raw) || res->ne[0] != 1 || res->ne[1] != raw->ne[0] ||
++                res->ne[2] != 1 || res->ne[3] != 1 || !ggml_is_contiguous(res)) {
++            return false;
++        }
++        out_raw = raw;
++        return true;
++    };
++
++    int cand_prefix = 0;
++    const ggml_tensor * raw = nullptr;
++    const ggml_tensor * get_node = nullptr;
++    const ggml_tensor * n0 = cgraph->nodes[node_idx];
++
++    if (n0->op == GGML_OP_RESHAPE && node_idx + 3 < cgraph->n_nodes &&
++            cgraph->nodes[node_idx + 1]->op == GGML_OP_REPEAT &&
++            cgraph->nodes[node_idx + 2]->op == GGML_OP_GET_ROWS) {
++        const ggml_tensor * n1 = cgraph->nodes[node_idx + 1];
++        const ggml_tensor * n2 = cgraph->nodes[node_idx + 2];
++        if (n1->src[0] == n0 && n1->type == GGML_TYPE_F32 && is_valid_reshape(n0, raw) &&
++                n1->ne[0] == 1 && n1->ne[1] == raw->ne[0] && n1->ne[3] == 1 &&
++                n2->src[0] == n1 && n2->ne[2] == n1->ne[2]) {
++            cand_prefix = 3;
++            get_node    = n2;
++        }
++    } else if (n0->op == GGML_OP_REPEAT && node_idx + 2 < cgraph->n_nodes &&
++            cgraph->nodes[node_idx + 1]->op == GGML_OP_GET_ROWS) {
++        const ggml_tensor * n1 = cgraph->nodes[node_idx + 1];
++        if (n0->type == GGML_TYPE_F32 && is_valid_reshape(n0->src[0], raw) &&
++                n0->ne[0] == 1 && n0->ne[1] == raw->ne[0] && n0->ne[3] == 1 &&
++                n1->src[0] == n0 && n1->ne[2] == n0->ne[2]) {
++            cand_prefix = 2;
++            get_node    = n1;
++        }
++    } else if (n0->op == GGML_OP_RESHAPE && node_idx + 2 < cgraph->n_nodes &&
++            cgraph->nodes[node_idx + 1]->op == GGML_OP_GET_ROWS) {
++        const ggml_tensor * n1 = cgraph->nodes[node_idx + 1];
++        if (n1->src[0] == n0 && is_valid_reshape(n0, raw)) {
++            cand_prefix = 2;
++            get_node    = n1;
++        }
++    } else if (n0->op == GGML_OP_GET_ROWS && node_idx + 1 < cgraph->n_nodes) {
++        if (is_valid_reshape(n0->src[0], raw)) {
++            cand_prefix = 1;
++            get_node    = n0;
++        }
++    }
++
++    if (cand_prefix == 0 || !get_node || !get_node->src[1] ||
++            get_node->src[1]->type != GGML_TYPE_I32 || get_node->src[1]->nb[0] != sizeof(int32_t) ||
++            (expected_ids != nullptr && get_node->src[1] != expected_ids) ||
++            get_node->ne[0] != 1 || get_node->ne[3] != 1) {
++        return false;
++    }
++    if (expected_ids != nullptr &&
++            (get_node->ne[1] != expected_ids->ne[0] || get_node->ne[2] != expected_ids->ne[1])) {
++        return false;
++    }
++    prefix_nodes  = cand_prefix;
++    scale_raw     = raw;
++    scale_getrows = get_node;
++    scale_ids     = get_node->src[1];
++    return true;
++}
++
+ static bool ggml_cuda_match_moe_weighted_reduction(
+         const ggml_cgraph * cgraph,
+         int node_idx,
+         ggml_cuda_moe_weighted_reduction_match & match) {
+-    const ggml_tensor * first = cgraph->nodes[node_idx];
++    match = {};
++    int prefix_nodes = 0;
++    const ggml_tensor * scale_raw     = nullptr;
++    const ggml_tensor * scale_getrows = nullptr;
++    const ggml_tensor * scale_ids     = nullptr;
++
++    ggml_cuda_match_moe_scale_prefix(
++        cgraph, node_idx, nullptr, 0, prefix_nodes, scale_raw, scale_getrows, scale_ids);
++
++    const int mul_idx = node_idx + prefix_nodes;
++    const ggml_tensor * first = cgraph->nodes[mul_idx];
+     if (first->op != GGML_OP_MUL || first->type != GGML_TYPE_F32 || !ggml_is_contiguous(first)) {
+         return false;
+     }
+@@ -6274,8 +6376,8 @@
+     //   (experts * expert_scale) * router_weight
+     //   experts * router_weight
+     // The matcher does not depend on the model or quantization type.
+-    if (node_idx + 1 < cgraph->n_nodes) {
+-        const ggml_tensor * second = cgraph->nodes[node_idx + 1];
++    if (mul_idx + 1 < cgraph->n_nodes) {
++        const ggml_tensor * second = cgraph->nodes[mul_idx + 1];
+         const ggml_tensor * scaled = nullptr;
+         const ggml_tensor * route  = nullptr;
+         const ggml_tensor * raw    = nullptr;
+@@ -6294,27 +6396,37 @@
+         return false;
+     }
+ 
++    if (prefix_nodes > 0) {
++        if (expert_scale != scale_getrows || scale_ids->ne[0] != weighted->ne[1] ||
++                scale_ids->ne[1] != weighted->ne[2] || scale_ids->ne[2] != 1 || scale_ids->ne[3] != 1) {
++            return false;
++        }
++    }
++
+     const int     n_expert_used = (int) weighted->ne[1];
+     const int64_t n_tokens      = weighted->ne[2] * weighted->ne[3];
+     if (n_expert_used < 2 || n_expert_used > MOE_WEIGHTED_REDUCTION_MAX_EXPERTS) {
+         return false;
+     }
+ 
+-    const int node_count = 2 * n_expert_used + mul_count - 1;
+-    if (node_idx + node_count > cgraph->n_nodes) {
++    const int node_count = prefix_nodes + 2 * n_expert_used + mul_count - 1;
++    if (node_idx + node_count > cgraph->n_nodes || node_count > 31) {
+         return false;
+     }
+ 
+     std::vector<ggml_op> ops(node_count, GGML_OP_VIEW);
+-    ops[0] = GGML_OP_MUL;
++    for (int p = 0; p < prefix_nodes; ++p) {
++        ops[p] = cgraph->nodes[node_idx + p]->op;
++    }
++    ops[prefix_nodes + 0] = GGML_OP_MUL;
+     if (mul_count == 2) {
+-        ops[1] = GGML_OP_MUL;
++        ops[prefix_nodes + 1] = GGML_OP_MUL;
+     }
+     std::vector<const ggml_tensor *> views;
+     views.reserve(n_expert_used);
+     const ggml_tensor * previous = nullptr;
+     int n_adds = 0;
+-    for (int offset = mul_count; offset < node_count; ++offset) {
++    for (int offset = prefix_nodes + mul_count; offset < node_count; ++offset) {
+         const ggml_tensor * candidate = cgraph->nodes[node_idx + offset];
+         ops[offset] = candidate->op;
+ 
+@@ -6356,11 +6468,13 @@
+         return false;
+     }
+ 
+-    match.experts      = experts;
+-    match.expert_scale = expert_scale;
+-    match.weights      = weights;
+-    match.dst          = cgraph->nodes[output_idx];
+-    match.node_count   = node_count;
++    match.experts            = experts;
++    match.expert_scale       = (prefix_nodes > 0) ? scale_raw : expert_scale;
++    match.weights            = weights;
++    match.ids                = scale_ids;
++    match.dst                = cgraph->nodes[output_idx];
++    match.node_count         = node_count;
++    match.expert_scale_by_id = (prefix_nodes > 0);
+     return true;
+ }
+ 
+@@ -6393,12 +6507,15 @@
+             glu->type != GGML_TYPE_F32 || mmid->type != GGML_TYPE_F32) {
+         return false;
+     }
+-    if (glu->ne[1] != 8 || glu->ne[2] != 1 || glu->ne[3] != 1 ||
++    const int64_t n_tokens = glu->ne[2];
++    if (glu->ne[1] != 8 || n_tokens < 1 || n_tokens > 6 || glu->ne[3] != 1 ||
+             (glu->ne[0] % QK8_1) != 0 || glu->ne[0] < 256 ||
+             mmid->src[1] != glu || !src0 || src0->type != GGML_TYPE_Q4_0 ||
+             !ids || ids->type != GGML_TYPE_I32 || ids->nb[0] != sizeof(int32_t) ||
+-            mmid->ne[1] != 8 || mmid->ne[2] != 1 || mmid->ne[3] != 1 ||
+-            mmid->ne[0] != src0->ne[1]) {
++            ids->ne[0] != 8 || ids->ne[1] != n_tokens || ids->ne[2] != 1 || ids->ne[3] != 1 ||
++            mmid->ne[1] != 8 || mmid->ne[2] != n_tokens || mmid->ne[3] != 1 ||
++            mmid->ne[0] != src0->ne[1] || mmid->ne[0] > 65535 ||
++            ggml_cuda_should_use_mmq_few(src0, glu, ids, cc)) {
+         return false;
+     }
+     const int64_t s01 = src0->nb[1] / ggml_type_size(GGML_TYPE_Q4_0);
+@@ -6407,37 +6524,13 @@
+     }
+ 
+     int red_start = node_idx + 2;
++    int prefix_nodes = 0;
+     const ggml_tensor * scale_raw     = nullptr;
+     const ggml_tensor * scale_getrows = nullptr;
+-    const ggml_tensor * cand2 = cgraph->nodes[node_idx + 2];
+-    auto is_valid_scale_raw = [&](const ggml_tensor * raw) {
+-        return raw && raw->op == GGML_OP_NONE && raw->type == GGML_TYPE_F32 &&
+-               ggml_is_contiguous(raw) && raw->ne[0] == src0->ne[2] &&
+-               raw->ne[1] == 1 && raw->ne[2] == 1 && raw->ne[3] == 1 &&
+-               raw->buffer && ggml_backend_buffer_get_usage(raw->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
+-               (raw->flags & GGML_TENSOR_FLAG_PARAM) == 0;
+-    };
+-    if (cand2->op == GGML_OP_RESHAPE && node_idx + 4 < cgraph->n_nodes &&
+-            cgraph->nodes[node_idx + 3]->op == GGML_OP_GET_ROWS) {
+-        const ggml_tensor * sc_get = cgraph->nodes[node_idx + 3];
+-        const ggml_tensor * sc_raw = cand2->view_src;
+-        if (sc_get->src[0] == cand2 && sc_get->src[1] == ids && is_valid_scale_raw(sc_raw) &&
+-                cand2->ne[0] == 1 && cand2->ne[1] == src0->ne[2] &&
+-                sc_get->ne[0] == 1 && sc_get->ne[1] == 8 && sc_get->ne[2] == 1 && sc_get->ne[3] == 1) {
+-            red_start     = node_idx + 4;
+-            scale_raw     = sc_raw;
+-            scale_getrows = sc_get;
+-        }
+-    } else if (cand2->op == GGML_OP_GET_ROWS && node_idx + 3 < cgraph->n_nodes) {
+-        const ggml_tensor * sc_src = cand2->src[0];
+-        const ggml_tensor * sc_raw = (sc_src && sc_src->view_src) ? sc_src->view_src : sc_src;
+-        if (cand2->src[1] == ids && sc_src && sc_src->ne[0] == 1 && sc_src->ne[1] == src0->ne[2] &&
+-                is_valid_scale_raw(sc_raw) &&
+-                cand2->ne[0] == 1 && cand2->ne[1] == 8 && cand2->ne[2] == 1 && cand2->ne[3] == 1) {
+-            red_start     = node_idx + 3;
+-            scale_raw     = sc_raw;
+-            scale_getrows = cand2;
+-        }
++    const ggml_tensor * scale_ids     = nullptr;
++    if (ggml_cuda_match_moe_scale_prefix(
++            cgraph, node_idx + 2, ids, src0->ne[2], prefix_nodes, scale_raw, scale_getrows, scale_ids)) {
++        red_start = node_idx + 2 + prefix_nodes;
+     }
+ 
+     if (!ggml_cuda_match_moe_weighted_reduction(cgraph, red_start, red_match)) {
+@@ -6452,6 +6545,8 @@
+         }
+         red_match.expert_scale = scale_raw;
+         expert_scale_by_id     = true;
++    } else if (red_match.expert_scale_by_id && red_match.ids != ids) {
++        return false;
+     }
+     total_nodes = (red_start - node_idx) + red_match.node_count;
+     if (total_nodes >= 32) {
+@@ -8055,10 +8150,8 @@
+                 }
+             } else {
+                 const ggml_tensor * ids = c->src[2];
+-                if (!ids || arg->ne[0] != t->ne[0] || arg->ne[2] * arg->ne[1] != nrows_total) {
+-                    return false;
+-                }
+-                if (ggml_cuda_should_use_mmq_few(src0, arg, ids, cc) ||
++                if (!ids || arg->ne[0] != t->ne[0] || arg->ne[2] * arg->ne[1] != nrows_total ||
++                        ggml_cuda_should_use_mmq_few(src0, arg, ids, cc) ||
+                         c->ne[2] > MMVQ_MAX_BATCH_SIZE ||
+                         c->ne[2] > get_mmvq_mmid_max_batch(src0->type, cc)) {
+                     return false;
+@@ -8114,13 +8207,14 @@
+         }
+     }
+ 
+-    if (node->op == GGML_OP_MUL) {
++    if (node->op == GGML_OP_MUL || node->op == GGML_OP_GET_ROWS || node->op == GGML_OP_RESHAPE || node->op == GGML_OP_REPEAT) {
+         ggml_cuda_moe_weighted_reduction_match match;
+         if (ggml_cuda_match_moe_weighted_reduction(cgraph, i, match)) {
+             const int output_idx = i + match.node_count - 1;
+             if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, match.node_count, &output_idx, 1)) {
+                 ggml_cuda_op_moe_weighted_reduction(
+-                    *cuda_ctx, match.experts, match.expert_scale, match.weights, match.dst);
++                    *cuda_ctx, match.experts, match.expert_scale, match.weights, match.dst,
++                    match.ids, match.expert_scale_by_id);
+                 return match.node_count - 1;
+             }
+         }
+@@ -9572,7 +9666,7 @@
+                     ggml_cuda_can_prequantize_mmvq_tensor(cgraph, i + 1, mul, cc_f, /*allow_flag_output=*/true, &last_cons) &&
+                     !ggml_cuda_f_tensors_overlap(mul, w) &&
+                     (!ggml_cuda_f_tensors_overlap(mul, src_x) ||
+-                     (src_x->ne[0] <= 4096 && mul->data == src_x->data && mul->nb[1] == src_x->nb[1]))) {
++                     (src_x->ne[0] <= 8192 && mul->data == src_x->data && mul->nb[1] == src_x->nb[1]))) {
+                 const size_t q8_bytes = (size_t) ggml_nrows(mul) *
+                     (size_t) (GGML_PAD(mul->ne[0], MATRIX_ROW_PADDING) / QK8_1) * sizeof(block_q8_1);
+                 char * side_ptr = nullptr;
+@@ -10449,6 +10543,9 @@
+                     params->add_alloc_dep(
+                         params->user_data, const_cast<ggml_tensor *>(match.expert_scale), match.dst);
+                 }
++                if (match.ids != nullptr) {
++                    params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(match.ids), match.dst);
++                }
+                 i += match.node_count - 1;
+             }
+ 
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -5118,6 +5118,161 @@
+ #endif
+ }
+ 
++// Phase 7B.3 (sm_80+): Fused Subwarp16 Q4_0 MoE Down + Weighted 8-Expert Reduction (B=2..3, 2 rows/CTA).
++// Preserves B=1 kernel byte-for-byte untouched while eliminating [nrows, 8, B] DRAM bounce & reduction launch.
++template <bool scale_by_id>
++__launch_bounds__(4 * WARP_SIZE, 8)
++static __global__ void mul_mat_vec_q4_0_moe_down_sw16_reduce8_bn_sm86(
++        const void * __restrict__ vx_ptr,
++        const void * __restrict__ vy_ptr,
++        const int32_t * __restrict__ ids_ptr,
++        const float * __restrict__ weights_ptr,
++        const float * __restrict__ expert_scale_ptr,
++        float * __restrict__ dst_ptr,
++        const uint32_t ncols_x,
++        const uint32_t nrows_x,
++        const uint32_t n_tokens,
++        const uint32_t stride_row_x,
++        const uint32_t stride_channel_x,
++        const uint32_t stride_channel_y,
++        const uint32_t stride_col_y,
++        const uint32_t stride_col_dst,
++        const uint32_t ids_stride) {
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE && __CUDA_ARCH__ < GGML_CUDA_CC_RUBIN
++    static_assert(sizeof(block_q4_0) == 18, "Unexpected block_q4_0 size");
++    static_assert(sizeof(block_q8_1) == 36, "Unexpected block_q8_1 size");
++
++    const uint32_t tok  = blockIdx.x;
++    const uint32_t row0 = blockIdx.y * 2u;
++    if (tok >= n_tokens || row0 >= nrows_x) {
++        return;
++    }
++    const uint32_t rem = nrows_x - row0;
++
++    __shared__ float s_dots[2][8];
++
++    const int lane = int(threadIdx.x);
++    const int e    = int(threadIdx.y) * 2 + (lane >> 4);
++    const int sl   = lane & 15;
++    const int t    = sl & 1;
++    const int kbx0 = sl >> 1;
++
++    const int32_t * ids_tok = ids_ptr + (int64_t) tok * ids_stride;
++    const int32_t raw_id    = ids_tok[e];
++    float dot_e0 = 0.0f;
++    float dot_e1 = 0.0f;
++
++    if (raw_id >= 0) {
++        const uint32_t nb       = ncols_x / QK4_0;
++        const uint32_t n_full8  = nb >> 3;
++        const uint32_t kbx_tail = (n_full8 << 3) + uint32_t(kbx0);
++        constexpr uint32_t step_xb = 8u * uint32_t(sizeof(block_q4_0));
++        constexpr uint32_t step_yb = 8u * uint32_t(sizeof(block_q8_1));
++        const int y_qs_off = 4 + 8 * t;
++
++        const char * base0 = (const char *) (((const block_q4_0 *) vx_ptr) +
++            (int64_t) (uint32_t) raw_id * stride_channel_x + (int64_t) row0 * stride_row_x + kbx0);
++        const bool is_odd     = (((uintptr_t) base0 >> 1) & 1) != 0;
++        const bool need_extra = (t == (is_odd ? 0 : 1));
++        const int  p_off      = (is_odd ? 2 : 0) + 8 * t;
++        const char * p0       = base0 + p_off;
++        const int64_t row_bytes = (int64_t) stride_row_x * (int64_t) sizeof(block_q4_0);
++        const char * p1       = (rem > 1u) ? (p0 + row_bytes) : p0;
++
++        const char * py = (const char *) (((const block_q8_1 *) vy_ptr) +
++            (int64_t) tok * stride_col_y + (int64_t) e * stride_channel_y + kbx0);
++
++        for (uint32_t it = 0; it < n_full8; ++it) {
++            const int * yq = (const int *) (py + y_qs_off);
++            const int u0 = __ldg(yq + 0);
++            const int u1 = __ldg(yq + QI4_0 + 0);
++            const int u2 = __ldg(yq + 1);
++            const int u3 = __ldg(yq + QI4_0 + 1);
++            const float2 ds8f = __half22float2(__ldg((const half2 *) py));
++            const float d8 = ds8f.x;
++            const float s8 = 4.0f * ds8f.y;
++
++            auto accum_row = [&](const char * pt, float & acc) {
++                float d4;
++                int vi00, vi10, vi01, vi11;
++                m9_load_q4_0_2L(pt, is_odd, need_extra, t, d4, vi00, vi10, vi01, vi11);
++                int sumi = ggml_cuda_dp4a(vi00, u0, 0);
++                sumi     = ggml_cuda_dp4a(vi10, u1, sumi);
++                sumi     = ggml_cuda_dp4a(vi01, u2, sumi);
++                sumi     = ggml_cuda_dp4a(vi11, u3, sumi);
++                acc     += d4 * (sumi * d8 - s8);
++            };
++            accum_row(p0, dot_e0);
++            accum_row(p1, dot_e1);
++            p0 += step_xb;
++            p1 += step_xb;
++            py += step_yb;
++        }
++        if (kbx_tail < nb) {
++            const int * yq = (const int *) (py + y_qs_off);
++            const int u0 = __ldg(yq + 0);
++            const int u1 = __ldg(yq + QI4_0 + 0);
++            const int u2 = __ldg(yq + 1);
++            const int u3 = __ldg(yq + QI4_0 + 1);
++            const float2 ds8f = __half22float2(__ldg((const half2 *) py));
++            const float d8 = ds8f.x;
++            const float s8 = 4.0f * ds8f.y;
++
++            auto accum_tail = [&](const char * pt, float & acc) {
++                const block_q4_0 * bx_tail = (const block_q4_0 *) (pt - p_off);
++                const float d4 = __half2float(bx_tail->d);
++                const int q0   = get_int_b2(bx_tail->qs, 2 * t + 0);
++                const int q1   = get_int_b2(bx_tail->qs, 2 * t + 1);
++                const int vi00 = (q0 >> 0) & 0x0F0F0F0F;
++                const int vi10 = (q0 >> 4) & 0x0F0F0F0F;
++                const int vi01 = (q1 >> 0) & 0x0F0F0F0F;
++                const int vi11 = (q1 >> 4) & 0x0F0F0F0F;
++                int sumi = ggml_cuda_dp4a(vi00, u0, 0);
++                sumi     = ggml_cuda_dp4a(vi10, u1, sumi);
++                sumi     = ggml_cuda_dp4a(vi01, u2, sumi);
++                sumi     = ggml_cuda_dp4a(vi11, u3, sumi);
++                acc     += d4 * (sumi * d8 - s8);
++            };
++            accum_tail(p0, dot_e0);
++            accum_tail(p1, dot_e1);
++        }
++    }
++
++    const float d0 = warp_reduce_sum<16>((raw_id >= 0) ? dot_e0 : 0.0f);
++    const float d1 = warp_reduce_sum<16>((raw_id >= 0) ? dot_e1 : 0.0f);
++    if (sl == 0) {
++        s_dots[0][e] = d0;
++        s_dots[1][e] = d1;
++    }
++    __syncthreads();
++
++    const uint32_t r_out = uint32_t(threadIdx.y);
++    if (r_out < 2u && lane == 0 && r_out < rem) {
++        const float * weights_tok = weights_ptr + (int64_t) tok * 8;
++        float sum = 0.0f;
++#pragma unroll
++        for (int k = 0; k < 8; ++k) {
++            float sk = 1.0f;
++            if (expert_scale_ptr) {
++                if constexpr (scale_by_id) {
++                    const int32_t ek = ids_tok[k];
++                    sk = (ek >= 0) ? expert_scale_ptr[ek] : 0.0f;
++                } else {
++                    sk = expert_scale_ptr[(int64_t) tok * 8 + k];
++                }
++            }
++            sum += (s_dots[r_out][k] * sk) * weights_tok[k];
++        }
++        dst_ptr[(size_t) tok * stride_col_dst + row0 + r_out] = sum;
++    }
++#else
++    GGML_UNUSED_VARS(vx_ptr, vy_ptr, ids_ptr, weights_ptr, expert_scale_ptr, dst_ptr,
++                     ncols_x, nrows_x, n_tokens, stride_row_x, stride_channel_x, stride_channel_y,
++                     stride_col_y, stride_col_dst, ids_stride);
++    NO_DEVICE_CODE;
++#endif
++}
++
+ // Slice 2 Kernel 4 (sm_80+): Subwarp16 Fused Q+K(+V) Q4_0 MMVQ (4 rows/CTA, 0 B SMEM, 0 K-tail at K=2816).
+ template <int ncols_dst>
+ __launch_bounds__(2 * WARP_SIZE, (ncols_dst <= 4) ? 16 : 12)
+@@ -8818,15 +8973,17 @@
+     const ggml_tensor * g_src0 = glu->src[0];
+     const ggml_tensor * g_src1 = glu->src[1];
+     GGML_ASSERT(g_src0 && g_src1 && g_src0->type == GGML_TYPE_F32 && g_src1->type == GGML_TYPE_F32);
+-    GGML_ASSERT(glu->ne[1] == 8 && glu->ne[2] == 1 && glu->ne[3] == 1);
++    const int64_t n_tokens = glu->ne[2];
++    GGML_ASSERT(glu->ne[1] == 8 && n_tokens >= 1 && n_tokens <= MMVQ_MAX_BATCH_SIZE && glu->ne[3] == 1);
+     GGML_ASSERT((glu->ne[0] % QK8_1) == 0 && glu->ne[0] >= 256);
+-    GGML_ASSERT(ids->ne[0] == 8 && ids->nb[0] == sizeof(int32_t));
+-    GGML_ASSERT(dst->ne[0] == src0->ne[1] && dst->ne[1] == 1 && dst->ne[2] == 1 && dst->ne[3] == 1);
++    GGML_ASSERT(ids->ne[0] == 8 && ids->ne[1] == n_tokens && ids->ne[2] == 1 && ids->ne[3] == 1 && ids->nb[0] == sizeof(int32_t));
++    GGML_ASSERT(dst->ne[0] == src0->ne[1] && dst->ne[1] == n_tokens && dst->ne[2] == 1 && dst->ne[3] == 1 && ggml_is_contiguous(dst));
++    GGML_ASSERT(src0->ne[1] <= 65535);
+ 
+     cudaStream_t stream = ctx.stream();
+     const int64_t ne10 = glu->ne[0];
+     const int64_t nblocks_exact = ne10 / QK8_1;
+-    ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool(), (size_t) 8 * (size_t) nblocks_exact * sizeof(block_q8_1));
++    ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool(), (size_t) n_tokens * 8ull * (size_t) nblocks_exact * sizeof(block_q8_1));
+ 
+     const int64_t gs01 = g_src0->nb[1] / sizeof(float);
+     const int64_t gs02 = g_src0->nb[2] / sizeof(float);
+@@ -8834,7 +8991,7 @@
+     const int64_t gs12 = g_src1->nb[2] / sizeof(float);
+ 
+     constexpr int warps_per_cta = 4;
+-    const dim3 q_blocks((uint32_t) ((nblocks_exact + warps_per_cta - 1) / warps_per_cta), 8u, 1u);
++    const dim3 q_blocks((uint32_t) ((nblocks_exact + warps_per_cta - 1) / warps_per_cta), 8u, (uint32_t) n_tokens);
+     const dim3 q_threads(QK8_1, warps_per_cta, 1);
+ 
+     const ggml_glu_op glu_op = ggml_get_glu_op(glu);
+@@ -8853,21 +9010,47 @@
+     const uint32_t s02 = (uint32_t) (src0->nb[2] / ts_src0);
+     GGML_ASSERT((s01 & 1u) == 0u && s01 > 0u);
+ 
+-    const dim3 mm_blocks((uint32_t) src0->ne[1], 1u, 1u);
+     const dim3 mm_threads(WARP_SIZE, 4u, 1u);
+-    if (expert_scale_by_id && expert_scale != nullptr) {
+-        mul_mat_vec_q4_0_moe_down_sw16_reduce8_sm86<true><<<mm_blocks, mm_threads, 0, stream>>>(
++    const bool by_id = expert_scale_by_id && expert_scale != nullptr;
++    if (n_tokens == 1) {
++        const dim3 mm_blocks((uint32_t) src0->ne[1], 1u, 1u);
++        if (by_id) {
++            mul_mat_vec_q4_0_moe_down_sw16_reduce8_sm86<true><<<mm_blocks, mm_threads, 0, stream>>>(
++                src0->data, src1_q8_1.get(), (const int32_t *) ids->data,
++                (const float *) weights->data,
++                (const float *) expert_scale->data,
++                (float *) dst->data,
++                (uint32_t) src0->ne[0], (uint32_t) src0->ne[1], s01, s02, (uint32_t) nblocks_exact);
++        } else {
++            mul_mat_vec_q4_0_moe_down_sw16_reduce8_sm86<false><<<mm_blocks, mm_threads, 0, stream>>>(
++                src0->data, src1_q8_1.get(), (const int32_t *) ids->data,
++                (const float *) weights->data,
++                expert_scale ? (const float *) expert_scale->data : nullptr,
++                (float *) dst->data,
++                (uint32_t) src0->ne[0], (uint32_t) src0->ne[1], s01, s02, (uint32_t) nblocks_exact);
++        }
++        return;
++    }
++
++    const uint32_t stride_col_y   = 8u * (uint32_t) nblocks_exact;
++    const uint32_t stride_col_dst = (uint32_t) (dst->nb[1] / sizeof(float));
++    const uint32_t ids_stride     = (uint32_t) (ids->nb[1] / sizeof(int32_t));
++    const dim3 mm_blocks((uint32_t) n_tokens, (uint32_t) ((src0->ne[1] + 1) / 2), 1u);
++    if (by_id) {
++        mul_mat_vec_q4_0_moe_down_sw16_reduce8_bn_sm86<true><<<mm_blocks, mm_threads, 0, stream>>>(
+             src0->data, src1_q8_1.get(), (const int32_t *) ids->data,
+             (const float *) weights->data,
+             (const float *) expert_scale->data,
+             (float *) dst->data,
+-            (uint32_t) src0->ne[0], (uint32_t) src0->ne[1], s01, s02, (uint32_t) nblocks_exact);
++            (uint32_t) src0->ne[0], (uint32_t) src0->ne[1], (uint32_t) n_tokens,
++            s01, s02, (uint32_t) nblocks_exact, stride_col_y, stride_col_dst, ids_stride);
+     } else {
+-        mul_mat_vec_q4_0_moe_down_sw16_reduce8_sm86<false><<<mm_blocks, mm_threads, 0, stream>>>(
++        mul_mat_vec_q4_0_moe_down_sw16_reduce8_bn_sm86<false><<<mm_blocks, mm_threads, 0, stream>>>(
+             src0->data, src1_q8_1.get(), (const int32_t *) ids->data,
+             (const float *) weights->data,
+             expert_scale ? (const float *) expert_scale->data : nullptr,
+             (float *) dst->data,
+-            (uint32_t) src0->ne[0], (uint32_t) src0->ne[1], s01, s02, (uint32_t) nblocks_exact);
++            (uint32_t) src0->ne[0], (uint32_t) src0->ne[1], (uint32_t) n_tokens,
++            s01, s02, (uint32_t) nblocks_exact, stride_col_y, stride_col_dst, ids_stride);
+     }
+ }
+diff --git a/ggml/src/ggml-cuda/norm.cu b/ggml/src/ggml-cuda/norm.cu
+--- a/ggml/src/ggml-cuda/norm.cu
++++ b/ggml/src/ggml-cuda/norm.cu
+@@ -1860,7 +1860,7 @@
+     }
+ }
+ 
+-template <int block_size, bool has_mul, bool write_f32, bool single_pass>
++template <int block_size, bool has_mul, bool write_f32, int single_passes>
+ static __global__ void rms_norm_mul_q8_1_f1_sm86(
+         const float * __restrict__ x,
+         const float * __restrict__ w,
+@@ -1876,13 +1876,20 @@
+     __shared__ float s_sum[32];
+     const float4 * x4 = (const float4 *) (x + (int64_t) row * ncols);
+ 
+-    float4 xv_reg = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
++    float4 xv_reg  = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
++    float4 xv_reg1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+     float tmp = 0.0f;
+-    if constexpr (single_pass) {
++    if constexpr (single_passes >= 1) {
+         if (tid < ncols4) {
+             xv_reg = x4[tid];
+             tmp = xv_reg.x * xv_reg.x + xv_reg.y * xv_reg.y + xv_reg.z * xv_reg.z + xv_reg.w * xv_reg.w;
+         }
++        if constexpr (single_passes >= 2) {
++            if (tid + block_size < ncols4) {
++                xv_reg1 = x4[tid + block_size];
++                tmp += xv_reg1.x * xv_reg1.x + xv_reg1.y * xv_reg1.y + xv_reg1.z * xv_reg1.z + xv_reg1.w * xv_reg1.w;
++            }
++        }
+     } else {
+         for (int i4 = tid; i4 < ncols4; i4 += block_size) {
+             const float4 v = x4[i4];
+@@ -1894,7 +1901,7 @@
+     block_q8_1 * y_row = (block_q8_1 *) vy + (int64_t) row * nblocks_padded;
+     float4 * dst4 = write_f32 ? (float4 *) (out_f32 + (int64_t) row * ncols) : nullptr;
+ 
+-    if constexpr (single_pass) {
++    if constexpr (single_passes >= 1) {
+         float r0 = 0.0f, r1 = 0.0f, r2 = 0.0f, r3 = 0.0f;
+         if (tid < ncols4) {
+             float4 r = make_float4(scale * xv_reg.x, scale * xv_reg.y, scale * xv_reg.z, scale * xv_reg.w);
+@@ -1908,6 +1915,22 @@
+             r0 = r.x; r1 = r.y; r2 = r.z; r3 = r.w;
+         }
+         bundle_f_quantize4_warp8_store(r0, r1, r2, r3, y_row, tid, nblocks_padded);
++        if constexpr (single_passes >= 2) {
++            float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f, p3 = 0.0f;
++            const int tid2 = tid + block_size;
++            if (tid2 < ncols4) {
++                float4 r = make_float4(scale * xv_reg1.x, scale * xv_reg1.y, scale * xv_reg1.z, scale * xv_reg1.w);
++                if constexpr (has_mul) {
++                    const float4 wv = ((const float4 *) w)[tid2];
++                    r.x *= wv.x; r.y *= wv.y; r.z *= wv.z; r.w *= wv.w;
++                }
++                if constexpr (write_f32) {
++                    dst4[tid2] = r;
++                }
++                p0 = r.x; p1 = r.y; p2 = r.z; p3 = r.w;
++            }
++            bundle_f_quantize4_warp8_store(p0, p1, p2, p3, y_row, tid2, nblocks_padded);
++        }
+     } else {
+         const int n4_pad = nblocks_padded * 8;
+         for (int i4 = tid; i4 < n4_pad; i4 += block_size) {
+@@ -2159,15 +2182,20 @@
+                 (const float *) src_x->data, w_d, f32_out, q8_out, ncols, nblocks_padded, eps);
+     };
+     if (ncols <= 4096) {
+-        if (w_d && write_f32)       launch(std::true_type{},  std::true_type{},  std::true_type{});
+-        else if (w_d && !write_f32) launch(std::true_type{},  std::false_type{}, std::true_type{});
+-        else if (!w_d && write_f32) launch(std::false_type{}, std::true_type{},  std::true_type{});
+-        else                        launch(std::false_type{}, std::false_type{}, std::true_type{});
++        if (w_d && write_f32)       launch(std::true_type{},  std::true_type{},  std::integral_constant<int, 1>{});
++        else if (w_d && !write_f32) launch(std::true_type{},  std::false_type{}, std::integral_constant<int, 1>{});
++        else if (!w_d && write_f32) launch(std::false_type{}, std::true_type{},  std::integral_constant<int, 1>{});
++        else                        launch(std::false_type{}, std::false_type{}, std::integral_constant<int, 1>{});
++    } else if (ncols <= 8192) {
++        if (w_d && write_f32)       launch(std::true_type{},  std::true_type{},  std::integral_constant<int, 2>{});
++        else if (w_d && !write_f32) launch(std::true_type{},  std::false_type{}, std::integral_constant<int, 2>{});
++        else if (!w_d && write_f32) launch(std::false_type{}, std::true_type{},  std::integral_constant<int, 2>{});
++        else                        launch(std::false_type{}, std::false_type{}, std::integral_constant<int, 2>{});
+     } else {
+-        if (w_d && write_f32)       launch(std::true_type{},  std::true_type{},  std::false_type{});
+-        else if (w_d && !write_f32) launch(std::true_type{},  std::false_type{}, std::false_type{});
+-        else if (!w_d && write_f32) launch(std::false_type{}, std::true_type{},  std::false_type{});
+-        else                        launch(std::false_type{}, std::false_type{}, std::false_type{});
++        if (w_d && write_f32)       launch(std::true_type{},  std::true_type{},  std::integral_constant<int, 0>{});
++        else if (w_d && !write_f32) launch(std::true_type{},  std::false_type{}, std::integral_constant<int, 0>{});
++        else if (!w_d && write_f32) launch(std::false_type{}, std::true_type{},  std::integral_constant<int, 0>{});
++        else                        launch(std::false_type{}, std::false_type{}, std::integral_constant<int, 0>{});
+     }
+ }
+ 
+diff --git a/ggml/src/ggml-cuda/moe-weighted-reduction.cu b/ggml/src/ggml-cuda/moe-weighted-reduction.cu
+--- a/ggml/src/ggml-cuda/moe-weighted-reduction.cu
++++ b/ggml/src/ggml-cuda/moe-weighted-reduction.cu
+@@ -1,48 +1,137 @@
+ #include "moe-weighted-reduction.cuh"
+ 
++template <bool scale_by_id>
++static __global__ void moe_weighted_reduction_f32_v4(const float * __restrict__ experts,
++                                                     const float * __restrict__ expert_scale,
++                                                     const float * __restrict__ weights,
++                                                     const int32_t * __restrict__ ids,
++                                                     float * __restrict__ dst,
++                                                     const int64_t n_embd4,
++                                                     const int     n_expert_used,
++                                                     const int     ids_stride) {
++    const int64_t token = blockIdx.x;
++    const int64_t col4  = (int64_t) blockIdx.y * blockDim.x + threadIdx.x;
++    if (col4 >= n_embd4) {
++        return;
++    }
++
++    const float4 * experts4 = (const float4 *) experts;
++    float4 *       dst4     = (float4 *) dst;
++
++    const uint64_t first_row = (uint64_t) token * n_expert_used;
++    const uint64_t id_base   = (uint64_t) token * ids_stride;
++    auto get_scale = [&](int expert) -> float {
++        if (!expert_scale) {
++            return 1.0f;
++        }
++        if constexpr (scale_by_id) {
++            const int32_t eid = ids[id_base + expert];
++            return eid >= 0 ? expert_scale[eid] : 0.0f;
++        } else {
++            return expert_scale[first_row + expert];
++        }
++    };
++
++    const float  s0  = get_scale(0) * weights[first_row];
++    const float4 v0  = experts4[first_row * n_embd4 + col4];
++    float        sum0 = v0.x * s0;
++    float        sum1 = v0.y * s0;
++    float        sum2 = v0.z * s0;
++    float        sum3 = v0.w * s0;
++
++    for (int expert = 1; expert < n_expert_used; ++expert) {
++        const uint64_t row = first_row + expert;
++        const float    s   = get_scale(expert) * weights[row];
++        const float4   v   = experts4[row * n_embd4 + col4];
++        sum0 += v.x * s;
++        sum1 += v.y * s;
++        sum2 += v.z * s;
++        sum3 += v.w * s;
++    }
++    dst4[token * n_embd4 + col4] = make_float4(sum0, sum1, sum2, sum3);
++}
++
++template <bool scale_by_id>
+ static __global__ void moe_weighted_reduction_f32(const float * __restrict__ experts,
+                                                   const float * __restrict__ expert_scale,
+                                                   const float * __restrict__ weights,
++                                                  const int32_t * __restrict__ ids,
+                                                   float * __restrict__ dst,
+                                                   const int64_t n_embd,
+-                                                  const int     n_expert_used) {
++                                                  const int     n_expert_used,
++                                                  const int     ids_stride) {
+     const int64_t token = blockIdx.x;
+     const int64_t col   = (int64_t) blockIdx.y * blockDim.x + threadIdx.x;
+     if (col >= n_embd) {
+         return;
+     }
+ 
+-    const uint64_t first_row   = (uint64_t) token * n_expert_used;
+-    const float    first_scale = expert_scale != nullptr ? expert_scale[first_row] : 1.0f;
+-    float          sum         = (experts[first_row * n_embd + col] * first_scale) * weights[first_row];
++    const uint64_t first_row = (uint64_t) token * n_expert_used;
++    const uint64_t id_base   = (uint64_t) token * ids_stride;
++    auto get_scale = [&](int expert) -> float {
++        if (!expert_scale) {
++            return 1.0f;
++        }
++        if constexpr (scale_by_id) {
++            const int32_t eid = ids[id_base + expert];
++            return eid >= 0 ? expert_scale[eid] : 0.0f;
++        } else {
++            return expert_scale[first_row + expert];
++        }
++    };
++
++    const float first_scale = get_scale(0);
++    float       sum         = (experts[first_row * n_embd + col] * first_scale) * weights[first_row];
+ 
+     for (int expert = 1; expert < n_expert_used; ++expert) {
+         const uint64_t row   = first_row + expert;
+-        const float   scale = expert_scale != nullptr ? expert_scale[row] : 1.0f;
++        const float    scale = get_scale(expert);
+         sum += (experts[row * n_embd + col] * scale) * weights[row];
+     }
+     dst[token * n_embd + col] = sum;
+ }
+ 
+-static void launch_moe_weighted_reduction(const float * experts,
+-                                          const float * expert_scale,
+-                                          const float * weights,
+-                                          float *       dst,
+-                                          int64_t       n_embd,
+-                                          int64_t       n_tokens,
+-                                          int           n_expert_used,
+-                                          cudaStream_t  stream) {
++static void launch_moe_weighted_reduction(const float *   experts,
++                                          const float *   expert_scale,
++                                          const float *   weights,
++                                          const int32_t * ids,
++                                          float *         dst,
++                                          int64_t         n_embd,
++                                          int64_t         n_tokens,
++                                          int             n_expert_used,
++                                          int             ids_stride,
++                                          bool            expert_scale_by_id,
++                                          cudaStream_t    stream) {
+     constexpr int threads = 256;
++    if ((n_embd & 3) == 0 && (((uintptr_t) experts & 15u) == 0u) && (((uintptr_t) dst & 15u) == 0u)) {
++        const int64_t n_embd4 = n_embd / 4;
++        const dim3 blocks(n_tokens, (n_embd4 + threads - 1) / threads, 1);
++        if (expert_scale_by_id && ids != nullptr) {
++            moe_weighted_reduction_f32_v4<true>
++                <<<blocks, threads, 0, stream>>>(experts, expert_scale, weights, ids, dst, n_embd4, n_expert_used, ids_stride);
++        } else {
++            moe_weighted_reduction_f32_v4<false>
++                <<<blocks, threads, 0, stream>>>(experts, expert_scale, weights, nullptr, dst, n_embd4, n_expert_used, 0);
++        }
++        return;
++    }
+     const dim3 blocks(n_tokens, (n_embd + threads - 1) / threads, 1);
+-    moe_weighted_reduction_f32
+-        <<<blocks, threads, 0, stream>>>(experts, expert_scale, weights, dst, n_embd, n_expert_used);
++    if (expert_scale_by_id && ids != nullptr) {
++        moe_weighted_reduction_f32<true>
++            <<<blocks, threads, 0, stream>>>(experts, expert_scale, weights, ids, dst, n_embd, n_expert_used, ids_stride);
++    } else {
++        moe_weighted_reduction_f32<false>
++            <<<blocks, threads, 0, stream>>>(experts, expert_scale, weights, nullptr, dst, n_embd, n_expert_used, 0);
++    }
+ }
+ 
+ void ggml_cuda_op_moe_weighted_reduction(ggml_backend_cuda_context & ctx,
+                                          const ggml_tensor *         experts,
+                                          const ggml_tensor *         expert_scale,
+                                          const ggml_tensor *         weights,
+-                                         ggml_tensor *               dst) {
++                                         ggml_tensor *               dst,
++                                         const ggml_tensor *         ids,
++                                         bool                        expert_scale_by_id) {
+     GGML_ASSERT(experts->type == GGML_TYPE_F32);
+     GGML_ASSERT(weights->type == GGML_TYPE_F32);
+     GGML_ASSERT(expert_scale == nullptr || expert_scale->type == GGML_TYPE_F32);
+@@ -51,15 +140,18 @@
+     GGML_ASSERT(ggml_is_contiguous(weights));
+     GGML_ASSERT(expert_scale == nullptr || ggml_is_contiguous(expert_scale));
+     GGML_ASSERT(ggml_is_contiguous(dst));
++    GGML_ASSERT(!expert_scale_by_id || (ids != nullptr && ids->type == GGML_TYPE_I32 && ids->nb[0] == sizeof(int32_t)));
+ 
+     const int64_t n_embd        = experts->ne[0];
+     const int64_t n_expert_used = experts->ne[1];
+     const int64_t n_tokens      = experts->ne[2] * experts->ne[3];
++    const int     ids_stride    = ids ? (int) (ids->nb[1] / ggml_type_size(ids->type)) : 0;
+     cudaStream_t  stream        = ctx.stream();
+ 
+     launch_moe_weighted_reduction((const float *) experts->data,
+                                   expert_scale ? (const float *) expert_scale->data : nullptr,
+                                   (const float *) weights->data,
+-                                  (float *) dst->data, n_embd, n_tokens, (int) n_expert_used, stream);
++                                  ids ? (const int32_t *) ids->data : nullptr,
++                                  (float *) dst->data, n_embd, n_tokens, (int) n_expert_used, ids_stride, expert_scale_by_id, stream);
+     CUDA_CHECK(cudaGetLastError());
+ }
+diff --git a/ggml/src/ggml-cuda/moe-weighted-reduction.cuh b/ggml/src/ggml-cuda/moe-weighted-reduction.cuh
+--- a/ggml/src/ggml-cuda/moe-weighted-reduction.cuh
++++ b/ggml/src/ggml-cuda/moe-weighted-reduction.cuh
+@@ -4,4 +4,6 @@
+                                          const ggml_tensor *         experts,
+                                          const ggml_tensor *         expert_scale,
+                                          const ggml_tensor *         weights,
+-                                         ggml_tensor *               dst);
++                                         ggml_tensor *               dst,
++                                         const ggml_tensor *         ids = nullptr,
++                                         bool                        expert_scale_by_id = false);

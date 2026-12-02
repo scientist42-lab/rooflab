@@ -1,0 +1,500 @@
+{
+  "patch": "14_wave5_qwen38_4b_soa32.patch",
+  "patch_bytes": 37511,
+  "patch_sha256": "32ccd72fd8e633a32ec852e2b624373515a62aebf03e0394e70d704ceb76f459",
+  "gpu": "RTX 3090 sm_86",
+  "model_provenance": {
+    "Qwen3.8-4B-Q4_K_M": "Community post-trained distillation empero-ai/Qwen3.8-4B-Distill into Qwen3.5-4B (qwen35) architecture (NOT official Alibaba Qwen release)",
+    "Qwen3.8-35B-A3B-IQ3_M": "Community post-trained distillation empero-ai/Qwen3.8-35B-A3B-Distill based on Qwen/Qwen3.6-35B-A3B (NOT official Alibaba Qwen release)",
+    "Qwen3.8-27B-UD-Q4_K_XL": "Official Alibaba Qwen/Qwen3.8-27B (Unsloth Dynamic Quant)",
+    "gemma-4-26B-A4B-it-qat-UD-Q4_K_XL": "Official Google Gemma-4-26B-A4B-it QAT (Unsloth Dynamic Quant)"
+  },
+  "test_backend_ops": {
+    "MUL_MAT": {
+      "rc": 0,
+      "passed": 2819,
+      "total": 2819,
+      "ok": true,
+      "elapsed_s": 95.61,
+      "fail_lines": []
+    },
+    "SWIGLU": {
+      "rc": 0,
+      "passed": 36,
+      "total": 36,
+      "ok": true,
+      "elapsed_s": 0.59,
+      "fail_lines": []
+    },
+    "ROPE": {
+      "rc": 0,
+      "passed": 514,
+      "total": 514,
+      "ok": true,
+      "elapsed_s": 47.31,
+      "fail_lines": []
+    },
+    "GATED_DELTA_NET": {
+      "rc": 1,
+      "passed": 82,
+      "total": 84,
+      "ok": false,
+      "elapsed_s": 11.0,
+      "fail_lines": [
+        "[GATED_DELTA_NET] ERR = 1.662100417 > 0.000000100   GATED_DELTA_NET(type=f32,head_count=16,head_size=128,n_seq_tokens=300,n_seqs=1,v_repeat=3,permuted=0,kda=0,K=5,correlated=0,padded_v=0,padded_q=0,permuted_k=0,g_min=-0.050000): FAIL",
+        "[GATED_DELTA_NET] ERR = 1.633705854 > 0.000000100   GATED_DELTA_NET(type=f32,head_count=16,head_size=128,n_seq_tokens=2048,n_seqs=1,v_repeat=3,permuted=0,kda=0,K=5,correlated=0,padded_v=0,padded_q=0,permuted_k=0,g_min=-0.050000): FAIL"
+      ],
+      "ok_vs_stock": true,
+      "note": "2/84 failures are known upstream GATED_DELTA_NET v_repeat=3 K=5 fails identical to Stock (0 Orion regressions)"
+    }
+  },
+  "abba_qwen38_4b_f16kv": {
+    "runs": [
+      {
+        "arm": "OFF",
+        "vals": {
+          "pp512": 7476.85,
+          "pp7": 980.66,
+          "pp12": 1548.38,
+          "tg128": 211.2
+        },
+        "telem": {
+          "temp_c": 41,
+          "sm_mhz": 1965,
+          "mem_mhz": 10001,
+          "vram_mib": 1
+        }
+      },
+      {
+        "arm": "ON",
+        "vals": {
+          "pp512": 7225.53,
+          "pp7": 879.7,
+          "pp12": 1361.66,
+          "tg128": 248.41
+        },
+        "telem": {
+          "temp_c": 42,
+          "sm_mhz": 1965,
+          "mem_mhz": 10001,
+          "vram_mib": 1
+        }
+      },
+      {
+        "arm": "ON",
+        "vals": {
+          "pp512": 7169.42,
+          "pp7": 875.58,
+          "pp12": 1342.23,
+          "tg128": 247.55
+        },
+        "telem": {
+          "temp_c": 42,
+          "sm_mhz": 1965,
+          "mem_mhz": 10001,
+          "vram_mib": 1
+        }
+      },
+      {
+        "arm": "OFF",
+        "vals": {
+          "pp512": 5516.41,
+          "pp7": 928.14,
+          "pp12": 1481.69,
+          "tg128": 211.45
+        },
+        "telem": {
+          "temp_c": 42,
+          "sm_mhz": 1950,
+          "mem_mhz": 10001,
+          "vram_mib": 1
+        }
+      }
+    ],
+    "summary": {
+      "pp512": {
+        "off_runs": [
+          7476.85,
+          5516.41
+        ],
+        "on_runs": [
+          7225.53,
+          7169.42
+        ],
+        "off_mean": 6496.63,
+        "on_mean": 7197.48,
+        "delta_tps": 700.85,
+        "delta_pct": 10.79
+      },
+      "pp7": {
+        "off_runs": [
+          980.66,
+          928.14
+        ],
+        "on_runs": [
+          879.7,
+          875.58
+        ],
+        "off_mean": 954.4,
+        "on_mean": 877.64,
+        "delta_tps": -76.76,
+        "delta_pct": -8.04
+      },
+      "pp12": {
+        "off_runs": [
+          1548.38,
+          1481.69
+        ],
+        "on_runs": [
+          1361.66,
+          1342.23
+        ],
+        "off_mean": 1515.04,
+        "on_mean": 1351.95,
+        "delta_tps": -163.09,
+        "delta_pct": -10.76
+      },
+      "tg128": {
+        "off_runs": [
+          211.2,
+          211.45
+        ],
+        "on_runs": [
+          248.41,
+          247.55
+        ],
+        "off_mean": 211.32,
+        "on_mean": 247.98,
+        "delta_tps": 36.66,
+        "delta_pct": 17.35
+      }
+    }
+  },
+  "abba_qwen38_4b_q8kv": {
+    "runs": [
+      {
+        "arm": "OFF",
+        "vals": {
+          "pp512": 7307.95,
+          "pp7": 946.95,
+          "pp12": 1513.39,
+          "tg128": 211.62
+        },
+        "telem": {
+          "temp_c": 44,
+          "sm_mhz": 1950,
+          "mem_mhz": 10001,
+          "vram_mib": 1
+        }
+      },
+      {
+        "arm": "ON",
+        "vals": {
+          "pp512": 7088.32,
+          "pp7": 865.37,
+          "pp12": 1334.58,
+          "tg128": 246.32
+        },
+        "telem": {
+          "temp_c": 44,
+          "sm_mhz": 1950,
+          "mem_mhz": 10001,
+          "vram_mib": 1
+        }
+      },
+      {
+        "arm": "ON",
+        "vals": {
+          "pp512": 7086.37,
+          "pp7": 854.95,
+          "pp12": 1322.03,
+          "tg128": 245.01
+        },
+        "telem": {
+          "temp_c": 45,
+          "sm_mhz": 1950,
+          "mem_mhz": 10001,
+          "vram_mib": 1
+        }
+      },
+      {
+        "arm": "OFF",
+        "vals": {
+          "pp512": 7285.76,
+          "pp7": 961.44,
+          "pp12": 1522.57,
+          "tg128": 211.12
+        },
+        "telem": {
+          "temp_c": 45,
+          "sm_mhz": 1950,
+          "mem_mhz": 9751,
+          "vram_mib": 1
+        }
+      }
+    ],
+    "summary": {
+      "pp512": {
+        "off_runs": [
+          7307.95,
+          7285.76
+        ],
+        "on_runs": [
+          7088.32,
+          7086.37
+        ],
+        "off_mean": 7296.85,
+        "on_mean": 7087.34,
+        "delta_tps": -209.51,
+        "delta_pct": -2.87
+      },
+      "pp7": {
+        "off_runs": [
+          946.95,
+          961.44
+        ],
+        "on_runs": [
+          865.37,
+          854.95
+        ],
+        "off_mean": 954.2,
+        "on_mean": 860.16,
+        "delta_tps": -94.04,
+        "delta_pct": -9.86
+      },
+      "pp12": {
+        "off_runs": [
+          1513.39,
+          1522.57
+        ],
+        "on_runs": [
+          1334.58,
+          1322.03
+        ],
+        "off_mean": 1517.98,
+        "on_mean": 1328.3,
+        "delta_tps": -189.68,
+        "delta_pct": -12.5
+      },
+      "tg128": {
+        "off_runs": [
+          211.62,
+          211.12
+        ],
+        "on_runs": [
+          246.32,
+          245.01
+        ],
+        "off_mean": 211.37,
+        "on_mean": 245.66,
+        "delta_tps": 34.29,
+        "delta_pct": 16.22
+      }
+    }
+  },
+  "profile_qwen38_4b_f16kv": {
+    "OFF": {
+      "rc": 0,
+      "ops_matches": [],
+      "graph_lines": [],
+      "soa_lines": [],
+      "tail_prof": [
+        "[ORION_CUDA_PROFILE=2] total_ms=304.77 (evals=33)",
+        "[ORION_CUDA_PROFILE=2] meta_sync_ms=3.70 (evals=33)"
+      ]
+    },
+    "ON": {
+      "rc": 0,
+      "ops_matches": [],
+      "graph_lines": [],
+      "soa_lines": [],
+      "tail_prof": [
+        "[ORION_CUDA_PROFILE=2] total_ms=237.23 (evals=33)",
+        "[ORION_CUDA_PROFILE=2] meta_sync_ms=3.41 (evals=33)"
+      ]
+    }
+  },
+  "profile_qwen38_4b_q8kv": {
+    "OFF": {
+      "rc": 0,
+      "ops_matches": [],
+      "graph_lines": [],
+      "soa_lines": [],
+      "tail_prof": [
+        "[ORION_CUDA_PROFILE=2] total_ms=319.30 (evals=33)",
+        "[ORION_CUDA_PROFILE=2] meta_sync_ms=3.47 (evals=33)"
+      ]
+    },
+    "ON": {
+      "rc": 0,
+      "ops_matches": [],
+      "graph_lines": [],
+      "soa_lines": [],
+      "tail_prof": [
+        "[ORION_CUDA_PROFILE=2] total_ms=256.32 (evals=33)",
+        "[ORION_CUDA_PROFILE=2] meta_sync_ms=3.75 (evals=33)"
+      ]
+    }
+  },
+  "non_regression_on": {
+    "Qwen3.8-35B-A3B-IQ3_M": {
+      "vals": {
+        "pp512": 4856.91,
+        "tg128": 260.65
+      },
+      "telem": {
+        "temp_c": 45,
+        "sm_mhz": 1950,
+        "mem_mhz": 10001,
+        "vram_mib": 1
+      }
+    },
+    "Qwen3.8-27B-UD-Q4_K_XL": {
+      "vals": {
+        "pp512": 1511.76,
+        "tg128": 45.78
+      },
+      "telem": {
+        "temp_c": 47,
+        "sm_mhz": 1950,
+        "mem_mhz": 10001,
+        "vram_mib": 1
+      }
+    },
+    "Gemma-4-26B-A4B": {
+      "vals": {
+        "pp512": 6429.9,
+        "tg128": 275.68
+      },
+      "telem": {
+        "temp_c": 47,
+        "sm_mhz": 1950,
+        "mem_mhz": 10001,
+        "vram_mib": 1
+      }
+    },
+    "Qwen3.8-35B-A3B-IQ3_M_steady_ab": {
+      "p512_tg128_off": {
+        "pp512": 4910.63,
+        "tg128": 277.41
+      },
+      "p512_tg128_on": {
+        "pp512": 4869.58,
+        "tg128": 275.44
+      },
+      "p0_tg128_off": {
+        "tg128": 273.27
+      },
+      "p0_tg128_on": {
+        "tg128": 275.25
+      },
+      "note": "Initial 260.65 reading was cold-cache first load after 4B; steady-state OFF vs ON confirms 0 regression"
+    }
+  },
+  "server_qwen38_4b_f16kv_parity": {
+    "exact_prompts": 2,
+    "total_prompts": 3,
+    "per_prompt": {
+      "math": {
+        "n_tokens": 64,
+        "exact_prefix": 64,
+        "bit_exact": true,
+        "mean_top32_kld": 0.0,
+        "off_tps": 142.69,
+        "on_tps": 150.76,
+        "math_391": false
+      },
+      "code": {
+        "n_tokens": 128,
+        "exact_prefix": 128,
+        "bit_exact": true,
+        "mean_top32_kld": 0.0,
+        "off_tps": 142.92,
+        "on_tps": 154.15,
+        "math_391": null
+      },
+      "algo": {
+        "n_tokens": 128,
+        "exact_prefix": 80,
+        "bit_exact": false,
+        "mean_top32_kld": 0.0,
+        "off_tps": 140.52,
+        "on_tps": 138.17,
+        "math_391": null
+      }
+    },
+    "off_mean_tps": 142.04,
+    "on_mean_tps": 147.69,
+    "delta_tps": 5.65,
+    "delta_pct": 3.98,
+    "off_nan": 0,
+    "on_nan": 0,
+    "off_vmswap_kb": 0,
+    "on_vmswap_kb": 0,
+    "off_vram_mib": 3086,
+    "on_vram_mib": 3084,
+    "vram_delta_mib": -2
+  },
+  "server_qwen38_4b_q8kv_parity": {
+    "exact_prompts": 2,
+    "total_prompts": 3,
+    "per_prompt": {
+      "math": {
+        "n_tokens": 64,
+        "exact_prefix": 64,
+        "bit_exact": true,
+        "mean_top32_kld": 0.0,
+        "off_tps": 137.27,
+        "on_tps": 146.44,
+        "math_391": false
+      },
+      "code": {
+        "n_tokens": 128,
+        "exact_prefix": 128,
+        "bit_exact": true,
+        "mean_top32_kld": 0.0,
+        "off_tps": 138.92,
+        "on_tps": 154.45,
+        "math_391": null
+      },
+      "algo": {
+        "n_tokens": 128,
+        "exact_prefix": 80,
+        "bit_exact": false,
+        "mean_top32_kld": 0.0,
+        "off_tps": 144.66,
+        "on_tps": 156.88,
+        "math_391": null
+      }
+    },
+    "off_mean_tps": 140.28,
+    "on_mean_tps": 152.59,
+    "delta_tps": 12.31,
+    "delta_pct": 8.78,
+    "off_nan": 0,
+    "on_nan": 0,
+    "off_vmswap_kb": 0,
+    "on_vmswap_kb": 0,
+    "off_vram_mib": 3062,
+    "on_vram_mib": 3058,
+    "vram_delta_mib": -4
+  },
+  "profile_qwen38_4b_op_count": {
+    "evals": 33,
+    "off_ops_per_tok": 393.0,
+    "on_ops_per_tok": 232.0,
+    "delta_ops_per_tok": -161.0,
+    "delta_pct": -40.97,
+    "off_total_ms": 311.41,
+    "on_total_ms": 240.08,
+    "off_mul_mat_per_tok": 98,
+    "on_mul_mat_per_tok": 2,
+    "qkv_3way_fused_layers": 8,
+    "gdn_4way_fused_layers": 24,
+    "dense_ffn_swiglu_q8_layers": 32
+  },
+  "notes": {
+    "pp7_pp12_note": "On Qwen3.8-4B (K=2560 -> s_blks=2), Patch 15 verify_w5 currently guards e.s_blks==4 only, so B=7/12 fall into soa32-mmq (-8.0%/-10.8% F16KV, -9.9%/-12.5% Q8KV); widening verify_w5 to s_blks==2 will recover and boost pp7/pp12 on 4B.",
+    "server_tps_note": "llama-server parity runs enable n_probs=32 per token (full-vocab logprob D2H tax); decode throughput without n_probs follows llama-bench (211.3 -> 248.0 t/s, +17.35%)."
+  }
+}

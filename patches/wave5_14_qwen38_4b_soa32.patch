@@ -1,0 +1,814 @@
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 4a33bec..cc568cc 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -8052,8 +8052,34 @@ static int ggml_cuda_try_fuse_qwen35_dense_ffn_q8(
+     if (!((gate_mm == m0 && up_mm == m1) || (gate_mm == m1 && up_mm == m0))) {
+         return 0;
+     }
+-    // Only intercept mixed-type dense FFN pairs (where stock mmvq cannot fuse gate+up+GLU)!
++    // Wave 5: SoA-32 same-type Q4_K dense FFN gate+up+SwiGLU with direct side_q8 for ffn_down!
+     if (gate_mm->src[0]->type == up_mm->src[0]->type) {
++        if (ggml_cuda_qwen4b_w5_disabled() || gate_mm->src[0]->type != GGML_TYPE_Q4_K ||
++                !ggml_cuda_soa32_is_packed(gate_mm->src[0]) || !ggml_cuda_soa32_is_packed(up_mm->src[0])) {
++            return 0;
++        }
++        const ggml_op ops3[3] = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU };
++        const int out_idx = i + 2;
++        if (!ggml_can_fuse_subgraph(cgraph, i, 3, ops3, &out_idx, 1) ||
++                !ggml_cuda_check_fusion_memory_ranges(cgraph, i, 3, &out_idx, 1)) {
++            return 0;
++        }
++        const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
++        char * side_q8 = nullptr;
++        size_t q8_bytes = 0;
++        if (ggml_cuda_can_prequantize_norm_gated_dst(cgraph, out_idx, glu, cc, &q8_bytes)) {
++            side_q8 = ggml_cuda_get_prequantized_side_q8_buf(cuda_ctx, q8_bytes);
++        }
++        const ggml_glu_op glu_op    = ggml_get_glu_op(glu);
++        const float       glu_limit = ggml_get_op_params_f32(glu, 3);
++        if (ggml_cuda_qwen4b_try_soa32_dense_ffn_swiglu_q8(
++                *cuda_ctx, m0->src[1], gate_mm->src[0], up_mm->src[0], glu_op, glu_limit, glu, side_q8)) {
++            if (side_q8 != nullptr) {
++                ggml_cuda_clear_prequantized_q8_1(cuda_ctx);
++                ggml_cuda_set_prequantized_q8_1(cuda_ctx, glu, side_q8, q8_bytes);
++            }
++            return 2;
++        }
+         return 0;
+     }
+     const ggml_op ops3[3] = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU };
+@@ -8093,6 +8119,45 @@ static int ggml_cuda_try_fuse_qwen35_dense_ffn_q8(
+     return 0;
+ }
+ 
++static int ggml_cuda_try_fuse_qwen35_attn_proj_qkv(
++        ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int i) {
++    if (ggml_cuda_qwen4b_w5_disabled() || i + 2 >= cgraph->n_nodes) {
++        return 0;
++    }
++    ggml_tensor * m0 = cgraph->nodes[i + 0];
++    ggml_tensor * m1 = cgraph->nodes[i + 1];
++    ggml_tensor * m2 = cgraph->nodes[i + 2];
++    if (!m0 || !m1 || !m2 ||
++            m0->op != GGML_OP_MUL_MAT || m1->op != GGML_OP_MUL_MAT || m2->op != GGML_OP_MUL_MAT ||
++            m0->src[2] != nullptr || m1->src[2] != nullptr || m2->src[2] != nullptr ||
++            !m0->src[0] || !m1->src[0] || !m2->src[0] ||
++            !m0->src[1] || m1->src[1] != m0->src[1] || m2->src[1] != m0->src[1] ||
++            m0->src[1]->ne[1] != 1 || m0->src[1]->ne[2] != 1 || m0->src[1]->ne[3] != 1) {
++        return 0;
++    }
++    if (i + 3 < cgraph->n_nodes) {
++        const ggml_op next_op = cgraph->nodes[i + 3]->op;
++        if (next_op == GGML_OP_GLU || next_op == GGML_OP_ADD) {
++            return 0;
++        }
++    }
++    const int outs3[3] = { i, i + 1, i + 2 };
++    if (!ggml_cuda_check_fusion_memory_ranges(cgraph, i, 3, outs3, 3)) {
++        return 0;
++    }
++    const ggml_tensor * x_in = m0->src[1];
++    if (ggml_cuda_tensors_mem_overlap(m0, m1) || ggml_cuda_tensors_mem_overlap(m0, m2) ||
++            ggml_cuda_tensors_mem_overlap(m1, m2) ||
++            ggml_cuda_tensors_mem_overlap(m0, x_in) || ggml_cuda_tensors_mem_overlap(m1, x_in) ||
++            ggml_cuda_tensors_mem_overlap(m2, x_in)) {
++        return 0;
++    }
++    if (ggml_cuda_qwen4b_try_attn_proj_qkv_b1(*cuda_ctx, x_in, m0->src[0], m0, m1->src[0], m1, m2->src[0], m2)) {
++        return 2;
++    }
++    return 0;
++}
++
+ static int ggml_cuda_try_fuse_qwen35_attn_proj_kv(
+         ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int i) {
+     if (ggml_cuda_qwen35_w4d_disabled() || i + 1 >= cgraph->n_nodes) {
+@@ -13983,6 +14048,10 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
+         if (skip > 0) {
+             return skip;
+         }
++        skip = ggml_cuda_try_fuse_qwen35_attn_proj_qkv(cuda_ctx, cgraph, i);
++        if (skip > 0) {
++            return skip;
++        }
+         skip = ggml_cuda_try_fuse_qwen35_attn_proj_kv(cuda_ctx, cgraph, i);
+         if (skip > 0) {
+             return skip;
+@@ -17397,6 +17466,73 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+                 break;
+             }
+         }
++        // Wave 5: Batch-size-independent Full-Attn Q+K+V grouping for qwen35 dense (Q4_K/Q6_K, ne[0]<=4096)
++        if (!ggml_cuda_qwen4b_w5_disabled() && !ggml_cuda_soa32_disabled() &&
++                GGML_CUDA_CC_IS_NVIDIA(cc_opt_ink) && cc_opt_ink >= GGML_CUDA_CC_AMPERE && cc_opt_ink < GGML_CUDA_CC_RUBIN) {
++            auto node_indep_of = [&](const ggml_tensor * cand, int lo, int hi) {
++                for (int s = 0; s < GGML_MAX_SRC; ++s) {
++                    const ggml_tensor * sr = cand->src[s];
++                    while (sr) {
++                        for (int k = lo; k < hi; ++k) {
++                            if (cgraph->nodes[k] == sr) {
++                                return false;
++                            }
++                        }
++                        sr = sr->view_src;
++                    }
++                }
++                return true;
++            };
++            for (int i = 0; i + 2 < cgraph->n_nodes; ++i) {
++                ggml_tensor * q_mm = cgraph->nodes[i];
++                if (!q_mm || q_mm->op != GGML_OP_MUL_MAT || q_mm->src[2] != nullptr ||
++                        !q_mm->src[0] || !q_mm->src[1]) {
++                    continue;
++                }
++                const ggml_tensor * wq = q_mm->src[0];
++                const ggml_tensor * x_in = q_mm->src[1];
++                if (wq->type != GGML_TYPE_Q4_K || wq->ne[2] != 1 || wq->ne[3] != 1 ||
++                        wq->ne[0] > 4096 || wq->ne[1] < 4096 || wq->ne[1] > 9216) {
++                    continue;
++                }
++                int j1 = -1, j2 = -1;
++                const int scan_lim = std::min(cgraph->n_nodes, i + 40);
++                for (int j = i + 1; j < scan_lim; ++j) {
++                    const ggml_tensor * cand = cgraph->nodes[j];
++                    if (!cand || cand->op != GGML_OP_MUL_MAT || cand->src[2] != nullptr ||
++                            cand->src[1] != x_in || !cand->src[0]) {
++                        continue;
++                    }
++                    const ggml_tensor * wc = cand->src[0];
++                    if ((wc->type != GGML_TYPE_Q4_K && wc->type != GGML_TYPE_Q6_K) ||
++                            wc->ne[0] != wq->ne[0] || wc->ne[2] != 1 || wc->ne[3] != 1 ||
++                            wc->ne[1] < 256 || wc->ne[1] > 2048) {
++                        continue;
++                    }
++                    if (j1 < 0) {
++                        j1 = j;
++                    } else {
++                        j2 = j;
++                        break;
++                    }
++                }
++                if (j1 >= 0 && j2 > j1 &&
++                        node_indep_of(cgraph->nodes[j1], i + 1, j1) &&
++                        node_indep_of(cgraph->nodes[j2], i + 1, j2)) {
++                    if (j1 != i + 1) {
++                        std::rotate(cgraph->nodes + i + 1, cgraph->nodes + j1, cgraph->nodes + j1 + 1);
++                    }
++                    if (j2 != i + 2) {
++                        std::rotate(cgraph->nodes + i + 2, cgraph->nodes + j2, cgraph->nodes + j2 + 1);
++                    }
++                    if (x_in->ne[1] == 1 && x_in->ne[2] == 1 && x_in->ne[3] == 1) {
++                        add_alloc_deps(i, i + 2);
++                        params->add_alloc_dep(params->user_data, cgraph->nodes[i], cgraph->nodes[i + 1]);
++                    }
++                    i += 2;
++                }
++            }
++        }
+         for (int i = 0; i < cgraph->n_nodes; ++i) {
+             // Keep the inputs of the fused gate/up/GLU MMQ or R2-D2 sm_86 kernel alive until the GLU so that they cannot alias its output.
+             if (i + 2 < cgraph->n_nodes && cgraph->nodes[i + 2]->op == GGML_OP_GLU) {
+diff --git a/ggml/src/ggml-cuda/soa32-qwen.cu b/ggml/src/ggml-cuda/soa32-qwen.cu
+index f9b348c..9d49bde 100644
+--- a/ggml/src/ggml-cuda/soa32-qwen.cu
++++ b/ggml/src/ggml-cuda/soa32-qwen.cu
+@@ -22,6 +22,10 @@ bool ggml_cuda_qwen35_w4d_disabled() {
+     return true;
+ }
+ 
++bool ggml_cuda_qwen4b_w5_disabled() {
++    return true;
++}
++
+ void ggml_cuda_soa32_prepare_cgraph(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph) {
+     GGML_UNUSED_VARS(ctx, cgraph);
+ }
+@@ -143,6 +147,32 @@ bool ggml_cuda_qwen35_try_glu_q8(
+     return false;
+ }
+ 
++bool ggml_cuda_qwen4b_try_soa32_dense_ffn_swiglu_q8(
++        ggml_backend_cuda_context & ctx,
++        const ggml_tensor * x_in,
++        const ggml_tensor * w_gate,
++        const ggml_tensor * w_up,
++        ggml_glu_op glu_op,
++        float glu_limit,
++        ggml_tensor * dst,
++        char * side_q8_out) {
++    GGML_UNUSED_VARS(ctx, x_in, w_gate, w_up, glu_op, glu_limit, dst, side_q8_out);
++    return false;
++}
++
++bool ggml_cuda_qwen4b_try_attn_proj_qkv_b1(
++        ggml_backend_cuda_context & ctx,
++        const ggml_tensor * x_in,
++        const ggml_tensor * w0,
++        ggml_tensor * dst0,
++        const ggml_tensor * w1,
++        ggml_tensor * dst1,
++        const ggml_tensor * w2,
++        ggml_tensor * dst2) {
++    GGML_UNUSED_VARS(ctx, x_in, w0, dst0, w1, dst1, w2, dst2);
++    return false;
++}
++
+ bool ggml_cuda_qwen35_try_out_proj_res_norm_q8(
+         ggml_backend_cuda_context & ctx,
+         const ggml_tensor * w_out,
+@@ -234,11 +264,16 @@ static int pick_soa32_s_blks(const ggml_tensor * t) {
+     if (!is_soa32_type(t->type) || t->ne[0] <= 0 || t->ne[1] <= 0 || t->ne[2] <= 0) {
+         return 0;
+     }
++    const bool w5_qwen4b_eligible = !ggml_cuda_qwen4b_w5_disabled() &&
++        (t->type == GGML_TYPE_Q4_K || t->type == GGML_TYPE_Q6_K) &&
++        ((t->ne[0] <= 4096 && t->ne[1] <= 9216) ||
++         (t->ne[0] >= 6144 && t->ne[0] <= 9216 && t->ne[1] <= 4096));
+     const bool pack_eligible =
+         (t->ne[2] > 1) ||
+         (t->type == GGML_TYPE_IQ3_S) ||
+         (t->type == GGML_TYPE_Q4_K && t->ne[0] <= 4096 && t->ne[1] <= 8192) ||
+-        (t->type == GGML_TYPE_Q6_K && t->ne[1] >= 32768);
++        (t->type == GGML_TYPE_Q6_K && t->ne[1] >= 32768) ||
++        w5_qwen4b_eligible;
+     if (!pack_eligible) {
+         return 0;
+     }
+@@ -1789,6 +1824,14 @@ bool ggml_cuda_qwen35_w4d_disabled() {
+     return disabled;
+ }
+ 
++bool ggml_cuda_qwen4b_w5_disabled() {
++    static const bool disabled = []() {
++        const char * v = std::getenv("ORION_DISABLE_QWEN4B_W5");
++        return v != nullptr && v[0] != '\0' && v[0] != '0';
++    }();
++    return disabled;
++}
++
+ void ggml_cuda_soa32_unregister_range(const void * ptr, size_t size_bytes) {
+     if (!ptr || size_bytes == 0) {
+         return;
+@@ -3905,6 +3948,272 @@ static bool w4d_is_aos_27b_type(ggml_type t) {
+     return t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q5_K || t == GGML_TYPE_Q6_K || t == GGML_TYPE_IQ4_XS;
+ }
+ 
++// -----------------------------------------------------------------------------
++// Wave 5 Qwen3.8-4B / Generic qwen35 Dense Super-Fusion Kernels (ORION_DISABLE_QWEN4B_W5)
++// -----------------------------------------------------------------------------
++
++// Mode 4 GDN merged 4-way projection: SoA-32 {Q4_K,Q6_K} w_qkv + SoA-32 Q4_K w_z + AoS Q4_K alpha/beta
++template <bool QKV_IS_Q6K, int S_BLKS>
++__launch_bounds__(128, 6)
++__global__ void gdn_proj_qkvz_ab_soa32_q46_k(
++        const void * __restrict__ w_qkv,
++        const Q4KSoaTile32 * __restrict__ w_z,
++        const void * __restrict__ w_alpha,
++        const void * __restrict__ w_beta,
++        const float * __restrict__ dt_bias,
++        const float * __restrict__ ssm_a,
++        const block_q8_1 * __restrict__ y8,
++        float * __restrict__ dst_qkv,
++        float * __restrict__ dst_z,
++        float * __restrict__ dst_g,
++        float * __restrict__ dst_beta,
++        int nrows_qkv, int n_ktiles_qkv, int blks_qkv,
++        int nrows_z,   int n_ktiles_z,   int blks_z,
++        int H, int K, int64_t ab_row_bytes) {
++#if __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE && __CUDA_ARCH__ < GGML_CUDA_CC_RUBIN
++    constexpr int T_ROWS = 32 / S_BLKS;
++    const int lane = (int) threadIdx.x;
++    const int wid  = (int) threadIdx.y;
++    const int bx   = (int) blockIdx.x;
++
++    if (bx < blks_qkv) {
++        const int warp_id   = bx * 4 + wid;
++        const int r_in_tile = lane % T_ROWS;
++        const int b_in_row  = lane / T_ROWS;
++        const int row       = warp_id * T_ROWS + r_in_tile;
++        if (row >= nrows_qkv) {
++            return;
++        }
++        float acc[1] = { 0.0f };
++        if constexpr (QKV_IS_Q6K) {
++            const Q6KSoaTile32 * base = reinterpret_cast<const Q6KSoaTile32 *>(w_qkv) + (int64_t) warp_id * n_ktiles_qkv;
++#pragma unroll 1
++            for (int kt = 0; kt < n_ktiles_qkv; ++kt) {
++                Q6KTileDot<1, false>::template accumulate_tile<S_BLKS>(base + kt, lane, b_in_row, kt, y8, 0, 1, acc);
++            }
++        } else {
++            const Q4KSoaTile32 * base = reinterpret_cast<const Q4KSoaTile32 *>(w_qkv) + (int64_t) warp_id * n_ktiles_qkv;
++#pragma unroll 1
++            for (int kt = 0; kt < n_ktiles_qkv; ++kt) {
++                Q4KTileDot<1, false>::template accumulate_tile<S_BLKS>(base + kt, lane, b_in_row, kt, y8, 0, 1, acc);
++            }
++        }
++        if constexpr (S_BLKS == 4) {
++            acc[0] += __shfl_xor_sync(0xFFFFFFFFu, acc[0], 8);
++        }
++        acc[0] += __shfl_xor_sync(0xFFFFFFFFu, acc[0], 16);
++        if (b_in_row == 0) {
++            dst_qkv[row] = acc[0];
++        }
++    } else if (bx < blks_qkv + blks_z) {
++        const int warp_id   = (bx - blks_qkv) * 4 + wid;
++        const int r_in_tile = lane % T_ROWS;
++        const int b_in_row  = lane / T_ROWS;
++        const int row       = warp_id * T_ROWS + r_in_tile;
++        if (row >= nrows_z) {
++            return;
++        }
++        float acc[1] = { 0.0f };
++        const Q4KSoaTile32 * base = w_z + (int64_t) warp_id * n_ktiles_z;
++#pragma unroll 1
++        for (int kt = 0; kt < n_ktiles_z; ++kt) {
++            Q4KTileDot<1, false>::template accumulate_tile<S_BLKS>(base + kt, lane, b_in_row, kt, y8, 0, 1, acc);
++        }
++        if constexpr (S_BLKS == 4) {
++            acc[0] += __shfl_xor_sync(0xFFFFFFFFu, acc[0], 8);
++        }
++        acc[0] += __shfl_xor_sync(0xFFFFFFFFu, acc[0], 16);
++        if (b_in_row == 0) {
++            dst_z[row] = acc[0];
++        }
++    } else {
++        const int row_ab = (bx - blks_qkv - blks_z) * 4 + wid;
++        if (row_ab < H) {
++            const char * wr = (const char *) w_alpha + (int64_t) row_ab * ab_row_bytes;
++            const float dot = w4d_aos_row_dot_warp<GGML_TYPE_Q4_K>(wr, y8, K, lane);
++            if (lane == 0) {
++                const float sp = w4d_softplus_f32(dot + __ldg(&dt_bias[row_ab]));
++                dst_g[row_ab] = sp * __ldg(&ssm_a[row_ab]);
++            }
++        } else if (row_ab < 2 * H) {
++            const int h = row_ab - H;
++            const char * wr = (const char *) w_beta + (int64_t) h * ab_row_bytes;
++            const float dot = w4d_aos_row_dot_warp<GGML_TYPE_Q4_K>(wr, y8, K, lane);
++            if (lane == 0) {
++                dst_beta[h] = 1.0f / (1.0f + expf(-dot));
++            }
++        }
++    }
++#else
++    GGML_UNUSED_VARS(
++        w_qkv, w_z, w_alpha, w_beta, dt_bias, ssm_a, y8,
++        dst_qkv, dst_z, dst_g, dst_beta,
++        nrows_qkv, n_ktiles_qkv, blks_qkv, nrows_z, n_ktiles_z, blks_z, H, K, ab_row_bytes);
++#endif
++}
++
++// Fused SoA-32 Q4_K Dense FFN gate+up+SwiGLU with direct block_q8_1 output (32 rows/CTA = 1 Q8_1 block)
++template <int S_BLKS>
++__launch_bounds__(S_BLKS * 32, (S_BLKS == 2 ? 12 : 6))
++__global__ void soa32_q4k_dense_ffn_swiglu_q8_k(
++        const Q4KSoaTile32 * __restrict__ gate_tiles,
++        const Q4KSoaTile32 * __restrict__ up_tiles,
++        const block_q8_1 * __restrict__ y8,
++        float * __restrict__ dst,
++        block_q8_1 * __restrict__ dst_q8,
++        int nrows,
++        int n_ktiles,
++        ggml_glu_op glu_op,
++        float glu_limit) {
++#if __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE && __CUDA_ARCH__ < GGML_CUDA_CC_RUBIN
++    constexpr int NWARPS = S_BLKS;
++    constexpr int T_ROWS = 32 / S_BLKS;
++    __shared__ float s_out[32];
++
++    const int lane      = (int) threadIdx.x;
++    const int wid       = (int) threadIdx.y;
++    const int warp_id   = (int) blockIdx.x * NWARPS + wid;
++    const int r_in_tile = lane % T_ROWS;
++    const int b_in_row  = lane / T_ROWS;
++    const int loc_r     = wid * T_ROWS + r_in_tile;
++    const int row       = (int) blockIdx.x * 32 + loc_r;
++
++    if (row < nrows) {
++        const int64_t tile_off = (int64_t) warp_id * n_ktiles;
++        float acc_u[1] = { 0.0f };
++        float acc_g[1] = { 0.0f };
++        const Q4KSoaTile32 * up_base = up_tiles + tile_off;
++#pragma unroll 1
++        for (int kt = 0; kt < n_ktiles; ++kt) {
++            Q4KTileDot<1, false>::template accumulate_tile<S_BLKS>(up_base + kt, lane, b_in_row, kt, y8, 0, 1, acc_u);
++        }
++        const Q4KSoaTile32 * gt_base = gate_tiles + tile_off;
++#pragma unroll 1
++        for (int kt = 0; kt < n_ktiles; ++kt) {
++            Q4KTileDot<1, false>::template accumulate_tile<S_BLKS>(gt_base + kt, lane, b_in_row, kt, y8, 0, 1, acc_g);
++        }
++        if constexpr (S_BLKS == 4) {
++            acc_u[0] += __shfl_xor_sync(0xFFFFFFFFu, acc_u[0], 8);
++            acc_g[0] += __shfl_xor_sync(0xFFFFFFFFu, acc_g[0], 8);
++        }
++        acc_u[0] += __shfl_xor_sync(0xFFFFFFFFu, acc_u[0], 16);
++        acc_g[0] += __shfl_xor_sync(0xFFFFFFFFu, acc_g[0], 16);
++        if (b_in_row == 0) {
++            const float val = ggml_cuda_op_glu_single(glu_op, acc_g[0], acc_u[0], glu_limit);
++            dst[row] = val;
++            if (dst_q8 != nullptr) {
++                s_out[loc_r] = val;
++            }
++        }
++    }
++    if (dst_q8 != nullptr) {
++        __syncthreads();
++        if (wid == 0) {
++            const float xi = s_out[lane];
++            float amax = fabsf(xi);
++#pragma unroll
++            for (int m = 16; m > 0; m >>= 1) {
++                amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, m));
++            }
++            const float  d   = amax / 127.0f;
++            const int8_t q   = (amax == 0.0f) ? 0 : (int8_t) roundf(xi / d);
++            int sum = (int) q;
++#pragma unroll
++            for (int m = 16; m > 0; m >>= 1) {
++                sum += __shfl_xor_sync(0xFFFFFFFFu, sum, m);
++            }
++            const int ib = (int) blockIdx.x;
++            dst_q8[ib].qs[lane] = q;
++            if (lane == 0) {
++                const float d_clamped  = fminf(d, 65504.0f);
++                const float ds_clamped = fmaxf(-65504.0f, fminf(d * (float) sum, 65504.0f));
++                dst_q8[ib].ds = make_half2(d_clamped, ds_clamped);
++            }
++        }
++    }
++#else
++    GGML_UNUSED_VARS(gate_tiles, up_tiles, y8, dst, dst_q8, nrows, n_ktiles, glu_op, glu_limit);
++#endif
++}
++
++// Fused SoA-32 Full-Attn 3-way Q+K+V (and 2-way K+V when blks2==0): w0=Q4_K, w1/w2 in {Q4_K, Q6_K}
++template <bool W1_Q6K, bool W2_Q6K, int S_BLKS>
++__launch_bounds__(128, 6)
++__global__ void attn_proj_qkv_soa32_k(
++        const Q4KSoaTile32 * __restrict__ w0, float * __restrict__ dst0, int nrows0, int blks0,
++        const void * __restrict__ w1, float * __restrict__ dst1, int nrows1, int blks1,
++        const void * __restrict__ w2, float * __restrict__ dst2, int nrows2,
++        const block_q8_1 * __restrict__ y8,
++        int n_ktiles) {
++#if __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE && __CUDA_ARCH__ < GGML_CUDA_CC_RUBIN
++    constexpr int T_ROWS = 32 / S_BLKS;
++    const int lane      = (int) threadIdx.x;
++    const int wid       = (int) threadIdx.y;
++    const int bx        = (int) blockIdx.x;
++    const int r_in_tile = lane % T_ROWS;
++    const int b_in_row  = lane / T_ROWS;
++
++    if (bx < blks0) {
++        const int warp_id = bx * 4 + wid;
++        const int row     = warp_id * T_ROWS + r_in_tile;
++        if (row >= nrows0) return;
++        float acc[1] = { 0.0f };
++        const Q4KSoaTile32 * base = w0 + (int64_t) warp_id * n_ktiles;
++#pragma unroll 1
++        for (int kt = 0; kt < n_ktiles; ++kt) {
++            Q4KTileDot<1, false>::template accumulate_tile<S_BLKS>(base + kt, lane, b_in_row, kt, y8, 0, 1, acc);
++        }
++        if constexpr (S_BLKS == 4) acc[0] += __shfl_xor_sync(0xFFFFFFFFu, acc[0], 8);
++        acc[0] += __shfl_xor_sync(0xFFFFFFFFu, acc[0], 16);
++        if (b_in_row == 0) dst0[row] = acc[0];
++    } else if (bx < blks0 + blks1) {
++        const int warp_id = (bx - blks0) * 4 + wid;
++        const int row     = warp_id * T_ROWS + r_in_tile;
++        if (row >= nrows1) return;
++        float acc[1] = { 0.0f };
++        if constexpr (W1_Q6K) {
++            const Q6KSoaTile32 * base = reinterpret_cast<const Q6KSoaTile32 *>(w1) + (int64_t) warp_id * n_ktiles;
++#pragma unroll 1
++            for (int kt = 0; kt < n_ktiles; ++kt) {
++                Q6KTileDot<1, false>::template accumulate_tile<S_BLKS>(base + kt, lane, b_in_row, kt, y8, 0, 1, acc);
++            }
++        } else {
++            const Q4KSoaTile32 * base = reinterpret_cast<const Q4KSoaTile32 *>(w1) + (int64_t) warp_id * n_ktiles;
++#pragma unroll 1
++            for (int kt = 0; kt < n_ktiles; ++kt) {
++                Q4KTileDot<1, false>::template accumulate_tile<S_BLKS>(base + kt, lane, b_in_row, kt, y8, 0, 1, acc);
++            }
++        }
++        if constexpr (S_BLKS == 4) acc[0] += __shfl_xor_sync(0xFFFFFFFFu, acc[0], 8);
++        acc[0] += __shfl_xor_sync(0xFFFFFFFFu, acc[0], 16);
++        if (b_in_row == 0) dst1[row] = acc[0];
++    } else {
++        const int warp_id = (bx - blks0 - blks1) * 4 + wid;
++        const int row     = warp_id * T_ROWS + r_in_tile;
++        if (row >= nrows2) return;
++        float acc[1] = { 0.0f };
++        if constexpr (W2_Q6K) {
++            const Q6KSoaTile32 * base = reinterpret_cast<const Q6KSoaTile32 *>(w2) + (int64_t) warp_id * n_ktiles;
++#pragma unroll 1
++            for (int kt = 0; kt < n_ktiles; ++kt) {
++                Q6KTileDot<1, false>::template accumulate_tile<S_BLKS>(base + kt, lane, b_in_row, kt, y8, 0, 1, acc);
++            }
++        } else {
++            const Q4KSoaTile32 * base = reinterpret_cast<const Q4KSoaTile32 *>(w2) + (int64_t) warp_id * n_ktiles;
++#pragma unroll 1
++            for (int kt = 0; kt < n_ktiles; ++kt) {
++                Q4KTileDot<1, false>::template accumulate_tile<S_BLKS>(base + kt, lane, b_in_row, kt, y8, 0, 1, acc);
++            }
++        }
++        if constexpr (S_BLKS == 4) acc[0] += __shfl_xor_sync(0xFFFFFFFFu, acc[0], 8);
++        acc[0] += __shfl_xor_sync(0xFFFFFFFFu, acc[0], 16);
++        if (b_in_row == 0) dst2[row] = acc[0];
++    }
++#else
++    GGML_UNUSED_VARS(w0, dst0, nrows0, blks0, w1, dst1, nrows1, blks1, w2, dst2, nrows2, y8, n_ktiles);
++#endif
++}
++
+ } // namespace
+ 
+ bool ggml_cuda_qwen35_can_gdn_proj_qkvz_ab(
+@@ -3971,6 +4280,17 @@ bool ggml_cuda_qwen35_can_gdn_proj_qkvz_ab(
+             args.w_alpha->nb[1] == args.w_beta->nb[1]) {
+         return true;
+     }
++    // Mode 4 (Wave 5): Qwen3.8-4B / generic qwen35 dense (SoA-32 {Q4_K,Q6_K} w_qkv + SoA-32 Q4_K w_z + AoS Q4_K alpha/beta)
++    if (!ggml_cuda_qwen4b_w5_disabled() &&
++            lookup_entry(args.w_qkv, eq) && lookup_entry(args.w_z, ez) &&
++            (eq.type == GGML_TYPE_Q4_K || eq.type == GGML_TYPE_Q6_K) &&
++            ez.type == GGML_TYPE_Q4_K &&
++            eq.s_blks == ez.s_blks && (eq.s_blks == 2 || eq.s_blks == 4) &&
++            args.w_alpha->type == GGML_TYPE_Q4_K &&
++            !ggml_cuda_soa32_is_packed(args.w_alpha) && !ggml_cuda_soa32_is_packed(args.w_beta) &&
++            args.w_alpha->nb[1] == args.w_beta->nb[1]) {
++        return true;
++    }
+     return false;
+ }
+ 
+@@ -4008,6 +4328,68 @@ void ggml_cuda_qwen35_op_gdn_proj_qkvz_ab(
+         CUDA_CHECK(cudaGetLastError());
+         return;
+     }
++    if (!ggml_cuda_qwen4b_w5_disabled() &&
++            lookup_entry(args.w_qkv, eq) && lookup_entry(args.w_z, ez) &&
++            (eq.type == GGML_TYPE_Q4_K || eq.type == GGML_TYPE_Q6_K) &&
++            ez.type == GGML_TYPE_Q4_K && eq.s_blks == ez.s_blks &&
++            args.w_alpha->type == GGML_TYPE_Q4_K) {
++        const int rows_per_cta = 4 * (32 / eq.s_blks);
++        const int blks_qkv = (nrows_qkv + rows_per_cta - 1) / rows_per_cta;
++        const int blks_z   = (nrows_z   + rows_per_cta - 1) / rows_per_cta;
++        const dim3 grid((unsigned int) (blks_qkv + blks_z + blks_ab), 1u, 1u);
++        const dim3 block(32u, 4u, 1u);
++        if (eq.s_blks == 2) {
++            if (eq.type == GGML_TYPE_Q6_K) {
++                gdn_proj_qkvz_ab_soa32_q46_k<true, 2><<<grid, block, 0, stream>>>(
++                    args.w_qkv->data, reinterpret_cast<const Q4KSoaTile32 *>(args.w_z->data),
++                    args.w_alpha->data, args.w_beta->data,
++                    (const float *) args.dt_bias->data, (const float *) args.ssm_a->data,
++                    y8,
++                    (float *) args.dst_qkv->data, (float *) args.dst_z->data,
++                    (float *) args.dst_g->data,   (float *) args.dst_beta->data,
++                    nrows_qkv, eq.n_ktiles, blks_qkv,
++                    nrows_z,   ez.n_ktiles, blks_z,
++                    H, K, (int64_t) args.w_alpha->nb[1]);
++            } else {
++                gdn_proj_qkvz_ab_soa32_q46_k<false, 2><<<grid, block, 0, stream>>>(
++                    args.w_qkv->data, reinterpret_cast<const Q4KSoaTile32 *>(args.w_z->data),
++                    args.w_alpha->data, args.w_beta->data,
++                    (const float *) args.dt_bias->data, (const float *) args.ssm_a->data,
++                    y8,
++                    (float *) args.dst_qkv->data, (float *) args.dst_z->data,
++                    (float *) args.dst_g->data,   (float *) args.dst_beta->data,
++                    nrows_qkv, eq.n_ktiles, blks_qkv,
++                    nrows_z,   ez.n_ktiles, blks_z,
++                    H, K, (int64_t) args.w_alpha->nb[1]);
++            }
++        } else {
++            if (eq.type == GGML_TYPE_Q6_K) {
++                gdn_proj_qkvz_ab_soa32_q46_k<true, 4><<<grid, block, 0, stream>>>(
++                    args.w_qkv->data, reinterpret_cast<const Q4KSoaTile32 *>(args.w_z->data),
++                    args.w_alpha->data, args.w_beta->data,
++                    (const float *) args.dt_bias->data, (const float *) args.ssm_a->data,
++                    y8,
++                    (float *) args.dst_qkv->data, (float *) args.dst_z->data,
++                    (float *) args.dst_g->data,   (float *) args.dst_beta->data,
++                    nrows_qkv, eq.n_ktiles, blks_qkv,
++                    nrows_z,   ez.n_ktiles, blks_z,
++                    H, K, (int64_t) args.w_alpha->nb[1]);
++            } else {
++                gdn_proj_qkvz_ab_soa32_q46_k<false, 4><<<grid, block, 0, stream>>>(
++                    args.w_qkv->data, reinterpret_cast<const Q4KSoaTile32 *>(args.w_z->data),
++                    args.w_alpha->data, args.w_beta->data,
++                    (const float *) args.dt_bias->data, (const float *) args.ssm_a->data,
++                    y8,
++                    (float *) args.dst_qkv->data, (float *) args.dst_z->data,
++                    (float *) args.dst_g->data,   (float *) args.dst_beta->data,
++                    nrows_qkv, eq.n_ktiles, blks_qkv,
++                    nrows_z,   ez.n_ktiles, blks_z,
++                    H, K, (int64_t) args.w_alpha->nb[1]);
++            }
++        }
++        CUDA_CHECK(cudaGetLastError());
++        return;
++    }
+ 
+     const int blks_qkv = (nrows_qkv + 3) / 4;
+     const int blks_z   = (nrows_z + 3) / 4;
+@@ -4107,6 +4489,18 @@ bool ggml_cuda_qwen35_try_attn_proj_kv_b1(
+         return true;
+     }
+ 
++    // Wave 5: SoA-32 {Q4_K, Q6_K} K+V fallback (e.g., Qwen3.8-4B when Q is not grouped)
++    if (!ggml_cuda_qwen4b_w5_disabled() && p0 && p1 && e0.s_blks == e1.s_blks &&
++            (e0.s_blks == 2 || e0.s_blks == 4) &&
++            (e0.type == GGML_TYPE_Q4_K || e0.type == GGML_TYPE_Q6_K) &&
++            (e1.type == GGML_TYPE_Q4_K || e1.type == GGML_TYPE_Q6_K) &&
++            (e0.type == GGML_TYPE_Q4_K || e1.type == GGML_TYPE_Q4_K)) {
++        if (e0.type == GGML_TYPE_Q4_K) {
++            return ggml_cuda_qwen4b_try_attn_proj_qkv_b1(ctx, x_in, w0, dst0, w1, dst1, nullptr, nullptr);
++        }
++        return ggml_cuda_qwen4b_try_attn_proj_qkv_b1(ctx, x_in, w1, dst1, w0, dst0, nullptr, nullptr);
++    }
++
+     // AoS {Q8_0, Q6_K, Q5_K, Q4_K} x {Q8_0, Q6_K, Q5_K, Q4_K}
+     auto ok_aos = [](ggml_type t) {
+         return t == GGML_TYPE_Q8_0 || t == GGML_TYPE_Q6_K || t == GGML_TYPE_Q5_K || t == GGML_TYPE_Q4_K;
+@@ -4399,4 +4793,145 @@ bool ggml_cuda_qwen35_try_q80_gemv_b1(
+     return true;
+ }
+ 
++bool ggml_cuda_qwen4b_try_soa32_dense_ffn_swiglu_q8(
++        ggml_backend_cuda_context & ctx,
++        const ggml_tensor * x_in,
++        const ggml_tensor * w_gate,
++        const ggml_tensor * w_up,
++        ggml_glu_op glu_op,
++        float glu_limit,
++        ggml_tensor * dst,
++        char * side_q8_out) {
++    if (ggml_cuda_qwen4b_w5_disabled() || ggml_cuda_soa32_disabled()) return false;
++    const int cc = ggml_cuda_info().devices[ctx.device].cc;
++    if (!is_supported_arch(cc)) return false;
++    if (!x_in || !w_gate || !w_up || !dst) return false;
++    if (x_in->type != GGML_TYPE_F32 || x_in->ne[1] != 1 || x_in->ne[2] != 1 || x_in->ne[3] != 1 ||
++            !ggml_is_contiguous(x_in) || (x_in->ne[0] % QK_K) != 0 ||
++            dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst) ||
++            w_gate->ne[0] != x_in->ne[0] || w_up->ne[0] != x_in->ne[0] ||
++            w_gate->ne[1] != w_up->ne[1] || (w_gate->ne[1] % 32) != 0 ||
++            w_gate->ne[2] != 1 || w_up->ne[2] != 1 ||
++            ggml_nelements(dst) != w_gate->ne[1]) {
++        return false;
++    }
++    Soa32Entry eg, eu;
++    if (!lookup_entry(w_gate, eg) || !lookup_entry(w_up, eu) ||
++            eg.type != GGML_TYPE_Q4_K || eu.type != GGML_TYPE_Q4_K ||
++            eg.s_blks != eu.s_blks || (eg.s_blks != 2 && eg.s_blks != 4) ||
++            eg.n_ktiles != eu.n_ktiles || eg.nrows != eu.nrows) {
++        return false;
++    }
++    const int nrows = (int) eg.nrows;
++    cudaStream_t stream = ctx.stream();
++    ggml_cuda_pool_alloc<char> q8_alloc(ctx.pool());
++    const block_q8_1 * y8 = w4d_get_y8_b1(ctx, x_in, q8_alloc);
++    block_q8_1 * dst_q8   = reinterpret_cast<block_q8_1 *>(side_q8_out);
++    const unsigned int gx = (unsigned int) (nrows / 32);
++    if (eg.s_blks == 2) {
++        soa32_q4k_dense_ffn_swiglu_q8_k<2><<<gx, dim3(32, 2), 0, stream>>>(
++            reinterpret_cast<const Q4KSoaTile32 *>(w_gate->data),
++            reinterpret_cast<const Q4KSoaTile32 *>(w_up->data),
++            y8, (float *) dst->data, dst_q8, nrows, eg.n_ktiles, glu_op, glu_limit);
++    } else {
++        soa32_q4k_dense_ffn_swiglu_q8_k<4><<<gx, dim3(32, 4), 0, stream>>>(
++            reinterpret_cast<const Q4KSoaTile32 *>(w_gate->data),
++            reinterpret_cast<const Q4KSoaTile32 *>(w_up->data),
++            y8, (float *) dst->data, dst_q8, nrows, eg.n_ktiles, glu_op, glu_limit);
++    }
++    CUDA_CHECK(cudaGetLastError());
++    return true;
++}
++
++bool ggml_cuda_qwen4b_try_attn_proj_qkv_b1(
++        ggml_backend_cuda_context & ctx,
++        const ggml_tensor * x_in,
++        const ggml_tensor * w0,
++        ggml_tensor * dst0,
++        const ggml_tensor * w1,
++        ggml_tensor * dst1,
++        const ggml_tensor * w2,
++        ggml_tensor * dst2) {
++    if (ggml_cuda_qwen4b_w5_disabled() || ggml_cuda_soa32_disabled()) return false;
++    const int cc = ggml_cuda_info().devices[ctx.device].cc;
++    if (!is_supported_arch(cc)) return false;
++    if (!x_in || !w0 || !dst0 || !w1 || !dst1) return false;
++    const bool has2 = (w2 != nullptr && dst2 != nullptr);
++    if ((w2 != nullptr) != (dst2 != nullptr)) return false;
++    if (x_in->type != GGML_TYPE_F32 || x_in->ne[1] != 1 || x_in->ne[2] != 1 || x_in->ne[3] != 1 ||
++            !ggml_is_contiguous(x_in) || (x_in->ne[0] % QK_K) != 0) {
++        return false;
++    }
++    const int64_t K = x_in->ne[0];
++    auto ok_out = [&](const ggml_tensor * w, const ggml_tensor * d) {
++        return w->ne[0] == K && w->ne[2] == 1 && w->ne[3] == 1 &&
++               d->type == GGML_TYPE_F32 && ggml_is_contiguous(d) && ggml_nelements(d) == w->ne[1];
++    };
++    if (!ok_out(w0, dst0) || !ok_out(w1, dst1) || (has2 && !ok_out(w2, dst2))) {
++        return false;
++    }
++    Soa32Entry e0, e1, e2;
++    if (!lookup_entry(w0, e0) || !lookup_entry(w1, e1) || (has2 && !lookup_entry(w2, e2))) {
++        return false;
++    }
++    if (e0.type != GGML_TYPE_Q4_K || (e0.s_blks != 2 && e0.s_blks != 4) ||
++            e1.s_blks != e0.s_blks || (e1.type != GGML_TYPE_Q4_K && e1.type != GGML_TYPE_Q6_K)) {
++        return false;
++    }
++    if (has2 && (e2.s_blks != e0.s_blks || (e2.type != GGML_TYPE_Q4_K && e2.type != GGML_TYPE_Q6_K))) {
++        return false;
++    }
++
++    // Canonicalize (w1, w2) so (w1==Q4_K, w2==Q6_K) becomes (Q6_K, Q4_K), cutting template variants to 3 per S_BLKS.
++    if (has2 && e1.type == GGML_TYPE_Q4_K && e2.type == GGML_TYPE_Q6_K) {
++        std::swap(w1, w2);
++        std::swap(dst1, dst2);
++        std::swap(e1, e2);
++    }
++
++    cudaStream_t stream = ctx.stream();
++    ggml_cuda_pool_alloc<char> q8_alloc(ctx.pool());
++    const block_q8_1 * y8 = w4d_get_y8_b1(ctx, x_in, q8_alloc);
++    const int rows_per_cta = 4 * (32 / e0.s_blks);
++    const int nrows0 = (int) e0.nrows;
++    const int nrows1 = (int) e1.nrows;
++    const int nrows2 = has2 ? (int) e2.nrows : 0;
++    const int blks0  = (nrows0 + rows_per_cta - 1) / rows_per_cta;
++    const int blks1  = (nrows1 + rows_per_cta - 1) / rows_per_cta;
++    const int blks2  = has2 ? ((nrows2 + rows_per_cta - 1) / rows_per_cta) : 0;
++    const dim3 grid((unsigned int) (blks0 + blks1 + blks2), 1u, 1u);
++    const dim3 block(32u, 4u, 1u);
++    const void * w2_ptr = has2 ? w2->data : nullptr;
++    float * d2_ptr      = has2 ? (float *) dst2->data : nullptr;
++    const bool q1 = (e1.type == GGML_TYPE_Q6_K);
++    const bool q2 = has2 && (e2.type == GGML_TYPE_Q6_K);
++
++    auto launch_s = [&](auto s_tag) {
++        constexpr int S = decltype(s_tag)::value;
++        if (q1 && q2) {
++            attn_proj_qkv_soa32_k<true, true, S><<<grid, block, 0, stream>>>(
++                reinterpret_cast<const Q4KSoaTile32 *>(w0->data), (float *) dst0->data, nrows0, blks0,
++                w1->data, (float *) dst1->data, nrows1, blks1,
++                w2_ptr, d2_ptr, nrows2, y8, e0.n_ktiles);
++        } else if (q1) {
++            attn_proj_qkv_soa32_k<true, false, S><<<grid, block, 0, stream>>>(
++                reinterpret_cast<const Q4KSoaTile32 *>(w0->data), (float *) dst0->data, nrows0, blks0,
++                w1->data, (float *) dst1->data, nrows1, blks1,
++                w2_ptr, d2_ptr, nrows2, y8, e0.n_ktiles);
++        } else {
++            attn_proj_qkv_soa32_k<false, false, S><<<grid, block, 0, stream>>>(
++                reinterpret_cast<const Q4KSoaTile32 *>(w0->data), (float *) dst0->data, nrows0, blks0,
++                w1->data, (float *) dst1->data, nrows1, blks1,
++                w2_ptr, d2_ptr, nrows2, y8, e0.n_ktiles);
++        }
++    };
++    if (e0.s_blks == 2) {
++        launch_s(std::integral_constant<int, 2>{});
++    } else {
++        launch_s(std::integral_constant<int, 4>{});
++    }
++    CUDA_CHECK(cudaGetLastError());
++    return true;
++}
++
+ #endif // defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+diff --git a/ggml/src/ggml-cuda/soa32-qwen.cuh b/ggml/src/ggml-cuda/soa32-qwen.cuh
+index 1da8fb4..0d642b7 100644
+--- a/ggml/src/ggml-cuda/soa32-qwen.cuh
++++ b/ggml/src/ggml-cuda/soa32-qwen.cuh
+@@ -47,6 +47,7 @@ static_assert(sizeof(IQ3SSoaTile32Sub4) == 8 * sizeof(block_iq3_s), "IQ3SSoaTile
+ 
+ bool ggml_cuda_soa32_disabled();
+ bool ggml_cuda_qwen35_w4d_disabled();
++bool ggml_cuda_qwen4b_w5_disabled();
+ 
+ void ggml_cuda_soa32_prepare_cgraph(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph);
+ 
+@@ -189,3 +190,24 @@ bool ggml_cuda_qwen35_try_q80_gemv_b1(
+         const ggml_tensor * x_in,
+         const ggml_tensor * residual,
+         ggml_tensor * dst);
++
++// Wave 5 Qwen3.8-4B / generic qwen35 dense SoA-32 entrypoints (ORION_DISABLE_QWEN4B_W5=1)
++bool ggml_cuda_qwen4b_try_soa32_dense_ffn_swiglu_q8(
++        ggml_backend_cuda_context & ctx,
++        const ggml_tensor * x_in,
++        const ggml_tensor * w_gate,
++        const ggml_tensor * w_up,
++        ggml_glu_op glu_op,
++        float glu_limit,
++        ggml_tensor * dst,
++        char * side_q8_out);
++
++bool ggml_cuda_qwen4b_try_attn_proj_qkv_b1(
++        ggml_backend_cuda_context & ctx,
++        const ggml_tensor * x_in,
++        const ggml_tensor * w0,
++        ggml_tensor * dst0,
++        const ggml_tensor * w1,
++        ggml_tensor * dst1,
++        const ggml_tensor * w2,
++        ggml_tensor * dst2);

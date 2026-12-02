@@ -1,0 +1,187 @@
+{
+  "patch": "13_wave5_spec_zero_d2h_dflash_tree.patch",
+  "tests": {
+    "test-spec-v2-tree": {
+      "rc": 0,
+      "elapsed_s": 1.88,
+      "tail": [
+        "~llama_context:  CUDA_Host compute buffer size is   0.0216 MiB, matches expectation of   0.0216 MiB",
+        "~llama_context:      CUDA0 compute buffer size is   0.0107 MiB, matches expectation of   0.0107 MiB",
+        "~llama_context:  CUDA_Host compute buffer size is   0.0261 MiB, matches expectation of   0.0261 MiB"
+      ]
+    },
+    "test-spec-k-controller": {
+      "rc": 0,
+      "elapsed_s": 0.09,
+      "tail": [
+        "test-spec-k-controller: ALL TESTS PASSED"
+      ]
+    }
+  },
+  "gemma4_26b_dflash_v4": {
+    "plain_ref": {
+      "vmswap_kb": 0,
+      "tok_s": [
+        268.1,
+        272.98,
+        274.07
+      ],
+      "mean_tok_s": 271.72
+    },
+    "linear_default": {
+      "http_500_count": 0,
+      "vmswap_kb": 0,
+      "greedy_exact_count": 2,
+      "greedy_total": 3,
+      "greedy_exact_match": [
+        true,
+        true,
+        false
+      ],
+      "greedy_prefix_char_ratios": [
+        1.0,
+        1.0,
+        0.647
+      ],
+      "math_391_correct": true,
+      "greedy_tok_s": [
+        228.53,
+        242.36,
+        233.17
+      ],
+      "greedy_mean_tok_s": 234.69,
+      "greedy_acc": [
+        0.6321,
+        0.5,
+        0.5041
+      ],
+      "t06_http_ok": true,
+      "t06_tok_s": [
+        509.11,
+        138.34
+      ],
+      "t06_mean_tok_s": 323.73
+    },
+    "tree8": {
+      "http_500_count": 0,
+      "vmswap_kb": 0,
+      "greedy_exact_count": 3,
+      "greedy_total": 3,
+      "greedy_exact_match": [
+        true,
+        true,
+        true
+      ],
+      "greedy_prefix_char_ratios": [
+        1.0,
+        1.0,
+        1.0
+      ],
+      "math_391_correct": true,
+      "greedy_tok_s": [
+        215.64,
+        323.56,
+        181.07
+      ],
+      "greedy_mean_tok_s": 240.09,
+      "greedy_acc": [
+        0.5246,
+        0.7143,
+        0.1927
+      ],
+      "t06_http_ok": true,
+      "t06_tok_s": [
+        580.31,
+        209.63
+      ],
+      "t06_mean_tok_s": 394.97
+    },
+    "tree12": {
+      "http_500_count": 0,
+      "vmswap_kb": 0,
+      "greedy_exact_count": 3,
+      "greedy_total": 3,
+      "greedy_exact_match": [
+        true,
+        true,
+        true
+      ],
+      "greedy_prefix_char_ratios": [
+        1.0,
+        1.0,
+        1.0
+      ],
+      "math_391_correct": true,
+      "greedy_tok_s": [
+        211.62,
+        318.06,
+        159.03
+      ],
+      "greedy_mean_tok_s": 229.57,
+      "greedy_acc": [
+        0.4389,
+        0.6306,
+        0.1526
+      ],
+      "t06_http_ok": true,
+      "t06_tok_s": [
+        603.54,
+        195.83
+      ],
+      "t06_mean_tok_s": 399.69
+    }
+  },
+  "qwen38_27b_mtp": {
+    "plain_ref": {
+      "vmswap_kb": 0,
+      "tok_s": [
+        46.1,
+        46.24,
+        46.26
+      ],
+      "mean_tok_s": 46.2
+    },
+    "default_conf_dynk_off": {
+      "vmswap_kb": 0,
+      "tok_s": [
+        118.72,
+        139.95,
+        68.32
+      ],
+      "mean_tok_s": 109.0,
+      "speedup_vs_plain": 2.359,
+      "acc": [
+        0.9259,
+        0.782,
+        0.5667
+      ],
+      "exact_vs_plain": [
+        true,
+        true,
+        true
+      ],
+      "math_391_correct": true
+    },
+    "opt_in_conf_dynk_on": {
+      "vmswap_kb": 0,
+      "tok_s": [
+        118.44,
+        139.07,
+        67.98
+      ],
+      "mean_tok_s": 108.5,
+      "speedup_vs_plain": 2.348,
+      "acc": [
+        0.9259,
+        0.782,
+        0.5667
+      ],
+      "exact_vs_default": [
+        true,
+        true,
+        true
+      ]
+    },
+    "default_vs_optin_pct": 0.46
+  }
+}

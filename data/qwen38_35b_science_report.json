@@ -1,0 +1,154 @@
+{
+  "baseline_ood": {
+    "biomedical_clinical": 2.944,
+    "chat_markdown": 2.7538,
+    "code_refactor": 3.0114,
+    "de_prose": 2.7397,
+    "en_prose": 2.6728,
+    "git_diff_patch": 3.1967,
+    "json_agent": 3.8624,
+    "long_ctx_rag": 2.3619,
+    "math": 3.6245,
+    "stem_science": 3.2136
+  },
+  "baseline_ood_k6": {
+    "biomedical_clinical": 3.0506,
+    "chat_markdown": 2.84,
+    "code_refactor": 3.1472,
+    "de_prose": 2.82,
+    "en_prose": 2.775,
+    "git_diff_patch": 3.3506,
+    "json_agent": 4.3158,
+    "long_ctx_rag": 2.3305,
+    "math": 3.9794,
+    "stem_science": 3.4128
+  },
+  "baseline_ood_k8": {
+    "biomedical_clinical": 3.0551,
+    "chat_markdown": 2.8477,
+    "code_refactor": 3.167,
+    "de_prose": 2.817,
+    "en_prose": 2.7943,
+    "git_diff_patch": 3.38,
+    "json_agent": 4.4861,
+    "long_ctx_rag": 2.2776,
+    "math": 4.0773,
+    "stem_science": 3.458
+  },
+  "elapsed_s": 2480.9,
+  "epochs": 2,
+  "lora_gguf": {
+    "n_tensors": 18,
+    "path": "qwen38-35b-mtp-science-r32.lora.gguf",
+    "sha256": "286f94e3052ae08438419266f49caf07bb37ff6eceb10d4e0c69d9ae3646a4da",
+    "size_bytes": 2409984
+  },
+  "lora_npz": {
+    "n_modules": 9,
+    "path": "qwen38_35b_science_mtp.lora.npz",
+    "sha256": "32dc9b4a76fd3c4fdfed2d5c1b509129cefdbec0f9579f3a6cf26b235a756760",
+    "size_bytes": 4457970
+  },
+  "lora_rank": 32,
+  "merge_max_abs_diff": 9.5367431640625e-06,
+  "ood_gate": {
+    "baseline_mean_etau": 3.0381,
+    "gate_passed": true,
+    "mean_delta_etau": 0.0437,
+    "per_domain_delta": {
+      "biomedical_clinical": 0.012,
+      "chat_markdown": 0.0169,
+      "code_refactor": 0.0288,
+      "de_prose": 0.0467,
+      "en_prose": 0.0332,
+      "git_diff_patch": 0.1325,
+      "json_agent": 0.0573,
+      "long_ctx_rag": 0.0345,
+      "math": 0.0391,
+      "stem_science": 0.0364
+    },
+    "trained_mean_etau": 3.0818,
+    "worst_domain_delta": 0.0
+  },
+  "ood_gate_k6": {
+    "baseline_mean_etau": 3.2022,
+    "gate_passed": true,
+    "mean_delta_etau": 0.0612,
+    "per_domain_delta": {
+      "biomedical_clinical": 0.0316,
+      "chat_markdown": 0.0217,
+      "code_refactor": 0.01,
+      "de_prose": 0.0528,
+      "en_prose": 0.0244,
+      "git_diff_patch": 0.212,
+      "json_agent": 0.0724,
+      "long_ctx_rag": 0.0439,
+      "math": 0.0895,
+      "stem_science": 0.0533
+    },
+    "trained_mean_etau": 3.2633,
+    "worst_domain_delta": 0.0
+  },
+  "ood_gate_k8": {
+    "baseline_mean_etau": 3.236,
+    "gate_passed": true,
+    "mean_delta_etau": 0.0645,
+    "per_domain_delta": {
+      "biomedical_clinical": 0.0511,
+      "chat_markdown": 0.0216,
+      "code_refactor": -0.0073,
+      "de_prose": 0.0654,
+      "en_prose": 0.0193,
+      "git_diff_patch": 0.2392,
+      "json_agent": 0.0463,
+      "long_ctx_rag": 0.0449,
+      "math": 0.1091,
+      "stem_science": 0.0556
+    },
+    "trained_mean_etau": 3.3005,
+    "worst_domain_delta": -0.0073
+  },
+  "ood_shards_total": 187,
+  "safetensors": null,
+  "safetensors_sha256": null,
+  "stock_mtp_sha256": "62e6f4b910fd5ff7594e85863fe28cfd0177890c8251655ee9bcbc35a208d78b",
+  "target": "qwen38-35b",
+  "teacher_repo": "empero-ai/Qwen3.8-35B-A3B-Distill",
+  "train_shards": 1219,
+  "trained_ood": {
+    "biomedical_clinical": 2.956,
+    "chat_markdown": 2.7707,
+    "code_refactor": 3.0402,
+    "de_prose": 2.7864,
+    "en_prose": 2.706,
+    "git_diff_patch": 3.3292,
+    "json_agent": 3.9197,
+    "long_ctx_rag": 2.3964,
+    "math": 3.6636,
+    "stem_science": 3.25
+  },
+  "trained_ood_k6": {
+    "biomedical_clinical": 3.0822,
+    "chat_markdown": 2.8617,
+    "code_refactor": 3.1572,
+    "de_prose": 2.8728,
+    "en_prose": 2.7994,
+    "git_diff_patch": 3.5626,
+    "json_agent": 4.3882,
+    "long_ctx_rag": 2.3744,
+    "math": 4.0689,
+    "stem_science": 3.4661
+  },
+  "trained_ood_k8": {
+    "biomedical_clinical": 3.1062,
+    "chat_markdown": 2.8693,
+    "code_refactor": 3.1597,
+    "de_prose": 2.8824,
+    "en_prose": 2.8136,
+    "git_diff_patch": 3.6192,
+    "json_agent": 4.5324,
+    "long_ctx_rag": 2.3225,
+    "math": 4.1864,
+    "stem_science": 3.5136
+  }
+}

@@ -1,0 +1,1050 @@
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 80bc35f..ebd82d1 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -15052,8 +15052,9 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
+                     continue;
+                 }
+                 const int64_t r5_max_b = ggml_cuda_is_r8_sm86_active(cc_r5) ? 8 : 4;
++                const int64_t soa128_max_b = !ggml_cuda_soa128_verify_w5_disabled() ? 12 : r5_max_b;
+                 if (src1->type != GGML_TYPE_F32 || src1->ne[2] != 1 || src1->ne[3] != 1 ||
+-                        src1->ne[1] < 1 || src1->ne[1] > r5_max_b || src1->ne[0] < 512 ||
++                        src1->ne[1] < 1 || src1->ne[1] > soa128_max_b || src1->ne[0] < 512 ||
+                         !ggml_is_contiguous_rows(src1)) {
+                     continue;
+                 }
+@@ -15100,6 +15101,9 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
+                     }
+                     continue;
+                 }
++                if (src1->ne[1] > r5_max_b) {
++                    continue;
++                }
+                 ggml_cuda_mul_mat_vec_q_qkv_r5_sm86(*cuda_ctx, src1, w0, d0, w1, d1, w2, d2);
+                 return n_ops - 1;
+             }
+diff --git a/ggml/src/ggml-cuda/mmq-few.cu b/ggml/src/ggml-cuda/mmq-few.cu
+index ed22115..49f17da 100644
+--- a/ggml/src/ggml-cuda/mmq-few.cu
++++ b/ggml/src/ggml-cuda/mmq-few.cu
+@@ -756,9 +756,13 @@ static __global__ void mul_mat_q_few(
+ }
+ 
+ // ============================================================================
+-// Bundle H.2: Direct SoA-128 Q4_0 Few-Row IMMA Kernel (B=4..24, 0 B unpack)
++// Bundle H.2 + Wave 5 Patch 19B: Direct SoA-128 Q4_0 Few-Row IMMA Kernel (B=4..24, 0 B unpack)
+ // Supports T11_T8 (IS_T11=true, K=2816) and T8_T8 (IS_T11=false, K=2048/4096/8192)
+ // for both 2D GEMM (QKV/Wo/DenseGU/lm_head) and 3D MoE MUL_MAT_ID (MoE GateUp).
++// W5_OPT=true upgrades (0 extra SMEM bytes, preserves full 5 CTAs/SM!):
++//   - In-place XOR-swizzled qs[4][32]: store at s^(((r&1)<<2)|r_loc), load at s^g => 32/32 distinct banks (0 conflicts!)
++//   - 1-cycle lop3.b32 (0xEA) borrow-free signed unpack replacing 4x __vsub4
++//   - cp.async.cg.L2::128B prefetch. Kill-switch: ORION_DISABLE_SOA128_VERIFY_W5=1.
+ // ============================================================================
+ struct __align__(16) MmqFewSoaStage {
+     uint4    qs[4][32]; // 2,048 B: [r_tile=0..3][lane = r_loc*8 + s]
+@@ -766,7 +770,19 @@ struct __align__(16) MmqFewSoaStage {
+ };
+ 
+ #if defined(CP_ASYNC_AVAILABLE)
+-template <int ncg, bool IS_T11>
++static __device__ __forceinline__ int mmq_few_q40_lo_lop3(const uint32_t q) {
++    uint32_t qb;
++    asm("lop3.b32 %0, %1, %2, %3, 0xEA;" : "=r"(qb) : "r"(q), "r"(0x0F0F0F0Fu), "r"(0x80808080u));
++    return (int) ((qb - 0x08080808u) ^ 0x80808080u);
++}
++
++static __device__ __forceinline__ int mmq_few_q40_hi_lop3(const uint32_t q) {
++    uint32_t qb;
++    asm("lop3.b32 %0, %1, %2, %3, 0xEA;" : "=r"(qb) : "r"(q >> 4), "r"(0x0F0F0F0Fu), "r"(0x80808080u));
++    return (int) ((qb - 0x08080808u) ^ 0x80808080u);
++}
++
++template <int ncg, bool IS_T11, bool W5_OPT>
+ static __device__ __forceinline__ void mmq_few_vec_dot_q4_0_soa128(
+         const MmqFewSoaStage * __restrict__ st, const int iu0,
+         const mmq_few_y_frag (&yf)[ncg], float (&sum)[ncg][4]) {
+@@ -780,12 +796,22 @@ static __device__ __forceinline__ void mmq_few_vec_dot_q4_0_soa128(
+ 
+     auto load_sub = [&](const int s, int (&lo)[2], int (&hi)[2], float (&d)[2]) {
+         const int lane_s = (r_loc << 3) | s;
+-        const int q0 = ((const int *) &st->qs[rt0][lane_s])[t];
+-        const int q1 = ((const int *) &st->qs[rt1][lane_s])[t];
+-        lo[0] = __vsub4(q0 & 0x0F0F0F0F, 0x08080808);
+-        hi[0] = __vsub4((q0 >> 4) & 0x0F0F0F0F, 0x08080808);
+-        lo[1] = __vsub4(q1 & 0x0F0F0F0F, 0x08080808);
+-        hi[1] = __vsub4((q1 >> 4) & 0x0F0F0F0F, 0x08080808);
++        if constexpr (W5_OPT) {
++            const int lane_sw = (r_loc << 3) | (s ^ g);
++            const uint32_t q0 = ((const uint32_t *) &st->qs[rt0][lane_sw])[t];
++            const uint32_t q1 = ((const uint32_t *) &st->qs[rt1][lane_sw])[t];
++            lo[0] = mmq_few_q40_lo_lop3(q0);
++            hi[0] = mmq_few_q40_hi_lop3(q0);
++            lo[1] = mmq_few_q40_lo_lop3(q1);
++            hi[1] = mmq_few_q40_hi_lop3(q1);
++        } else {
++            const int q0 = ((const int *) &st->qs[rt0][lane_s])[t];
++            const int q1 = ((const int *) &st->qs[rt1][lane_s])[t];
++            lo[0] = __vsub4(q0 & 0x0F0F0F0F, 0x08080808);
++            hi[0] = __vsub4((q0 >> 4) & 0x0F0F0F0F, 0x08080808);
++            lo[1] = __vsub4(q1 & 0x0F0F0F0F, 0x08080808);
++            hi[1] = __vsub4((q1 >> 4) & 0x0F0F0F0F, 0x08080808);
++        }
+         uint16_t h0, h1;
+         if (is_d10) {
+             h0 = ((const uint16_t *) st->dp[rt0])[lane_s];
+@@ -818,7 +844,7 @@ static __device__ __forceinline__ void mmq_few_vec_dot_q4_0_soa128(
+ }
+ #endif // defined(CP_ASYNC_AVAILABLE)
+ 
+-template <int ncg, bool has_ids, bool IS_T11>
++template <int ncg, bool has_ids, bool IS_T11, bool W5_OPT>
+ __launch_bounds__(MMQ_FEW_NWARPS*ggml_cuda_get_physical_warp_size(), 1)
+ static __global__ void mul_mat_q_few_q4_0_soa128(
+         const char * x, const int4 * y_ptr, float * dst,
+@@ -831,6 +857,7 @@ static __global__ void mul_mat_q_few_q4_0_soa128(
+     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+     constexpr int nrows     = MMQ_FEW_NROWS;
+     constexpr int nstages   = 2;
++    constexpr int preload   = W5_OPT ? 128 : 0;
+     static_assert(warp_size == WARP_SIZE, "unsupported warp size");
+     static_assert(!has_ids || ncg == 1, "unsupported MUL_MAT_ID config");
+ 
+@@ -867,6 +894,11 @@ static __global__ void mul_mat_q_few_q4_0_soa128(
+     const int rt_base   = row0 >> 2;
+     const int n_k_tiles = IS_T11 ? 1 : (nunits >> 3);
+ 
++    const unsigned int lane_r_loc = (unsigned int) (threadIdx.x >> 3);
++    const unsigned int lane_s     = (unsigned int) (threadIdx.x & 7);
++    const unsigned int qs_off_even = W5_OPT ? (((lane_r_loc << 3) | (lane_s ^ lane_r_loc)) * 16u) : ((unsigned int) threadIdx.x * 16u);
++    const unsigned int qs_off_odd  = W5_OPT ? (((lane_r_loc << 3) | (lane_s ^ (4u | lane_r_loc))) * 16u) : ((unsigned int) threadIdx.x * 16u);
++
+     auto load_stage = [&](const int stage, const int iu0) {
+         const unsigned int dst_stage = ggml_cuda_cvta_generic_to_shared(&ring[stage]);
+         const unsigned int dst_qs    = dst_stage + (unsigned int) offsetof(MmqFewSoaStage, qs);
+@@ -876,19 +908,20 @@ static __global__ void mul_mat_q_few_q4_0_soa128(
+ #pragma unroll
+             for (int r = 0; r < 4; ++r) {
+                 const int rt = min(rt_base + r, n_r_tiles - 1);
+-                cp_async_cg_16<0>(dst_qs + (unsigned int)((r * 32 + threadIdx.x) * 16), &w11[rt].qs[iu0][threadIdx.x]);
++                const unsigned int loff = ((r & 1) == 0) ? qs_off_even : qs_off_odd;
++                cp_async_cg_16<preload>(dst_qs + (unsigned int) (r * 32 * 16) + loff, &w11[rt].qs[iu0][threadIdx.x]);
+             }
+             if (iu0 < 10) {
+                 const int r = threadIdx.x >> 3;
+                 const int c = threadIdx.x & 7;
+                 const int rt = min(rt_base + r, n_r_tiles - 1);
+-                cp_async_cg_16<0>(dst_dp + (unsigned int)((r * 8 + c) * 16),
++                cp_async_cg_16<preload>(dst_dp + (unsigned int)((r * 8 + c) * 16),
+                     reinterpret_cast<const char *>(&w11[rt].d_pair[iu0 >> 1][0]) + c * 16);
+             } else if (threadIdx.x < 16) {
+                 const int r = threadIdx.x >> 2;
+                 const int c = threadIdx.x & 3;
+                 const int rt = min(rt_base + r, n_r_tiles - 1);
+-                cp_async_cg_16<0>(dst_dp + (unsigned int)(r * 128 + c * 16),
++                cp_async_cg_16<preload>(dst_dp + (unsigned int)(r * 128 + c * 16),
+                     reinterpret_cast<const char *>(&w11[rt].d_10[0]) + c * 16);
+             }
+         } else {
+@@ -898,13 +931,14 @@ static __global__ void mul_mat_q_few_q4_0_soa128(
+ #pragma unroll
+             for (int r = 0; r < 4; ++r) {
+                 const int rt = min(rt_base + r, n_r_tiles - 1);
+-                cp_async_cg_16<0>(dst_qs + (unsigned int)((r * 32 + threadIdx.x) * 16),
++                const unsigned int loff = ((r & 1) == 0) ? qs_off_even : qs_off_odd;
++                cp_async_cg_16<preload>(dst_qs + (unsigned int) (r * 32 * 16) + loff,
+                     &w8[(size_t)rt * n_k_tiles + kt].qs[step][threadIdx.x]);
+             }
+             const int r = threadIdx.x >> 3;
+             const int c = threadIdx.x & 7;
+             const int rt = min(rt_base + r, n_r_tiles - 1);
+-            cp_async_cg_16<0>(dst_dp + (unsigned int)((r * 8 + c) * 16),
++            cp_async_cg_16<preload>(dst_dp + (unsigned int)((r * 8 + c) * 16),
+                 reinterpret_cast<const char *>(&w8[(size_t)rt * n_k_tiles + kt].d_pair[step >> 1][0]) + c * 16);
+         }
+     };
+@@ -947,7 +981,7 @@ static __global__ void mul_mat_q_few_q4_0_soa128(
+         cp_async_wait_group<1>();
+         ggml_cuda_syncwarp();
+ 
+-        mmq_few_vec_dot_q4_0_soa128<ncg, IS_T11>(&ring[iter & 1], iu0, yf, sum);
++        mmq_few_vec_dot_q4_0_soa128<ncg, IS_T11, W5_OPT>(&ring[iter & 1], iu0, yf, sum);
+         if (has_next) {
+             load_y(yf, iu0 + iu_step);
+         }
+@@ -1083,7 +1117,7 @@ static void launch_mul_mat_q_few_switch_ncg(const ggml_tensor * src0, const ggml
+     }
+ }
+ 
+-template <int ncg, bool has_ids, bool IS_T11>
++template <int ncg, bool has_ids, bool IS_T11, bool W5_OPT>
+ static void launch_mul_mat_q_few_soa128(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
+         const int4 * src1_q, cudaStream_t stream, const int * pairs = nullptr, const int npairs_max = 0) {
+     GGML_TENSOR_BINARY_OP_LOCALS;
+@@ -1091,35 +1125,45 @@ static void launch_mul_mat_q_few_soa128(const ggml_tensor * src0, const ggml_ten
+     const int nunits        = ne00 / QK_K;
+     const int warp_size     = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
+     const int nbytes_shared = MMQ_FEW_NWARPS * 2 * (int) sizeof(MmqFewSoaStage);
+-    CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q_few_q4_0_soa128<ncg, has_ids, IS_T11>), nbytes_shared);
++    CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q_few_q4_0_soa128<ncg, has_ids, IS_T11, W5_OPT>), nbytes_shared);
+ 
+     const bool x_is_constant = mmq_few_is_constant(src0);
+     const int  nrows_blk     = (mmq_few_ksplit(has_ids, nunits) ? 1 : MMQ_FEW_NWARPS) * MMQ_FEW_NROWS;
+     const dim3 block_nums((ne01 + nrows_blk - 1) / nrows_blk, has_ids ? npairs_max : ne12, ne13);
+     const dim3 block_dims(warp_size, MMQ_FEW_NWARPS, 1);
+     const ggml_cuda_kernel_launch_params params(block_nums, block_dims, nbytes_shared, stream);
+-    ggml_cuda_kernel_launch(mul_mat_q_few_q4_0_soa128<ncg, has_ids, IS_T11>, params,
++    ggml_cuda_kernel_launch(mul_mat_q_few_q4_0_soa128<ncg, has_ids, IS_T11, W5_OPT>, params,
+         (const char *) src0->data, src1_q, (float *) dst->data,
+         nunits, (int) ne01, (int) ne1, (int) (nb1 / sizeof(float)),
+         (int) (ne12 / ne02), (int64_t) nb02, (int) (nb2 / sizeof(float)),
+         (int) (ne13 / ne03), (int64_t) nb03, (int) (nb3 / sizeof(float)), x_is_constant, pairs);
+ }
+ 
+-static void launch_mul_mat_q_few_q4_0_soa128_switch(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
++template <bool W5_OPT>
++static void launch_mul_mat_q_few_q4_0_soa128_switch_opt(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
+         const int4 * src1_q, const int * pairs, const int npairs_max, const int ncg, const bool is_t11, cudaStream_t stream) {
+     if (pairs) {
+-        if (is_t11) launch_mul_mat_q_few_soa128<1, true,  true >(src0, src1, dst, src1_q, stream, pairs, npairs_max);
+-        else        launch_mul_mat_q_few_soa128<1, true,  false>(src0, src1, dst, src1_q, stream, pairs, npairs_max);
++        if (is_t11) launch_mul_mat_q_few_soa128<1, true,  true,  W5_OPT>(src0, src1, dst, src1_q, stream, pairs, npairs_max);
++        else        launch_mul_mat_q_few_soa128<1, true,  false, W5_OPT>(src0, src1, dst, src1_q, stream, pairs, npairs_max);
+         return;
+     }
+     if (is_t11) {
+-        if      (ncg == 1) launch_mul_mat_q_few_soa128<1, false, true>(src0, src1, dst, src1_q, stream);
+-        else if (ncg == 2) launch_mul_mat_q_few_soa128<2, false, true>(src0, src1, dst, src1_q, stream);
+-        else               launch_mul_mat_q_few_soa128<3, false, true>(src0, src1, dst, src1_q, stream);
++        if      (ncg == 1) launch_mul_mat_q_few_soa128<1, false, true,  W5_OPT>(src0, src1, dst, src1_q, stream);
++        else if (ncg == 2) launch_mul_mat_q_few_soa128<2, false, true,  W5_OPT>(src0, src1, dst, src1_q, stream);
++        else               launch_mul_mat_q_few_soa128<3, false, true,  W5_OPT>(src0, src1, dst, src1_q, stream);
++    } else {
++        if      (ncg == 1) launch_mul_mat_q_few_soa128<1, false, false, W5_OPT>(src0, src1, dst, src1_q, stream);
++        else if (ncg == 2) launch_mul_mat_q_few_soa128<2, false, false, W5_OPT>(src0, src1, dst, src1_q, stream);
++        else               launch_mul_mat_q_few_soa128<3, false, false, W5_OPT>(src0, src1, dst, src1_q, stream);
++    }
++}
++
++static void launch_mul_mat_q_few_q4_0_soa128_switch(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
++        const int4 * src1_q, const int * pairs, const int npairs_max, const int ncg, const bool is_t11, cudaStream_t stream) {
++    if (!ggml_cuda_soa128_verify_w5_disabled()) {
++        launch_mul_mat_q_few_q4_0_soa128_switch_opt<true>(src0, src1, dst, src1_q, pairs, npairs_max, ncg, is_t11, stream);
+     } else {
+-        if      (ncg == 1) launch_mul_mat_q_few_soa128<1, false, false>(src0, src1, dst, src1_q, stream);
+-        else if (ncg == 2) launch_mul_mat_q_few_soa128<2, false, false>(src0, src1, dst, src1_q, stream);
+-        else               launch_mul_mat_q_few_soa128<3, false, false>(src0, src1, dst, src1_q, stream);
++        launch_mul_mat_q_few_q4_0_soa128_switch_opt<false>(src0, src1, dst, src1_q, pairs, npairs_max, ncg, is_t11, stream);
+     }
+ }
+ 
+diff --git a/ggml/src/ggml-cuda/soa128-q40.cu b/ggml/src/ggml-cuda/soa128-q40.cu
+index 0fb2101..40669f0 100644
+--- a/ggml/src/ggml-cuda/soa128-q40.cu
++++ b/ggml/src/ggml-cuda/soa128-q40.cu
+@@ -26,6 +26,8 @@
+ 
+ namespace {
+ 
++#include "soa128-verify.cuh"
++
+ // ============================================================================
+ // Device Helpers (L1-cached __ldg for activations, ld.global.cs.v4.u32 weights)
+ // ============================================================================
+@@ -2241,6 +2243,22 @@ static bool soa128_full_scope_enabled() {
+     return full;
+ }
+ 
++static bool soa128_verify_w5_env_disabled() {
++    static const bool dis = []() {
++        const char * e = std::getenv("ORION_DISABLE_SOA128_VERIFY_W5");
++        return e != nullptr && e[0] != '\0' && e[0] != '0';
++    }();
++    return dis;
++}
++
++static bool soa128_verify_w5_direct_t8_enabled() {
++    static const bool en = []() {
++        const char * e = std::getenv("ORION_SOA128_W5_DIRECT_T8");
++        return e != nullptr && e[0] != '\0' && e[0] != '0';
++    }();
++    return en;
++}
++
+ static bool soa128_classify(
+         int64_t ne0, int64_t ne1, int64_t ne2, bool enable_lfm25,
+         G4Soa128Kind & kind, int & t_lanes, int & n_k_tiles) {
+@@ -2451,6 +2469,12 @@ static void soa128_launch_batch(
+         int dst_row_stride_f,
+         int device,
+         cudaStream_t stream) {
++    if (!ggml_cuda_soa128_verify_w5_disabled() && n_tok >= 4 && n_tok <= 12) {
++        if (soa128_w5_launch_verify(e.kind, w_ptr, x_q8, y_ptr,
++                e.n_r_tiles, e.n_k_tiles, n_tok, q8_row_stride_blks, dst_row_stride_f, stream)) {
++            return;
++        }
++    }
+     if (n_tok > 8) {
+         const int c0 = n_tok / 2;
+         soa128_launch_batch(e, w_ptr, x_q8, y_ptr, c0, q8_row_stride_blks, dst_row_stride_f, device, stream);
+@@ -2493,6 +2517,11 @@ bool ggml_cuda_soa128_disabled() {
+     return !GGML_CUDA_CC_IS_NVIDIA(cc) || cc < GGML_CUDA_CC_AMPERE || cc >= GGML_CUDA_CC_RUBIN;
+ }
+ 
++bool ggml_cuda_soa128_verify_w5_disabled() {
++    if (soa128_verify_w5_env_disabled()) return true;
++    return ggml_cuda_soa128_disabled();
++}
++
+ void ggml_cuda_soa128_unregister_range(const void * dev_ptr, size_t nbytes) {
+     if (dev_ptr == nullptr || nbytes == 0) return;
+     const uint8_t * lo = reinterpret_cast<const uint8_t *>(dev_ptr);
+@@ -2770,14 +2799,21 @@ bool ggml_cuda_soa128_try_mul_mat(
+         return false; // Caller falls back to dequant_to_fp16 -> cuBLAS!
+     }
+     const int n_tok = (int)src1->ne[1];
+-    // H.2: Route B >= 4 on T11_T8 / T8_T8 (K % 256 == 0, >= 2048) directly to zero-unpack
+-    // INT8 Tensor Core mmq-few (B=4..24) or MMQ (B>24), and B > 8 on T11_T2/T8_T2 directly to MMQ!
+-    // Never decline when F1_NORM_Q8 already prequantized src1 in-place (e.g. ORION_DISABLE_MMQ_FEW_Q40=1 at B=4..8).
++    const bool w5_on = !ggml_cuda_soa128_verify_w5_disabled();
++    // H.2 + W5 Patch 19B:
++    //  - T11_T2 / T8_T2 (B=4..12): run native zero-unpack cp.async.cg.L2::128B + lop3 + mma.sync directly!
++    //  - T11_T8 / T8_T8 (B=4..12): reuse prequantized F1_NORM_Q8 directly via soa128-verify.cuh (or when
++    //    ORION_SOA128_W5_DIRECT_T8=1); otherwise hand off to upgraded W5_OPT mmq-few (0-bank-conflict + lop3 + L2::128B)!
+     const bool few_t8_eligible = (e.kind == G4_SOA128_T11_T8 || e.kind == G4_SOA128_T8_T8) && src0->ne[0] >= 8 * QK_K;
+-    if (n_tok >= 4 && few_t8_eligible && !soa128_src1_is_preq(ctx, src1)) {
+-        return false; // Caller runs zero-unpack SoA-128 mmq-few (B=4..24) or MMQ (B>24)!
+-    }
+-    if (n_tok > 8) {
++    const bool w5_t2_eligible  = w5_on && n_tok >= 4 && n_tok <= 12 &&
++        (e.kind == G4_SOA128_T11_T2 || e.kind == G4_SOA128_T8_T2);
++    const bool w5_t8_direct    = w5_on && n_tok >= 4 && n_tok <= 12 &&
++        (e.kind == G4_SOA128_T11_T8 || e.kind == G4_SOA128_T8_T8) &&
++        (soa128_src1_is_preq(ctx, src1) || soa128_verify_w5_direct_t8_enabled());
++    if (n_tok >= 4 && few_t8_eligible && !soa128_src1_is_preq(ctx, src1) && !w5_t8_direct) {
++        return false; // Caller runs zero-unpack SoA-128 mmq-few (W5_OPT: 0-bank-conflict + lop3 + L2::128B) or MMQ (B>24)!
++    }
++    if (n_tok > 8 && !w5_t2_eligible && !w5_t8_direct) {
+         return false; // Caller runs zero-unpack SoA-128 MMQ (or dequant_to_fp16 -> cuBLAS for giant B>=64)!
+     }
+ 
+@@ -2812,6 +2848,11 @@ bool ggml_cuda_soa128_try_mul_mat(
+         soa128_launch_mmvq_b1(e, src0->data, x_q8, (float *)dst->data, /*out_mode=*/0, 0.0f, nullptr, nullptr, ctx.device, stream);
+         return true;
+     }
++    if (w5_on && n_tok >= 4 && n_tok <= 12) {
++        soa128_w5_launch_verify(e.kind, src0->data, x_q8, (float *)dst->data,
++            e.n_r_tiles, e.n_k_tiles, n_tok, q8_stride_blks, dst_stride_f, stream);
++        return true;
++    }
+     for (int off = 0; off < n_tok; off += 8) {
+         const int chunk = std::min(8, n_tok - off);
+         if (chunk == 1) {
+@@ -2971,15 +3012,30 @@ bool ggml_cuda_soa128_try_qkv_fused(
+         if (!soa128_lookup(w2->data, e2) || e2.kind != e0.kind || e2.n_k_tiles != e0.n_k_tiles) return false;
+     }
+     if (src1->ne[1] != 1) {
+-        // H.2: For B >= 4 on T11_T8 / T8_T8, let Q/K/V run zero-unpack INT8 IMMA mmq-few!
+-        if (src1->ne[1] >= 4 && (e0.kind == G4_SOA128_T11_T8 || e0.kind == G4_SOA128_T8_T8) && w0->ne[0] >= 8 * QK_K &&
+-                !soa128_src1_is_preq(ctx, src1)) {
++        const int n_tok = (int)src1->ne[1];
++        const bool w5_on = !ggml_cuda_soa128_verify_w5_disabled();
++        const bool is_t8 = (e0.kind == G4_SOA128_T11_T8 || e0.kind == G4_SOA128_T8_T8);
++        // H.2 + Wave 5 Patch 19B:
++        // - T11_T8 / T8_T8 non-preq B>=4: hand off to W5_OPT 0-bank-conflict XOR mmq-few (0 K-loop syncs, +6.5% pp12!).
++        // - T11_T2 / T8_T2 (and preq T8) B=4..12: share 1 Q8_1 quant across Q+K+V via soa128-verify.cuh!
++        if (n_tok >= 4 && is_t8 && w0->ne[0] >= 8 * QK_K &&
++                !soa128_src1_is_preq(ctx, src1) && !soa128_verify_w5_direct_t8_enabled()) {
+             return false;
+         }
+-        // For B=2..3 (or T11_T2/T8_T2), run each projection via batch SoA-128 (sharing single Q8_1 quant!)
++        if (w5_on && n_tok >= 4 && n_tok <= 12) {
++            ggml_cuda_pool_alloc<char> tmp_q8;
++            int q8_stride = 0;
++            const block_q8_1 * x_q8 = soa128_get_or_quant_q8(ctx, src1, src1->ne[0], n_tok, tmp_q8, q8_stride);
++            soa128_w5_launch_verify(e0.kind, w0->data, x_q8, (float *)d0->data, e0.n_r_tiles, e0.n_k_tiles, n_tok, q8_stride, (int)(d0->nb[1]/4), ctx.stream());
++            soa128_w5_launch_verify(e1.kind, w1->data, x_q8, (float *)d1->data, e1.n_r_tiles, e1.n_k_tiles, n_tok, q8_stride, (int)(d1->nb[1]/4), ctx.stream());
++            if (w2 != nullptr) {
++                soa128_w5_launch_verify(e2.kind, w2->data, x_q8, (float *)d2->data, e2.n_r_tiles, e2.n_k_tiles, n_tok, q8_stride, (int)(d2->nb[1]/4), ctx.stream());
++            }
++            return true;
++        }
++        // For B=2..3 (or T11_T2/T8_T2 when W5 disabled), run each projection via batch SoA-128 (sharing single Q8_1 quant!)
+         ggml_cuda_pool_alloc<char> tmp_q8;
+         int q8_stride = 0;
+-        const int n_tok = (int)src1->ne[1];
+         const block_q8_1 * x_q8 = soa128_get_or_quant_q8(ctx, src1, src1->ne[0], n_tok, tmp_q8, q8_stride);
+         soa128_launch_batch(e0, w0->data, x_q8, (float *)d0->data, n_tok, q8_stride, (int)(d0->nb[1]/4), ctx.device, ctx.stream());
+         soa128_launch_batch(e1, w1->data, x_q8, (float *)d1->data, n_tok, q8_stride, (int)(d1->nb[1]/4), ctx.device, ctx.stream());
+diff --git a/ggml/src/ggml-cuda/soa128-q40.cuh b/ggml/src/ggml-cuda/soa128-q40.cuh
+index 4a8954b..7d52e59 100644
+--- a/ggml/src/ggml-cuda/soa128-q40.cuh
++++ b/ggml/src/ggml-cuda/soa128-q40.cuh
+@@ -50,6 +50,9 @@ enum G4Soa128Kind : int {
+ // Runtime kill-switch (true when ORION_DISABLE_SOA128=1 or unsupported arch/multi-GPU).
+ bool ggml_cuda_soa128_disabled();
+ 
++// Wave 5 Patch 19B kill-switch (true when ORION_DISABLE_SOA128_VERIFY_W5=1 or SoA-128 disabled).
++bool ggml_cuda_soa128_verify_w5_disabled();
++
+ // One-time in-place GPU repack of eligible Q4_0 USAGE_WEIGHTS tensors in cgraph.
+ // MUST be called outside CUDA Graph capture (no-op if stream is capturing or disabled).
+ void ggml_cuda_soa128_prepare_cgraph(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph);
+diff --git a/ggml/src/ggml-cuda/soa128-verify.cuh b/ggml/src/ggml-cuda/soa128-verify.cuh
+new file mode 100644
+index 0000000..54dc7bb
+--- /dev/null
++++ b/ggml/src/ggml-cuda/soa128-verify.cuh
+@@ -0,0 +1,653 @@
++#pragma once
++
++// Wave 5 Patch 19B: Pair/Chunk-Pipelined cp.async.cg.L2::128B + 0-Bank-Conflict SMEM
++// + 1-Cycle lop3.b32 Signed [-8..+7] Unpack + INT8 Tensor Core mma.sync.m16n8k32
++// directly on existing SoA-128 Q4_0 layout (0 B extra VRAM, 0 extra repack, 0 spills).
++// Supports all 4 SoA-128 formats (T11_T8, T8_T8, T11_T2, T8_T2) for B = 4..12.
++// Kill-switch: ORION_DISABLE_SOA128_VERIFY_W5=1. Guard: >= sm_80 && < sm_130 (Rubin).
++
++#if ORION_SOA128_DEVICE_ENABLED
++
++static __device__ __forceinline__ void soa128_w5_cp_async_cg_16_l2_128(
++        unsigned int smem_addr, const void * gmem_ptr) {
++#if CUDART_VERSION >= 11040
++    asm volatile("cp.async.cg.shared.global.L2::128B [%0], [%1], 16;\n"
++                 :: "r"(smem_addr), "l"(gmem_ptr));
++#else
++    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
++                 :: "r"(smem_addr), "l"(gmem_ptr));
++#endif
++}
++
++static __device__ __forceinline__ void soa128_w5_cp_async_commit() {
++    asm volatile("cp.async.commit_group;\n" ::);
++}
++
++template <int N>
++static __device__ __forceinline__ void soa128_w5_cp_async_wait() {
++    asm volatile("cp.async.wait_group %0;\n" :: "n"(N));
++}
++
++// 1-cycle 3-input bitwise LUT: lop3.b32 d, a, b, c, 0xEA => (a & b) | c
++static __device__ __forceinline__ uint32_t soa128_w5_lop3_and_or(
++        uint32_t a, uint32_t b, uint32_t c) {
++    uint32_t d;
++    asm("lop3.b32 %0, %1, %2, %3, 0xEA;\n" : "=r"(d) : "r"(a), "r"(b), "r"(c));
++    return d;
++}
++
++// Borrow-free Q4_0 nibble [0..15] -> signed int8 [-8..+7] via 1-cycle lop3.b32
++static __device__ __forceinline__ int soa128_w5_q40_lo_signed(uint32_t q) {
++    const uint32_t qb = soa128_w5_lop3_and_or(q, 0x0F0F0F0Fu, 0x80808080u);
++    return (int) ((qb - 0x08080808u) ^ 0x80808080u);
++}
++
++static __device__ __forceinline__ int soa128_w5_q40_hi_signed(uint32_t q) {
++    const uint32_t qb = soa128_w5_lop3_and_or(q >> 4, 0x0F0F0F0Fu, 0x80808080u);
++    return (int) ((qb - 0x08080808u) ^ 0x80808080u);
++}
++
++static __device__ __forceinline__ void soa128_w5_mma_m16n8k32_s8(
++        int (&d)[4], int a0, int a1, int a2, int a3, int b0, int b1) {
++    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
++        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
++        : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
++        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
++}
++
++#endif // ORION_SOA128_DEVICE_ENABLED
++
++// ============================================================================
++// Kernel 1: T11_T8 & T8_T8 (T_LANES = 8, 4 row-tiles = 16 rows per CTA)
++// Pair-pipelined 2-stage cp.async.cg.L2::128B (full overlap even at n_k_tiles == 1).
++// 0-bank-conflict [stage][sp][tr][rl][9] SMEM + XOR-swizzled broadcast-clamped y8.
++// ============================================================================
++template <bool IS_T11, int B_CAP>
++__launch_bounds__(128, (B_CAP <= 8) ? 5 : 4)
++static __global__ void k_soa128_w5_mma_t8(
++        const void * __restrict__ W,
++        const block_q8_1 * __restrict__ X_q8,
++        float * __restrict__ Y,
++        int n_r_tiles, int n_k_tiles,
++        int n_tok, int q8_row_stride_blks, int dst_row_stride_f) {
++#if ORION_SOA128_DEVICE_ENABLED
++    constexpr int STEPS           = IS_T11 ? 11 : 8;
++    constexpr int PAIRS_PER_KT    = STEPS / 2; // 5 or 4
++    constexpr int BLKS_PER_TILE   = STEPS * 8; // 88 or 64
++    constexpr int N_STAGES_PER_KT = PAIRS_PER_KT + (IS_T11 ? 1 : 0);
++    constexpr int NCG             = (B_CAP + 7) / 8;
++
++    // 0-bank-conflict in-place XOR-swizzled [stage][sp][tr][rl][8]:
++    // store lc at (lc ^ (((tr & 1) << 2) | rl)), load at (lc ^ g) => 32/32 distinct banks, 0 extra SMEM!
++    union SmemBufT8 {
++        struct {
++            uint4    qs[2][2][4][4][8]; // 8,192 B (0 padding overhead!)
++            uint32_t dp[2][4][32];      // 1,024 B
++        } w;
++        float red[4][16][B_CAP];        // <= 3,072 B
++    };
++    struct SYRowT8 {
++        int qs[B_CAP][8];
++        int pad; // odd row stride (8*B_CAP + 1) banks => 0 bank conflicts in stage_y_smem for ALL B_CAP!
++    };
++    __shared__ __align__(64) SmemBufT8 s_buf;
++    __shared__ SYRowT8                 s_y_qs[16];
++    __shared__ float                   s_y_d8[16][B_CAP | 1];
++
++    const int tid  = threadIdx.x;
++    const int wid  = tid >> 5;
++    const int lane = tid & 31;
++    const int g    = lane >> 2;
++    const int t    = lane & 3;
++    const int rt0  = blockIdx.x * 4;
++    if (rt0 >= n_r_tiles) return;
++
++    auto issue_pair_dma = [&](int stage, int kt, int pair) {
++        const int s0 = pair * 2;
++        if constexpr (IS_T11) {
++            const G4Soa128Tile11 * base = reinterpret_cast<const G4Soa128Tile11 *>(W);
++#pragma unroll
++            for (int c = tid; c < 256; c += 128) {
++                const int tr = c >> 6;
++                const int sp = (c >> 5) & 1;
++                const int rl = (c >> 3) & 3;
++                const int lc = c & 7;
++                const int lc_sw = lc ^ (((tr & 1) << 2) | rl);
++                const int rt = (rt0 + tr < n_r_tiles) ? (rt0 + tr) : (n_r_tiles - 1);
++                const G4Soa128Tile11 * gt = base + (size_t) rt * n_k_tiles + kt;
++                soa128_w5_cp_async_cg_16_l2_128(
++                    __cvta_generic_to_shared(&s_buf.w.qs[stage][sp][tr][rl][lc_sw]),
++                    &gt->qs[s0 + sp][rl * 8 + lc]);
++            }
++            if (tid < 32) {
++                const int tr = tid >> 3;
++                const int q4 = tid & 7;
++                const int rt = (rt0 + tr < n_r_tiles) ? (rt0 + tr) : (n_r_tiles - 1);
++                const G4Soa128Tile11 * gt = base + (size_t) rt * n_k_tiles + kt;
++                soa128_w5_cp_async_cg_16_l2_128(
++                    __cvta_generic_to_shared(&s_buf.w.dp[stage][tr][q4 * 4]),
++                    &gt->d_pair[pair][q4 * 4]);
++            }
++        } else {
++            const G4Soa128Tile8 * base = reinterpret_cast<const G4Soa128Tile8 *>(W);
++#pragma unroll
++            for (int c = tid; c < 256; c += 128) {
++                const int tr = c >> 6;
++                const int sp = (c >> 5) & 1;
++                const int rl = (c >> 3) & 3;
++                const int lc = c & 7;
++                const int lc_sw = lc ^ (((tr & 1) << 2) | rl);
++                const int rt = (rt0 + tr < n_r_tiles) ? (rt0 + tr) : (n_r_tiles - 1);
++                const G4Soa128Tile8 * gt = base + (size_t) rt * n_k_tiles + kt;
++                soa128_w5_cp_async_cg_16_l2_128(
++                    __cvta_generic_to_shared(&s_buf.w.qs[stage][sp][tr][rl][lc_sw]),
++                    &gt->qs[s0 + sp][rl * 8 + lc]);
++            }
++            if (tid < 32) {
++                const int tr = tid >> 3;
++                const int q4 = tid & 7;
++                const int rt = (rt0 + tr < n_r_tiles) ? (rt0 + tr) : (n_r_tiles - 1);
++                const G4Soa128Tile8 * gt = base + (size_t) rt * n_k_tiles + kt;
++                soa128_w5_cp_async_cg_16_l2_128(
++                    __cvta_generic_to_shared(&s_buf.w.dp[stage][tr][q4 * 4]),
++                    &gt->d_pair[pair][q4 * 4]);
++            }
++        }
++    };
++
++    auto issue_tail_dma = [&](int stage, int kt) {
++        if constexpr (IS_T11) {
++            const G4Soa128Tile11 * base = reinterpret_cast<const G4Soa128Tile11 *>(W);
++            const int tr = tid >> 5;
++            const int rl = (tid >> 3) & 3;
++            const int lc = tid & 7;
++            const int lc_sw = lc ^ (((tr & 1) << 2) | rl);
++            const int rt = (rt0 + tr < n_r_tiles) ? (rt0 + tr) : (n_r_tiles - 1);
++            const G4Soa128Tile11 * gt = base + (size_t) rt * n_k_tiles + kt;
++            soa128_w5_cp_async_cg_16_l2_128(
++                __cvta_generic_to_shared(&s_buf.w.qs[stage][0][tr][rl][lc_sw]),
++                &gt->qs[10][rl * 8 + lc]);
++            if (tid < 16) {
++                const int trd = tid >> 2;
++                const int q8  = tid & 3;
++                const int rtd = (rt0 + trd < n_r_tiles) ? (rt0 + trd) : (n_r_tiles - 1);
++                const G4Soa128Tile11 * gtd = base + (size_t) rtd * n_k_tiles + kt;
++                soa128_w5_cp_async_cg_16_l2_128(
++                    __cvta_generic_to_shared(&s_buf.w.dp[stage][trd][q8 * 4]),
++                    &gtd->d_10[q8 * 8]);
++            }
++        }
++    };
++
++    auto stage_y_smem = [&](int blk_base, int n_blks) {
++        const int total = B_CAP * n_blks;
++        for (int idx = tid; idx < total; idx += 128) {
++            const int bi     = idx / n_blks;
++            const int b      = idx - bi * n_blks;
++            const int bi_src = (bi < n_tok) ? bi : 0;
++            const uint32_t * sp = reinterpret_cast<const uint32_t *>(
++                X_q8 + (size_t) bi_src * q8_row_stride_blks + blk_base + b);
++            const uint32_t raw = __ldg(sp + 0);
++            half2 hds;
++            memcpy(&hds, &raw, 4);
++            s_y_d8[b][bi] = __half2float(__low2half(hds));
++            const int sw = bi & 4;
++#pragma unroll
++            for (int k = 0; k < 8; ++k) {
++                s_y_qs[b].qs[bi][k ^ sw] = (int) __ldg(sp + 1 + k);
++            }
++        }
++    };
++
++    const int total_stages = n_k_tiles * N_STAGES_PER_KT;
++
++    auto issue_stage = [&](int stage, int st_idx) {
++        const int kt = st_idx / N_STAGES_PER_KT;
++        const int lp = st_idx - kt * N_STAGES_PER_KT;
++        if (IS_T11 && lp == PAIRS_PER_KT) issue_tail_dma(stage, kt);
++        else                              issue_pair_dma(stage, kt, lp);
++    };
++
++    auto stage_y_for = [&](int st_idx) {
++        const int kt = st_idx / N_STAGES_PER_KT;
++        const int lp = st_idx - kt * N_STAGES_PER_KT;
++        if (IS_T11 && lp == PAIRS_PER_KT) stage_y_smem(kt * BLKS_PER_TILE + 80, 8);
++        else                              stage_y_smem(kt * BLKS_PER_TILE + lp * 16, 16);
++    };
++
++    float sum[NCG][4];
++#pragma unroll
++    for (int c = 0; c < NCG; ++c) {
++#pragma unroll
++        for (int l = 0; l < 4; ++l) sum[c][l] = 0.0f;
++    }
++
++    const int tr0     = g >> 2;
++    const int tr1     = 2 + tr0;
++    const int rl      = g & 3;
++    const int sp_w    = wid >> 1;
++    const int lc_base = (wid & 1) * 4;
++
++    issue_stage(0, 0);
++    soa128_w5_cp_async_commit();
++    stage_y_for(0);
++
++    for (int st_idx = 0; st_idx < total_stages; ++st_idx) {
++        const int cur = st_idx & 1;
++        const int nxt = cur ^ 1;
++        if (st_idx + 1 < total_stages) {
++            issue_stage(nxt, st_idx + 1);
++            soa128_w5_cp_async_commit();
++            soa128_w5_cp_async_wait<1>();
++        } else {
++            soa128_w5_cp_async_wait<0>();
++        }
++        __syncthreads();
++
++        const int lp = st_idx % N_STAGES_PER_KT;
++        const bool is_tail = IS_T11 && (lp == PAIRS_PER_KT);
++
++        if (!is_tail || sp_w == 0) {
++#pragma unroll
++            for (int dl = 0; dl < 4; ++dl) {
++                const int lc    = lc_base + dl;
++                const int lc_sw = lc ^ g;
++                const int y_b   = sp_w * 8 + lc;
++
++                const uint32_t qw0 = reinterpret_cast<const uint32_t *>(&s_buf.w.qs[cur][sp_w][tr0][rl][lc_sw])[t];
++                const uint32_t qw1 = reinterpret_cast<const uint32_t *>(&s_buf.w.qs[cur][sp_w][tr1][rl][lc_sw])[t];
++
++                const int a0 = soa128_w5_q40_lo_signed(qw0);
++                const int a1 = soa128_w5_q40_lo_signed(qw1);
++                const int a2 = soa128_w5_q40_hi_signed(qw0);
++                const int a3 = soa128_w5_q40_hi_signed(qw1);
++
++                float d4_0, d4_1;
++                const int dp_lane = rl * 8 + lc;
++                if (!is_tail) {
++                    const uint32_t raw0 = s_buf.w.dp[cur][tr0][dp_lane];
++                    const uint32_t raw1 = s_buf.w.dp[cur][tr1][dp_lane];
++                    const uint16_t h0 = (sp_w == 0) ? (uint16_t)(raw0 & 0xFFFFu) : (uint16_t)(raw0 >> 16);
++                    const uint16_t h1 = (sp_w == 0) ? (uint16_t)(raw1 & 0xFFFFu) : (uint16_t)(raw1 >> 16);
++                    d4_0 = __half2float(__ushort_as_half(h0));
++                    d4_1 = __half2float(__ushort_as_half(h1));
++                } else {
++                    const uint16_t h0 = reinterpret_cast<const uint16_t *>(s_buf.w.dp[cur][tr0])[dp_lane];
++                    const uint16_t h1 = reinterpret_cast<const uint16_t *>(s_buf.w.dp[cur][tr1])[dp_lane];
++                    d4_0 = __half2float(__ushort_as_half(h0));
++                    d4_1 = __half2float(__ushort_as_half(h1));
++                }
++
++#pragma unroll
++                for (int c = 0; c < NCG; ++c) {
++                    const int col_b  = c * 8 + g;
++                    const int col_bs = (col_b < B_CAP) ? col_b : (B_CAP - 1);
++                    const int sw     = col_bs & 4;
++                    const int b0 = s_y_qs[y_b].qs[col_bs][t ^ sw];
++                    const int b1 = s_y_qs[y_b].qs[col_bs][(t + 4) ^ sw];
++
++                    int D[4] = { 0, 0, 0, 0 };
++                    soa128_w5_mma_m16n8k32_s8(D, a0, a1, a2, a3, b0, b1);
++
++                    const int col0 = c * 8 + 2 * t;
++                    const int col1 = col0 + 1;
++                    const float d8_0 = s_y_d8[y_b][(col0 < B_CAP) ? col0 : (B_CAP - 1)];
++                    const float d8_1 = s_y_d8[y_b][(col1 < B_CAP) ? col1 : (B_CAP - 1)];
++
++                    sum[c][0] = fmaf(d4_0 * d8_0, (float) D[0], sum[c][0]);
++                    sum[c][1] = fmaf(d4_0 * d8_1, (float) D[1], sum[c][1]);
++                    sum[c][2] = fmaf(d4_1 * d8_0, (float) D[2], sum[c][2]);
++                    sum[c][3] = fmaf(d4_1 * d8_1, (float) D[3], sum[c][3]);
++                }
++            }
++        }
++
++        if (st_idx + 1 < total_stages) {
++            __syncthreads();
++            stage_y_for(st_idx + 1);
++        }
++    }
++
++    __syncthreads();
++#pragma unroll
++    for (int c = 0; c < NCG; ++c) {
++        const int col0 = c * 8 + 2 * t;
++        const int col1 = col0 + 1;
++        if (col0 < B_CAP) {
++            s_buf.red[wid][g][col0]     = sum[c][0];
++            s_buf.red[wid][g + 8][col0] = sum[c][2];
++        }
++        if (col1 < B_CAP) {
++            s_buf.red[wid][g][col1]     = sum[c][1];
++            s_buf.red[wid][g + 8][col1] = sum[c][3];
++        }
++    }
++    __syncthreads();
++
++    const int n_rows    = n_r_tiles * 4;
++    const int total_out = 16 * B_CAP;
++    for (int idx = tid; idx < total_out; idx += 128) {
++        const int r   = idx & 15;
++        const int bi  = idx >> 4;
++        const int row = rt0 * 4 + r;
++        if (bi < n_tok && row < n_rows) {
++            Y[(size_t) bi * dst_row_stride_f + row] =
++                s_buf.red[0][r][bi] + s_buf.red[1][r][bi] + s_buf.red[2][r][bi] + s_buf.red[3][r][bi];
++        }
++    }
++#else
++    GGML_UNUSED(W); GGML_UNUSED(X_q8); GGML_UNUSED(Y);
++    GGML_UNUSED(n_r_tiles); GGML_UNUSED(n_k_tiles);
++    GGML_UNUSED(n_tok); GGML_UNUSED(q8_row_stride_blks); GGML_UNUSED(dst_row_stride_f);
++#endif
++}
++
++// ============================================================================
++// Kernel 2: T11_T2 & T8_T2 (T_LANES = 2, 1 row-tile = 16 rows per CTA)
++// 4-step chunk-pipelined 2-stage cp.async.cg.L2::128B (<= 10.1 KB total SMEM!).
++// 0-bank-conflict [stage][s_loc][r_loc=0..15][3] SMEM: stride = 12 banks/row
++// => g=0..7 hits {0,12,24,4,16,28,8,20} + t=0..3 => 32/32 distinct banks!
++// Covers Gemma-4-26B Dense ffn_down, Gemma-4-E2B/E4B QKV/FFN/lm_head, LFM2.5 Down.
++// ============================================================================
++template <bool IS_T11, int B_CAP>
++__launch_bounds__(128, (B_CAP <= 8) ? 5 : 4)
++static __global__ void k_soa128_w5_mma_t2(
++        const void * __restrict__ W,
++        const block_q8_1 * __restrict__ X_q8,
++        float * __restrict__ Y,
++        int n_r_tiles, int n_k_tiles,
++        int n_tok, int q8_row_stride_blks, int dst_row_stride_f) {
++#if ORION_SOA128_DEVICE_ENABLED
++    constexpr int STEPS           = IS_T11 ? 11 : 8;
++    constexpr int BLKS_PER_TILE   = STEPS * 2; // 22 or 16
++    constexpr int N_STAGES_PER_KT = IS_T11 ? 3 : 2;
++    constexpr int NCG             = (B_CAP + 7) / 8;
++
++    union SmemBufT2 {
++        struct {
++            uint4    qs[2][4][16][3]; // 6,144 B (2 stages x 4 steps x 16 rows x 3 uint4)
++            uint32_t dp[2][2][32];    //   512 B (2 stages x 2 d_pairs x 32 lanes)
++        } w;
++        float red[4][16][B_CAP];      // <= 3,072 B
++    };
++    struct SYRowT2 {
++        int qs[B_CAP][8];
++        int pad; // odd row stride (8*B_CAP + 1) banks => 0 bank conflicts in stage_y_smem for ALL B_CAP!
++    };
++    __shared__ __align__(64) SmemBufT2 s_buf;
++    __shared__ SYRowT2                 s_y_qs[8];
++    __shared__ float                   s_y_d8[8][B_CAP | 1];
++
++    const int rt = blockIdx.x;
++    if (rt >= n_r_tiles) return;
++
++    const int tid  = threadIdx.x;
++    const int wid  = tid >> 5;   // 0..3 -> step offset within 4-step chunk
++    const int lane = tid & 31;
++    const int g    = lane >> 2;  // 0..7
++    const int t    = lane & 3;   // 0..3
++
++    auto issue_chunk4_dma = [&](int stage, int kt, int lp) {
++        const int s_loc = tid >> 5;
++        const int ln    = tid & 31;
++        const int r_loc = ln >> 1;
++        const int lc    = ln & 1;
++        if constexpr (IS_T11) {
++            const G4Soa128Tile11 * gt = reinterpret_cast<const G4Soa128Tile11 *>(W) + (size_t) rt * n_k_tiles + kt;
++            soa128_w5_cp_async_cg_16_l2_128(
++                __cvta_generic_to_shared(&s_buf.w.qs[stage][s_loc][r_loc][lc]),
++                &gt->qs[lp * 4 + s_loc][ln]);
++            if (tid < 16) {
++                const int p_loc = tid >> 3;
++                const int q4    = tid & 7;
++                soa128_w5_cp_async_cg_16_l2_128(
++                    __cvta_generic_to_shared(&s_buf.w.dp[stage][p_loc][q4 * 4]),
++                    &gt->d_pair[lp * 2 + p_loc][q4 * 4]);
++            }
++        } else {
++            const G4Soa128Tile8 * gt = reinterpret_cast<const G4Soa128Tile8 *>(W) + (size_t) rt * n_k_tiles + kt;
++            soa128_w5_cp_async_cg_16_l2_128(
++                __cvta_generic_to_shared(&s_buf.w.qs[stage][s_loc][r_loc][lc]),
++                &gt->qs[lp * 4 + s_loc][ln]);
++            if (tid < 16) {
++                const int p_loc = tid >> 3;
++                const int q4    = tid & 7;
++                soa128_w5_cp_async_cg_16_l2_128(
++                    __cvta_generic_to_shared(&s_buf.w.dp[stage][p_loc][q4 * 4]),
++                    &gt->d_pair[lp * 2 + p_loc][q4 * 4]);
++            }
++        }
++    };
++
++    auto issue_tail3_dma = [&](int stage, int kt) {
++        if constexpr (IS_T11) {
++            const G4Soa128Tile11 * gt = reinterpret_cast<const G4Soa128Tile11 *>(W) + (size_t) rt * n_k_tiles + kt;
++            if (tid < 96) {
++                const int s_loc = tid >> 5;
++                const int ln    = tid & 31;
++                const int r_loc = ln >> 1;
++                const int lc    = ln & 1;
++                soa128_w5_cp_async_cg_16_l2_128(
++                    __cvta_generic_to_shared(&s_buf.w.qs[stage][s_loc][r_loc][lc]),
++                    &gt->qs[8 + s_loc][ln]);
++            }
++            if (tid < 8) {
++                soa128_w5_cp_async_cg_16_l2_128(
++                    __cvta_generic_to_shared(&s_buf.w.dp[stage][0][tid * 4]),
++                    &gt->d_pair[4][tid * 4]);
++            } else if (tid < 12) {
++                const int q8 = tid - 8;
++                soa128_w5_cp_async_cg_16_l2_128(
++                    __cvta_generic_to_shared(&s_buf.w.dp[stage][1][q8 * 4]),
++                    &gt->d_10[q8 * 8]);
++            }
++        }
++    };
++
++    auto stage_y_smem = [&](int blk_base, int n_blks) {
++        const int total = B_CAP * n_blks;
++        for (int idx = tid; idx < total; idx += 128) {
++            const int bi     = idx / n_blks;
++            const int b      = idx - bi * n_blks;
++            const int bi_src = (bi < n_tok) ? bi : 0;
++            const uint32_t * sp = reinterpret_cast<const uint32_t *>(
++                X_q8 + (size_t) bi_src * q8_row_stride_blks + blk_base + b);
++            const uint32_t raw = __ldg(sp + 0);
++            half2 hds;
++            memcpy(&hds, &raw, 4);
++            s_y_d8[b][bi] = __half2float(__low2half(hds));
++            const int sw = bi & 4;
++#pragma unroll
++            for (int k = 0; k < 8; ++k) {
++                s_y_qs[b].qs[bi][k ^ sw] = (int) __ldg(sp + 1 + k);
++            }
++        }
++    };
++
++    const int total_stages = n_k_tiles * N_STAGES_PER_KT;
++
++    auto issue_stage = [&](int stage, int st_idx) {
++        const int kt = st_idx / N_STAGES_PER_KT;
++        const int lp = st_idx - kt * N_STAGES_PER_KT;
++        if (IS_T11 && lp == 2) issue_tail3_dma(stage, kt);
++        else                   issue_chunk4_dma(stage, kt, lp);
++    };
++
++    auto stage_y_for = [&](int st_idx) {
++        const int kt = st_idx / N_STAGES_PER_KT;
++        const int lp = st_idx - kt * N_STAGES_PER_KT;
++        if (IS_T11 && lp == 2) stage_y_smem(kt * BLKS_PER_TILE + 16, 6);
++        else                   stage_y_smem(kt * BLKS_PER_TILE + lp * 8, 8);
++    };
++
++    float sum[NCG][4];
++#pragma unroll
++    for (int c = 0; c < NCG; ++c) {
++#pragma unroll
++        for (int l = 0; l < 4; ++l) sum[c][l] = 0.0f;
++    }
++
++    issue_stage(0, 0);
++    soa128_w5_cp_async_commit();
++    stage_y_for(0);
++
++    for (int st_idx = 0; st_idx < total_stages; ++st_idx) {
++        const int cur = st_idx & 1;
++        const int nxt = cur ^ 1;
++        if (st_idx + 1 < total_stages) {
++            issue_stage(nxt, st_idx + 1);
++            soa128_w5_cp_async_commit();
++            soa128_w5_cp_async_wait<1>();
++        } else {
++            soa128_w5_cp_async_wait<0>();
++        }
++        __syncthreads();
++
++        const int lp = st_idx % N_STAGES_PER_KT;
++        const bool is_tail = IS_T11 && (lp == 2);
++
++        if (!is_tail || wid < 3) {
++#pragma unroll
++            for (int lc = 0; lc < 2; ++lc) {
++                const int y_b = wid * 2 + lc;
++
++                const uint32_t qw0 = reinterpret_cast<const uint32_t *>(&s_buf.w.qs[cur][wid][g][lc])[t];
++                const uint32_t qw1 = reinterpret_cast<const uint32_t *>(&s_buf.w.qs[cur][wid][g + 8][lc])[t];
++
++                const int a0 = soa128_w5_q40_lo_signed(qw0);
++                const int a1 = soa128_w5_q40_lo_signed(qw1);
++                const int a2 = soa128_w5_q40_hi_signed(qw0);
++                const int a3 = soa128_w5_q40_hi_signed(qw1);
++
++                const int dp_lane0 = g * 2 + lc;
++                const int dp_lane1 = (g + 8) * 2 + lc;
++                float d4_0, d4_1;
++                if (is_tail && wid == 2) {
++                    const uint16_t h0 = reinterpret_cast<const uint16_t *>(s_buf.w.dp[cur][1])[dp_lane0];
++                    const uint16_t h1 = reinterpret_cast<const uint16_t *>(s_buf.w.dp[cur][1])[dp_lane1];
++                    d4_0 = __half2float(__ushort_as_half(h0));
++                    d4_1 = __half2float(__ushort_as_half(h1));
++                } else {
++                    const int p_loc = wid >> 1;
++                    const uint32_t raw0 = s_buf.w.dp[cur][p_loc][dp_lane0];
++                    const uint32_t raw1 = s_buf.w.dp[cur][p_loc][dp_lane1];
++                    const uint16_t h0 = (wid & 1) ? (uint16_t)(raw0 >> 16) : (uint16_t)(raw0 & 0xFFFFu);
++                    const uint16_t h1 = (wid & 1) ? (uint16_t)(raw1 >> 16) : (uint16_t)(raw1 & 0xFFFFu);
++                    d4_0 = __half2float(__ushort_as_half(h0));
++                    d4_1 = __half2float(__ushort_as_half(h1));
++                }
++
++#pragma unroll
++                for (int c = 0; c < NCG; ++c) {
++                    const int col_b  = c * 8 + g;
++                    const int col_bs = (col_b < B_CAP) ? col_b : (B_CAP - 1);
++                    const int sw     = col_bs & 4;
++                    const int b0 = s_y_qs[y_b].qs[col_bs][t ^ sw];
++                    const int b1 = s_y_qs[y_b].qs[col_bs][(t + 4) ^ sw];
++
++                    int D[4] = { 0, 0, 0, 0 };
++                    soa128_w5_mma_m16n8k32_s8(D, a0, a1, a2, a3, b0, b1);
++
++                    const int col0 = c * 8 + 2 * t;
++                    const int col1 = col0 + 1;
++                    const float d8_0 = s_y_d8[y_b][(col0 < B_CAP) ? col0 : (B_CAP - 1)];
++                    const float d8_1 = s_y_d8[y_b][(col1 < B_CAP) ? col1 : (B_CAP - 1)];
++
++                    sum[c][0] = fmaf(d4_0 * d8_0, (float) D[0], sum[c][0]);
++                    sum[c][1] = fmaf(d4_0 * d8_1, (float) D[1], sum[c][1]);
++                    sum[c][2] = fmaf(d4_1 * d8_0, (float) D[2], sum[c][2]);
++                    sum[c][3] = fmaf(d4_1 * d8_1, (float) D[3], sum[c][3]);
++                }
++            }
++        }
++
++        if (st_idx + 1 < total_stages) {
++            __syncthreads();
++            stage_y_for(st_idx + 1);
++        }
++    }
++
++    __syncthreads();
++#pragma unroll
++    for (int c = 0; c < NCG; ++c) {
++        const int col0 = c * 8 + 2 * t;
++        const int col1 = col0 + 1;
++        if (col0 < B_CAP) {
++            s_buf.red[wid][g][col0]     = sum[c][0];
++            s_buf.red[wid][g + 8][col0] = sum[c][2];
++        }
++        if (col1 < B_CAP) {
++            s_buf.red[wid][g][col1]     = sum[c][1];
++            s_buf.red[wid][g + 8][col1] = sum[c][3];
++        }
++    }
++    __syncthreads();
++
++    const int total_out = 16 * B_CAP;
++    for (int idx = tid; idx < total_out; idx += 128) {
++        const int r   = idx & 15;
++        const int bi  = idx >> 4;
++        const int row = rt * 16 + r;
++        if (bi < n_tok) {
++            Y[(size_t) bi * dst_row_stride_f + row] =
++                s_buf.red[0][r][bi] + s_buf.red[1][r][bi] + s_buf.red[2][r][bi] + s_buf.red[3][r][bi];
++        }
++    }
++#else
++    GGML_UNUSED(W); GGML_UNUSED(X_q8); GGML_UNUSED(Y);
++    GGML_UNUSED(n_r_tiles); GGML_UNUSED(n_k_tiles);
++    GGML_UNUSED(n_tok); GGML_UNUSED(q8_row_stride_blks); GGML_UNUSED(dst_row_stride_f);
++#endif
++}
++
++template <bool IS_T11>
++static void soa128_w5_launch_t8_bcap(
++        const void * w_ptr, const block_q8_1 * x_q8, float * y_ptr,
++        int n_r_tiles, int n_k_tiles, int n_tok,
++        int q8_row_stride_blks, int dst_row_stride_f, cudaStream_t stream) {
++    const int grid = (n_r_tiles + 3) / 4;
++    if      (n_tok <= 4) k_soa128_w5_mma_t8<IS_T11,  4><<<grid, 128, 0, stream>>>(w_ptr, x_q8, y_ptr, n_r_tiles, n_k_tiles, n_tok, q8_row_stride_blks, dst_row_stride_f);
++    else if (n_tok <= 6) k_soa128_w5_mma_t8<IS_T11,  6><<<grid, 128, 0, stream>>>(w_ptr, x_q8, y_ptr, n_r_tiles, n_k_tiles, n_tok, q8_row_stride_blks, dst_row_stride_f);
++    else if (n_tok == 7) k_soa128_w5_mma_t8<IS_T11,  7><<<grid, 128, 0, stream>>>(w_ptr, x_q8, y_ptr, n_r_tiles, n_k_tiles, n_tok, q8_row_stride_blks, dst_row_stride_f);
++    else if (n_tok == 8) k_soa128_w5_mma_t8<IS_T11,  8><<<grid, 128, 0, stream>>>(w_ptr, x_q8, y_ptr, n_r_tiles, n_k_tiles, n_tok, q8_row_stride_blks, dst_row_stride_f);
++    else                 k_soa128_w5_mma_t8<IS_T11, 12><<<grid, 128, 0, stream>>>(w_ptr, x_q8, y_ptr, n_r_tiles, n_k_tiles, n_tok, q8_row_stride_blks, dst_row_stride_f);
++}
++
++template <bool IS_T11>
++static void soa128_w5_launch_t2_bcap(
++        const void * w_ptr, const block_q8_1 * x_q8, float * y_ptr,
++        int n_r_tiles, int n_k_tiles, int n_tok,
++        int q8_row_stride_blks, int dst_row_stride_f, cudaStream_t stream) {
++    const int grid = n_r_tiles;
++    if      (n_tok <= 4) k_soa128_w5_mma_t2<IS_T11,  4><<<grid, 128, 0, stream>>>(w_ptr, x_q8, y_ptr, n_r_tiles, n_k_tiles, n_tok, q8_row_stride_blks, dst_row_stride_f);
++    else if (n_tok <= 6) k_soa128_w5_mma_t2<IS_T11,  6><<<grid, 128, 0, stream>>>(w_ptr, x_q8, y_ptr, n_r_tiles, n_k_tiles, n_tok, q8_row_stride_blks, dst_row_stride_f);
++    else if (n_tok == 7) k_soa128_w5_mma_t2<IS_T11,  7><<<grid, 128, 0, stream>>>(w_ptr, x_q8, y_ptr, n_r_tiles, n_k_tiles, n_tok, q8_row_stride_blks, dst_row_stride_f);
++    else if (n_tok == 8) k_soa128_w5_mma_t2<IS_T11,  8><<<grid, 128, 0, stream>>>(w_ptr, x_q8, y_ptr, n_r_tiles, n_k_tiles, n_tok, q8_row_stride_blks, dst_row_stride_f);
++    else                 k_soa128_w5_mma_t2<IS_T11, 12><<<grid, 128, 0, stream>>>(w_ptr, x_q8, y_ptr, n_r_tiles, n_k_tiles, n_tok, q8_row_stride_blks, dst_row_stride_f);
++}
++
++static bool soa128_w5_launch_verify(
++        G4Soa128Kind kind, const void * w_ptr, const block_q8_1 * x_q8, float * y_ptr,
++        int n_r_tiles, int n_k_tiles, int n_tok,
++        int q8_row_stride_blks, int dst_row_stride_f, cudaStream_t stream) {
++    if (n_tok < 4 || n_tok > 12 || n_r_tiles <= 0 || n_k_tiles <= 0) {
++        return false;
++    }
++    if (kind == G4_SOA128_T11_T8) {
++        soa128_w5_launch_t8_bcap<true>(w_ptr, x_q8, y_ptr, n_r_tiles, n_k_tiles, n_tok, q8_row_stride_blks, dst_row_stride_f, stream);
++        return true;
++    }
++    if (kind == G4_SOA128_T8_T8) {
++        soa128_w5_launch_t8_bcap<false>(w_ptr, x_q8, y_ptr, n_r_tiles, n_k_tiles, n_tok, q8_row_stride_blks, dst_row_stride_f, stream);
++        return true;
++    }
++    if (kind == G4_SOA128_T11_T2) {
++        soa128_w5_launch_t2_bcap<true>(w_ptr, x_q8, y_ptr, n_r_tiles, n_k_tiles, n_tok, q8_row_stride_blks, dst_row_stride_f, stream);
++        return true;
++    }
++    if (kind == G4_SOA128_T8_T2) {
++        soa128_w5_launch_t2_bcap<false>(w_ptr, x_q8, y_ptr, n_r_tiles, n_k_tiles, n_tok, q8_row_stride_blks, dst_row_stride_f, stream);
++        return true;
++    }
++    return false;
++}

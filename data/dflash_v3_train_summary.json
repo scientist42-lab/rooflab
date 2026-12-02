@@ -1,0 +1,80 @@
+{
+  "schema_version": "1.0.0",
+  "model": "Gemma-4-26B-A4B-DFlash-v3",
+  "train_shards": 3100,
+  "ood_total": 200,
+  "v1_stock_k15_tau": 2.71,
+  "v2_dpace_k15_tau": 3.24,
+  "v3_dpace_k15_tau": 3.595,
+  "delta_v3_vs_v2": 0.355,
+  "delta_v3_vs_v1": 0.885,
+  "min_domain_delta_vs_v2": -0.6,
+  "v3_tree_top4_tau": 5.19,
+  "v2_tree_top4_tau": 4.745,
+  "gate_pass": false,
+  "v2_by_domain_k15": {
+    "biomedical_clinical": 2.1,
+    "chat_markdown": 2.55,
+    "code_refactor": 2.0,
+    "de_prose": 1.95,
+    "en_prose": 2.0,
+    "git_diff_patch": 2.55,
+    "json_agent": 4.2,
+    "long_ctx_rag": 7.8,
+    "math": 4.95,
+    "stem_science": 2.3
+  },
+  "v3_by_domain_k15": {
+    "biomedical_clinical": 2.65,
+    "chat_markdown": 3.05,
+    "code_refactor": 2.35,
+    "de_prose": 1.8,
+    "en_prose": 2.3,
+    "git_diff_patch": 2.8,
+    "json_agent": 3.6,
+    "long_ctx_rag": 9.4,
+    "math": 5.25,
+    "stem_science": 2.75
+  },
+  "lora_npz": {
+    "path": "dflash_v3_lora_r32_f32.npz",
+    "bytes": 30155727,
+    "sha256": "55d0734b417f457c7e7a63731d724bb3684b3fd89e31f1a9e8e9d6d1a1fde575"
+  },
+  "wall_s": 3166.93,
+  "merge_artifacts": {
+    "F16": {
+      "path": "dflash-gemma-4-26B-A4B-it-dpace-v3-F16.gguf",
+      "bytes": 875234464,
+      "sha256": "efbc92e4d8c8277d920d56396e0f257a239bd4c58802917eff511b7c3eb49e57",
+      "n_tensors": 58,
+      "norms_f32_count": 22,
+      "file_type": 1,
+      "target_layers": [
+        2,
+        7,
+        12,
+        18,
+        23,
+        28
+      ]
+    },
+    "Q8_0": {
+      "path": "dflash-gemma-4-26B-A4B-it-dpace-v3-Q8_0.gguf",
+      "bytes": 472433824,
+      "sha256": "68214995ff42d967d378adab7c3f47eb5409c97a053b3d4a1d4f6e3a331e3880",
+      "n_tensors": 58,
+      "norms_f32_count": 22,
+      "file_type": 7,
+      "target_layers": [
+        2,
+        7,
+        12,
+        18,
+        23,
+        28
+      ]
+    }
+  },
+  "recommended_export": "unpromoted_candidate_pending_live_eval"
+}

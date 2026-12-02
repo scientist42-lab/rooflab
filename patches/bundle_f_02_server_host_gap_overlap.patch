@@ -1,0 +1,1209 @@
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 57cdda2..c88c05d 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -2329,26 +2329,48 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+     // TODO: avoid this workaround in the future
+     // embedding contexts output every token even when no token is explicitly marked as output
+     if (has_samplers) {
+-        std::vector<int32_t> seq_output_count(n_seq_max, 0);
+-
+-        for (const auto & tok : batch_inp.tokens) {
+-            if (!output_all && !tok.output) {
+-                continue;
++        static const bool disable_hg_lc = []() {
++            const char * e = std::getenv("ORION_DISABLE_SERVER_HOST_GAP");
++            return e != nullptr && e[0] != '\0' && e[0] != '0';
++        }();
++        if (!disable_hg_lc && batch_inp.tokens.size() == 1) {
++            const auto & tok = batch_inp.tokens[0];
++            if (output_all || tok.output) {
++                for (auto seq_id : tok.seq_ids) {
++                    if (seq_id < 0 || (uint32_t) seq_id >= n_seq_max) {
++                        continue;
++                    }
++                    auto sampler = sampling.samplers.find(seq_id);
++                    if (sampler != sampling.samplers.end() && cparams.n_outputs_max_per_seq < 1) {
++                        LLAMA_LOG_ERROR("%s: backend sampling supports at most %u outputs per sequence "
++                                "(seq_id %d had 1)\n", __func__, cparams.n_outputs_max_per_seq,
++                                seq_id);
++                        return -1;
++                    }
++                }
+             }
++        } else {
++            std::vector<int32_t> seq_output_count(n_seq_max, 0);
+ 
+-            for (auto seq_id : tok.seq_ids) {
+-                if (seq_id < 0 || (uint32_t) seq_id >= n_seq_max) {
++            for (const auto & tok : batch_inp.tokens) {
++                if (!output_all && !tok.output) {
+                     continue;
+                 }
+ 
+-                seq_output_count[seq_id]++;
+-                auto sampler = sampling.samplers.find(seq_id);
+-                if (sampler != sampling.samplers.end() &&
+-                        seq_output_count[seq_id] > (int32_t) cparams.n_outputs_max_per_seq) {
+-                    LLAMA_LOG_ERROR("%s: backend sampling supports at most %u outputs per sequence "
+-                            "(seq_id %d had %d)\n", __func__, cparams.n_outputs_max_per_seq,
+-                            seq_id, seq_output_count[seq_id]);
+-                    return -1;
++                for (auto seq_id : tok.seq_ids) {
++                    if (seq_id < 0 || (uint32_t) seq_id >= n_seq_max) {
++                        continue;
++                    }
++
++                    seq_output_count[seq_id]++;
++                    auto sampler = sampling.samplers.find(seq_id);
++                    if (sampler != sampling.samplers.end() &&
++                            seq_output_count[seq_id] > (int32_t) cparams.n_outputs_max_per_seq) {
++                        LLAMA_LOG_ERROR("%s: backend sampling supports at most %u outputs per sequence "
++                                "(seq_id %d had %d)\n", __func__, cparams.n_outputs_max_per_seq,
++                                seq_id, seq_output_count[seq_id]);
++                        return -1;
++                    }
+                 }
+             }
+         }
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index eb146f9..952caed 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -8,6 +8,7 @@
+ #include <algorithm>
+ #include <cassert>
+ #include <cmath>
++#include <cstdlib>
+ #include <cstring>
+ #include <limits>
+ #include <map>
+@@ -888,6 +889,20 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
+         return res;
+     }
+ 
++    static const bool disable_hg_kv = []() {
++        const char * e = std::getenv("ORION_DISABLE_SERVER_HOST_GAP");
++        return e != nullptr && e[0] != '\0' && e[0] != '0';
++    }();
++    if (!disable_hg_kv && ubatches.size() == 1) {
++        const auto sinfo_new = find_slot(ubatches[0], false);
++        if (sinfo_new.empty()) {
++            return {};
++        }
++        res.reserve(1);
++        res.push_back(std::move(sinfo_new));
++        return res;
++    }
++
+     struct state_t {
+         slot_info sinfo; // slot info for the ubatch
+ 
+diff --git a/tools/server/server-queue.h b/tools/server/server-queue.h
+index f9d66be..710bc2e 100644
+--- a/tools/server/server-queue.h
++++ b/tools/server/server-queue.h
+@@ -247,3 +247,9 @@ struct server_response_reader {
+ 
+     void stop();
+ };
++
++
++// Orion Bundle F: lock-free queue state probes for zero-churn decode overlap
++bool orion_server_host_gap_disabled();
++bool orion_server_queue_has_pending(const server_queue & q);
++void orion_server_queue_set_continue(const server_queue & q, bool cont);
+diff --git a/tools/server/server-queue.cpp b/tools/server/server-queue.cpp
+index 75daebb..5501b02 100644
+--- a/tools/server/server-queue.cpp
++++ b/tools/server/server-queue.cpp
+@@ -7,6 +7,66 @@
+ #include <chrono>
+ #include <thread>
+ 
++#include <atomic>
++#include <cstdlib>
++
++bool orion_server_host_gap_disabled() {
++    static const bool disabled = []() {
++        const char * e = std::getenv("ORION_DISABLE_SERVER_HOST_GAP");
++        return e != nullptr && e[0] != '\0' && e[0] != '0';
++    }();
++    return disabled;
++}
++
++namespace {
++struct orion_q_fast_entry {
++    std::atomic<const void *> q{nullptr};
++    std::atomic<bool> has_pending{true};
++    std::atomic<bool> continue_loop{false};
++};
++constexpr int ORION_Q_FAST_SLOTS = 16;
++orion_q_fast_entry g_orion_q_slots[ORION_Q_FAST_SLOTS];
++
++orion_q_fast_entry * orion_q_entry(const void * qp, bool create) {
++    for (int i = 0; i < ORION_Q_FAST_SLOTS; ++i) {
++        const void * p = g_orion_q_slots[i].q.load(std::memory_order_acquire);
++        if (p == qp) {
++            return &g_orion_q_slots[i];
++        }
++    }
++    if (!create) {
++        return nullptr;
++    }
++    for (int i = 0; i < ORION_Q_FAST_SLOTS; ++i) {
++        const void * expected = nullptr;
++        if (g_orion_q_slots[i].q.compare_exchange_strong(expected, qp, std::memory_order_acq_rel)) {
++            return &g_orion_q_slots[i];
++        }
++    }
++    return nullptr;
++}
++
++inline void orion_q_sync_pending(const void * qp, bool pending) {
++    if (auto * e = orion_q_entry(qp, false)) {
++        e->has_pending.store(pending, std::memory_order_release);
++    }
++}
++} // namespace
++
++bool orion_server_queue_has_pending(const server_queue & q) {
++    if (const auto * e = orion_q_entry(&q, false)) {
++        return e->has_pending.load(std::memory_order_acquire);
++    }
++    return true;
++}
++
++void orion_server_queue_set_continue(const server_queue & q, bool cont) {
++    if (auto * e = orion_q_entry(&q, false)) {
++        e->continue_loop.store(cont, std::memory_order_release);
++    }
++}
++
++
+ #define QUE_INF(fmt, ...) LOG_INF("que  %12.*s: " fmt, 12, __func__, __VA_ARGS__)
+ #define QUE_WRN(fmt, ...) LOG_WRN("que  %12.*s: " fmt, 12, __func__, __VA_ARGS__)
+ #define QUE_ERR(fmt, ...) LOG_ERR("que  %12.*s: " fmt, 12, __func__, __VA_ARGS__)
+@@ -26,50 +86,73 @@ static bool task_resets_idle_timer(server_task_type type) {
+ }
+ 
+ int server_queue::post(server_task && task, bool front) {
+-    std::unique_lock<std::mutex> lock(mutex_tasks);
+-    GGML_ASSERT(task.id != -1);
+-    // if this is cancel task make sure to clean up pending tasks
+-    if (task.type == SERVER_TASK_TYPE_CANCEL) {
+-        cleanup_pending_task(task.id_target);
+-    }
+-    const int  task_id     = task.id;
+-    const bool reset_timer = task_resets_idle_timer(task.type);
+-    QUE_DBG("new task, id = %d, front = %d\n", task_id, front);
+-    if (front) {
+-        queue_tasks.push_front(std::move(task));
+-    } else {
+-        queue_tasks.push_back(std::move(task));
+-    }
+-    if (reset_timer) {
+-        time_last_task = ggml_time_ms();
+-    }
+-    condition_tasks.notify_one();
+-    return task_id;
+-}
+-
+-int server_queue::post(std::vector<server_task> && tasks, bool front) {
+-    std::unique_lock<std::mutex> lock(mutex_tasks);
+-    bool reset_timer = false;
+-    for (auto & task : tasks) {
+-        if (task.id == -1) {
+-            task.id = id++;
+-        }
++    bool wake_worker = false;
++    int task_id = -1;
++    {
++        std::unique_lock<std::mutex> lock(mutex_tasks);
++        GGML_ASSERT(task.id != -1);
+         // if this is cancel task make sure to clean up pending tasks
+         if (task.type == SERVER_TASK_TYPE_CANCEL) {
+             cleanup_pending_task(task.id_target);
+         }
+-        reset_timer |= task_resets_idle_timer(task.type);
+-        QUE_DBG("new task, id = %d/%d, front = %d\n", task.id, (int) tasks.size(), front);
++        task_id = task.id;
++        const bool reset_timer = task_resets_idle_timer(task.type);
++        QUE_DBG("new task, id = %d, front = %d\n", task_id, front);
+         if (front) {
+             queue_tasks.push_front(std::move(task));
+         } else {
+             queue_tasks.push_back(std::move(task));
+         }
++        orion_q_sync_pending(this, true);
++        if (reset_timer) {
++            time_last_task = ggml_time_ms();
++        }
++        if (!orion_server_host_gap_disabled() && worker.yielding && !worker.busy) {
++            worker.busy = true;
++            wake_worker = true;
++        }
++        condition_tasks.notify_one();
+     }
+-    if (reset_timer) {
+-        time_last_task = ggml_time_ms();
++    if (wake_worker) {
++        worker.cv.notify_one();
++    }
++    return task_id;
++}
++
++int server_queue::post(std::vector<server_task> && tasks, bool front) {
++    bool wake_worker = false;
++    {
++        std::unique_lock<std::mutex> lock(mutex_tasks);
++        bool reset_timer = false;
++        for (auto & task : tasks) {
++            if (task.id == -1) {
++                task.id = id++;
++            }
++            // if this is cancel task make sure to clean up pending tasks
++            if (task.type == SERVER_TASK_TYPE_CANCEL) {
++                cleanup_pending_task(task.id_target);
++            }
++            reset_timer |= task_resets_idle_timer(task.type);
++            QUE_DBG("new task, id = %d/%d, front = %d\n", task.id, (int) tasks.size(), front);
++            if (front) {
++                queue_tasks.push_front(std::move(task));
++            } else {
++                queue_tasks.push_back(std::move(task));
++            }
++        }
++        orion_q_sync_pending(this, !queue_tasks.empty());
++        if (reset_timer) {
++            time_last_task = ggml_time_ms();
++        }
++        if (!queue_tasks.empty() && !orion_server_host_gap_disabled() && worker.yielding && !worker.busy) {
++            worker.busy = true;
++            wake_worker = true;
++        }
++        condition_tasks.notify_one();
++    }
++    if (wake_worker) {
++        worker.cv.notify_one();
+     }
+-    condition_tasks.notify_one();
+     return 0;
+ }
+ 
+@@ -77,8 +160,17 @@ void server_queue::defer(server_task && task) {
+     std::unique_lock<std::mutex> lock(mutex_tasks);
+     QUE_DBG("defer task, id = %d\n", task.id);
+     queue_tasks_deferred.push_back(std::move(task));
++    const bool wake_worker = !queue_tasks.empty() && !orion_server_host_gap_disabled() && worker.yielding && !worker.busy;
++    if (wake_worker) {
++        worker.busy = true;
++    }
++    orion_q_sync_pending(this, !queue_tasks.empty());
+     time_last_task = ggml_time_ms();
+     condition_tasks.notify_one();
++    lock.unlock();
++    if (wake_worker) {
++        worker.cv.notify_one();
++    }
+ }
+ 
+ int server_queue::get_new_id() {
+@@ -135,9 +227,20 @@ void server_queue::release_inflight() {
+ }
+ 
+ void server_queue::terminate() {
+-    std::unique_lock<std::mutex> lock(mutex_tasks);
+-    running = false;
+-    condition_tasks.notify_all();
++    bool wake_worker = false;
++    {
++        std::unique_lock<std::mutex> lock(mutex_tasks);
++        running = false;
++        orion_q_sync_pending(this, true);
++        if (!orion_server_host_gap_disabled() && worker.yielding && !worker.busy) {
++            worker.busy = true;
++            wake_worker = true;
++        }
++        condition_tasks.notify_all();
++    }
++    if (wake_worker) {
++        worker.cv.notify_one();
++    }
+ }
+ 
+ bool server_queue::process_new_tasks(bool is_yielding) {
+@@ -148,10 +251,12 @@ bool server_queue::process_new_tasks(bool is_yielding) {
+             return true;
+         }
+         if (queue_tasks.empty()) {
++            orion_q_sync_pending(this, false);
+             return false;
+         }
+         server_task task = std::move(queue_tasks.front());
+         queue_tasks.pop_front();
++        orion_q_sync_pending(this, !queue_tasks.empty());
+         lock.unlock();
+ 
+         QUE_DBG("processing task, id = %d\n", task.id);
+@@ -212,6 +317,11 @@ void server_queue::worker_loop() {
+ }
+ 
+ void server_queue::worker_stop() {
++    if (auto * e = orion_q_entry(this, false)) {
++        e->has_pending.store(true, std::memory_order_release);
++        e->continue_loop.store(false, std::memory_order_release);
++        e->q.store(nullptr, std::memory_order_release);
++    }
+     if (!worker.thread.joinable()) {
+         return;
+     }
+@@ -229,13 +339,18 @@ void server_queue::yield_to_queue(std::function<void()> && work) {
+ 
+     QUE_DBG("%s", "yielding to queue\n");
+ 
++    const bool hg_off = orion_server_host_gap_disabled();
++    bool need_wake = false;
+     {
+         std::unique_lock<std::mutex> lock(mutex_tasks);
+         GGML_ASSERT(!worker.busy && "yield_to_queue() cannot be nested");
+-        worker.busy     = true;
+         worker.yielding = true;
++        need_wake   = hg_off || !queue_tasks.empty();
++        worker.busy = need_wake;
++    }
++    if (need_wake) {
++        worker.cv.notify_one();
+     }
+-    worker.cv.notify_one();
+ 
+     // run the work on the current thread, so that all ggml compute stays on the same thread
+     std::exception_ptr exception;
+@@ -248,18 +363,23 @@ void server_queue::yield_to_queue(std::function<void()> && work) {
+     {
+         std::unique_lock<std::mutex> lock(mutex_tasks);
+ 
+-        // the yield is over, wait for the worker to finish its current task
++        // the yield is over, wait for the worker to finish if it was woken
+         worker.yielding = false;
+-        condition_tasks.notify_all();
+-        condition_tasks.wait(lock, [&]{
+-            return !worker.busy;
+-        });
++        if (worker.busy) {
++            condition_tasks.notify_all();
++            condition_tasks.wait(lock, [&]{
++                return !worker.busy;
++            });
++        }
+ 
+         // put the declined tasks back, keeping their order
+         while (!queue_tasks_unhandled.empty()) {
+             queue_tasks.push_front(std::move(queue_tasks_unhandled.back()));
+             queue_tasks_unhandled.pop_back();
+         }
++        if (!queue_tasks.empty()) {
++            orion_q_sync_pending(this, true);
++        }
+ 
+         // make sure to avoid idle timeout here
+         time_last_task = ggml_time_ms();
+@@ -291,6 +411,13 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
+     worker.yielding = false;
+     worker.thread = std::thread([this]() { worker_loop(); });
+ 
++    orion_q_fast_entry * fast_entry = orion_q_entry(this, true);
++    if (fast_entry) {
++        std::unique_lock<std::mutex> lock(mutex_tasks);
++        fast_entry->has_pending.store(!queue_tasks.empty() || !running, std::memory_order_release);
++        fast_entry->continue_loop.store(false, std::memory_order_release);
++    }
++
+     constexpr auto max_wait_time = std::chrono::seconds(1);
+     auto should_sleep = [&]() -> bool {
+         // caller must hold mutex_tasks
+@@ -301,19 +428,44 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
+         return (now - time_last_task) >= idle_sleep_ms;
+     };
+ 
++    const bool hg_off_loop = orion_server_host_gap_disabled();
++    int64_t fast_ticks = 0;
++    int64_t t_fast_base = 0;
+     while (true) {
+-        QUE_DBG("%s", "processing new tasks\n");
+-        if (process_new_tasks(false)) {
+-            break; // terminate
++        if (hg_off_loop || !fast_entry || fast_entry->has_pending.load(std::memory_order_acquire)) {
++            QUE_DBG("%s", "processing new tasks\n");
++            if (process_new_tasks(false)) {
++                break; // terminate
++            }
++        }
++
++        if (fast_entry) {
++            fast_entry->continue_loop.store(false, std::memory_order_release);
+         }
+ 
+         // all tasks in the current loop is processed, slots data is now ready
+         QUE_DBG("%s", "update slots\n");
+ 
+         // this will run the main inference process for all slots
+-        const int64_t t_update_slots = ggml_time_ms();
++        const int64_t t_update_slots = (idle_sleep_ms >= 0 || hg_off_loop) ? ggml_time_ms() : 0;
++        if (idle_sleep_ms >= 0 && fast_ticks == 0) {
++            t_fast_base = t_update_slots;
++        }
+         callback_update_slots();
+-        {
++
++        if (!hg_off_loop && fast_entry &&
++            fast_entry->continue_loop.load(std::memory_order_acquire) &&
++            !fast_entry->has_pending.load(std::memory_order_acquire)) {
++            if (idle_sleep_ms >= 0 && (++fast_ticks & 31) == 0) {
++                std::unique_lock<std::mutex> lock(mutex_tasks);
++                const int64_t now = ggml_time_ms();
++                time_last_task = std::min(now, time_last_task + (now - t_fast_base));
++                t_fast_base = now;
++            }
++            continue;
++        }
++        fast_ticks = 0;
++        if (idle_sleep_ms >= 0 || hg_off_loop) {
+             // update_slots() may take a while to finish, we need to make sure it's not counted as idle
+             // shift instead of reset, so that non-task_resets_idle_timer tasks do not delay the sleep
+             std::unique_lock<std::mutex> lock(mutex_tasks);
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 5cebaa4..d0159b7 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -415,6 +415,10 @@ struct server_slot {
+     json json_schema;
+ 
+     common_sampler_ptr smpl;
++    bool use_backend_sampling = false;
++    bool greedy_fast_eligible = false;
++    std::vector<std::pair<llama_token, int32_t>> pen_counts_buf;
++    std::vector<float> logits_copy_buf;
+ 
+     llama_token sampled; // in speculative mode, this is the last accepted token
+ 
+@@ -477,6 +481,9 @@ struct server_slot {
+         n_predict_max = -1;
+ 
+         llama_set_sampler(ctx_tgt, id, nullptr);
++        use_backend_sampling = false;
++        greedy_fast_eligible = false;
++        pen_counts_buf.clear();
+ 
+         // clear alora start
+         alora_invocation_start = -1;
+@@ -2081,9 +2088,20 @@ private:
+ 
+             // TODO: tmp until backend sampling is fully implemented
+             if (use_backend_sampling) {
+-                llama_set_sampler(ctx_tgt, slot.id, common_sampler_get(slot.smpl.get()));
++                slot.use_backend_sampling = llama_set_sampler(ctx_tgt, slot.id, common_sampler_get(slot.smpl.get()));
+             } else {
+                 llama_set_sampler(ctx_tgt, slot.id, nullptr);
++                slot.use_backend_sampling = false;
++            }
++            {
++                const llama_model * m = llama_get_model(ctx_tgt);
++                const llama_vocab * v = m ? llama_model_get_vocab(m) : nullptr;
++                int32_t n_suppress = 0;
++                if (v != nullptr) {
++                    (void) llama_vocab_get_suppress_tokens(v, &n_suppress);
++                }
++                slot.greedy_fast_eligible = (v != nullptr) &&
++                    orion_spec_can_use_greedy_fast_path(task.params.sampling, n_suppress);
+             }
+ 
+             SLT_TRC(slot, "sampler chain: %s\n", common_sampler_print(slot.smpl.get()).c_str());
+@@ -2302,27 +2320,75 @@ private:
+                 });
+             }
+         } else {
+-            std::vector<llama_token_data> cur = get_token_probabilities(ctx_tgt, idx, n_probs_request);
+-            const size_t max_probs = cur.size();
+-            const size_t n_probs = std::min(max_probs, n_probs_request);
++            const float * raw_logits = llama_get_logits_ith(ctx_tgt, idx);
++            const llama_token * sampled_ids = llama_get_sampled_candidates_ith(ctx_tgt, idx);
++            const int n_logits = llama_get_sampled_logits_count_ith(ctx_tgt, idx);
++            if (!orion_server_host_gap_disabled() && raw_logits != nullptr && sampled_ids == nullptr &&
++                n_logits > 0 && n_probs_request <= 64 && result.tok >= 0 && result.tok < n_logits) {
++                const size_t n_probs = std::min<size_t>((size_t) n_logits, n_probs_request);
++                struct top_cand { float logit; llama_token id; };
++                top_cand top[65];
++                size_t top_len = 0;
++                float max_l = -std::numeric_limits<float>::infinity();
++                float min_top = -std::numeric_limits<float>::infinity();
++                for (int i = 0; i < n_logits; ++i) {
++                    const float l = raw_logits[i];
++                    if (l > max_l) {
++                        max_l = l;
++                    }
++                    if (n_probs > 0 && (top_len < n_probs || l > min_top)) {
++                        size_t pos = top_len;
++                        while (pos > 0 && (top[pos - 1].logit < l || (top[pos - 1].logit == l && top[pos - 1].id > i))) {
++                            top[pos] = top[pos - 1];
++                            --pos;
++                        }
++                        top[pos] = top_cand{ l, (llama_token) i };
++                        if (top_len < n_probs) {
++                            ++top_len;
++                        }
++                        min_top = top[top_len - 1].logit;
++                    }
++                }
++                float cum_sum = 0.0f;
++                for (int i = 0; i < n_logits; ++i) {
++                    const float d = raw_logits[i] - max_l;
++                    if (d >= -30.0f) {
++                        cum_sum += expf(d);
++                    }
++                }
++                const float inv_sum = cum_sum > 0.0f ? (1.0f / cum_sum) : 0.0f;
++                result.prob = expf(raw_logits[result.tok] - max_l) * inv_sum;
++                result.probs.reserve(top_len);
++                for (size_t i = 0; i < top_len; ++i) {
++                    result.probs.push_back({
++                        top[i].id,
++                        common_token_to_piece(ctx_tgt, top[i].id, special),
++                        expf(top[i].logit - max_l) * inv_sum
++                    });
++                }
++            } else {
++                std::vector<llama_token_data> cur = get_token_probabilities(ctx_tgt, idx, n_probs_request);
++                const size_t max_probs = cur.size();
++                const size_t n_probs = std::min(max_probs, n_probs_request);
+ 
+-            // set probability for sampled token
+-            for (size_t i = 0; i < max_probs; i++) {
+                 // set probability for sampled token
+-                if (cur[i].id == result.tok) {
+-                    result.prob = cur[i].p;
+-                    break;
++                for (size_t i = 0; i < max_probs; i++) {
++                    // set probability for sampled token
++                    if (cur[i].id == result.tok) {
++                        result.prob = cur[i].p;
++                        break;
++                    }
+                 }
+-            }
+ 
+-            // set probability for top n_probs tokens
+-            result.probs.reserve(n_probs);
+-            for (size_t i = 0; i < n_probs; i++) {
+-                result.probs.push_back({
+-                    cur[i].id,
+-                    common_token_to_piece(ctx_tgt, cur[i].id, special),
+-                    cur[i].p
+-                });
++                // set probability for top n_probs tokens
++                result.probs.reserve(n_probs);
++                for (size_t i = 0; i < n_probs; i++) {
++                    result.probs.push_back({
++                        cur[i].id,
++                        common_token_to_piece(ctx_tgt, cur[i].id, special),
++                        cur[i].p
++                    });
++                }
+             }
+         }
+     }
+@@ -3482,11 +3548,25 @@ private:
+         return true;
+     }
+ 
+-    void iterate(std::vector<server_slot> & slots, std::function<void(server_slot &)> callback) {
+-        for (int pass = 0; pass < 2; ++pass) {
++    template <typename Func>
++    void iterate(std::vector<server_slot> & slots, Func && callback) {
++        bool has_child = false;
++        for (auto & slot : slots) {
++            if (slot.is_processing() && slot.task->is_child()) {
++                has_child = true;
++                continue;
++            }
++            try {
++                callback(slot);
++            } catch (const std::exception & e) {
++                SLT_ERR(slot, "got exception: %s\n", e.what());
++                send_error(slot, std::string("got exception: ") + e.what(), ERROR_TYPE_SERVER);
++                slot.release();
++            }
++        }
++        if (has_child) {
+             for (auto & slot : slots) {
+-                const bool is_child = slot.is_processing() && slot.task->is_child();
+-                if (is_child != (pass == 1)) {
++                if (!(slot.is_processing() && slot.task->is_child())) {
+                     continue;
+                 }
+                 try {
+@@ -3500,7 +3580,8 @@ private:
+         }
+     }
+ 
+-    void iterate(std::vector<server_slot *> & slots, std::function<void(server_slot &)> callback) {
++    template <typename Func>
++    void iterate(std::vector<server_slot *> & slots, Func && callback) {
+         for (auto & slot : slots) {
+             try {
+                 callback(*slot);
+@@ -3627,26 +3708,25 @@ private:
+         }
+ #endif
+ 
+-        // check if all slots are idle
++        const bool hg_disabled = orion_server_host_gap_disabled();
++
++        // check how many slots are actively processing
+         // a realtime slot waiting for audio has no work, the next audio control task wakes the loop
++        int n_active_slots = 0;
+         {
+-            bool all_idle = true;
+-
+             for (auto & slot : slots) {
+                 if (slot.is_processing() && !slot.audio_wait) {
+-                    all_idle = false;
+-                    break;
++                    n_active_slots++;
+                 }
+             }
+ 
+-            if (all_idle) {
++            if (n_active_slots == 0) {
+                 SRV_TRC("%s", "all slots are idle\n");
+ 
+                 metrics_flush_idle();
+ 
+                 return; // skip further processing
+-
+-            } else {
++            } else if (hg_disabled) {
+                 SRV_DBG("%s", "posting NEXT_RESPONSE\n");
+ 
+                 server_task task(SERVER_TASK_TYPE_NEXT_RESPONSE);
+@@ -3736,6 +3816,55 @@ private:
+                 break; // stop any further processing
+             }
+ 
++            const bool is_last_chunk = (off_next == batch.size());
++            const bool can_pipeline_plain =
++                !hg_disabled &&
++                is_last_chunk &&
++                n_active_slots == 1 &&
++                batch.slot_batched != nullptr &&
++                batch.alora_scale <= 0.0f &&
++                !batch.slot_batched->can_speculate() &&
++                (batch.slot_batched->state == SLOT_STATE_GENERATING || batch.slot_batched->state == SLOT_STATE_DONE_PROMPT) &&
++                batch.slot_batched->task &&
++                batch.slot_batched->task->type != SERVER_TASK_TYPE_EMBEDDING &&
++                batch.slot_batched->task->type != SERVER_TASK_TYPE_RERANK &&
++                batch.slot_batched->task->type != SERVER_TASK_TYPE_DECISION &&
++                batch.slot_batched->task->need_sampling() &&
++                batch.slot_batched->i_batch >= off && batch.slot_batched->i_batch < off + n_tokens;
++
++            const bool can_pipeline_spec =
++                !hg_disabled &&
++                is_last_chunk &&
++                n_active_slots == 1 &&
++                batch.slot_batched != nullptr &&
++                batch.alora_scale <= 0.0f &&
++                batch.slot_batched->can_speculate() &&
++                batch.slot_batched->state == SLOT_STATE_GENERATING &&
++                !batch.slot_batched->spec_draft.empty() &&
++                !batch.slot_batched->spec_i_batch.empty();
++
++            if (can_pipeline_plain) {
++                try {
++                    scoped_timer t(t_post_decode, n_post_decode);
++                    run_plain_pipelined_decode(*batch.slot_batched, batch.slot_batched->i_batch - off);
++                } catch (const std::exception & e) {
++                    SRV_ERR("run_plain_pipelined_decode() failed: %s\n", e.what());
++                    abort_all_slots("post_decode() failed: " + std::string(e.what()));
++                }
++                break;
++            }
++
++            if (can_pipeline_spec) {
++                try {
++                    scoped_timer t(t_post_decode, n_post_decode);
++                    run_spec_pipelined_decode(*batch.slot_batched);
++                } catch (const std::exception & e) {
++                    SRV_ERR("run_spec_pipelined_decode() failed: %s\n", e.what());
++                    abort_all_slots("post_decode() failed: " + std::string(e.what()));
++                }
++                break;
++            }
++
+             try {
+                 scoped_timer t(t_post_decode, n_post_decode);
+                 post_decode(n_tokens, off);
+@@ -3745,6 +3874,19 @@ private:
+                 break; // stop any further processing
+             }
+         }
++
++        if (!hg_disabled) {
++            bool any_active = false;
++            for (const auto & slot : slots) {
++                if (slot.is_processing() && !slot.audio_wait) {
++                    any_active = true;
++                    break;
++                }
++            }
++            if (any_active) {
++                orion_server_queue_set_continue(queue_tasks, true);
++            }
++        }
+     }
+ 
+     // realtime conversations (SERVER_TASK_TYPE_REALTIME) drive their own decode loop, see server_realtime_slot
+@@ -5063,6 +5205,400 @@ private:
+         return true;
+     }
+ 
++    bool accept_special_token(const server_slot & slot, llama_token token) const {
++        return params_base.special ||
++            slot.task->params.sampling.preserved_tokens.find(token) != slot.task->params.sampling.preserved_tokens.end();
++    }
++
++    llama_token sample_slot_token(server_slot & slot, int tok_idx) {
++        scoped_timer timer(t_sampl, n_sampl);
++        static const bool w4_host_gap_opt = !orion_spec_w4_host_gap_opt_disabled();
++        static const bool srv_hg_opt      = !orion_server_host_gap_disabled();
++
++        if (srv_hg_opt && slot.use_backend_sampling) {
++            llama_token id = llama_get_sampled_token_ith(slot.ctx_tgt, tok_idx);
++            if (id != LLAMA_TOKEN_NULL) {
++                return id;
++            }
++        }
++        if (w4_host_gap_opt && slot.greedy_fast_eligible &&
++            orion_w4_slot_can_greedy_fast(slot.ctx_tgt, slot.task->params.sampling, tok_idx)) {
++            const float * logits = llama_get_logits_ith(slot.ctx_tgt, tok_idx);
++            GGML_ASSERT(logits != nullptr);
++            slot.pen_counts_buf.clear();
++            return orion_w5_greedy_argmax_for_sampler(
++                    slot.smpl.get(), logits, llama_vocab_n_tokens(vocab), slot.pen_counts_buf);
++        }
++        return common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx);
++    }
++
++    void run_plain_pipelined_decode(server_slot & slot, int initial_tok_idx) {
++        if (slot.state == SLOT_STATE_DONE_PROMPT) {
++            slot.state = SLOT_STATE_GENERATING;
++        }
++        int tok_idx = initial_tok_idx;
++
++        while (true) {
++            const llama_token id = sample_slot_token(slot, tok_idx);
++            slot.i_batch = -1;
++
++            common_sampler_accept(slot.smpl.get(), id, true);
++
++            const int64_t t_now = ggml_time_us();
++            slot.stats.n_gen += 1;
++            if (slot.stats.n_gen == 1) {
++                slot.stats.update_prompt_last();
++                slot.t_print_last = t_now;
++                slot.n_gen_last = 0;
++            }
++            slot.stats.update_gen_last();
++
++            const int n_probs_req = slot.task->params.sampling.n_probs;
++            const bool can_pipeline_next =
++                !llama_vocab_is_eog(vocab, id) &&
++                (slot.n_predict_max < 0 || (int32_t) slot.stats.n_gen < slot.n_predict_max) &&
++                (slot.prompt.n_tokens() + 4 < slot.n_ctx) &&
++                slot.task->params.antiprompt.empty() &&
++                slot.task->params.n_indent <= 0 &&
++                slot.task->params.t_max_predict_ms <= 0 &&
++                n_probs_req == 0 &&
++                slot.inp_embd.empty() &&
++                !slot.prompt.tokens.has_mtmd &&
++                !slot.audio_stream &&
++                !orion_server_queue_has_pending(queue_tasks);
++
++            bool submitted_next = false;
++            if (can_pipeline_next) {
++                const int32_t prev_n_tokens = slot.prompt.n_tokens();
++                slot.sampled = id;
++                batch.clear();
++                batch.slot_batched = &slot;
++                slot.i_batch = 0;
++                batch.add(slot.id, id, slot.prompt.tokens.pos_next(), true, false);
++                slot.prompt.tokens.push_back(id);
++                batch.render(0, 1);
++
++                metrics_pre_decode();
++                const int ret_next = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
++                if (ret_next == 0) {
++                    submitted_next = true;
++                } else {
++                    slot.prompt.tokens.keep_first(prev_n_tokens);
++                    slot.i_batch = -1;
++                    batch.clear();
++                }
++            }
++
++            completion_token_output result;
++            result.tok          = id;
++            result.text_to_send = common_token_to_piece(slot.ctx_tgt, result.tok, accept_special_token(slot, result.tok));
++            result.prob         = 1.0f;
++
++            if (n_probs_req > 0) {
++                populate_token_probs(
++                        slot, result, slot.task->params.post_sampling_probs, params_base.special, tok_idx);
++            }
++
++            if (!process_token(result, slot)) {
++                GGML_ASSERT(!submitted_next);
++                slot.print_timings();
++                send_final_response(slot);
++                slot.release();
++                return;
++            }
++
++            slot.print_timings_tg();
++
++            if (!submitted_next) {
++                return;
++            }
++
++            queue_tasks.yield_to_queue([&]() {
++                llama_synchronize(ctx_tgt);
++            });
++            metrics_post_decode(0, 1, true);
++            tok_idx = 0;
++        }
++    }
++
++    void run_spec_pipelined_decode(server_slot & slot) {
++        while (true) {
++            const size_t n_draft = slot.spec_draft.size();
++            GGML_ASSERT(n_draft > 0);
++
++            auto spec_i_batch = std::move(slot.spec_i_batch);
++            const auto rb_plan = slot.spec_rb_plan.valid
++                ? slot.spec_rb_plan
++                : compute_spec_rollback_plan(slot, n_draft);
++            slot.spec_rb_plan = {};
++            const bool use_ckpt_dft    = rb_plan.use_ckpt_dft;
++            const bool use_ckpt_replay = rb_plan.use_ckpt_replay;
++
++            {
++                static const bool w4_host_gap_opt = !orion_spec_w4_host_gap_opt_disabled();
++                common_sampler_ptr smpl_save(
++                        orion_spec_need_sampler_save(use_ckpt_replay, w4_host_gap_opt)
++                            ? common_sampler_clone(slot.smpl.get())
++                            : nullptr);
++
++                GGML_ASSERT(spec_i_batch.size() == n_draft + 1);
++                GGML_ASSERT(slot.spec_draft_q.empty() || (slot.spec_draft_q.size() == slot.spec_draft.size()));
++                const auto & synth_probs = common_speculative_get_synth_probs(spec.get());
++                const bool use_rejection = slot.use_spec_rejection() && !slot.spec_draft_q.empty();
++
++                std::vector<llama_token> accepted;
++                if (!synth_probs.empty()) {
++                    accepted = server_sample_and_accept_synth(
++                            slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft,
++                            synth_probs, slot.spec_synth_rng, slot.spec_is_replay);
++                } else if (slot.spec_is_replay && slot.use_spec_rejection()) {
++                    accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
++                } else if (use_rejection) {
++                    accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_draft_q);
++                } else if (w4_host_gap_opt && slot.greedy_fast_eligible &&
++                           orion_w4_slot_can_greedy_fast(slot.ctx_tgt, slot.task->params.sampling, spec_i_batch[0])) {
++                    accepted = orion_w4_greedy_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
++                } else {
++                    accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
++                }
++
++                GGML_ASSERT(accepted.size() >= 1);
++                const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
++
++                if (n_rollback > 0 && use_ckpt_replay) {
++                    slot.spec_is_replay = true;
++                    slot.spec_draft = std::move(accepted);
++                    const auto & ckpt = slot.spec_ckpt;
++                    const bool ok_load_tgt = ckpt.load_tgt(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
++                    GGML_ASSERT(ok_load_tgt);
++                    if (slot.ctx_dft) {
++                        const bool ok_load_dft = ckpt.load_dft(slot.ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
++                        GGML_ASSERT(ok_load_dft);
++                    }
++                    slot.mem.seq_rm(slot.id, ckpt.pos_max + 1, -1);
++                    slot.prompt.tokens.keep_first(ckpt.n_tokens);
++                    GGML_ASSERT(smpl_save != nullptr);
++                    common_sampler_copy(smpl_save.get(), slot.smpl.get());
++                    return;
++                }
++
++                common_speculative_accept(spec.get(), slot.id, accepted.size() - 1);
++                slot.spec_draft = std::move(accepted);
++
++                auto ids = std::move(slot.spec_draft);
++                size_t n_accepted = ids.size() - 1;
++                if (slot.spec_is_replay && n_accepted > 0) {
++                    n_accepted--;
++                }
++                slot.spec_is_replay = false;
++                slot.stats.update_gen_last();
++                slot.stats.n_draft_accepted += n_accepted;
++                slot.stats.n_draft_verif_steps += 1;
++
++                auto & n_accepted_per_pos = slot.n_accepted_per_pos;
++                if (n_accepted_per_pos.empty()) {
++                    n_accepted_per_pos.resize(common_speculative_n_max(spec.get()), 0);
++                }
++                for (size_t i = 0; i < n_accepted && i < n_accepted_per_pos.size(); ++i) {
++                    n_accepted_per_pos[i]++;
++                }
++
++                slot.prompt.tokens.keep_first(slot.prompt.n_tokens() - n_draft);
++                slot.prompt.tokens.insert({ids.begin(), ids.end() - 1});
++                slot.sampled = ids.back();
++
++                const bool need_dft_reval = n_rollback > 0 && use_ckpt_dft;
++                if (need_dft_reval) {
++                    if (!llama_memory_seq_rm(llama_get_memory(slot.ctx_tgt), slot.id, slot.prompt.tokens.pos_next(), -1)) {
++                        GGML_ABORT("failed to remove target sequence %d with p0=%d, p1=-1\n", slot.id, slot.prompt.tokens.pos_next());
++                    }
++                    const auto & ckpt = slot.spec_ckpt;
++                    GGML_ASSERT(!ckpt.data_dft.empty());
++                    const bool ok_load_dft = ckpt.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
++                    GGML_ASSERT(ok_load_dft);
++                    if (!llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, ckpt.pos_max + 1, -1)) {
++                        GGML_ABORT("failed to remove draft sequence %d with p0=%d, p1=-1\n", slot.id, ckpt.pos_max + 1);
++                    }
++                    const int32_t n_batch_dft = std::max<int32_t>(1, llama_n_batch(ctx_dft));
++                    common_batch dft_batch(ctx_dft);
++                    const int64_t n_reval = (int64_t) slot.prompt.n_tokens() - ckpt.n_tokens;
++                    GGML_ASSERT(n_reval >= 1);
++                    llama_pos pos = slot.prompt.tokens.pos_next(ckpt.n_tokens);
++                    for (int64_t k = 0; k < n_reval; ++k) {
++                        const llama_token tok = slot.prompt.tokens[ckpt.n_tokens + k];
++                        GGML_ASSERT(tok != LLAMA_TOKEN_NULL);
++                        dft_batch.add(tok, pos++, slot.id, false);
++                        if (dft_batch.size() >= n_batch_dft || k + 1 == n_reval) {
++                            dft_batch.tokens.back().output = true;
++                            const int ret_dft = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, dft_batch.get());
++                            dft_batch.clear();
++                            if (ret_dft != 0) {
++                                send_error(slot, "failed to re-evaluate draft context after speculative rollback", ERROR_TYPE_SERVER);
++                                slot.release();
++                                return;
++                            }
++                        }
++                    }
++                } else {
++                    slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
++                }
++
++                // Match Pass 3's post-emit n_gen state before computing n_draft_max / n_remaining()
++                bool any_eog = false;
++                for (const llama_token tok : ids) {
++                    if (llama_vocab_is_eog(vocab, tok)) {
++                        any_eog = true;
++                        break;
++                    }
++                }
++                const auto saved_n_gen = slot.stats.n_gen;
++                slot.stats.n_gen = saved_n_gen + ids.size();
++                const int n_draft_max = slot.get_n_draft_max();
++                const bool can_pipeline_next =
++                    !any_eog &&
++                    n_draft_max > 0 &&
++                    (slot.n_predict_max < 0 || (int32_t) slot.stats.n_gen < slot.n_predict_max) &&
++                    (slot.prompt.n_tokens() + n_draft_max + 4 < slot.n_ctx) &&
++                    slot.task->params.antiprompt.empty() &&
++                    slot.task->params.n_indent <= 0 &&
++                    slot.task->params.t_max_predict_ms <= 0 &&
++                    slot.task->params.sampling.n_probs == 0 &&
++                    slot.inp_embd.empty() &&
++                    !slot.prompt.tokens.has_mtmd &&
++                    !slot.audio_stream &&
++                    !orion_server_queue_has_pending(queue_tasks);
++                slot.stats.n_gen = saved_n_gen;
++
++                bool submitted_next = false;
++                if (can_pipeline_next) {
++                    const int32_t prev_n_tokens = slot.prompt.n_tokens();
++                    common_speculative_get_draft_params(spec.get(), slot.id).drafting = false;
++                    slot.spec_draft_q.clear();
++                    slot.spec_ckpt.update_pos(
++                            slot.prompt.n_tokens(),
++                            llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id),
++                            llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id));
++                    const bool use_ckpt_dft_next =
++                        ctx_dft != nullptr &&
++                        (ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
++                         ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS);
++                    if (use_ckpt_dft_next) {
++                        slot.spec_ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
++                    } else {
++                        slot.spec_ckpt.clear_dft();
++                    }
++                    const llama_tokens * prompt_ptr = &slot.prompt.tokens.get_tokens();
++                    const bool spec_reject = slot.use_spec_rejection();
++                    common_speculative_get_draft_params(spec.get(), slot.id) = {
++                        true, n_draft_max, slot.prompt.tokens.pos_next(), slot.sampled,
++                        prompt_ptr, &slot.spec_draft,
++                        spec_reject ? &slot.spec_draft_q : nullptr,
++                        slot.task->params.sampling.temp, slot.task->params.sampling.seed,
++                    };
++                    if (ctx_dft && !common_speculative_w14_lora_draft_disabled() && !params_base.speculative.draft.lora_adapters.empty()) {
++                        common_set_adapter_lora(ctx_dft, slot.lora_draft);
++                    }
++                    queue_tasks.yield_to_queue([&]() {
++                        common_speculative_draft(spec.get());
++                    });
++
++                    auto & draft = slot.spec_draft;
++                    auto & ckpt  = slot.spec_ckpt;
++                    slot.stats.n_draft_tokens += draft.size();
++                    if (ctx_dft) {
++                        if (use_ckpt_dft_next) {
++                            const bool ok_load_dft = ckpt.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
++                            GGML_ASSERT(ok_load_dft);
++                        }
++                        if (!llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, ckpt.pos_max + 1, -1)) {
++                            GGML_ABORT("failed to remove sequence %d\n", slot.id);
++                        }
++                    }
++                    if (!draft.empty()) {
++                        slot.spec_rb_plan = compute_spec_rollback_plan(slot, draft.size());
++                        if (slot.spec_rb_plan.use_ckpt_replay &&
++                            (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
++                             ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS)) {
++                            ckpt.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
++                        } else {
++                            ckpt.clear_tgt();
++                        }
++                    } else {
++                        slot.spec_rb_plan = {};
++                    }
++
++                    if (!draft.empty() && (int32_t)(draft.size() + 1) <= (int32_t) llama_n_batch(ctx_tgt)) {
++                        batch.clear();
++                        batch.slot_batched = &slot;
++                        slot.handle_last_sampled_token(batch);
++                        batch.render(0, batch.size());
++
++                        struct w8_async_guard_t {
++                            common_speculative * s = nullptr;
++                            ~w8_async_guard_t() { if (s) common_speculative_cancel_async(s); }
++                            void disarm() { s = nullptr; }
++                        } w8g;
++                        common_speculative_arm_async(spec.get(), batch.view);
++                        w8g.s = spec.get();
++
++                        metrics_pre_decode();
++                        const int ret_tgt = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
++                        if (ret_tgt == 0) {
++                            w8g.disarm();
++                            submitted_next = true;
++                        } else {
++                            w8g.disarm();
++                            common_speculative_cancel_async(spec.get());
++                            slot.prompt.tokens.keep_first(prev_n_tokens);
++                            slot.spec_i_batch.clear();
++                            batch.clear();
++                        }
++                    }
++                }
++
++                // Pass 3: emit accepted tokens in parallel behind next GPU verify (if submitted)
++                const llama_token saved_sampled = slot.sampled;
++                for (size_t i = 0; i < ids.size(); ++i) {
++                    completion_token_output result;
++                    result.tok          = ids[i];
++                    result.text_to_send = common_token_to_piece(slot.ctx_tgt, result.tok, accept_special_token(slot, result.tok));
++                    result.prob         = 1.0f;
++                    if (slot.task->params.sampling.n_probs > 0 && !slot.task->params.post_sampling_probs) {
++                        populate_token_probs(slot, result, false, params_base.special, spec_i_batch[i]);
++                    }
++                    slot.stats.n_gen += 1;
++                    if (!process_token(result, slot)) {
++                        GGML_ASSERT(!submitted_next);
++                        slot.print_timings();
++                        send_final_response(slot);
++                        slot.release();
++                        return;
++                    }
++                }
++                if (submitted_next) {
++                    slot.sampled = saved_sampled;
++                }
++                slot.print_timings_tg();
++
++                if (!submitted_next) {
++                    return;
++                }
++
++                queue_tasks.yield_to_queue([&]() {
++                    llama_synchronize(ctx_tgt);
++                });
++                metrics_post_decode(0, batch.view.size(), true);
++                bool ok_spec = true;
++                queue_tasks.yield_to_queue([&]() {
++                    ok_spec = common_speculative_process(spec.get(), batch.view);
++                });
++                if (!ok_spec) {
++                    throw std::runtime_error("failed to process speculative batch");
++                }
++            }
++        }
++    }
++
+     void post_decode(int32_t n_batch_tokens, int32_t off) {
+         // for checking if a given batch index is inside the current sub-batch
+         auto is_inside_view = [&](int32_t idx) {
+@@ -5079,10 +5615,7 @@ private:
+             }
+         });
+ 
+-        auto accept_special_token = [&](server_slot & slot, llama_token token) {
+-            return params_base.special ||
+-                slot.task->params.sampling.preserved_tokens.find(token) != slot.task->params.sampling.preserved_tokens.end();
+-        };
++
+ 
+         iterate(slots, [&](server_slot & slot) {
+             // optionally send prompt processing progress
+@@ -5139,21 +5672,7 @@ private:
+             // shifted according to the current sub-batch
+             const int tok_idx = slot.i_batch - off;
+ 
+-            llama_token id;
+-            {
+-                scoped_timer timer(t_sampl, n_sampl);
+-                static const bool w4_host_gap_opt = !orion_spec_w4_host_gap_opt_disabled();
+-                if (w4_host_gap_opt && orion_w4_slot_can_greedy_fast(slot.ctx_tgt, slot.task->params.sampling, tok_idx)) {
+-                    llama_synchronize(slot.ctx_tgt);
+-                    const float * logits = llama_get_logits_ith(slot.ctx_tgt, tok_idx);
+-                    GGML_ASSERT(logits != nullptr);
+-                    std::vector<std::pair<llama_token, int32_t>> pen_counts;
+-                    id = orion_w5_greedy_argmax_for_sampler(
+-                            slot.smpl.get(), logits, llama_vocab_n_tokens(llama_model_get_vocab(model_tgt)), pen_counts);
+-                } else {
+-                    id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx);
+-                }
+-            }
++            const llama_token id = sample_slot_token(slot, tok_idx);
+ 
+             slot.i_batch = -1;
+ 
+@@ -5262,7 +5781,7 @@ private:
+                     accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
+                 } else if (use_rejection) {
+                     accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_draft_q);
+-                } else if (w4_host_gap_opt && orion_w4_slot_can_greedy_fast(slot.ctx_tgt, slot.task->params.sampling, spec_i_batch[0])) {
++                } else if (w4_host_gap_opt && slot.greedy_fast_eligible && orion_w4_slot_can_greedy_fast(slot.ctx_tgt, slot.task->params.sampling, spec_i_batch[0])) {
+                     accepted = orion_w4_greedy_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
+                 } else {
+                     accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);

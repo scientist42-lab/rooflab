@@ -1,0 +1,483 @@
+{
+  "wave": "4D",
+  "patch_id": "11_wave4d_qwen_gdn_superfusion",
+  "patch_file": "11_wave4d_qwen_gdn_superfusion.patch",
+  "patch_sha256": "a18463cc99ebfbc8226c30db61e44185d1a4ae5f184f13bb425845586b2f3286",
+  "patch_bytes": 218867,
+  "patch_lines": 4457,
+  "base_commit": "e300919",
+  "applied_stack_prerequisite": "00..08 + 09 + 10 (commutes cleanly with 09 and 10)",
+  "kill_switch_env": "ORION_DISABLE_QWEN35_W4D=1",
+  "arch_guard": "GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_AMPERE && cc < GGML_CUDA_CC_RUBIN",
+  "hardware_tested": {
+    "gpu": "NVIDIA GeForce RTX 3090",
+    "sm": "sm_86",
+    "sms": 82,
+    "l2_mib": 6.0,
+    "measured_stream_gbps": 879.69,
+    "tdp_w": 300,
+    "env_flags": [
+      "ORION_DISABLE_R2_SM86=1"
+    ]
+  },
+  "files_modified": [
+    "ggml/src/ggml-cuda/gated_delta_net.cu",
+    "ggml/src/ggml-cuda/gated_delta_net.cuh",
+    "ggml/src/ggml-cuda/ggml-cuda.cu",
+    "ggml/src/ggml-cuda/soa32-qwen.cu",
+    "ggml/src/ggml-cuda/soa32-qwen.cuh",
+    "ggml/src/ggml-cuda/topk-moe.cu",
+    "ggml/src/ggml-cuda/topk-moe.cuh"
+  ],
+  "apply_checks": {
+    "apply_live_whitespace_error": true,
+    "forward_reverse_apply": true,
+    "commutes_with_09_and_10": true
+  },
+  "ptxas_4arch_spill_audit": {
+    "arches": [
+      "sm_80",
+      "sm_86",
+      "sm_89",
+      "sm_90"
+    ],
+    "translation_units": [
+      "soa32-qwen.cu",
+      "topk-moe.cu",
+      "gated_delta_net.cu"
+    ],
+    "own_entries_per_arch": {
+      "soa32-qwen.cu": 162,
+      "topk-moe.cu": 2,
+      "gated_delta_net.cu": 2
+    },
+    "total_own_entries_audited": 664,
+    "stack_frame_nonzero_count": 0,
+    "spill_stores_nonzero_count": 0,
+    "spill_loads_nonzero_count": 0,
+    "gate_pass": true
+  },
+  "targeted_test_backend_ops_cuda0": {
+    "MUL_MAT": {
+      "passed": 2819,
+      "total": 2819,
+      "rc": 0
+    },
+    "MUL_MAT_ID": {
+      "passed": 1077,
+      "total": 1077,
+      "rc": 0
+    },
+    "SSM_CONV": {
+      "passed": 75,
+      "total": 75,
+      "rc": 0
+    },
+    "GET_ROWS": {
+      "passed": 228,
+      "total": 228,
+      "rc": 0
+    },
+    "ROPE": {
+      "passed": 514,
+      "total": 514,
+      "rc": 0
+    },
+    "SET_ROWS": {
+      "passed": 191,
+      "total": 191,
+      "rc": 0
+    },
+    "SWIGLU": {
+      "passed": 36,
+      "total": 36,
+      "rc": 0
+    },
+    "GATED_DELTA_NET": {
+      "passed": 82,
+      "total": 84,
+      "rc": 1,
+      "orion_regressions": 0,
+      "note": "Exact 2 known upstream v_repeat=3 K=5 failures identical to stock e300919"
+    },
+    "total_passed": 4940,
+    "total_tests": 4942,
+    "orion_regressions_count": 0
+  },
+  "decode_launch_reduction": {
+    "model": "Qwen3.8-35B-A3B-IQ3_M.gguf",
+    "ops_per_token_before_w4d": 950,
+    "ops_per_token_after_w4d": 334,
+    "reduction_pct": 64.8,
+    "slices_firing": {
+      "gdn_super_b1_f32": "30/30 GDN layers (35B), 48/48 GDN layers (27B)",
+      "gdn_proj_qkvz_ab": "30/30 GDN layers (35B), 47/48 GDN layers (27B)",
+      "router_gemv256_topk256": "40/40 MoE layers (35B)",
+      "moe_iq3s_swiglu_q8_and_down_fast9w": "40/40 MoE layers (Qwen3.8-35B)",
+      "attn_proj_kv_b1": "10/10 full-attn layers (35B), 16/16 full-attn layers (27B)",
+      "qkv_imrope_prep_b1": "10/10 full-attn layers (35B), 16/16 full-attn layers (27B) [F16 & Q8_0 KV]",
+      "dense_ffn_mixed_q8_and_q80_gemv": "Mixed-type dense FFN layers on Qwen3.8-27B + Q8_0 projections on Qwen3.6-35B"
+    }
+  },
+  "abba_benchmarks": {
+    "qwen38_35b": {
+      "model": "Qwen3.8-35B-A3B-IQ3_M.gguf",
+      "sequence": [
+        "OFF",
+        "ON",
+        "ON",
+        "OFF"
+      ],
+      "summary": {
+        "pp512": {
+          "off_mean": 4896.14,
+          "on_mean": 4895.58,
+          "delta_tps": -0.56,
+          "delta_pct": -0.01,
+          "off_runs": [
+            4897.28,
+            4895.0
+          ],
+          "on_runs": [
+            4892.43,
+            4898.73
+          ]
+        },
+        "pp7": {
+          "off_mean": 660.74,
+          "on_mean": 659.71,
+          "delta_tps": -1.03,
+          "delta_pct": -0.16,
+          "off_runs": [
+            654.48,
+            667.0
+          ],
+          "on_runs": [
+            662.65,
+            656.77
+          ]
+        },
+        "tg128": {
+          "off_mean": 244.95,
+          "on_mean": 276.71,
+          "delta_tps": 31.76,
+          "delta_pct": 12.96,
+          "off_runs": [
+            241.17,
+            248.73
+          ],
+          "on_runs": [
+            276.23,
+            277.18
+          ]
+        }
+      },
+      "telemetry_summary": {
+        "sm_mhz_min": 1950.0,
+        "sm_mhz_max": 1950.0,
+        "mem_mhz": 10001.0,
+        "temp_c_min": 40.0,
+        "temp_c_max": 43.0,
+        "power_w_max": 257.48
+      }
+    },
+    "qwen36_35b": {
+      "model": "Qwen3.6-35B-A3B-UD-IQ4_XS.gguf",
+      "sequence": [
+        "OFF",
+        "ON",
+        "ON",
+        "OFF"
+      ],
+      "summary": {
+        "pp512": {
+          "off_mean": 5093.26,
+          "on_mean": 5083.85,
+          "delta_tps": -9.41,
+          "delta_pct": -0.18,
+          "off_runs": [
+            5095.74,
+            5090.79
+          ],
+          "on_runs": [
+            5090.61,
+            5077.09
+          ]
+        },
+        "pp7": {
+          "off_mean": 665.23,
+          "on_mean": 658.97,
+          "delta_tps": -6.26,
+          "delta_pct": -0.94,
+          "off_runs": [
+            661.48,
+            668.98
+          ],
+          "on_runs": [
+            649.68,
+            668.27
+          ]
+        },
+        "tg128": {
+          "off_mean": 191.33,
+          "on_mean": 214.4,
+          "delta_tps": 23.07,
+          "delta_pct": 12.05,
+          "off_runs": [
+            190.95,
+            191.72
+          ],
+          "on_runs": [
+            212.78,
+            216.02
+          ]
+        }
+      },
+      "telemetry_summary": {
+        "sm_mhz_min": 1935.0,
+        "sm_mhz_max": 1950.0,
+        "mem_mhz": 10001.0,
+        "temp_c_min": 44.0,
+        "temp_c_max": 46.0,
+        "power_w_max": 247.53
+      }
+    },
+    "qwen38_27b": {
+      "model": "Qwen3.8-27B-UD-Q4_K_XL.gguf",
+      "sequence": [
+        "OFF",
+        "ON",
+        "ON",
+        "OFF"
+      ],
+      "summary": {
+        "pp512": {
+          "off_mean": 1540.58,
+          "on_mean": 1535.47,
+          "delta_tps": -5.11,
+          "delta_pct": -0.33,
+          "off_runs": [
+            1542.85,
+            1538.31
+          ],
+          "on_runs": [
+            1529.51,
+            1541.43
+          ]
+        },
+        "pp7": {
+          "off_mean": 254.09,
+          "on_mean": 254.31,
+          "delta_tps": 0.23,
+          "delta_pct": 0.09,
+          "off_runs": [
+            252.93,
+            255.24
+          ],
+          "on_runs": [
+            254.23,
+            254.4
+          ]
+        },
+        "tg128": {
+          "off_mean": 45.08,
+          "on_mean": 46.41,
+          "delta_tps": 1.33,
+          "delta_pct": 2.94,
+          "off_runs": [
+            45.15,
+            45.01
+          ],
+          "on_runs": [
+            46.43,
+            46.38
+          ]
+        }
+      },
+      "telemetry_summary": {
+        "sm_mhz_min": 1965.0,
+        "sm_mhz_max": 1965.0,
+        "mem_mhz": 10001.0,
+        "temp_c_min": 48.0,
+        "temp_c_max": 52.0,
+        "power_w_max": 253.67
+      }
+    },
+    "gemma4_26b_nonreg": {
+      "model": "gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf",
+      "sequence": [
+        "OFF",
+        "ON"
+      ],
+      "summary": {
+        "pp512": {
+          "off_mean": 4753.87,
+          "on_mean": 6554.86,
+          "delta_tps": 1800.99,
+          "delta_pct": 37.88,
+          "off_runs": [
+            4753.87
+          ],
+          "on_runs": [
+            6554.86
+          ]
+        },
+        "tg128": {
+          "off_mean": 271.38,
+          "on_mean": 273.74,
+          "delta_tps": 2.36,
+          "delta_pct": 0.87,
+          "off_runs": [
+            271.38
+          ],
+          "on_runs": [
+            273.74
+          ]
+        }
+      },
+      "telemetry_summary": {
+        "sm_mhz_min": 1965.0,
+        "sm_mhz_max": 1965.0,
+        "mem_mhz": 10001.0,
+        "temp_c_min": 50.0,
+        "temp_c_max": 51.0,
+        "power_w_max": 257.57
+      }
+    }
+  },
+  "live_server_parity_kld": {
+    "qwen38_35b_f16": {
+      "model": "Qwen3.8-35B-A3B-IQ3_M.gguf",
+      "kv_cache": "F16",
+      "exact_prompts": "2/2",
+      "prefix_tokens": "64/64",
+      "any_nan": false,
+      "vmswap_off_kb": 0,
+      "vmswap_on_kb": 0,
+      "vram_off_mib": 15068.0,
+      "vram_on_mib": 15068.0,
+      "prompts": [
+        {
+          "exact_match": true,
+          "prefix_match": 32,
+          "n_tokens": 32,
+          "step0_kld": 0.0,
+          "mean_prefix_kld": 0.0006911,
+          "max_prefix_kld": 0.0062415,
+          "off_tps": 147.17,
+          "on_tps": 154.53
+        },
+        {
+          "exact_match": true,
+          "prefix_match": 32,
+          "n_tokens": 32,
+          "step0_kld": 0.0,
+          "mean_prefix_kld": 0.0004645,
+          "max_prefix_kld": 0.0050875,
+          "off_tps": 159.46,
+          "on_tps": 170.52
+        }
+      ]
+    },
+    "qwen36_35b_f16": {
+      "model": "Qwen3.6-35B-A3B-UD-IQ4_XS.gguf",
+      "kv_cache": "F16",
+      "exact_prompts": "2/2",
+      "prefix_tokens": "64/64",
+      "any_nan": false,
+      "vmswap_off_kb": 0,
+      "vmswap_on_kb": 0,
+      "vram_off_mib": 16952.0,
+      "vram_on_mib": 16950.0,
+      "prompts": [
+        {
+          "exact_match": true,
+          "prefix_match": 32,
+          "n_tokens": 32,
+          "step0_kld": 0.0,
+          "mean_prefix_kld": 0.0010213,
+          "max_prefix_kld": 0.0175786,
+          "off_tps": 125.08,
+          "on_tps": 127.17
+        },
+        {
+          "exact_match": true,
+          "prefix_match": 32,
+          "n_tokens": 32,
+          "step0_kld": 0.0,
+          "mean_prefix_kld": 0.0002746,
+          "max_prefix_kld": 0.0035175,
+          "off_tps": 135.11,
+          "on_tps": 134.46
+        }
+      ]
+    },
+    "qwen36_35b_q8_0": {
+      "model": "Qwen3.6-35B-A3B-UD-IQ4_XS.gguf",
+      "kv_cache": "Q8_0",
+      "exact_prompts": "1/2",
+      "prefix_tokens": "46/64",
+      "any_nan": false,
+      "vmswap_off_kb": 0,
+      "vmswap_on_kb": 0,
+      "vram_off_mib": 16940.0,
+      "vram_on_mib": 16938.0,
+      "prompts": [
+        {
+          "exact_match": true,
+          "prefix_match": 32,
+          "n_tokens": 32,
+          "step0_kld": 0.0,
+          "mean_prefix_kld": 0.0018835,
+          "max_prefix_kld": 0.0559281,
+          "off_tps": 120.31,
+          "on_tps": 133.49
+        },
+        {
+          "exact_match": false,
+          "prefix_match": 14,
+          "n_tokens": 32,
+          "step0_kld": 0.0,
+          "mean_prefix_kld": 0.0005629,
+          "max_prefix_kld": 0.0045607,
+          "off_tps": 132.08,
+          "on_tps": 143.87
+        }
+      ]
+    },
+    "qwen38_27b_f16": {
+      "model": "Qwen3.8-27B-UD-Q4_K_XL.gguf",
+      "kv_cache": "F16",
+      "exact_prompts": "2/2",
+      "prefix_tokens": "64/64",
+      "any_nan": false,
+      "vmswap_off_kb": 0,
+      "vmswap_on_kb": 0,
+      "vram_off_mib": 16500.0,
+      "vram_on_mib": 16494.0,
+      "prompts": [
+        {
+          "exact_match": true,
+          "prefix_match": 32,
+          "n_tokens": 32,
+          "step0_kld": 0.0,
+          "mean_prefix_kld": 0.0003,
+          "max_prefix_kld": 0.0042188,
+          "off_tps": 40.59,
+          "on_tps": 41.52
+        },
+        {
+          "exact_match": true,
+          "prefix_match": 32,
+          "n_tokens": 32,
+          "step0_kld": 0.0,
+          "mean_prefix_kld": 9.69e-05,
+          "max_prefix_kld": 0.000741,
+          "off_tps": 41.17,
+          "on_tps": 42.45
+        }
+      ]
+    }
+  },
+  "stage1_gate_pass": true
+}

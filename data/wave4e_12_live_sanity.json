@@ -1,0 +1,429 @@
+{
+  "stack": "live_wave34b_plus_10_plus_09_plus_11_plus_12",
+  "timestamp_utc": "2026-12-02T16:09:43Z",
+  "gpu_model": "NVIDIA GeForce RTX 3090",
+  "env": {
+    "ORION_DISABLE_R2_SM86": "1"
+  },
+  "ldd_live_build_sm86_ok": {
+    "llama-bench": true,
+    "llama-server": true,
+    "test-backend-ops": true
+  },
+  "targeted_test_backend_ops": {
+    "all_pass": true,
+    "total_passed": 4379,
+    "total_tests": 4379,
+    "wave4e_regressions": 0,
+    "ops": {
+      "MUL_MAT": {
+        "rc": 0,
+        "passed": 2819,
+        "total": 2819,
+        "seconds": 93.3
+      },
+      "RMS_NORM": {
+        "rc": 0,
+        "passed": 121,
+        "total": 121,
+        "seconds": 0.96
+      },
+      "GELU": {
+        "rc": 0,
+        "passed": 12,
+        "total": 12,
+        "seconds": 0.61
+      },
+      "GEGLU": {
+        "rc": 0,
+        "passed": 36,
+        "total": 36,
+        "seconds": 0.61
+      },
+      "SWIGLU": {
+        "rc": 0,
+        "passed": 36,
+        "total": 36,
+        "seconds": 0.62
+      },
+      "ADD": {
+        "rc": 0,
+        "passed": 173,
+        "total": 173,
+        "seconds": 12.52
+      },
+      "MUL": {
+        "rc": 0,
+        "passed": 143,
+        "total": 143,
+        "seconds": 8.57
+      },
+      "ROPE": {
+        "rc": 0,
+        "passed": 514,
+        "total": 514,
+        "seconds": 46.11
+      },
+      "CPY": {
+        "rc": 0,
+        "passed": 286,
+        "total": 286,
+        "seconds": 2.0
+      },
+      "SCALE": {
+        "rc": 0,
+        "passed": 11,
+        "total": 11,
+        "seconds": 0.82
+      },
+      "GET_ROWS": {
+        "rc": 0,
+        "passed": 228,
+        "total": 228,
+        "seconds": 17.07
+      }
+    }
+  },
+  "bench": {
+    "g4_e2b_f16_on": {
+      "telem_end": {
+        "temp_c": 38,
+        "sm_mhz": 1965,
+        "mem_mhz": 10001,
+        "vram_mib": 1
+      },
+      "elapsed_s": 5.28,
+      "pp512": {
+        "avg_ts": 18249.2,
+        "stddev_ts": 1184.35,
+        "samples_ts": [
+          16133.8,
+          18673.2,
+          18772.3,
+          18834.6,
+          18832.1
+        ]
+      },
+      "tg128": {
+        "avg_ts": 352.79,
+        "stddev_ts": 2.86,
+        "samples_ts": [
+          347.97,
+          354.74,
+          354.63,
+          354.28,
+          352.34
+        ]
+      }
+    },
+    "g4_e2b_f16_rollback": {
+      "telem_end": {
+        "temp_c": 40,
+        "sm_mhz": 1965,
+        "mem_mhz": 10001,
+        "vram_mib": 1
+      },
+      "elapsed_s": 5.03,
+      "pp512": {
+        "avg_ts": 18559.65,
+        "stddev_ts": 928.68,
+        "samples_ts": [
+          16903.4,
+          19016.4,
+          18862.2,
+          18962.3,
+          19053.9
+        ]
+      },
+      "tg128": {
+        "avg_ts": 329.49,
+        "stddev_ts": 0.64,
+        "samples_ts": [
+          328.76,
+          330.14,
+          328.99,
+          330.16,
+          329.41
+        ]
+      }
+    },
+    "g4_e2b_q8_0_on": {
+      "telem_end": {
+        "temp_c": 41,
+        "sm_mhz": 1965,
+        "mem_mhz": 10001,
+        "vram_mib": 1
+      },
+      "elapsed_s": 4.95,
+      "pp512": {
+        "avg_ts": 18424.17,
+        "stddev_ts": 983.25,
+        "samples_ts": [
+          16673.3,
+          18738.1,
+          18992.3,
+          18897.0,
+          18820.1
+        ]
+      },
+      "tg128": {
+        "avg_ts": 350.33,
+        "stddev_ts": 1.61,
+        "samples_ts": [
+          347.47,
+          351.24,
+          351.09,
+          350.92,
+          350.94
+        ]
+      }
+    },
+    "g4_e2b_q8_0_rollback": {
+      "telem_end": {
+        "temp_c": 41,
+        "sm_mhz": 1950,
+        "mem_mhz": 10001,
+        "vram_mib": 1
+      },
+      "elapsed_s": 5.24,
+      "pp512": {
+        "avg_ts": 18332.28,
+        "stddev_ts": 874.25,
+        "samples_ts": [
+          16769.6,
+          18735.6,
+          18710.8,
+          18676.5,
+          18769.0
+        ]
+      },
+      "tg128": {
+        "avg_ts": 306.17,
+        "stddev_ts": 30.17,
+        "samples_ts": [
+          325.85,
+          327.13,
+          258.88,
+          292.82,
+          326.15
+        ]
+      }
+    },
+    "g4_e4b_f16_on": {
+      "telem_end": {
+        "temp_c": 42,
+        "sm_mhz": 1950,
+        "mem_mhz": 10001,
+        "vram_mib": 1
+      },
+      "elapsed_s": 7.55,
+      "pp512": {
+        "avg_ts": 9969.29,
+        "stddev_ts": 158.5,
+        "samples_ts": [
+          9709.27,
+          9954.69,
+          10012.4,
+          10040.3,
+          10129.8
+        ]
+      },
+      "tg128": {
+        "avg_ts": 216.34,
+        "stddev_ts": 0.37,
+        "samples_ts": [
+          215.95,
+          216.03,
+          216.63,
+          216.27,
+          216.81
+        ]
+      }
+    },
+    "g4_e4b_f16_rollback": {
+      "telem_end": {
+        "temp_c": 43,
+        "sm_mhz": 1950,
+        "mem_mhz": 9751,
+        "vram_mib": 1
+      },
+      "elapsed_s": 7.95,
+      "pp512": {
+        "avg_ts": 6969.85,
+        "stddev_ts": 845.61,
+        "samples_ts": [
+          6809.08,
+          7294.22,
+          8090.31,
+          5758.04,
+          6897.58
+        ]
+      },
+      "tg128": {
+        "avg_ts": 201.98,
+        "stddev_ts": 1.29,
+        "samples_ts": [
+          199.7,
+          202.25,
+          202.65,
+          202.66,
+          202.64
+        ]
+      }
+    },
+    "g4_e4b_q8_0_on": {
+      "telem_end": {
+        "temp_c": 43,
+        "sm_mhz": 1950,
+        "mem_mhz": 10001,
+        "vram_mib": 1
+      },
+      "elapsed_s": 7.52,
+      "pp512": {
+        "avg_ts": 9814.05,
+        "stddev_ts": 137.16,
+        "samples_ts": [
+          9583.06,
+          9826.5,
+          9827.66,
+          9899.87,
+          9933.15
+        ]
+      },
+      "tg128": {
+        "avg_ts": 213.17,
+        "stddev_ts": 0.35,
+        "samples_ts": [
+          212.72,
+          212.9,
+          213.41,
+          213.24,
+          213.56
+        ]
+      }
+    },
+    "g4_e4b_q8_0_rollback": {
+      "telem_end": {
+        "temp_c": 44,
+        "sm_mhz": 1950,
+        "mem_mhz": 10001,
+        "vram_mib": 1
+      },
+      "elapsed_s": 7.75,
+      "pp512": {
+        "avg_ts": 9779.58,
+        "stddev_ts": 164.52,
+        "samples_ts": [
+          9491.02,
+          9870.26,
+          9800.99,
+          9848.62,
+          9887.04
+        ]
+      },
+      "tg128": {
+        "avg_ts": 200.84,
+        "stddev_ts": 0.4,
+        "samples_ts": [
+          201.28,
+          200.44,
+          201.21,
+          200.81,
+          200.45
+        ]
+      }
+    },
+    "g4_26b_f16_on": {
+      "telem_end": {
+        "temp_c": 45,
+        "sm_mhz": 1950,
+        "mem_mhz": 10001,
+        "vram_mib": 1
+      },
+      "elapsed_s": 17.32,
+      "pp512": {
+        "avg_ts": 6496.87,
+        "stddev_ts": 61.04,
+        "samples_ts": [
+          6393.32,
+          6504.38,
+          6554.89,
+          6519.97,
+          6511.8
+        ]
+      },
+      "tg128": {
+        "avg_ts": 277.14,
+        "stddev_ts": 0.78,
+        "samples_ts": [
+          275.78,
+          277.49,
+          277.46,
+          277.7,
+          277.29
+        ]
+      }
+    },
+    "lfm25_24b_f16_on": {
+      "telem_end": {
+        "temp_c": 45,
+        "sm_mhz": 1950,
+        "mem_mhz": 10001,
+        "vram_mib": 1
+      },
+      "elapsed_s": 15.45,
+      "pp512": {
+        "avg_ts": 8717.69,
+        "stddev_ts": 94.57,
+        "samples_ts": [
+          8566.82,
+          8715.8,
+          8782.31,
+          8811.49,
+          8712.03
+        ]
+      },
+      "tg128": {
+        "avg_ts": 396.79,
+        "stddev_ts": 2.14,
+        "samples_ts": [
+          400.52,
+          396.35,
+          395.25,
+          396.26,
+          395.56
+        ]
+      }
+    }
+  },
+  "speedups_rtx3090": {
+    "g4_e2b_f16_pct": 7.07,
+    "g4_e2b_q8_0_pct": 14.42,
+    "g4_e4b_f16_pct": 7.11,
+    "g4_e4b_q8_0_pct": 6.14
+  },
+  "live_server_bs_smoke": {
+    "g4_e2b": {
+      "ok": true,
+      "tokens_predicted": 64,
+      "predicted_per_second": 328.87,
+      "expect_match": true,
+      "has_nan": false,
+      "vmswap_kb": 0,
+      "vram_mib": 1638,
+      "sm_mhz": 1950,
+      "temp_c": 47
+    },
+    "g4_e4b": {
+      "ok": true,
+      "tokens_predicted": 5,
+      "predicted_per_second": 138.93,
+      "expect_match": true,
+      "has_nan": false,
+      "vmswap_kb": 0,
+      "vram_mib": 3004,
+      "sm_mhz": 1950,
+      "temp_c": 44
+    }
+  }
+}

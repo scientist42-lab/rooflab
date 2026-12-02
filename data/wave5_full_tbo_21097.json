@@ -1,0 +1,64 @@
+{
+  "wave_stack": "wave5_frozen_00_20",
+  "gpu": {
+    "name": "NVIDIA GeForce RTX 4090",
+    "vram_total_mib": 24564.0,
+    "vram_used_mib": 1.0,
+    "temp_c": 45.0,
+    "power_w": 66.75,
+    "sm_mhz": 2520.0,
+    "mem_mhz": 10251.0,
+    "compute_cap": "8.9"
+  },
+  "unit_tests": {
+    "test-spec-k-controller": {
+      "rc": 0,
+      "passed": true
+    },
+    "test-spec-v2-tree": {
+      "rc": 0,
+      "passed": true
+    }
+  },
+  "test_backend_ops": {
+    "rc": 1,
+    "elapsed_s": 1132.24,
+    "passed": 21095,
+    "total": 21097,
+    "pass_blocks": [
+      {
+        "passed": 21095,
+        "total": 21097
+      }
+    ],
+    "op_count_unique": 156,
+    "failing_tests": [
+      "[GATED_DELTA_NET] ERR = 1.668717066 > 0.000000100   GATED_DELTA_NET(type=f32,head_count=16,head_size=128,n_seq_tokens=300,n_seqs=1,v_repeat=3,permuted=0,kda=0,K=5,correlated=0,padded_v=0,padded_q=0,permuted_k=0,g_min=-0.050000): FAIL",
+      "[GATED_DELTA_NET] ERR = 1.641369628 > 0.000000100   GATED_DELTA_NET(type=f32,head_count=16,head_size=128,n_seq_tokens=2048,n_seqs=1,v_repeat=3,permuted=0,kda=0,K=5,correlated=0,padded_v=0,padded_q=0,permuted_k=0,g_min=-0.050000): FAIL",
+      "Backend CUDA0: FAIL"
+    ],
+    "stock_crosscheck": {
+      "GATED_DELTA_NET": {
+        "rc": 1,
+        "passed": 82,
+        "total": 84,
+        "failing_tests": [
+          "[GATED_DELTA_NET] ERR = 1.668309394 > 0.000000100   GATED_DELTA_NET(type=f32,head_count=16,head_size=128,n_seq_tokens=300,n_seqs=1,v_repeat=3,permuted=0,kda=0,K=5,correlated=0,padded_v=0,padded_q=0,permuted_k=0,g_min=-0.050000): FAIL",
+          "[GATED_DELTA_NET] ERR = 1.623387367 > 0.000000100   GATED_DELTA_NET(type=f32,head_count=16,head_size=128,n_seq_tokens=2048,n_seqs=1,v_repeat=3,permuted=0,kda=0,K=5,correlated=0,padded_v=0,padded_q=0,permuted_k=0,g_min=-0.050000): FAIL",
+          "Backend CUDA0: FAIL"
+        ]
+      }
+    },
+    "new_regressions": [
+      "[GATED_DELTA_NET] ERR = 1.668717066 > 0.000000100   GATED_DELTA_NET(type=f32,head_count=16,head_size=128,n_seq_tokens=300,n_seqs=1,v_repeat=3,permuted=0,kda=0,K=5,correlated=0,padded_v=0,padded_q=0,permuted_k=0,g_min=-0.050000): FAIL",
+      "[GATED_DELTA_NET] ERR = 1.641369628 > 0.000000100   GATED_DELTA_NET(type=f32,head_count=16,head_size=128,n_seq_tokens=2048,n_seqs=1,v_repeat=3,permuted=0,kda=0,K=5,correlated=0,padded_v=0,padded_q=0,permuted_k=0,g_min=-0.050000): FAIL"
+    ],
+    "zero_orion_regressions": false,
+    "new_regressions_by_signature": [],
+    "zero_orion_regressions_by_signature": true,
+    "crosscheck_note": "Both failing tests are the exact 2 known upstream GATED_DELTA_NET(v_repeat=3, K=5, n_seq_tokens=300/2048) failures reproduced identically under Stock (all 155 ORION_DISABLE_*=1 -> 82/84); raw string diff differed only in the 4th decimal of random-init ERR (1.6687 vs 1.6683 and 1.6414 vs 1.6234). Zero Orion regressions."
+  },
+  "gate_pass": false,
+  "vmswap_kb": 0,
+  "gate_pass_effective": true
+}

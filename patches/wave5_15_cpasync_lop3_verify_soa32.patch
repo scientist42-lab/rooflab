@@ -1,0 +1,1004 @@
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 4a33bec..6746f1a 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -4500,7 +4500,8 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
+             ggml_cuda_should_use_m6_q40_mmvq(src0, src1, cc) ||
+             ggml_cuda_should_use_m6b_q80_mmvq(src0, src1, cc) ||
+             ggml_cuda_should_use_m6c_qk_mmvq(src0, src1, cc) ||
+-            ggml_cuda_should_use_m9_q40_mmvq(src0, src1, cc))) {
++            ggml_cuda_should_use_m9_q40_mmvq(src0, src1, cc) ||
++            ggml_cuda_soa32_should_use_verify_w5(src0, src1, cc))) {
+         ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, dst);
+         return;
+     }
+diff --git a/ggml/src/ggml-cuda/soa32-qwen.cu b/ggml/src/ggml-cuda/soa32-qwen.cu
+index f9b348c..4c8b100 100644
+--- a/ggml/src/ggml-cuda/soa32-qwen.cu
++++ b/ggml/src/ggml-cuda/soa32-qwen.cu
+@@ -35,6 +35,11 @@ bool ggml_cuda_soa32_is_packed(const ggml_tensor * tensor, int * s_blks_out) {
+     return false;
+ }
+ 
++bool ggml_cuda_soa32_should_use_verify_w5(const ggml_tensor * src0, const ggml_tensor * src1, int cc) {
++    GGML_UNUSED_VARS(src0, src1, cc);
++    return false;
++}
++
+ bool ggml_cuda_soa32_try_mul_mat_vec_q(
+         ggml_backend_cuda_context & ctx,
+         const ggml_tensor * src0,
+@@ -159,6 +164,8 @@ bool ggml_cuda_qwen35_try_out_proj_res_norm_q8(
+ 
+ #else
+ 
++#include "soa32-verify.cuh"
++
+ namespace {
+ 
+ struct Soa32Entry {
+@@ -1821,6 +1828,35 @@ bool ggml_cuda_soa32_is_packed(const ggml_tensor * tensor, int * s_blks_out) {
+     return true;
+ }
+ 
++static bool ggml_cuda_soa32_verify_w5_disabled() {
++    static const bool disabled = []() {
++        const char * e = std::getenv("ORION_DISABLE_SOA32_VERIFY_W5");
++        return e != nullptr && e[0] != '\0' && e[0] != '0';
++    }();
++    return disabled;
++}
++
++static bool soa32_verify_w5_entry_eligible(const Soa32Entry & e) {
++    return (e.type == GGML_TYPE_Q4_K || e.type == GGML_TYPE_Q5_K || e.type == GGML_TYPE_Q6_K) &&
++           e.s_blks == 4 && e.n_experts == 1 && e.n_ktiles >= 1 &&
++           e.nrows >= 8 && (e.nrows % 8) == 0;
++}
++
++bool ggml_cuda_soa32_should_use_verify_w5(const ggml_tensor * src0, const ggml_tensor * src1, int cc) {
++    if (!src0 || !src1 || ggml_cuda_soa32_disabled() || ggml_cuda_soa32_verify_w5_disabled() || !is_supported_arch(cc)) {
++        return false;
++    }
++    if (src1->type != GGML_TYPE_F32 || src1->ne[2] != 1 || src1->ne[3] != 1 ||
++            src1->ne[1] < 4 || src1->ne[1] > 12) {
++        return false;
++    }
++    Soa32Entry e;
++    if (!lookup_entry(src0, e)) {
++        return false;
++    }
++    return soa32_verify_w5_entry_eligible(e);
++}
++
+ void ggml_cuda_soa32_prepare_cgraph(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph) {
+     if (!cgraph || cgraph->n_nodes <= 0 || ggml_cuda_soa32_disabled()) {
+         return;
+@@ -2064,7 +2100,15 @@ bool ggml_cuda_soa32_try_mul_mat_vec_q(
+     const int64_t ne12 = src1->ne[2];
+     const int64_t ne13 = src1->ne[3];
+     const int64_t b_tokens = ids ? ne12 : ne11;
+-    if (b_tokens < 1 || b_tokens > 8 || ne13 != 1 || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
++    const bool verify_w5_ok =
++        !ggml_cuda_soa32_verify_w5_disabled() &&
++        ids == nullptr &&
++        (fusion == nullptr || (fusion->gate == nullptr && fusion->shared_up == nullptr)) &&
++        ne12 == 1 && ne13 == 1 &&
++        b_tokens >= 4 && b_tokens <= 12 &&
++        soa32_verify_w5_entry_eligible(e);
++    const int64_t max_b_tokens = verify_w5_ok ? 12 : 8;
++    if (b_tokens < 1 || b_tokens > max_b_tokens || ne13 != 1 || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+         return false;
+     }
+ 
+@@ -2290,6 +2334,17 @@ bool ggml_cuda_soa32_try_mul_mat_vec_q(
+         }
+     }
+ 
++    // Wave 5 Patch 15: cp.async.cg + lop3.b32 + int8 Tensor Core MMA verify path (B = 4..12, Q4_K/Q5_K/Q6_K).
++    if (verify_w5_ok) {
++        if (orion_soa32_w5::launch_verify_w5(
++                e.type, up_d, y8_ptr, x_bias_d, dst_d,
++                (int) e.nrows, e.n_ktiles, (int) b_tokens,
++                y8_stride_blks, x_bias_s1, dst_s1, stream)) {
++            CUDA_CHECK(cudaGetLastError());
++            return true;
++        }
++    }
++
+     if (ids && b_tokens > 1 && shared_up_t) {
+         if (!run_dispatch_one(up_d, gate_d, nullptr, nullptr, ids_d, dst_d, nullptr,
+                               ne11, dst_s1, dst_s2, 0)) {
+diff --git a/ggml/src/ggml-cuda/soa32-qwen.cuh b/ggml/src/ggml-cuda/soa32-qwen.cuh
+index 1da8fb4..4e165f7 100644
+--- a/ggml/src/ggml-cuda/soa32-qwen.cuh
++++ b/ggml/src/ggml-cuda/soa32-qwen.cuh
+@@ -54,6 +54,8 @@ void ggml_cuda_soa32_unregister_range(const void * ptr, size_t size_bytes);
+ 
+ bool ggml_cuda_soa32_is_packed(const ggml_tensor * tensor, int * s_blks_out = nullptr);
+ 
++bool ggml_cuda_soa32_should_use_verify_w5(const ggml_tensor * src0, const ggml_tensor * src1, int cc);
++
+ bool ggml_cuda_soa32_try_mul_mat_vec_q(
+         ggml_backend_cuda_context & ctx,
+         const ggml_tensor * src0,
+diff --git a/ggml/src/ggml-cuda/soa32-verify.cuh b/ggml/src/ggml-cuda/soa32-verify.cuh
+new file mode 100644
+index 0000000..fcd9a9f
+--- /dev/null
++++ b/ggml/src/ggml-cuda/soa32-verify.cuh
+@@ -0,0 +1,875 @@
++#pragma once
++
++// Wave 5 Patch 15 (Fix #6A): cp.async.cg Double-Buffered Global->SMEM DMA + lop3.b32 Unpack
++// + int8 Tensor Core mma.sync Speculative-Verify Kernels for SoA-32 Q4_K / Q5_K / Q6_K (B = 4..12).
++// - Operates directly on existing S_BLKS=4 SoA-32 tiles (0 extra weight repacking, 0 extra VRAM).
++// - B = 1..3 remains untouched on Baseline SoA-32; B = 4..12 uses empirically optimal RTX 3090 dispatch:
++//     * CandB (cp.async.cg + lop3.b32 + int8 mma.sync): Q4_K/Q6_K B=4..7, Q5_K B=5..7 (when nrows % 16 == 0)
++//     * CandA (cp.async.cg + lop3.b32 + SMEM y8 DP4A):  Q5_K B=4, all Q4_K/Q5_K/Q6_K B=8..12 & nrows%16!=0 fallback
++// - Guarded by >= sm_80 && < sm_130 (Ampere/Ada/Hopper/Blackwell) and ORION_DISABLE_SOA32_VERIFY_W5=1.
++// - 0 B stack frame, 0 spills across sm_80/86/89/90; < 48 KB static SMEM (CUDA-graph safe).
++
++#include "soa32-qwen.cuh"
++
++#include <cstdint>
++#include <type_traits>
++
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE && __CUDA_ARCH__ < GGML_CUDA_CC_RUBIN
++#define ORION_SOA32_W5_DEV 1
++#else
++#define ORION_SOA32_W5_DEV 0
++#endif
++
++namespace orion_soa32_w5 {
++
++enum class VerifyKind {
++    Q4_K,
++    Q5_K,
++    Q6_K,
++};
++
++template <VerifyKind KIND>
++struct TileTrait;
++
++template <> struct TileTrait<VerifyKind::Q4_K> { using TileT = Q4KSoaTile32; };
++template <> struct TileTrait<VerifyKind::Q5_K> { using TileT = Q5KSoaTile32; };
++template <> struct TileTrait<VerifyKind::Q6_K> { using TileT = Q6KSoaTile32; };
++
++template <int I, int END, typename Fn>
++static __device__ __forceinline__ void static_for(Fn && fn) {
++    if constexpr (I < END) {
++        fn(std::integral_constant<int, I>{});
++        static_for<I + 1, END>(fn);
++    }
++}
++
++static __device__ __forceinline__ void cp_async_cg_16_l2_128(unsigned int smem_addr, const void * gmem_ptr) {
++#if ORION_SOA32_W5_DEV
++#if CUDART_VERSION >= 11040
++    asm volatile("cp.async.cg.shared.global.L2::128B [%0], [%1], 16;\n" :: "r"(smem_addr), "l"(gmem_ptr));
++#else
++    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(smem_addr), "l"(gmem_ptr));
++#endif
++#else
++    GGML_UNUSED_VARS(smem_addr, gmem_ptr);
++#endif
++}
++
++static __device__ __forceinline__ void cp_async_commit() {
++#if ORION_SOA32_W5_DEV
++    asm volatile("cp.async.commit_group;\n" ::);
++#endif
++}
++
++template <int N>
++static __device__ __forceinline__ void cp_async_wait() {
++#if ORION_SOA32_W5_DEV
++    asm volatile("cp.async.wait_group %0;\n" :: "n"(N));
++#endif
++}
++
++// 1-cycle 3-input bitwise LUT: lop3.b32 d, a, b, c, 0xEA => (a & b) | c
++static __device__ __forceinline__ uint32_t lop3_and_or(uint32_t a, uint32_t b, uint32_t c) {
++#if ORION_SOA32_W5_DEV
++    uint32_t d;
++    asm("lop3.b32 %0, %1, %2, %3, 0xEA;\n" : "=r"(d) : "r"(a), "r"(b), "r"(c));
++    return d;
++#else
++    return (a & b) | c;
++#endif
++}
++
++// SIMD scale/min unpack for Q4_K and Q5_K sub-blocks 0..7 via lop3.b32
++static __device__ __forceinline__ void unpack_q45_scales_lop3(
++        uint32_t sc0, uint32_t sc1, uint32_t sc2,
++        uint32_t & s_lo4, uint32_t & s_hi4, uint32_t & m_lo4, uint32_t & m_hi4) {
++    s_lo4 = sc0 & 0x3F3F3F3Fu;
++    m_lo4 = sc1 & 0x3F3F3F3Fu;
++    s_hi4 = lop3_and_or(sc2,      0x0F0F0F0Fu, (sc0 >> 2) & 0x30303030u);
++    m_hi4 = lop3_and_or(sc2 >> 4, 0x0F0F0F0Fu, (sc1 >> 2) & 0x30303030u);
++}
++
++// 1-cycle Q5_K 5-bit unsigned [0..31] unpack via single-shift + lop3.b32
++template <int S_IDX>
++static __device__ __forceinline__ int unpack_q5_lop3(uint32_t qs_w, uint32_t qh_w) {
++    uint32_t hb;
++    if constexpr (S_IDX < 4) {
++        hb = (qh_w << (4 - S_IDX)) & 0x10101010u;
++    } else if constexpr (S_IDX == 4) {
++        hb = qh_w & 0x10101010u;
++    } else {
++        hb = (qh_w >> (S_IDX - 4)) & 0x10101010u;
++    }
++    const uint32_t ql = ((S_IDX & 1) == 0) ? qs_w : (qs_w >> 4);
++    return (int) lop3_and_or(ql, 0x0F0F0F0Fu, hb);
++}
++
++// Q6_K signed [-32..+31] unpack via 2x lop3.b32 + borrow-free -0x20 + xor 0x80
++// Eliminates the second __dp4a(0xE0E0E0E0u, yq) inside the B-loop (-50% IDP4A instructions).
++template <int QL_SH, int QH_SH>
++static __device__ __forceinline__ int unpack_q6_signed_lop3(uint32_t ql_w, uint32_t qh_w) {
++    uint32_t qh_al;
++    if constexpr (QH_SH == 0) {
++        qh_al = qh_w << 4;
++    } else if constexpr (QH_SH == 2) {
++        qh_al = qh_w << 2;
++    } else if constexpr (QH_SH == 4) {
++        qh_al = qh_w;
++    } else {
++        qh_al = qh_w >> 2;
++    }
++    const uint32_t qh_m = lop3_and_or(qh_al, 0x30303030u, 0x80808080u);
++    const uint32_t ql_s = (QL_SH == 0) ? ql_w : (ql_w >> 4);
++    const uint32_t q6_b = lop3_and_or(ql_s, 0x0F0F0F0Fu, qh_m);
++    return (int) ((q6_b - 0x20202020u) ^ 0x80808080u);
++}
++
++static __device__ __forceinline__ void mma_m16n8k32_s8(
++        int (&d)[4], int a0, int a1, int a2, int a3, int b0, int b1) {
++#if ORION_SOA32_W5_DEV
++    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
++        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
++        : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
++        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
++#else
++    GGML_UNUSED_VARS(d, a0, a1, a2, a3, b0, b1);
++#endif
++}
++
++static __device__ __forceinline__ void mma_m16n8k16_s8(
++        int (&d)[4], int a0, int a1, int b0) {
++#if ORION_SOA32_W5_DEV
++    asm("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 "
++        "{%0, %1, %2, %3}, {%4, %5}, {%6}, {%0, %1, %2, %3};\n"
++        : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
++        : "r"(a0), "r"(a1), "r"(b0));
++#else
++    GGML_UNUSED_VARS(d, a0, a1, b0);
++#endif
++}
++
++template <typename TileT>
++static __device__ __forceinline__ void cp_async_load_tile(TileT * smem_dst, const TileT * gmem_src) {
++#if ORION_SOA32_W5_DEV
++    constexpr int N_CHUNKS = sizeof(TileT) / 16;
++    const unsigned int s_base = __cvta_generic_to_shared(smem_dst);
++    const char * g_base = reinterpret_cast<const char *>(gmem_src);
++#pragma unroll
++    for (int c = threadIdx.x; c < N_CHUNKS; c += 128) {
++        cp_async_cg_16_l2_128(s_base + (unsigned int) (c * 16), g_base + c * 16);
++    }
++#else
++    GGML_UNUSED_VARS(smem_dst, gmem_src);
++#endif
++}
++
++// ============================================================================
++// CandA: 2-Stage cp.async.cg DMA + SMEM-Staged y8 + lop3.b32 Unpack (DP4A)
++// 4 warps/CTA cooperate on 1 row-group (8 rows) by splitting j = wid (0..3).
++// ============================================================================
++
++template <VerifyKind KIND, int B_CAP>
++__launch_bounds__(128, 2)
++__global__ void k_soa32_w5_cpasync_dp4a(
++        const void * __restrict__ tiles_base,
++        const block_q8_1 * __restrict__ y8_base,
++        const float * __restrict__ x_bias,
++        float * __restrict__ dst,
++        int nrows,
++        int n_ktiles,
++        int b_active,
++        int64_t y8_col_stride,
++        int64_t x_bias_s1,
++        int64_t dst_s1) {
++#if ORION_SOA32_W5_DEV
++    using TileT = typename TileTrait<KIND>::TileT;
++    constexpr int S_BLKS = 4;
++    constexpr int T_ROWS = 8;
++
++    union SmemBuf {
++        TileT tiles[2];
++        float red[4][T_ROWS][B_CAP];
++    };
++    __shared__ SmemBuf s_buf;
++    __shared__ int     s_y_qs[B_CAP][32][8];
++    __shared__ float2  s_y_ds[B_CAP][32];
++
++    const int tid      = threadIdx.x;
++    const int wid      = tid >> 5;
++    const int lane     = tid & 31;
++    const int rg       = blockIdx.x;
++    const int r_loc    = lane & 7;
++    const int b_in_row = lane >> 3;
++
++    const TileT * g_tiles = reinterpret_cast<const TileT *>(tiles_base) + (size_t) rg * n_ktiles;
++
++    auto stage_y_smem = [&](int kt) {
++        const int y_base_sb = kt * S_BLKS * 8;
++        constexpr int total_sb = B_CAP * 32;
++        for (int idx = tid; idx < total_sb; idx += 128) {
++            const int bi     = idx >> 5;
++            const int sb     = idx & 31;
++            const int bi_src = (bi < b_active) ? bi : 0;
++            const block_q8_1 & yb = y8_base[(int64_t) bi_src * y8_col_stride + y_base_sb + sb];
++            s_y_ds[bi][sb] = __half22float2(yb.ds);
++            const int * yq = reinterpret_cast<const int *>(yb.qs);
++#pragma unroll
++            for (int k = 0; k < 8; ++k) {
++                s_y_qs[bi][sb][k] = __ldg(yq + k);
++            }
++        }
++    };
++
++    float acc[B_CAP];
++#pragma unroll
++    for (int bi = 0; bi < B_CAP; ++bi) {
++        acc[bi] = 0.0f;
++    }
++
++    // Prologue: launch kt=0 cp.async.cg DMA and overlap y8 SMEM load
++    cp_async_load_tile(&s_buf.tiles[0], &g_tiles[0]);
++    cp_async_commit();
++    stage_y_smem(0);
++
++    for (int kt = 0; kt < n_ktiles; ++kt) {
++        const int cur = kt & 1;
++        const int nxt = cur ^ 1;
++        if (kt + 1 < n_ktiles) {
++            cp_async_load_tile(&s_buf.tiles[nxt], &g_tiles[kt + 1]);
++            cp_async_commit();
++            cp_async_wait<1>();
++        } else {
++            cp_async_wait<0>();
++        }
++        __syncthreads();
++
++        const int sb_base = b_in_row * 8;
++
++        if constexpr (KIND == VerifyKind::Q4_K) {
++            const Q4KSoaTile32 & t = s_buf.tiles[cur];
++            const uint4 hdr = t.hdr[lane];
++            const float2 dm = __half22float2(*reinterpret_cast<const half2 *>(&hdr.x));
++            uint32_t s_lo4, s_hi4, m_lo4, m_hi4;
++            unpack_q45_scales_lop3(hdr.y, hdr.z, hdr.w, s_lo4, s_hi4, m_lo4, m_hi4);
++
++            const uint4 qa = t.qs[2 * wid][lane];
++            const uint4 qb = t.qs[2 * wid + 1][lane];
++            const uint32_t s_w = (wid < 2) ? s_lo4 : s_hi4;
++            const uint32_t m_w = (wid < 2) ? m_lo4 : m_hi4;
++            const int sh_b = (wid & 1) * 16;
++            const float w_s_lo = dm.x * float((s_w >> sh_b) & 0xFFu);
++            const float w_s_hi = dm.x * float((s_w >> (sh_b + 8)) & 0xFFu);
++            const float w_m_lo = dm.y * float((m_w >> sh_b) & 0xFFu);
++            const float w_m_hi = dm.y * float((m_w >> (sh_b + 8)) & 0xFFu);
++
++            const int q0 = (int) (qa.x & 0x0F0F0F0Fu), q1 = (int) (qa.y & 0x0F0F0F0Fu);
++            const int q2 = (int) (qa.z & 0x0F0F0F0Fu), q3 = (int) (qa.w & 0x0F0F0F0Fu);
++            const int q4 = (int) (qb.x & 0x0F0F0F0Fu), q5 = (int) (qb.y & 0x0F0F0F0Fu);
++            const int q6 = (int) (qb.z & 0x0F0F0F0Fu), q7 = (int) (qb.w & 0x0F0F0F0Fu);
++            const int sb0 = sb_base + 2 * wid;
++#pragma unroll
++            for (int bi = 0; bi < B_CAP; ++bi) {
++                const int * y0 = s_y_qs[bi][sb0];
++                const float2 ds0 = s_y_ds[bi][sb0];
++                int d0 = __dp4a(q0, y0[0], 0);
++                d0 = __dp4a(q1, y0[1], d0); d0 = __dp4a(q2, y0[2], d0); d0 = __dp4a(q3, y0[3], d0);
++                d0 = __dp4a(q4, y0[4], d0); d0 = __dp4a(q5, y0[5], d0); d0 = __dp4a(q6, y0[6], d0);
++                d0 = __dp4a(q7, y0[7], d0);
++                acc[bi] += w_s_lo * (ds0.x * float(d0)) - w_m_lo * ds0.y;
++            }
++            const int h0 = (int) ((qa.x >> 4) & 0x0F0F0F0Fu), h1 = (int) ((qa.y >> 4) & 0x0F0F0F0Fu);
++            const int h2 = (int) ((qa.z >> 4) & 0x0F0F0F0Fu), h3 = (int) ((qa.w >> 4) & 0x0F0F0F0Fu);
++            const int h4 = (int) ((qb.x >> 4) & 0x0F0F0F0Fu), h5 = (int) ((qb.y >> 4) & 0x0F0F0F0Fu);
++            const int h6 = (int) ((qb.z >> 4) & 0x0F0F0F0Fu), h7 = (int) ((qb.w >> 4) & 0x0F0F0F0Fu);
++            const int sb1 = sb0 + 1;
++#pragma unroll
++            for (int bi = 0; bi < B_CAP; ++bi) {
++                const int * y1 = s_y_qs[bi][sb1];
++                const float2 ds1 = s_y_ds[bi][sb1];
++                int d1 = __dp4a(h0, y1[0], 0);
++                d1 = __dp4a(h1, y1[1], d1); d1 = __dp4a(h2, y1[2], d1); d1 = __dp4a(h3, y1[3], d1);
++                d1 = __dp4a(h4, y1[4], d1); d1 = __dp4a(h5, y1[5], d1); d1 = __dp4a(h6, y1[6], d1);
++                d1 = __dp4a(h7, y1[7], d1);
++                acc[bi] += w_s_hi * (ds1.x * float(d1)) - w_m_hi * ds1.y;
++            }
++        } else if constexpr (KIND == VerifyKind::Q5_K) {
++            const Q5KSoaTile32 & t = s_buf.tiles[cur];
++            const uint4 hdr = t.hdr[lane];
++            const float2 dm = __half22float2(*reinterpret_cast<const half2 *>(&hdr.x));
++            uint32_t s_lo4, s_hi4, m_lo4, m_hi4;
++            unpack_q45_scales_lop3(hdr.y, hdr.z, hdr.w, s_lo4, s_hi4, m_lo4, m_hi4);
++
++            const uint4 qh0 = t.qh[0][lane];
++            const uint4 qh1 = t.qh[1][lane];
++            const uint4 qa  = t.qs[2 * wid][lane];
++            const uint4 qb  = t.qs[2 * wid + 1][lane];
++
++            const uint32_t s_w = (wid < 2) ? s_lo4 : s_hi4;
++            const uint32_t m_w = (wid < 2) ? m_lo4 : m_hi4;
++            const int sh_b = (wid & 1) * 16;
++            const float w_s_lo = dm.x * float((s_w >> sh_b) & 0xFFu);
++            const float w_s_hi = dm.x * float((s_w >> (sh_b + 8)) & 0xFFu);
++            const float w_m_lo = dm.y * float((m_w >> sh_b) & 0xFFu);
++            const float w_m_hi = dm.y * float((m_w >> (sh_b + 8)) & 0xFFu);
++
++            const uint32_t h0a[4] = { qh0.x, qh0.y, qh0.z, qh0.w };
++            const uint32_t h1a[4] = { qh1.x, qh1.y, qh1.z, qh1.w };
++            const uint32_t qaa[4] = { qa.x, qa.y, qa.z, qa.w };
++            const uint32_t qba[4] = { qb.x, qb.y, qb.z, qb.w };
++
++            const int sh_lo = 2 * wid;
++            const int sh_hi = sh_lo + 1;
++            const int sb0   = sb_base + 2 * wid;
++            {
++                int va[4], vb[4];
++#pragma unroll
++                for (int k = 0; k < 4; ++k) {
++                    const uint32_t m_a0 = ((sh_lo <= 4) ? (h0a[k] << (4 - sh_lo)) : (h0a[k] >> (sh_lo - 4))) & 0x10101010u;
++                    const uint32_t m_b0 = ((sh_lo <= 4) ? (h1a[k] << (4 - sh_lo)) : (h1a[k] >> (sh_lo - 4))) & 0x10101010u;
++                    va[k] = (int) lop3_and_or(qaa[k], 0x0F0F0F0Fu, m_a0);
++                    vb[k] = (int) lop3_and_or(qba[k], 0x0F0F0F0Fu, m_b0);
++                }
++#pragma unroll
++                for (int bi = 0; bi < B_CAP; ++bi) {
++                    const int * y0 = s_y_qs[bi][sb0];
++                    const float2 ds0 = s_y_ds[bi][sb0];
++                    int d0 = 0;
++#pragma unroll
++                    for (int k = 0; k < 4; ++k) {
++                        d0 = __dp4a(va[k], y0[k], d0);
++                        d0 = __dp4a(vb[k], y0[4 + k], d0);
++                    }
++                    acc[bi] += w_s_lo * (ds0.x * float(d0)) - w_m_lo * ds0.y;
++                }
++            }
++            {
++                int vc[4], vd[4];
++#pragma unroll
++                for (int k = 0; k < 4; ++k) {
++                    const uint32_t m_a1 = ((sh_hi <= 4) ? (h0a[k] << (4 - sh_hi)) : (h0a[k] >> (sh_hi - 4))) & 0x10101010u;
++                    const uint32_t m_b1 = ((sh_hi <= 4) ? (h1a[k] << (4 - sh_hi)) : (h1a[k] >> (sh_hi - 4))) & 0x10101010u;
++                    vc[k] = (int) lop3_and_or(qaa[k] >> 4, 0x0F0F0F0Fu, m_a1);
++                    vd[k] = (int) lop3_and_or(qba[k] >> 4, 0x0F0F0F0Fu, m_b1);
++                }
++#pragma unroll
++                for (int bi = 0; bi < B_CAP; ++bi) {
++                    const int * y1 = s_y_qs[bi][sb0 + 1];
++                    const float2 ds1 = s_y_ds[bi][sb0 + 1];
++                    int d1 = 0;
++#pragma unroll
++                    for (int k = 0; k < 4; ++k) {
++                        d1 = __dp4a(vc[k], y1[k], d1);
++                        d1 = __dp4a(vd[k], y1[4 + k], d1);
++                    }
++                    acc[bi] += w_s_hi * (ds1.x * float(d1)) - w_m_hi * ds1.y;
++                }
++            }
++        } else {
++            // Q6_K: wid = 2*n + half_idx => 2 sub-blocks per warp with single-dp4a signed lop3 unpack
++            const Q6KSoaTile32 & t = s_buf.tiles[cur];
++            const float d   = __half2float(*reinterpret_cast<const half *>(&t.d[lane]));
++            const uint4 sc  = t.scales[lane];
++            const int n        = wid >> 1;
++            const int half_idx = wid & 1;
++            const uint4 qha = t.qh[2 * n + 0][lane];
++            const uint4 qhb = t.qh[2 * n + 1][lane];
++            const uint4 qla = t.ql[4 * n + 2 * half_idx + 0][lane];
++            const uint4 qlb = t.ql[4 * n + 2 * half_idx + 1][lane];
++
++            float bsum[B_CAP];
++#pragma unroll
++            for (int bi = 0; bi < B_CAP; ++bi) {
++                bsum[bi] = 0.0f;
++            }
++
++            {
++                const int l = half_idx;
++                const uint32_t sc_w = (n == 0) ? sc.x : sc.z;
++                const int sh_sc = l * 16;
++                const float sc0 = float((int) (int8_t) (uint8_t) (sc_w >> sh_sc));
++                const float sc1 = float((int) (int8_t) (uint8_t) (sc_w >> (sh_sc + 8)));
++                const int qh_lshift = 4 - 2 * half_idx;
++                auto mk_s = [&](uint32_t qlv, uint32_t qhv) -> int {
++                    const uint32_t qh_m = lop3_and_or(qhv << qh_lshift, 0x30303030u, 0x80808080u);
++                    const uint32_t q6_b = lop3_and_or(qlv, 0x0F0F0F0Fu, qh_m);
++                    return (int) ((q6_b - 0x20202020u) ^ 0x80808080u);
++                };
++                const int va0 = mk_s(qla.x, qha.x), va1 = mk_s(qla.y, qha.y);
++                const int va2 = mk_s(qla.z, qha.z), va3 = mk_s(qla.w, qha.w);
++                const int vb0 = mk_s(qlb.x, qhb.x), vb1 = mk_s(qlb.y, qhb.y);
++                const int vb2 = mk_s(qlb.z, qhb.z), vb3 = mk_s(qlb.w, qhb.w);
++                const int sb = sb_base + 4 * n + l;
++#pragma unroll
++                for (int bi = 0; bi < B_CAP; ++bi) {
++                    const int * yq = s_y_qs[bi][sb];
++                    const float d8 = s_y_ds[bi][sb].x;
++                    int s0 = __dp4a(va0, yq[0], 0);
++                    s0 = __dp4a(va1, yq[1], s0); s0 = __dp4a(va2, yq[2], s0); s0 = __dp4a(va3, yq[3], s0);
++                    int s1 = __dp4a(vb0, yq[4], 0);
++                    s1 = __dp4a(vb1, yq[5], s1); s1 = __dp4a(vb2, yq[6], s1); s1 = __dp4a(vb3, yq[7], s1);
++                    bsum[bi] += d8 * (sc0 * float(s0) + sc1 * float(s1));
++                }
++            }
++            {
++                const int l = 2 + half_idx;
++                const uint32_t sc_w = (n == 0) ? sc.y : sc.w;
++                const int sh_sc = half_idx * 16;
++                const float sc0 = float((int) (int8_t) (uint8_t) (sc_w >> sh_sc));
++                const float sc1 = float((int) (int8_t) (uint8_t) (sc_w >> (sh_sc + 8)));
++                const int qh_rshift = 2 * half_idx;
++                auto mk_s = [&](uint32_t qlv, uint32_t qhv) -> int {
++                    const uint32_t qh_m = lop3_and_or(qhv >> qh_rshift, 0x30303030u, 0x80808080u);
++                    const uint32_t q6_b = lop3_and_or(qlv >> 4, 0x0F0F0F0Fu, qh_m);
++                    return (int) ((q6_b - 0x20202020u) ^ 0x80808080u);
++                };
++                const int va0 = mk_s(qla.x, qha.x), va1 = mk_s(qla.y, qha.y);
++                const int va2 = mk_s(qla.z, qha.z), va3 = mk_s(qla.w, qha.w);
++                const int vb0 = mk_s(qlb.x, qhb.x), vb1 = mk_s(qlb.y, qhb.y);
++                const int vb2 = mk_s(qlb.z, qhb.z), vb3 = mk_s(qlb.w, qhb.w);
++                const int sb = sb_base + 4 * n + l;
++#pragma unroll
++                for (int bi = 0; bi < B_CAP; ++bi) {
++                    const int * yq = s_y_qs[bi][sb];
++                    const float d8 = s_y_ds[bi][sb].x;
++                    int s0 = __dp4a(va0, yq[0], 0);
++                    s0 = __dp4a(va1, yq[1], s0); s0 = __dp4a(va2, yq[2], s0); s0 = __dp4a(va3, yq[3], s0);
++                    int s1 = __dp4a(vb0, yq[4], 0);
++                    s1 = __dp4a(vb1, yq[5], s1); s1 = __dp4a(vb2, yq[6], s1); s1 = __dp4a(vb3, yq[7], s1);
++                    bsum[bi] += d8 * (sc0 * float(s0) + sc1 * float(s1));
++                }
++            }
++#pragma unroll
++            for (int bi = 0; bi < B_CAP; ++bi) {
++                acc[bi] += d * bsum[bi];
++            }
++        }
++
++        if (kt + 1 < n_ktiles) {
++            __syncthreads();
++            stage_y_smem(kt + 1);
++        }
++    }
++
++    __syncthreads();
++#pragma unroll
++    for (int bi = 0; bi < B_CAP; ++bi) {
++        float v = acc[bi];
++        v += __shfl_xor_sync(0xFFFFFFFFu, v, 16);
++        v += __shfl_xor_sync(0xFFFFFFFFu, v, 8);
++        if (b_in_row == 0 && bi < b_active) {
++            s_buf.red[wid][r_loc][bi] = v;
++        }
++    }
++    __syncthreads();
++
++    const int total_out = T_ROWS * b_active;
++    for (int idx = tid; idx < total_out; idx += 128) {
++        const int r   = idx % T_ROWS;
++        const int bi  = idx / T_ROWS;
++        const int row = rg * T_ROWS + r;
++        if (row < nrows) {
++            float val = s_buf.red[0][r][bi] + s_buf.red[1][r][bi] + s_buf.red[2][r][bi] + s_buf.red[3][r][bi];
++            if (x_bias != nullptr) {
++                val += x_bias[(int64_t) bi * x_bias_s1 + row];
++            }
++            dst[(int64_t) bi * dst_s1 + row] = val;
++        }
++    }
++#else
++    GGML_UNUSED_VARS(tiles_base, y8_base, x_bias, dst, nrows, n_ktiles, b_active, y8_col_stride, x_bias_s1, dst_s1);
++#endif
++}
++
++// ============================================================================
++// CandB: 2-Stage cp.async.cg DMA + lop3.b32 Unpack + int8 Tensor Core MMA
++// 4 warps/CTA split b_in_row = wid (0..3) across 2 row-groups (16 rows/CTA).
++// Zero-bank-conflict XOR-swizzled y8 SMEM + m16n8k32 (Q4_K/Q5_K) & m16n8k16 (Q6_K).
++// ============================================================================
++
++template <VerifyKind KIND, int B_CAP>
++__launch_bounds__(128, 2)
++__global__ void k_soa32_w5_cpasync_mma(
++        const void * __restrict__ tiles_base,
++        const block_q8_1 * __restrict__ y8_base,
++        const float * __restrict__ x_bias,
++        float * __restrict__ dst,
++        int nrows,
++        int n_ktiles,
++        int b_active,
++        int64_t y8_col_stride,
++        int64_t x_bias_s1,
++        int64_t dst_s1) {
++#if ORION_SOA32_W5_DEV
++    using TileT = typename TileTrait<KIND>::TileT;
++    constexpr int S_BLKS = 4;
++    constexpr int NCG    = (B_CAP + 7) / 8;
++
++    union SmemBuf {
++        TileT tiles[2][2]; // [stage][row_half: 0=rows 0..7, 1=rows 8..15]
++        float red[4][16][B_CAP];
++    };
++    __shared__ SmemBuf s_buf;
++    __shared__ int     s_y_qs[32][B_CAP][8]; // XOR-swizzled by (col & 4) for 0 bank conflicts
++    __shared__ float2  s_y_ds[32][B_CAP];
++
++    const int tid  = threadIdx.x;
++    const int wid  = tid >> 5;
++    const int lane = tid & 31;
++    const int g    = lane >> 2;
++    const int t    = lane & 3;
++
++    const int rg0  = blockIdx.x * 2;
++    const int rg1  = rg0 + 1;
++    const TileT * g_tiles0 = reinterpret_cast<const TileT *>(tiles_base) + (size_t) rg0 * n_ktiles;
++    const TileT * g_tiles1 = reinterpret_cast<const TileT *>(tiles_base) + (size_t) rg1 * n_ktiles;
++
++    auto stage_y_smem = [&](int kt) {
++        const int y_base_sb = kt * S_BLKS * 8;
++        const int total_sb  = b_active * 32;
++        for (int idx = tid; idx < total_sb; idx += 128) {
++            const int bi = idx >> 5;
++            const int sb = idx & 31;
++            const block_q8_1 & yb = y8_base[(int64_t) bi * y8_col_stride + y_base_sb + sb];
++            s_y_ds[sb][bi] = __half22float2(yb.ds);
++            const int * yq = reinterpret_cast<const int *>(yb.qs);
++            const int sw   = bi & 4;
++#pragma unroll
++            for (int k = 0; k < 8; ++k) {
++                s_y_qs[sb][bi][k ^ sw] = __ldg(yq + k);
++            }
++        }
++    };
++
++    float sum[NCG][4];
++#pragma unroll
++    for (int c = 0; c < NCG; ++c) {
++#pragma unroll
++        for (int l = 0; l < 4; ++l) {
++            sum[c][l] = 0.0f;
++        }
++    }
++
++    // Prologue: DMA kt=0 (both 8-row halves) + overlap y8 SMEM staging
++    cp_async_load_tile(&s_buf.tiles[0][0], &g_tiles0[0]);
++    cp_async_load_tile(&s_buf.tiles[0][1], &g_tiles1[0]);
++    cp_async_commit();
++    stage_y_smem(0);
++
++    const int sb_idx = wid * 8 + g;
++
++    for (int kt = 0; kt < n_ktiles; ++kt) {
++        const int cur = kt & 1;
++        const int nxt = cur ^ 1;
++        if (kt + 1 < n_ktiles) {
++            cp_async_load_tile(&s_buf.tiles[nxt][0], &g_tiles0[kt + 1]);
++            cp_async_load_tile(&s_buf.tiles[nxt][1], &g_tiles1[kt + 1]);
++            cp_async_commit();
++            cp_async_wait<1>();
++        } else {
++            cp_async_wait<0>();
++        }
++        __syncthreads();
++
++        if constexpr (KIND == VerifyKind::Q4_K || KIND == VerifyKind::Q5_K) {
++            const TileT & t0 = s_buf.tiles[cur][0];
++            const TileT & t1 = s_buf.tiles[cur][1];
++            const uint4 hdr0 = t0.hdr[sb_idx];
++            const uint4 hdr1 = t1.hdr[sb_idx];
++            const float2 dm0 = __half22float2(*reinterpret_cast<const half2 *>(&hdr0.x));
++            const float2 dm1 = __half22float2(*reinterpret_cast<const half2 *>(&hdr1.x));
++            uint32_t s0_lo, s0_hi, m0_lo, m0_hi;
++            uint32_t s1_lo, s1_hi, m1_lo, m1_hi;
++            unpack_q45_scales_lop3(hdr0.y, hdr0.z, hdr0.w, s0_lo, s0_hi, m0_lo, m0_hi);
++            unpack_q45_scales_lop3(hdr1.y, hdr1.z, hdr1.w, s1_lo, s1_hi, m1_lo, m1_hi);
++
++            uint32_t h0_lo = 0, h0_hi = 0, h1_lo = 0, h1_hi = 0;
++            if constexpr (KIND == VerifyKind::Q5_K) {
++                h0_lo = reinterpret_cast<const uint32_t *>(&t0.qh[0][sb_idx])[t];
++                h0_hi = reinterpret_cast<const uint32_t *>(&t0.qh[1][sb_idx])[t];
++                h1_lo = reinterpret_cast<const uint32_t *>(&t1.qh[0][sb_idx])[t];
++                h1_hi = reinterpret_cast<const uint32_t *>(&t1.qh[1][sb_idx])[t];
++            }
++
++            float sum_d[NCG][4];
++            float sum_m[NCG][4];
++#pragma unroll
++            for (int c = 0; c < NCG; ++c) {
++#pragma unroll
++                for (int l = 0; l < 4; ++l) {
++                    sum_d[c][l] = 0.0f;
++                    sum_m[c][l] = 0.0f;
++                }
++            }
++
++            static_for<0, 8>([&](auto S_IC) {
++                constexpr int s = S_IC.value;
++                constexpr int j = s >> 1;
++                const uint32_t qa0 = reinterpret_cast<const uint32_t *>(&t0.qs[2 * j + 0][sb_idx])[t];
++                const uint32_t qb0 = reinterpret_cast<const uint32_t *>(&t0.qs[2 * j + 1][sb_idx])[t];
++                const uint32_t qa1 = reinterpret_cast<const uint32_t *>(&t1.qs[2 * j + 0][sb_idx])[t];
++                const uint32_t qb1 = reinterpret_cast<const uint32_t *>(&t1.qs[2 * j + 1][sb_idx])[t];
++
++                int a0, a1, a2, a3;
++                if constexpr (KIND == VerifyKind::Q4_K) {
++                    if constexpr ((s & 1) == 0) {
++                        a0 = (int) (qa0 & 0x0F0F0F0Fu); a1 = (int) (qa1 & 0x0F0F0F0Fu);
++                        a2 = (int) (qb0 & 0x0F0F0F0Fu); a3 = (int) (qb1 & 0x0F0F0F0Fu);
++                    } else {
++                        a0 = (int) ((qa0 >> 4) & 0x0F0F0F0Fu); a1 = (int) ((qa1 >> 4) & 0x0F0F0F0Fu);
++                        a2 = (int) ((qb0 >> 4) & 0x0F0F0F0Fu); a3 = (int) ((qb1 >> 4) & 0x0F0F0F0Fu);
++                    }
++                } else {
++                    a0 = unpack_q5_lop3<s>(qa0, h0_lo);
++                    a1 = unpack_q5_lop3<s>(qa1, h1_lo);
++                    a2 = unpack_q5_lop3<s>(qb0, h0_hi);
++                    a3 = unpack_q5_lop3<s>(qb1, h1_hi);
++                }
++
++                const uint32_t sc_w0 = (s < 4) ? s0_lo : s0_hi;
++                const uint32_t sc_w1 = (s < 4) ? s1_lo : s1_hi;
++                const uint32_t mn_w0 = (s < 4) ? m0_lo : m0_hi;
++                const uint32_t mn_w1 = (s < 4) ? m1_lo : m1_hi;
++                constexpr int sh = (s & 3) * 8;
++                const int   ls0 = (int) ((sc_w0 >> sh) & 0xFFu);
++                const int   ls1 = (int) ((sc_w1 >> sh) & 0xFFu);
++                const float mn0 = float((mn_w0 >> sh) & 0xFFu);
++                const float mn1 = float((mn_w1 >> sh) & 0xFFu);
++
++                const int sb = wid * 8 + s;
++#pragma unroll
++                for (int c = 0; c < NCG; ++c) {
++                    const int col_b  = c * 8 + g;
++                    const int col_bs = (col_b < b_active) ? col_b : 0;
++                    const int sw     = col_bs & 4;
++                    const int b0 = s_y_qs[sb][col_bs][t ^ sw];
++                    const int b1 = s_y_qs[sb][col_bs][(t + 4) ^ sw];
++
++                    int D[4] = { 0, 0, 0, 0 };
++                    mma_m16n8k32_s8(D, a0, a1, a2, a3, b0, b1);
++
++                    const int col0 = c * 8 + 2 * t;
++                    const int col1 = col0 + 1;
++                    const float2 ds0 = s_y_ds[sb][(col0 < b_active) ? col0 : 0];
++                    const float2 ds1 = s_y_ds[sb][(col1 < b_active) ? col1 : 0];
++
++                    sum_d[c][0] += ds0.x * float(D[0] * ls0);
++                    sum_d[c][1] += ds1.x * float(D[1] * ls0);
++                    sum_d[c][2] += ds0.x * float(D[2] * ls1);
++                    sum_d[c][3] += ds1.x * float(D[3] * ls1);
++
++                    sum_m[c][0] += mn0 * ds0.y;
++                    sum_m[c][1] += mn0 * ds1.y;
++                    sum_m[c][2] += mn1 * ds0.y;
++                    sum_m[c][3] += mn1 * ds1.y;
++                }
++            });
++#pragma unroll
++            for (int c = 0; c < NCG; ++c) {
++                sum[c][0] += dm0.x * sum_d[c][0] - dm0.y * sum_m[c][0];
++                sum[c][1] += dm0.x * sum_d[c][1] - dm0.y * sum_m[c][1];
++                sum[c][2] += dm1.x * sum_d[c][2] - dm1.y * sum_m[c][2];
++                sum[c][3] += dm1.x * sum_d[c][3] - dm1.y * sum_m[c][3];
++            }
++        } else {
++            // Q6_K: m16n8k16 per 16-element half with signed lop3.b32 unpack
++            const Q6KSoaTile32 & t0 = s_buf.tiles[cur][0];
++            const Q6KSoaTile32 & t1 = s_buf.tiles[cur][1];
++            const float d0 = __half2float(*reinterpret_cast<const half *>(&t0.d[sb_idx]));
++            const float d1 = __half2float(*reinterpret_cast<const half *>(&t1.d[sb_idx]));
++            const uint4 sc0_v = t0.scales[sb_idx];
++            const uint4 sc1_v = t1.scales[sb_idx];
++
++            float sum_d[NCG][4];
++#pragma unroll
++            for (int c = 0; c < NCG; ++c) {
++#pragma unroll
++                for (int l = 0; l < 4; ++l) {
++                    sum_d[c][l] = 0.0f;
++                }
++            }
++
++            static_for<0, 2>([&](auto N_IC) {
++                constexpr int n = N_IC.value;
++                const uint32_t qh0_lo = reinterpret_cast<const uint32_t *>(&t0.qh[2 * n + 0][sb_idx])[t];
++                const uint32_t qh0_hi = reinterpret_cast<const uint32_t *>(&t0.qh[2 * n + 1][sb_idx])[t];
++                const uint32_t qh1_lo = reinterpret_cast<const uint32_t *>(&t1.qh[2 * n + 0][sb_idx])[t];
++                const uint32_t qh1_hi = reinterpret_cast<const uint32_t *>(&t1.qh[2 * n + 1][sb_idx])[t];
++
++                static_for<0, 4>([&](auto L_IC) {
++                    constexpr int l        = L_IC.value;
++                    constexpr int half_idx = l & 1;
++                    constexpr int hi       = l >> 1;
++                    const uint32_t ql0_lo = reinterpret_cast<const uint32_t *>(&t0.ql[4 * n + 2 * half_idx + 0][sb_idx])[t];
++                    const uint32_t ql0_hi = reinterpret_cast<const uint32_t *>(&t0.ql[4 * n + 2 * half_idx + 1][sb_idx])[t];
++                    const uint32_t ql1_lo = reinterpret_cast<const uint32_t *>(&t1.ql[4 * n + 2 * half_idx + 0][sb_idx])[t];
++                    const uint32_t ql1_hi = reinterpret_cast<const uint32_t *>(&t1.ql[4 * n + 2 * half_idx + 1][sb_idx])[t];
++
++                    const int a_lo0 = unpack_q6_signed_lop3<hi * 4, l * 2>(ql0_lo, qh0_lo);
++                    const int a_lo1 = unpack_q6_signed_lop3<hi * 4, l * 2>(ql1_lo, qh1_lo);
++                    const int a_hi0 = unpack_q6_signed_lop3<hi * 4, l * 2>(ql0_hi, qh0_hi);
++                    const int a_hi1 = unpack_q6_signed_lop3<hi * 4, l * 2>(ql1_hi, qh1_hi);
++
++                    const uint32_t sw0 = (n == 0) ? ((l < 2) ? sc0_v.x : sc0_v.y) : ((l < 2) ? sc0_v.z : sc0_v.w);
++                    const uint32_t sw1 = (n == 0) ? ((l < 2) ? sc1_v.x : sc1_v.y) : ((l < 2) ? sc1_v.z : sc1_v.w);
++                    constexpr int sh_sc = (l & 1) * 16;
++                    const int sc0_lo = (int) (int8_t) (uint8_t) (sw0 >> sh_sc);
++                    const int sc0_hi = (int) (int8_t) (uint8_t) (sw0 >> (sh_sc + 8));
++                    const int sc1_lo = (int) (int8_t) (uint8_t) (sw1 >> sh_sc);
++                    const int sc1_hi = (int) (int8_t) (uint8_t) (sw1 >> (sh_sc + 8));
++
++                    const int sb = wid * 8 + 4 * n + l;
++#pragma unroll
++                    for (int c = 0; c < NCG; ++c) {
++                        const int col_b  = c * 8 + g;
++                        const int col_bs = (col_b < b_active) ? col_b : 0;
++                        const int sw     = col_bs & 4;
++                        const int b0 = s_y_qs[sb][col_bs][t ^ sw];
++                        const int b1 = s_y_qs[sb][col_bs][(t + 4) ^ sw];
++
++                        int D_lo[4] = { 0, 0, 0, 0 };
++                        int D_hi[4] = { 0, 0, 0, 0 };
++                        mma_m16n8k16_s8(D_lo, a_lo0, a_lo1, b0);
++                        mma_m16n8k16_s8(D_hi, a_hi0, a_hi1, b1);
++
++                        const int col0 = c * 8 + 2 * t;
++                        const int col1 = col0 + 1;
++                        const float d8_0 = s_y_ds[sb][(col0 < b_active) ? col0 : 0].x;
++                        const float d8_1 = s_y_ds[sb][(col1 < b_active) ? col1 : 0].x;
++
++                        sum_d[c][0] += d8_0 * float(D_lo[0] * sc0_lo + D_hi[0] * sc0_hi);
++                        sum_d[c][1] += d8_1 * float(D_lo[1] * sc0_lo + D_hi[1] * sc0_hi);
++                        sum_d[c][2] += d8_0 * float(D_lo[2] * sc1_lo + D_hi[2] * sc1_hi);
++                        sum_d[c][3] += d8_1 * float(D_lo[3] * sc1_lo + D_hi[3] * sc1_hi);
++                    }
++                });
++            });
++#pragma unroll
++            for (int c = 0; c < NCG; ++c) {
++                sum[c][0] += d0 * sum_d[c][0];
++                sum[c][1] += d0 * sum_d[c][1];
++                sum[c][2] += d1 * sum_d[c][2];
++                sum[c][3] += d1 * sum_d[c][3];
++            }
++        }
++
++        if (kt + 1 < n_ktiles) {
++            __syncthreads();
++            stage_y_smem(kt + 1);
++        }
++    }
++
++    __syncthreads();
++#pragma unroll
++    for (int c = 0; c < NCG; ++c) {
++        const int col0 = c * 8 + 2 * t;
++        const int col1 = col0 + 1;
++        if (col0 < b_active) {
++            s_buf.red[wid][g][col0]     = sum[c][0];
++            s_buf.red[wid][g + 8][col0] = sum[c][2];
++        }
++        if (col1 < b_active) {
++            s_buf.red[wid][g][col1]     = sum[c][1];
++            s_buf.red[wid][g + 8][col1] = sum[c][3];
++        }
++    }
++    __syncthreads();
++
++    const int total_out = 16 * b_active;
++    for (int idx = tid; idx < total_out; idx += 128) {
++        const int r   = idx & 15;
++        const int bi  = idx >> 4;
++        const int row = rg0 * 8 + r;
++        if (row < nrows) {
++            float val = s_buf.red[0][r][bi] + s_buf.red[1][r][bi] + s_buf.red[2][r][bi] + s_buf.red[3][r][bi];
++            if (x_bias != nullptr) {
++                val += x_bias[(int64_t) bi * x_bias_s1 + row];
++            }
++            dst[(int64_t) bi * dst_s1 + row] = val;
++        }
++    }
++#else
++    GGML_UNUSED_VARS(tiles_base, y8_base, x_bias, dst, nrows, n_ktiles, b_active, y8_col_stride, x_bias_s1, dst_s1);
++#endif
++}
++
++template <VerifyKind KIND>
++static inline void dispatch_verify_kind(
++        const void * tiles_base,
++        const block_q8_1 * y8_base,
++        const float * x_bias,
++        float * dst,
++        int nrows,
++        int n_ktiles,
++        int b_active,
++        int64_t y8_col_stride,
++        int64_t x_bias_s1,
++        int64_t dst_s1,
++        cudaStream_t stream) {
++    const bool can_mma_rows = (nrows % 16) == 0;
++    if (b_active == 4) {
++        if constexpr (KIND == VerifyKind::Q5_K) {
++            // RTX 3090 microbench: CandA beats CandB on Q5_K B=4
++            k_soa32_w5_cpasync_dp4a<KIND, 4><<<nrows / 8, 128, 0, stream>>>(
++                tiles_base, y8_base, x_bias, dst, nrows, n_ktiles, b_active, y8_col_stride, x_bias_s1, dst_s1);
++        } else if (can_mma_rows) {
++            k_soa32_w5_cpasync_mma<KIND, 4><<<nrows / 16, 128, 0, stream>>>(
++                tiles_base, y8_base, x_bias, dst, nrows, n_ktiles, b_active, y8_col_stride, x_bias_s1, dst_s1);
++        } else {
++            k_soa32_w5_cpasync_dp4a<KIND, 4><<<nrows / 8, 128, 0, stream>>>(
++                tiles_base, y8_base, x_bias, dst, nrows, n_ktiles, b_active, y8_col_stride, x_bias_s1, dst_s1);
++        }
++    } else if (b_active <= 7) {
++        if (can_mma_rows) {
++            // RTX 3090 microbench: CandB MMA hits +26% Q4_K, +16% Q5_K, +32% Q6_K at B=7
++            k_soa32_w5_cpasync_mma<KIND, 7><<<nrows / 16, 128, 0, stream>>>(
++                tiles_base, y8_base, x_bias, dst, nrows, n_ktiles, b_active, y8_col_stride, x_bias_s1, dst_s1);
++        } else {
++            k_soa32_w5_cpasync_dp4a<KIND, 8><<<nrows / 8, 128, 0, stream>>>(
++                tiles_base, y8_base, x_bias, dst, nrows, n_ktiles, b_active, y8_col_stride, x_bias_s1, dst_s1);
++        }
++    } else if (b_active == 8) {
++        k_soa32_w5_cpasync_dp4a<KIND, 8><<<nrows / 8, 128, 0, stream>>>(
++            tiles_base, y8_base, x_bias, dst, nrows, n_ktiles, b_active, y8_col_stride, x_bias_s1, dst_s1);
++    } else {
++        // B = 9..12 (Tree-12 speculative verify)
++        k_soa32_w5_cpasync_dp4a<KIND, 12><<<nrows / 8, 128, 0, stream>>>(
++            tiles_base, y8_base, x_bias, dst, nrows, n_ktiles, b_active, y8_col_stride, x_bias_s1, dst_s1);
++    }
++}
++
++static inline bool launch_verify_w5(
++        ggml_type type,
++        const void * tiles_base,
++        const block_q8_1 * y8_base,
++        const float * x_bias,
++        float * dst,
++        int nrows,
++        int n_ktiles,
++        int b_active,
++        int64_t y8_col_stride,
++        int64_t x_bias_s1,
++        int64_t dst_s1,
++        cudaStream_t stream) {
++    switch (type) {
++        case GGML_TYPE_Q4_K:
++            dispatch_verify_kind<VerifyKind::Q4_K>(
++                tiles_base, y8_base, x_bias, dst, nrows, n_ktiles, b_active, y8_col_stride, x_bias_s1, dst_s1, stream);
++            return true;
++        case GGML_TYPE_Q5_K:
++            dispatch_verify_kind<VerifyKind::Q5_K>(
++                tiles_base, y8_base, x_bias, dst, nrows, n_ktiles, b_active, y8_col_stride, x_bias_s1, dst_s1, stream);
++            return true;
++        case GGML_TYPE_Q6_K:
++            dispatch_verify_kind<VerifyKind::Q6_K>(
++                tiles_base, y8_base, x_bias, dst, nrows, n_ktiles, b_active, y8_col_stride, x_bias_s1, dst_s1, stream);
++            return true;
++        default:
++            return false;
++    }
++}
++
++} // namespace orion_soa32_w5
++
++#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)

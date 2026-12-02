@@ -1,0 +1,3692 @@
+{
+  "schema_version": "1.0.0",
+  "pod_tag": "consumer_rtx_trilogy_pod_c_rtx5090",
+  "wave": "Wave 3 + Wave 4B (00..08)",
+  "hardware": {
+    "gpu_name": "NVIDIA GeForce RTX 5090",
+    "compute_cap": "12.0",
+    "memory_total_mib": 32607.0,
+    "driver_version": "595.112.07",
+    "power_limit_w": 575.0,
+    "nvcc_version": "Build cuda_12.8.r12.8/compiler.35583870_0"
+  },
+  "orion_on_env": {
+    "ORION_DISABLE_R2_SM86": "1"
+  },
+  "stock_off_kill_switches_count": 47,
+  "build_sm120": {
+    "cuda_arch": "120",
+    "elapsed_s": 910.1,
+    "status": "OK"
+  },
+  "ptxas_sm120_audit": {
+    "fattn.cu": {
+      "rc": 0,
+      "audited_kernels": 32,
+      "total_tu_kernels": 88,
+      "nonzero_spills": 0,
+      "nonzero_stack": 0,
+      "max_regs": 124
+    },
+    "rope.cu": {
+      "rc": 0,
+      "audited_kernels": 14,
+      "total_tu_kernels": 94,
+      "nonzero_spills": 0,
+      "nonzero_stack": 0,
+      "max_regs": 55
+    },
+    "gemma4-mega.cu": {
+      "rc": 0,
+      "audited_kernels": 20,
+      "total_tu_kernels": 20,
+      "nonzero_spills": 2,
+      "nonzero_stack": 2,
+      "max_regs": 64
+    },
+    "soa128-q40.cu": {
+      "rc": 0,
+      "audited_kernels": 96,
+      "total_tu_kernels": 96,
+      "nonzero_spills": 4,
+      "nonzero_stack": 4,
+      "max_regs": 92
+    },
+    "soa32-qwen.cu": {
+      "rc": 0,
+      "audited_kernels": 99,
+      "total_tu_kernels": 99,
+      "nonzero_spills": 1,
+      "nonzero_stack": 1,
+      "max_regs": 168
+    },
+    "gated_delta_net.cu": {
+      "rc": 0,
+      "audited_kernels": 26,
+      "total_tu_kernels": 26,
+      "nonzero_spills": 0,
+      "nonzero_stack": 0,
+      "max_regs": 115
+    },
+    "topk-moe.cu": {
+      "rc": 0,
+      "audited_kernels": 34,
+      "total_tu_kernels": 34,
+      "nonzero_spills": 0,
+      "nonzero_stack": 3,
+      "max_regs": 138
+    },
+    "mmq-few.cu": {
+      "rc": 0,
+      "audited_kernels": 8,
+      "total_tu_kernels": 50,
+      "nonzero_spills": 0,
+      "nonzero_stack": 0,
+      "max_regs": 190
+    }
+  },
+  "test_backend_ops_sm120": {
+    "filter": "FLASH_ATTN_EXT|ROPE|MUL_MAT|MUL_MAT_ID|GATED_DELTA_NET|ADD_RMS_NORM_MUL|RMS_NORM_MUL_ADD",
+    "rc": 1,
+    "passed": 11872,
+    "total": 11874,
+    "elapsed_s": 585.7,
+    "fail_lines": [
+      "[GATED_DELTA_NET] ERR = 1.671285677 > 0.000000100   GATED_DELTA_NET(type=f32,head_count=16,head_size=128,n_seq_tokens=300,n_seqs=1,v_repeat=3,permuted=0,kda=0,K=5,correlated=0,padded_v=0,padded_q=0,permuted_k=0,g_min=-0.050000): \u001b[1;31mFAIL\u001b[0m",
+      "[GATED_DELTA_NET] ERR = 1.637403002 > 0.000000100   GATED_DELTA_NET(type=f32,head_count=16,head_size=128,n_seq_tokens=2048,n_seqs=1,v_repeat=3,permuted=0,kda=0,K=5,correlated=0,padded_v=0,padded_q=0,permuted_k=0,g_min=-0.050000): \u001b[1;31mFAIL\u001b[0m",
+      "  Backend CUDA0: \u001b[1;31mFAIL\u001b[0m",
+      "\u001b[1;31mFAIL\u001b[0m"
+    ]
+  },
+  "models": {
+    "gemma4_e4b": {
+      "repo": "unsloth/gemma-4-E4B-it-qat-GGUF",
+      "file": "gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf",
+      "download_s": 9.3,
+      "cases": [
+        {
+          "label": "g4_e4b_f16_tg128_d0",
+          "n_pairs": 4,
+          "orders": [
+            "AB",
+            "BA",
+            "BA",
+            "AB"
+          ],
+          "stock_off_ts": 291.065,
+          "orion_on_ts": 327.259,
+          "delta_pct": 12.435,
+          "delta_us": -379.97,
+          "wins": 4,
+          "off_vals": [
+            290.77,
+            291.806,
+            291.625,
+            290.06
+          ],
+          "on_vals": [
+            327.318,
+            327.245,
+            326.784,
+            327.689
+          ],
+          "stats": {
+            "n_pairs": 4,
+            "higher_is_better": true,
+            "mean_off": 291.065,
+            "mean_on": 327.2589,
+            "std_off": 0.8083,
+            "std_on": 0.3718,
+            "cv_off_pct": 0.278,
+            "cv_on_pct": 0.114,
+            "pair_deltas_pct": [
+              12.569,
+              12.145,
+              12.056,
+              12.973
+            ],
+            "wins": 4,
+            "mean_delta_pct": 12.436,
+            "median_delta_pct": 12.357,
+            "std_delta_pct": 0.422,
+            "sem_delta_pct": 0.211,
+            "t_crit_95": 3.1824,
+            "t_ci95_low_pct": 11.764,
+            "t_ci95_high_pct": 13.108,
+            "boot_ci95_low_pct": 12.1,
+            "boot_ci95_high_pct": 12.771,
+            "perm_p_two_sided": 0.125,
+            "observed_mde95_pct": 0.672,
+            "calibrated_noise_floor_pct": null,
+            "thermal_drift_off_pct_per_pair": -0.079,
+            "drift_warning": false,
+            "required_pairs_for_0p5_pct": 8,
+            "required_pairs_for_1p0_pct": 4,
+            "required_pairs_for_observed_effect": 3,
+            "stat_verdict": "STAT_WIN",
+            "summary_line": "+12.44% +/- 0.67% (95% t-CI [+11.76%, +13.11%], wins 4/4, MDE95=0.67%, p_perm=0.125) -> STAT_WIN",
+            "pair_orders": [
+              "AB",
+              "BA",
+              "BA",
+              "AB"
+            ],
+            "first_arm_balanced": true,
+            "first_arm_imbalance_warning": false,
+            "position_bias": {
+              "n_pairs": 4,
+              "n_ab": 2,
+              "n_ba": 2,
+              "first_arm_balanced": true,
+              "mean_ab_delta_pct": 12.7712,
+              "mean_ba_delta_pct": 12.1005,
+              "ab_minus_ba_gap_pct": 0.6707,
+              "within_pair_position_effect_pct": 0.3354,
+              "raw_mean_delta_pct": 12.4358,
+              "debiased_mean_delta_pct": 12.4358,
+              "induced_schedule_bias_pct": 0.0,
+              "position_bias_warning": false,
+              "schedule_imbalance_contaminated": false,
+              "note": "Position effect within threshold.",
+              "orders_inferred": false
+            },
+            "autocorrelation": {
+              "ljung_box": {
+                "n": 4,
+                "q_stat": 0.488439,
+                "df": 1,
+                "p_value": 0.484625,
+                "alpha": 0.05,
+                "rho_1": -0.247093,
+                "autocorrelations": [
+                  -0.247093
+                ],
+                "bartlett_n_eff": 4.0,
+                "white_noise_pass": true,
+                "autocorrelation_warning": false
+              },
+              "rho_1": -0.247093,
+              "bartlett_n_eff": 4.0,
+              "sem_iid_pct": 0.2112,
+              "sem_hac_pct": 0.2112,
+              "hac_lag": 0,
+              "hac_inflation_factor": 1.0,
+              "hac_applied": false
+            },
+            "telemetry_correlation": null
+          },
+          "telem": [
+            {
+              "pair": 0,
+              "order": "AB",
+              "off": {
+                "n": 28,
+                "gfx_mhz": 2747.6,
+                "mem_mhz": 13801.0,
+                "temp_c": 37.6,
+                "power_w": 158.57,
+                "vram_max_mib": 4051.0
+              },
+              "on": {
+                "n": 26,
+                "gfx_mhz": 2782.7,
+                "mem_mhz": 13801.0,
+                "temp_c": 38.1,
+                "power_w": 151.97,
+                "vram_max_mib": 4051.0
+              }
+            },
+            {
+              "pair": 1,
+              "order": "BA",
+              "off": {
+                "n": 27,
+                "gfx_mhz": 2773.9,
+                "mem_mhz": 13801.0,
+                "temp_c": 39.6,
+                "power_w": 169.13,
+                "vram_max_mib": 4051.0
+              },
+              "on": {
+                "n": 26,
+                "gfx_mhz": 2769.7,
+                "mem_mhz": 13801.0,
+                "temp_c": 38.6,
+                "power_w": 158.19,
+                "vram_max_mib": 4051.0
+              }
+            },
+            {
+              "pair": 2,
+              "order": "BA",
+              "off": {
+                "n": 28,
+                "gfx_mhz": 2777.8,
+                "mem_mhz": 13801.0,
+                "temp_c": 40.2,
+                "power_w": 172.74,
+                "vram_max_mib": 4051.0
+              },
+              "on": {
+                "n": 26,
+                "gfx_mhz": 2819.3,
+                "mem_mhz": 13801.0,
+                "temp_c": 39.4,
+                "power_w": 165.75,
+                "vram_max_mib": 4051.0
+              }
+            },
+            {
+              "pair": 3,
+              "order": "AB",
+              "off": {
+                "n": 28,
+                "gfx_mhz": 2785.9,
+                "mem_mhz": 13801.0,
+                "temp_c": 40.2,
+                "power_w": 171.04,
+                "vram_max_mib": 4051.0
+              },
+              "on": {
+                "n": 26,
+                "gfx_mhz": 2819.4,
+                "mem_mhz": 13801.0,
+                "temp_c": 40.3,
+                "power_w": 163.08,
+                "vram_max_mib": 4051.0
+              }
+            }
+          ]
+        },
+        {
+          "label": "g4_e4b_f16_pp512_d0",
+          "n_pairs": 4,
+          "orders": [
+            "AB",
+            "BA",
+            "BA",
+            "AB"
+          ],
+          "stock_off_ts": 25872.839,
+          "orion_on_ts": 26132.536,
+          "delta_pct": 1.004,
+          "delta_us": -0.38,
+          "wins": 2,
+          "off_vals": [
+            26018.343,
+            24454.974,
+            25109.611,
+            27908.426
+          ],
+          "on_vals": [
+            27231.629,
+            24222.619,
+            25605.282,
+            27470.612
+          ],
+          "stats": {
+            "n_pairs": 4,
+            "higher_is_better": true,
+            "mean_off": 25872.8387,
+            "mean_on": 26132.5357,
+            "std_off": 1500.8491,
+            "std_on": 1519.2357,
+            "cv_off_pct": 5.801,
+            "cv_on_pct": 5.814,
+            "pair_deltas_pct": [
+              4.663,
+              -0.95,
+              1.974,
+              -1.569
+            ],
+            "wins": 2,
+            "mean_delta_pct": 1.03,
+            "median_delta_pct": 0.512,
+            "std_delta_pct": 2.873,
+            "sem_delta_pct": 1.437,
+            "t_crit_95": 3.1824,
+            "t_ci95_low_pct": -3.542,
+            "t_ci95_high_pct": 5.601,
+            "boot_ci95_low_pct": -1.259,
+            "boot_ci95_high_pct": 3.319,
+            "perm_p_two_sided": 0.625,
+            "observed_mde95_pct": 4.572,
+            "calibrated_noise_floor_pct": null,
+            "thermal_drift_off_pct_per_pair": 2.445,
+            "drift_warning": true,
+            "required_pairs_for_0p5_pct": null,
+            "required_pairs_for_1p0_pct": 67,
+            "required_pairs_for_observed_effect": 63,
+            "stat_verdict": "DRIFT_CONTAMINATED",
+            "summary_line": "+1.03% +/- 4.57% (95% t-CI [-3.54%, +5.60%], wins 2/4, MDE95=4.57%, p_perm=0.625) -> DRIFT_CONTAMINATED",
+            "pair_orders": [
+              "AB",
+              "BA",
+              "BA",
+              "AB"
+            ],
+            "first_arm_balanced": true,
+            "first_arm_imbalance_warning": false,
+            "position_bias": {
+              "n_pairs": 4,
+              "n_ab": 2,
+              "n_ba": 2,
+              "first_arm_balanced": true,
+              "mean_ab_delta_pct": 1.5472,
+              "mean_ba_delta_pct": 0.5119,
+              "ab_minus_ba_gap_pct": 1.0353,
+              "within_pair_position_effect_pct": 0.5176,
+              "raw_mean_delta_pct": 1.0296,
+              "debiased_mean_delta_pct": 1.0296,
+              "induced_schedule_bias_pct": 0.0,
+              "position_bias_warning": false,
+              "schedule_imbalance_contaminated": false,
+              "note": "Position effect within threshold.",
+              "orders_inferred": false
+            },
+            "autocorrelation": {
+              "ljung_box": {
+                "n": 4,
+                "q_stat": 1.730159,
+                "df": 1,
+                "p_value": 0.188391,
+                "alpha": 0.05,
+                "rho_1": -0.465048,
+                "autocorrelations": [
+                  -0.465048
+                ],
+                "bartlett_n_eff": 4.0,
+                "white_noise_pass": true,
+                "autocorrelation_warning": false
+              },
+              "rho_1": -0.465048,
+              "bartlett_n_eff": 4.0,
+              "sem_iid_pct": 1.4366,
+              "sem_hac_pct": 1.4366,
+              "hac_lag": 0,
+              "hac_inflation_factor": 1.0,
+              "hac_applied": false
+            },
+            "telemetry_correlation": null
+          },
+          "telem": [
+            {
+              "pair": 0,
+              "order": "AB",
+              "off": {
+                "n": 19,
+                "gfx_mhz": 2759.2,
+                "mem_mhz": 13801.0,
+                "temp_c": 39.2,
+                "power_w": 97.95,
+                "vram_max_mib": 4503.0
+              },
+              "on": {
+                "n": 19,
+                "gfx_mhz": 2695.6,
+                "mem_mhz": 13801.0,
+                "temp_c": 38.6,
+                "power_w": 94.29,
+                "vram_max_mib": 4507.0
+              }
+            },
+            {
+              "pair": 1,
+              "order": "BA",
+              "off": {
+                "n": 19,
+                "gfx_mhz": 2647.1,
+                "mem_mhz": 13801.0,
+                "temp_c": 38.3,
+                "power_w": 85.27,
+                "vram_max_mib": 4503.0
+              },
+              "on": {
+                "n": 20,
+                "gfx_mhz": 2680.1,
+                "mem_mhz": 13801.0,
+                "temp_c": 38.6,
+                "power_w": 92.87,
+                "vram_max_mib": 4505.0
+              }
+            },
+            {
+              "pair": 2,
+              "order": "BA",
+              "off": {
+                "n": 20,
+                "gfx_mhz": 2637.3,
+                "mem_mhz": 13801.0,
+                "temp_c": 38.8,
+                "power_w": 90.21,
+                "vram_max_mib": 4505.0
+              },
+              "on": {
+                "n": 20,
+                "gfx_mhz": 2781.2,
+                "mem_mhz": 13801.0,
+                "temp_c": 38.4,
+                "power_w": 96.65,
+                "vram_max_mib": 4507.0
+              }
+            },
+            {
+              "pair": 3,
+              "order": "AB",
+              "off": {
+                "n": 20,
+                "gfx_mhz": 2765.5,
+                "mem_mhz": 13801.0,
+                "temp_c": 38.1,
+                "power_w": 96.76,
+                "vram_max_mib": 4483.0
+              },
+              "on": {
+                "n": 19,
+                "gfx_mhz": 2669.5,
+                "mem_mhz": 13801.0,
+                "temp_c": 38.3,
+                "power_w": 93.29,
+                "vram_max_mib": 4507.0
+              }
+            }
+          ]
+        },
+        {
+          "label": "g4_e4b_q80_tg128_d0",
+          "n_pairs": 4,
+          "orders": [
+            "AB",
+            "BA",
+            "BA",
+            "AB"
+          ],
+          "stock_off_ts": 256.93,
+          "orion_on_ts": 326.005,
+          "delta_pct": 26.885,
+          "delta_us": -824.67,
+          "wins": 4,
+          "off_vals": [
+            257.446,
+            256.237,
+            256.636,
+            257.401
+          ],
+          "on_vals": [
+            327.378,
+            327.095,
+            322.546,
+            326.999
+          ],
+          "stats": {
+            "n_pairs": 4,
+            "higher_is_better": true,
+            "mean_off": 256.93,
+            "mean_on": 326.0048,
+            "std_off": 0.5931,
+            "std_on": 2.3115,
+            "cv_off_pct": 0.231,
+            "cv_on_pct": 0.709,
+            "pair_deltas_pct": [
+              27.164,
+              27.654,
+              25.682,
+              27.039
+            ],
+            "wins": 4,
+            "mean_delta_pct": 26.885,
+            "median_delta_pct": 27.101,
+            "std_delta_pct": 0.844,
+            "sem_delta_pct": 0.422,
+            "t_crit_95": 3.1824,
+            "t_ci95_low_pct": 25.541,
+            "t_ci95_high_pct": 28.228,
+            "boot_ci95_low_pct": 26.053,
+            "boot_ci95_high_pct": 27.5,
+            "perm_p_two_sided": 0.125,
+            "observed_mde95_pct": 1.343,
+            "calibrated_noise_floor_pct": null,
+            "thermal_drift_off_pct_per_pair": 0.01,
+            "drift_warning": false,
+            "required_pairs_for_0p5_pct": 25,
+            "required_pairs_for_1p0_pct": 8,
+            "required_pairs_for_observed_effect": 3,
+            "stat_verdict": "STAT_WIN",
+            "summary_line": "+26.88% +/- 1.34% (95% t-CI [+25.54%, +28.23%], wins 4/4, MDE95=1.34%, p_perm=0.125) -> STAT_WIN",
+            "pair_orders": [
+              "AB",
+              "BA",
+              "BA",
+              "AB"
+            ],
+            "first_arm_balanced": true,
+            "first_arm_imbalance_warning": false,
+            "position_bias": {
+              "n_pairs": 4,
+              "n_ab": 2,
+              "n_ba": 2,
+              "first_arm_balanced": true,
+              "mean_ab_delta_pct": 27.1013,
+              "mean_ba_delta_pct": 26.6679,
+              "ab_minus_ba_gap_pct": 0.4334,
+              "within_pair_position_effect_pct": 0.2167,
+              "raw_mean_delta_pct": 26.8846,
+              "debiased_mean_delta_pct": 26.8846,
+              "induced_schedule_bias_pct": 0.0,
+              "position_bias_warning": false,
+              "schedule_imbalance_contaminated": false,
+              "note": "Position effect within threshold.",
+              "orders_inferred": false
+            },
+            "autocorrelation": {
+              "ljung_box": {
+                "n": 4,
+                "q_stat": 1.402248,
+                "df": 1,
+                "p_value": 0.236348,
+                "alpha": 0.05,
+                "rho_1": -0.418666,
+                "autocorrelations": [
+                  -0.418666
+                ],
+                "bartlett_n_eff": 4.0,
+                "white_noise_pass": true,
+                "autocorrelation_warning": false
+              },
+              "rho_1": -0.418666,
+              "bartlett_n_eff": 4.0,
+              "sem_iid_pct": 0.4222,
+              "sem_hac_pct": 0.4222,
+              "hac_lag": 0,
+              "hac_inflation_factor": 1.0,
+              "hac_applied": false
+            },
+            "telemetry_correlation": null
+          },
+          "telem": [
+            {
+              "pair": 0,
+              "order": "AB",
+              "off": {
+                "n": 29,
+                "gfx_mhz": 2726.9,
+                "mem_mhz": 13801.0,
+                "temp_c": 39.6,
+                "power_w": 156.5,
+                "vram_max_mib": 4059.0
+              },
+              "on": {
+                "n": 27,
+                "gfx_mhz": 2775.4,
+                "mem_mhz": 13801.0,
+                "temp_c": 39.8,
+                "power_w": 156.18,
+                "vram_max_mib": 4059.0
+              }
+            },
+            {
+              "pair": 1,
+              "order": "BA",
+              "off": {
+                "n": 29,
+                "gfx_mhz": 2799.0,
+                "mem_mhz": 13801.0,
+                "temp_c": 41.1,
+                "power_w": 168.39,
+                "vram_max_mib": 4059.0
+              },
+              "on": {
+                "n": 27,
+                "gfx_mhz": 2776.0,
+                "mem_mhz": 13801.0,
+                "temp_c": 40.1,
+                "power_w": 156.13,
+                "vram_max_mib": 4059.0
+              }
+            },
+            {
+              "pair": 2,
+              "order": "BA",
+              "off": {
+                "n": 29,
+                "gfx_mhz": 2820.5,
+                "mem_mhz": 13801.0,
+                "temp_c": 41.1,
+                "power_w": 168.34,
+                "vram_max_mib": 4059.0
+              },
+              "on": {
+                "n": 27,
+                "gfx_mhz": 2823.3,
+                "mem_mhz": 13801.0,
+                "temp_c": 40.7,
+                "power_w": 159.53,
+                "vram_max_mib": 4059.0
+              }
+            },
+            {
+              "pair": 3,
+              "order": "AB",
+              "off": {
+                "n": 29,
+                "gfx_mhz": 2825.3,
+                "mem_mhz": 13801.0,
+                "temp_c": 41.6,
+                "power_w": 167.3,
+                "vram_max_mib": 4059.0
+              },
+              "on": {
+                "n": 27,
+                "gfx_mhz": 2768.5,
+                "mem_mhz": 13801.0,
+                "temp_c": 41.3,
+                "power_w": 154.57,
+                "vram_max_mib": 4059.0
+              }
+            }
+          ]
+        },
+        {
+          "label": "g4_e4b_q80_pp512_d0",
+          "n_pairs": 4,
+          "orders": [
+            "AB",
+            "BA",
+            "BA",
+            "AB"
+          ],
+          "stock_off_ts": 25058.193,
+          "orion_on_ts": 26566.111,
+          "delta_pct": 6.018,
+          "delta_us": -2.27,
+          "wins": 4,
+          "off_vals": [
+            23763.129,
+            24934.806,
+            27093.295,
+            24441.541
+          ],
+          "on_vals": [
+            26228.228,
+            25113.461,
+            27751.995,
+            27170.76
+          ],
+          "stats": {
+            "n_pairs": 4,
+            "higher_is_better": true,
+            "mean_off": 25058.1928,
+            "mean_on": 26566.111,
+            "std_off": 1439.2493,
+            "std_on": 1154.1635,
+            "cv_off_pct": 5.744,
+            "cv_on_pct": 4.344,
+            "pair_deltas_pct": [
+              10.374,
+              0.716,
+              2.431,
+              11.166
+            ],
+            "wins": 4,
+            "mean_delta_pct": 6.172,
+            "median_delta_pct": 6.402,
+            "std_delta_pct": 5.365,
+            "sem_delta_pct": 2.683,
+            "t_crit_95": 3.1824,
+            "t_ci95_low_pct": -2.365,
+            "t_ci95_high_pct": 14.709,
+            "boot_ci95_low_pct": 1.574,
+            "boot_ci95_high_pct": 10.77,
+            "perm_p_two_sided": 0.125,
+            "observed_mde95_pct": 8.537,
+            "calibrated_noise_floor_pct": null,
+            "thermal_drift_off_pct_per_pair": 1.674,
+            "drift_warning": false,
+            "required_pairs_for_0p5_pct": null,
+            "required_pairs_for_1p0_pct": null,
+            "required_pairs_for_observed_effect": 8,
+            "stat_verdict": "NEUTRAL_OR_UNDERPOWERED",
+            "summary_line": "+6.17% +/- 8.54% (95% t-CI [-2.37%, +14.71%], wins 4/4, MDE95=8.54%, p_perm=0.125) -> NEUTRAL_OR_UNDERPOWERED",
+            "pair_orders": [
+              "AB",
+              "BA",
+              "BA",
+              "AB"
+            ],
+            "first_arm_balanced": true,
+            "first_arm_imbalance_warning": false,
+            "position_bias": {
+              "n_pairs": 4,
+              "n_ab": 2,
+              "n_ba": 2,
+              "first_arm_balanced": true,
+              "mean_ab_delta_pct": 10.77,
+              "mean_ba_delta_pct": 1.5739,
+              "ab_minus_ba_gap_pct": 9.1961,
+              "within_pair_position_effect_pct": 4.5981,
+              "raw_mean_delta_pct": 6.1719,
+              "debiased_mean_delta_pct": 6.1719,
+              "induced_schedule_bias_pct": 0.0,
+              "position_bias_warning": true,
+              "schedule_imbalance_contaminated": false,
+              "note": "Position effect detected but cancelled by balanced 50/50 schedule.",
+              "orders_inferred": false
+            },
+            "autocorrelation": {
+              "ljung_box": {
+                "n": 4,
+                "q_stat": 0.482069,
+                "df": 1,
+                "p_value": 0.487487,
+                "alpha": 0.05,
+                "rho_1": -0.245476,
+                "autocorrelations": [
+                  -0.245476
+                ],
+                "bartlett_n_eff": 4.0,
+                "white_noise_pass": true,
+                "autocorrelation_warning": false
+              },
+              "rho_1": -0.245476,
+              "bartlett_n_eff": 4.0,
+              "sem_iid_pct": 2.6825,
+              "sem_hac_pct": 2.6825,
+              "hac_lag": 0,
+              "hac_inflation_factor": 1.0,
+              "hac_applied": false
+            },
+            "telemetry_correlation": null
+          },
+          "telem": [
+            {
+              "pair": 0,
+              "order": "AB",
+              "off": {
+                "n": 20,
+                "gfx_mhz": 2719.3,
+                "mem_mhz": 13801.0,
+                "temp_c": 41.4,
+                "power_w": 100.24,
+                "vram_max_mib": 4503.0
+              },
+              "on": {
+                "n": 20,
+                "gfx_mhz": 2741.2,
+                "mem_mhz": 13801.0,
+                "temp_c": 39.6,
+                "power_w": 94.12,
+                "vram_max_mib": 4505.0
+              }
+            },
+            {
+              "pair": 1,
+              "order": "BA",
+              "off": {
+                "n": 21,
+                "gfx_mhz": 2788.1,
+                "mem_mhz": 13801.0,
+                "temp_c": 39.3,
+                "power_w": 98.69,
+                "vram_max_mib": 4503.0
+              },
+              "on": {
+                "n": 20,
+                "gfx_mhz": 2676.8,
+                "mem_mhz": 13801.0,
+                "temp_c": 39.4,
+                "power_w": 91.62,
+                "vram_max_mib": 4505.0
+              }
+            },
+            {
+              "pair": 2,
+              "order": "BA",
+              "off": {
+                "n": 20,
+                "gfx_mhz": 2545.4,
+                "mem_mhz": 13801.0,
+                "temp_c": 38.5,
+                "power_w": 76.8,
+                "vram_max_mib": 4503.0
+              },
+              "on": {
+                "n": 20,
+                "gfx_mhz": 2547.2,
+                "mem_mhz": 13801.0,
+                "temp_c": 39.5,
+                "power_w": 88.14,
+                "vram_max_mib": 4495.0
+              }
+            },
+            {
+              "pair": 3,
+              "order": "AB",
+              "off": {
+                "n": 19,
+                "gfx_mhz": 2767.9,
+                "mem_mhz": 13801.0,
+                "temp_c": 38.7,
+                "power_w": 94.64,
+                "vram_max_mib": 4501.0
+              },
+              "on": {
+                "n": 19,
+                "gfx_mhz": 2692.4,
+                "mem_mhz": 13801.0,
+                "temp_c": 38.6,
+                "power_w": 91.12,
+                "vram_max_mib": 4419.0
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "gemma4_26b": {
+      "repo": "unsloth/gemma-4-26B-A4B-it-qat-GGUF",
+      "file": "gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf",
+      "download_s": 38.3,
+      "cases": [
+        {
+          "label": "g4_26b_f16_tg128_d0",
+          "n_pairs": 4,
+          "orders": [
+            "AB",
+            "BA",
+            "BA",
+            "AB"
+          ],
+          "stock_off_ts": 338.664,
+          "orion_on_ts": 439.475,
+          "delta_pct": 29.767,
+          "delta_us": -677.34,
+          "wins": 4,
+          "off_vals": [
+            339.161,
+            338.641,
+            338.548,
+            338.305
+          ],
+          "on_vals": [
+            438.746,
+            439.147,
+            439.536,
+            440.472
+          ],
+          "stats": {
+            "n_pairs": 4,
+            "higher_is_better": true,
+            "mean_off": 338.6639,
+            "mean_on": 439.4752,
+            "std_off": 0.3604,
+            "std_on": 0.7385,
+            "cv_off_pct": 0.106,
+            "cv_on_pct": 0.168,
+            "pair_deltas_pct": [
+              29.362,
+              29.679,
+              29.83,
+              30.2
+            ],
+            "wins": 4,
+            "mean_delta_pct": 29.768,
+            "median_delta_pct": 29.754,
+            "std_delta_pct": 0.348,
+            "sem_delta_pct": 0.204,
+            "t_crit_95": 3.1824,
+            "t_ci95_low_pct": 29.119,
+            "t_ci95_high_pct": 30.416,
+            "boot_ci95_low_pct": 29.479,
+            "boot_ci95_high_pct": 30.069,
+            "perm_p_two_sided": 0.125,
+            "observed_mde95_pct": 0.649,
+            "calibrated_noise_floor_pct": null,
+            "thermal_drift_off_pct_per_pair": -0.079,
+            "drift_warning": false,
+            "required_pairs_for_0p5_pct": 8,
+            "required_pairs_for_1p0_pct": 4,
+            "required_pairs_for_observed_effect": 3,
+            "stat_verdict": "STAT_WIN",
+            "summary_line": "+29.77% +/- 0.65% (95% t-CI [+29.12%, +30.42%], wins 4/4, MDE95=0.65%, p_perm=0.125) -> STAT_WIN",
+            "pair_orders": [
+              "AB",
+              "BA",
+              "BA",
+              "AB"
+            ],
+            "first_arm_balanced": true,
+            "first_arm_imbalance_warning": false,
+            "position_bias": {
+              "n_pairs": 4,
+              "n_ab": 2,
+              "n_ba": 2,
+              "first_arm_balanced": true,
+              "mean_ab_delta_pct": 29.7809,
+              "mean_ba_delta_pct": 29.7543,
+              "ab_minus_ba_gap_pct": 0.0266,
+              "within_pair_position_effect_pct": 0.0133,
+              "raw_mean_delta_pct": 29.7676,
+              "debiased_mean_delta_pct": 29.7676,
+              "induced_schedule_bias_pct": 0.0,
+              "position_bias_warning": false,
+              "schedule_imbalance_contaminated": false,
+              "note": "Position effect within threshold.",
+              "orders_inferred": false
+            },
+            "autocorrelation": {
+              "ljung_box": {
+                "n": 4,
+                "q_stat": 0.199449,
+                "df": 1,
+                "p_value": 0.655166,
+                "alpha": 0.05,
+                "rho_1": 0.157896,
+                "autocorrelations": [
+                  0.157896
+                ],
+                "bartlett_n_eff": 2.9091,
+                "white_noise_pass": true,
+                "autocorrelation_warning": false
+              },
+              "rho_1": 0.157896,
+              "bartlett_n_eff": 2.9091,
+              "sem_iid_pct": 0.1738,
+              "sem_hac_pct": 0.2038,
+              "hac_lag": 1,
+              "hac_inflation_factor": 1.1726,
+              "hac_applied": true
+            },
+            "telemetry_correlation": null
+          },
+          "telem": [
+            {
+              "pair": 0,
+              "order": "AB",
+              "off": {
+                "n": 23,
+                "gfx_mhz": 2906.6,
+                "mem_mhz": 13801.0,
+                "temp_c": 38.0,
+                "power_w": 160.67,
+                "vram_max_mib": 15171.0
+              },
+              "on": {
+                "n": 20,
+                "gfx_mhz": 2921.9,
+                "mem_mhz": 13801.0,
+                "temp_c": 38.4,
+                "power_w": 169.58,
+                "vram_max_mib": 15169.0
+              }
+            },
+            {
+              "pair": 1,
+              "order": "BA",
+              "off": {
+                "n": 22,
+                "gfx_mhz": 2916.4,
+                "mem_mhz": 13801.0,
+                "temp_c": 40.0,
+                "power_w": 187.49,
+                "vram_max_mib": 15171.0
+              },
+              "on": {
+                "n": 20,
+                "gfx_mhz": 2922.6,
+                "mem_mhz": 13801.0,
+                "temp_c": 38.9,
+                "power_w": 161.88,
+                "vram_max_mib": 15169.0
+              }
+            },
+            {
+              "pair": 2,
+              "order": "BA",
+              "off": {
+                "n": 22,
+                "gfx_mhz": 2916.7,
+                "mem_mhz": 13801.0,
+                "temp_c": 40.8,
+                "power_w": 187.45,
+                "vram_max_mib": 15171.0
+              },
+              "on": {
+                "n": 20,
+                "gfx_mhz": 2920.7,
+                "mem_mhz": 13801.0,
+                "temp_c": 39.9,
+                "power_w": 171.63,
+                "vram_max_mib": 15169.0
+              }
+            },
+            {
+              "pair": 3,
+              "order": "AB",
+              "off": {
+                "n": 22,
+                "gfx_mhz": 2913.7,
+                "mem_mhz": 13801.0,
+                "temp_c": 41.5,
+                "power_w": 199.76,
+                "vram_max_mib": 15171.0
+              },
+              "on": {
+                "n": 20,
+                "gfx_mhz": 2921.5,
+                "mem_mhz": 13801.0,
+                "temp_c": 40.8,
+                "power_w": 172.09,
+                "vram_max_mib": 15169.0
+              }
+            }
+          ]
+        },
+        {
+          "label": "g4_26b_f16_tg128_d512",
+          "n_pairs": 4,
+          "orders": [
+            "AB",
+            "BA",
+            "BA",
+            "AB"
+          ],
+          "stock_off_ts": 333.786,
+          "orion_on_ts": 400.906,
+          "delta_pct": 20.109,
+          "delta_us": -501.59,
+          "wins": 4,
+          "off_vals": [
+            334.223,
+            332.8,
+            334.164,
+            333.956
+          ],
+          "on_vals": [
+            401.985,
+            400.516,
+            400.084,
+            401.04
+          ],
+          "stats": {
+            "n_pairs": 4,
+            "higher_is_better": true,
+            "mean_off": 333.7855,
+            "mean_on": 400.9064,
+            "std_off": 0.6673,
+            "std_on": 0.8182,
+            "cv_off_pct": 0.2,
+            "cv_on_pct": 0.204,
+            "pair_deltas_pct": [
+              20.274,
+              20.348,
+              19.727,
+              20.088
+            ],
+            "wins": 4,
+            "mean_delta_pct": 20.109,
+            "median_delta_pct": 20.181,
+            "std_delta_pct": 0.277,
+            "sem_delta_pct": 0.139,
+            "t_crit_95": 3.1824,
+            "t_ci95_low_pct": 19.668,
+            "t_ci95_high_pct": 20.551,
+            "boot_ci95_low_pct": 19.864,
+            "boot_ci95_high_pct": 20.311,
+            "perm_p_two_sided": 0.125,
+            "observed_mde95_pct": 0.441,
+            "calibrated_noise_floor_pct": null,
+            "thermal_drift_off_pct_per_pair": 0.017,
+            "drift_warning": false,
+            "required_pairs_for_0p5_pct": 5,
+            "required_pairs_for_1p0_pct": 3,
+            "required_pairs_for_observed_effect": 3,
+            "stat_verdict": "STAT_WIN",
+            "summary_line": "+20.11% +/- 0.44% (95% t-CI [+19.67%, +20.55%], wins 4/4, MDE95=0.44%, p_perm=0.125) -> STAT_WIN",
+            "pair_orders": [
+              "AB",
+              "BA",
+              "BA",
+              "AB"
+            ],
+            "first_arm_balanced": true,
+            "first_arm_imbalance_warning": false,
+            "position_bias": {
+              "n_pairs": 4,
+              "n_ab": 2,
+              "n_ba": 2,
+              "first_arm_balanced": true,
+              "mean_ab_delta_pct": 20.1811,
+              "mean_ba_delta_pct": 20.0373,
+              "ab_minus_ba_gap_pct": 0.1439,
+              "within_pair_position_effect_pct": 0.0719,
+              "raw_mean_delta_pct": 20.1092,
+              "debiased_mean_delta_pct": 20.1092,
+              "induced_schedule_bias_pct": 0.0,
+              "position_bias_warning": false,
+              "schedule_imbalance_contaminated": false,
+              "note": "Position effect within threshold.",
+              "orders_inferred": false
+            },
+            "autocorrelation": {
+              "ljung_box": {
+                "n": 4,
+                "q_stat": 0.286273,
+                "df": 1,
+                "p_value": 0.592619,
+                "alpha": 0.05,
+                "rho_1": -0.189167,
+                "autocorrelations": [
+                  -0.189167
+                ],
+                "bartlett_n_eff": 4.0,
+                "white_noise_pass": true,
+                "autocorrelation_warning": false
+              },
+              "rho_1": -0.189167,
+              "bartlett_n_eff": 4.0,
+              "sem_iid_pct": 0.1387,
+              "sem_hac_pct": 0.1387,
+              "hac_lag": 0,
+              "hac_inflation_factor": 1.0,
+              "hac_applied": false
+            },
+            "telemetry_correlation": null
+          },
+          "telem": [
+            {
+              "pair": 0,
+              "order": "AB",
+              "off": {
+                "n": 24,
+                "gfx_mhz": 2915.0,
+                "mem_mhz": 13801.0,
+                "temp_c": 41.7,
+                "power_w": 183.51,
+                "vram_max_mib": 15751.0
+              },
+              "on": {
+                "n": 24,
+                "gfx_mhz": 2921.7,
+                "mem_mhz": 13801.0,
+                "temp_c": 41.1,
+                "power_w": 168.69,
+                "vram_max_mib": 15747.0
+              }
+            },
+            {
+              "pair": 1,
+              "order": "BA",
+              "off": {
+                "n": 25,
+                "gfx_mhz": 2914.2,
+                "mem_mhz": 13801.0,
+                "temp_c": 42.2,
+                "power_w": 182.45,
+                "vram_max_mib": 15751.0
+              },
+              "on": {
+                "n": 24,
+                "gfx_mhz": 2922.3,
+                "mem_mhz": 13801.0,
+                "temp_c": 40.7,
+                "power_w": 167.87,
+                "vram_max_mib": 15747.0
+              }
+            },
+            {
+              "pair": 2,
+              "order": "BA",
+              "off": {
+                "n": 25,
+                "gfx_mhz": 2912.6,
+                "mem_mhz": 13801.0,
+                "temp_c": 42.1,
+                "power_w": 190.45,
+                "vram_max_mib": 15751.0
+              },
+              "on": {
+                "n": 23,
+                "gfx_mhz": 2920.3,
+                "mem_mhz": 13801.0,
+                "temp_c": 41.5,
+                "power_w": 166.82,
+                "vram_max_mib": 15747.0
+              }
+            },
+            {
+              "pair": 3,
+              "order": "AB",
+              "off": {
+                "n": 26,
+                "gfx_mhz": 2914.6,
+                "mem_mhz": 13801.0,
+                "temp_c": 42.7,
+                "power_w": 190.5,
+                "vram_max_mib": 15751.0
+              },
+              "on": {
+                "n": 24,
+                "gfx_mhz": 2922.3,
+                "mem_mhz": 13801.0,
+                "temp_c": 42.1,
+                "power_w": 168.98,
+                "vram_max_mib": 15747.0
+              }
+            }
+          ]
+        },
+        {
+          "label": "g4_26b_f16_pp512_d0",
+          "n_pairs": 4,
+          "orders": [
+            "AB",
+            "BA",
+            "BA",
+            "AB"
+          ],
+          "stock_off_ts": 15695.081,
+          "orion_on_ts": 13943.014,
+          "delta_pct": -11.163,
+          "delta_us": 8.01,
+          "wins": 0,
+          "off_vals": [
+            15210.327,
+            16003.768,
+            15951.024,
+            15615.205
+          ],
+          "on_vals": [
+            14056.454,
+            13834.688,
+            13780.408,
+            14100.506
+          ],
+          "stats": {
+            "n_pairs": 4,
+            "higher_is_better": true,
+            "mean_off": 15695.0809,
+            "mean_on": 13943.0141,
+            "std_off": 366.1336,
+            "std_on": 159.0047,
+            "cv_off_pct": 2.333,
+            "cv_on_pct": 1.14,
+            "pair_deltas_pct": [
+              -7.586,
+              -13.554,
+              -13.608,
+              -9.7
+            ],
+            "wins": 0,
+            "mean_delta_pct": -11.112,
+            "median_delta_pct": -11.627,
+            "std_delta_pct": 2.979,
+            "sem_delta_pct": 1.489,
+            "t_crit_95": 3.1824,
+            "t_ci95_low_pct": -15.852,
+            "t_ci95_high_pct": -6.372,
+            "boot_ci95_low_pct": -13.581,
+            "boot_ci95_high_pct": -8.643,
+            "perm_p_two_sided": 0.125,
+            "observed_mde95_pct": 4.74,
+            "calibrated_noise_floor_pct": null,
+            "thermal_drift_off_pct_per_pair": 0.74,
+            "drift_warning": false,
+            "required_pairs_for_0p5_pct": null,
+            "required_pairs_for_1p0_pct": 72,
+            "required_pairs_for_observed_effect": 3,
+            "stat_verdict": "STAT_REGRESSION",
+            "summary_line": "-11.11% +/- 4.74% (95% t-CI [-15.85%, -6.37%], wins 0/4, MDE95=4.74%, p_perm=0.125) -> STAT_REGRESSION",
+            "pair_orders": [
+              "AB",
+              "BA",
+              "BA",
+              "AB"
+            ],
+            "first_arm_balanced": true,
+            "first_arm_imbalance_warning": false,
+            "position_bias": {
+              "n_pairs": 4,
+              "n_ab": 2,
+              "n_ba": 2,
+              "first_arm_balanced": true,
+              "mean_ab_delta_pct": -8.6431,
+              "mean_ba_delta_pct": -13.5808,
+              "ab_minus_ba_gap_pct": 4.9376,
+              "within_pair_position_effect_pct": 2.4688,
+              "raw_mean_delta_pct": -11.112,
+              "debiased_mean_delta_pct": -11.112,
+              "induced_schedule_bias_pct": 0.0,
+              "position_bias_warning": true,
+              "schedule_imbalance_contaminated": false,
+              "note": "Position effect detected but cancelled by balanced 50/50 schedule.",
+              "orders_inferred": false
+            },
+            "autocorrelation": {
+              "ljung_box": {
+                "n": 4,
+                "q_stat": 0.411735,
+                "df": 1,
+                "p_value": 0.52109,
+                "alpha": 0.05,
+                "rho_1": -0.226863,
+                "autocorrelations": [
+                  -0.226863
+                ],
+                "bartlett_n_eff": 4.0,
+                "white_noise_pass": true,
+                "autocorrelation_warning": false
+              },
+              "rho_1": -0.226863,
+              "bartlett_n_eff": 4.0,
+              "sem_iid_pct": 1.4893,
+              "sem_hac_pct": 1.4893,
+              "hac_lag": 0,
+              "hac_inflation_factor": 1.0,
+              "hac_applied": false
+            },
+            "telemetry_correlation": null
+          },
+          "telem": [
+            {
+              "pair": 0,
+              "order": "AB",
+              "off": {
+                "n": 16,
+                "gfx_mhz": 2923.1,
+                "mem_mhz": 13801.0,
+                "temp_c": 42.1,
+                "power_w": 135.91,
+                "vram_max_mib": 15687.0
+              },
+              "on": {
+                "n": 16,
+                "gfx_mhz": 2922.2,
+                "mem_mhz": 13801.0,
+                "temp_c": 41.7,
+                "power_w": 125.58,
+                "vram_max_mib": 15689.0
+              }
+            },
+            {
+              "pair": 1,
+              "order": "BA",
+              "off": {
+                "n": 16,
+                "gfx_mhz": 2919.4,
+                "mem_mhz": 13801.0,
+                "temp_c": 41.1,
+                "power_w": 122.43,
+                "vram_max_mib": 15687.0
+              },
+              "on": {
+                "n": 16,
+                "gfx_mhz": 2922.2,
+                "mem_mhz": 13801.0,
+                "temp_c": 41.4,
+                "power_w": 129.19,
+                "vram_max_mib": 15689.0
+              }
+            },
+            {
+              "pair": 2,
+              "order": "BA",
+              "off": {
+                "n": 16,
+                "gfx_mhz": 2917.9,
+                "mem_mhz": 13801.0,
+                "temp_c": 40.3,
+                "power_w": 121.23,
+                "vram_max_mib": 15687.0
+              },
+              "on": {
+                "n": 16,
+                "gfx_mhz": 2915.6,
+                "mem_mhz": 13801.0,
+                "temp_c": 41.0,
+                "power_w": 117.7,
+                "vram_max_mib": 15685.0
+              }
+            },
+            {
+              "pair": 3,
+              "order": "AB",
+              "off": {
+                "n": 16,
+                "gfx_mhz": 2918.4,
+                "mem_mhz": 13801.0,
+                "temp_c": 40.6,
+                "power_w": 121.78,
+                "vram_max_mib": 15687.0
+              },
+              "on": {
+                "n": 16,
+                "gfx_mhz": 2921.2,
+                "mem_mhz": 13801.0,
+                "temp_c": 41.2,
+                "power_w": 128.14,
+                "vram_max_mib": 15689.0
+              }
+            }
+          ]
+        },
+        {
+          "label": "g4_26b_q80_tg128_d0",
+          "n_pairs": 4,
+          "orders": [
+            "AB",
+            "BA",
+            "BA",
+            "AB"
+          ],
+          "stock_off_ts": 300.498,
+          "orion_on_ts": 440.706,
+          "delta_pct": 46.659,
+          "delta_us": -1058.73,
+          "wins": 4,
+          "off_vals": [
+            301.042,
+            300.527,
+            300.768,
+            299.652
+          ],
+          "on_vals": [
+            441.866,
+            441.954,
+            440.35,
+            438.655
+          ],
+          "stats": {
+            "n_pairs": 4,
+            "higher_is_better": true,
+            "mean_off": 300.4975,
+            "mean_on": 440.7064,
+            "std_off": 0.6014,
+            "std_on": 1.5529,
+            "cv_off_pct": 0.2,
+            "cv_on_pct": 0.352,
+            "pair_deltas_pct": [
+              46.779,
+              47.059,
+              46.409,
+              46.388
+            ],
+            "wins": 4,
+            "mean_delta_pct": 46.659,
+            "median_delta_pct": 46.594,
+            "std_delta_pct": 0.322,
+            "sem_delta_pct": 0.169,
+            "t_crit_95": 3.1824,
+            "t_ci95_low_pct": 46.12,
+            "t_ci95_high_pct": 47.197,
+            "boot_ci95_low_pct": 46.398,
+            "boot_ci95_high_pct": 46.919,
+            "perm_p_two_sided": 0.125,
+            "observed_mde95_pct": 0.538,
+            "calibrated_noise_floor_pct": null,
+            "thermal_drift_off_pct_per_pair": -0.131,
+            "drift_warning": false,
+            "required_pairs_for_0p5_pct": 6,
+            "required_pairs_for_1p0_pct": 4,
+            "required_pairs_for_observed_effect": 3,
+            "stat_verdict": "STAT_WIN",
+            "summary_line": "+46.66% +/- 0.54% (95% t-CI [+46.12%, +47.20%], wins 4/4, MDE95=0.54%, p_perm=0.125) -> STAT_WIN",
+            "pair_orders": [
+              "AB",
+              "BA",
+              "BA",
+              "AB"
+            ],
+            "first_arm_balanced": true,
+            "first_arm_imbalance_warning": false,
+            "position_bias": {
+              "n_pairs": 4,
+              "n_ab": 2,
+              "n_ba": 2,
+              "first_arm_balanced": true,
+              "mean_ab_delta_pct": 46.5833,
+              "mean_ba_delta_pct": 46.734,
+              "ab_minus_ba_gap_pct": -0.1507,
+              "within_pair_position_effect_pct": -0.0753,
+              "raw_mean_delta_pct": 46.6587,
+              "debiased_mean_delta_pct": 46.6587,
+              "induced_schedule_bias_pct": -0.0,
+              "position_bias_warning": false,
+              "schedule_imbalance_contaminated": false,
+              "note": "Position effect within threshold.",
+              "orders_inferred": false
+            },
+            "autocorrelation": {
+              "ljung_box": {
+                "n": 4,
+                "q_stat": 0.020037,
+                "df": 1,
+                "p_value": 0.887434,
+                "alpha": 0.05,
+                "rho_1": 0.050046,
+                "autocorrelations": [
+                  0.050046
+                ],
+                "bartlett_n_eff": 3.6187,
+                "white_noise_pass": true,
+                "autocorrelation_warning": false
+              },
+              "rho_1": 0.050046,
+              "bartlett_n_eff": 3.6187,
+              "sem_iid_pct": 0.1609,
+              "sem_hac_pct": 0.1692,
+              "hac_lag": 1,
+              "hac_inflation_factor": 1.0514,
+              "hac_applied": true
+            },
+            "telemetry_correlation": null
+          },
+          "telem": [
+            {
+              "pair": 0,
+              "order": "AB",
+              "off": {
+                "n": 23,
+                "gfx_mhz": 2913.2,
+                "mem_mhz": 13801.0,
+                "temp_c": 42.4,
+                "power_w": 175.59,
+                "vram_max_mib": 15161.0
+              },
+              "on": {
+                "n": 21,
+                "gfx_mhz": 2918.8,
+                "mem_mhz": 13801.0,
+                "temp_c": 41.8,
+                "power_w": 163.39,
+                "vram_max_mib": 15159.0
+              }
+            },
+            {
+              "pair": 1,
+              "order": "BA",
+              "off": {
+                "n": 24,
+                "gfx_mhz": 2914.0,
+                "mem_mhz": 13801.0,
+                "temp_c": 42.7,
+                "power_w": 191.84,
+                "vram_max_mib": 15161.0
+              },
+              "on": {
+                "n": 20,
+                "gfx_mhz": 2922.6,
+                "mem_mhz": 13801.0,
+                "temp_c": 41.8,
+                "power_w": 165.86,
+                "vram_max_mib": 15159.0
+              }
+            },
+            {
+              "pair": 2,
+              "order": "BA",
+              "off": {
+                "n": 24,
+                "gfx_mhz": 2914.3,
+                "mem_mhz": 13801.0,
+                "temp_c": 42.8,
+                "power_w": 188.46,
+                "vram_max_mib": 15161.0
+              },
+              "on": {
+                "n": 20,
+                "gfx_mhz": 2922.2,
+                "mem_mhz": 13801.0,
+                "temp_c": 42.1,
+                "power_w": 166.85,
+                "vram_max_mib": 15159.0
+              }
+            },
+            {
+              "pair": 3,
+              "order": "AB",
+              "off": {
+                "n": 24,
+                "gfx_mhz": 2912.8,
+                "mem_mhz": 13801.0,
+                "temp_c": 43.2,
+                "power_w": 192.14,
+                "vram_max_mib": 15161.0
+              },
+              "on": {
+                "n": 20,
+                "gfx_mhz": 2919.2,
+                "mem_mhz": 13801.0,
+                "temp_c": 43.0,
+                "power_w": 169.34,
+                "vram_max_mib": 15159.0
+              }
+            }
+          ]
+        },
+        {
+          "label": "g4_26b_q80_tg128_d512",
+          "n_pairs": 4,
+          "orders": [
+            "AB",
+            "BA",
+            "BA",
+            "AB"
+          ],
+          "stock_off_ts": 294.555,
+          "orion_on_ts": 414.71,
+          "delta_pct": 40.792,
+          "delta_us": -983.62,
+          "wins": 4,
+          "off_vals": [
+            293.972,
+            295.036,
+            295.056,
+            294.158
+          ],
+          "on_vals": [
+            415.543,
+            415.816,
+            413.316,
+            414.165
+          ],
+          "stats": {
+            "n_pairs": 4,
+            "higher_is_better": true,
+            "mean_off": 294.5555,
+            "mean_on": 414.71,
+            "std_off": 0.5714,
+            "std_on": 1.1772,
+            "cv_off_pct": 0.194,
+            "cv_on_pct": 0.284,
+            "pair_deltas_pct": [
+              41.355,
+              40.938,
+              40.08,
+              40.797
+            ],
+            "wins": 4,
+            "mean_delta_pct": 40.792,
+            "median_delta_pct": 40.867,
+            "std_delta_pct": 0.53,
+            "sem_delta_pct": 0.265,
+            "t_crit_95": 3.1824,
+            "t_ci95_low_pct": 39.948,
+            "t_ci95_high_pct": 41.636,
+            "boot_ci95_low_pct": 40.295,
+            "boot_ci95_high_pct": 41.215,
+            "perm_p_two_sided": 0.125,
+            "observed_mde95_pct": 0.844,
+            "calibrated_noise_floor_pct": null,
+            "thermal_drift_off_pct_per_pair": 0.02,
+            "drift_warning": false,
+            "required_pairs_for_0p5_pct": 11,
+            "required_pairs_for_1p0_pct": 5,
+            "required_pairs_for_observed_effect": 3,
+            "stat_verdict": "STAT_WIN",
+            "summary_line": "+40.79% +/- 0.84% (95% t-CI [+39.95%, +41.64%], wins 4/4, MDE95=0.84%, p_perm=0.125) -> STAT_WIN",
+            "pair_orders": [
+              "AB",
+              "BA",
+              "BA",
+              "AB"
+            ],
+            "first_arm_balanced": true,
+            "first_arm_imbalance_warning": false,
+            "position_bias": {
+              "n_pairs": 4,
+              "n_ab": 2,
+              "n_ba": 2,
+              "first_arm_balanced": true,
+              "mean_ab_delta_pct": 41.0756,
+              "mean_ba_delta_pct": 40.509,
+              "ab_minus_ba_gap_pct": 0.5666,
+              "within_pair_position_effect_pct": 0.2833,
+              "raw_mean_delta_pct": 40.7923,
+              "debiased_mean_delta_pct": 40.7923,
+              "induced_schedule_bias_pct": 0.0,
+              "position_bias_warning": false,
+              "schedule_imbalance_contaminated": false,
+              "note": "Position effect within threshold.",
+              "orders_inferred": false
+            },
+            "autocorrelation": {
+              "ljung_box": {
+                "n": 4,
+                "q_stat": 0.006883,
+                "df": 1,
+                "p_value": 0.933878,
+                "alpha": 0.05,
+                "rho_1": -0.029333,
+                "autocorrelations": [
+                  -0.029333
+                ],
+                "bartlett_n_eff": 4.0,
+                "white_noise_pass": true,
+                "autocorrelation_warning": false
+              },
+              "rho_1": -0.029333,
+              "bartlett_n_eff": 4.0,
+              "sem_iid_pct": 0.2652,
+              "sem_hac_pct": 0.2652,
+              "hac_lag": 0,
+              "hac_inflation_factor": 1.0,
+              "hac_applied": false
+            },
+            "telemetry_correlation": null
+          },
+          "telem": [
+            {
+              "pair": 0,
+              "order": "AB",
+              "off": {
+                "n": 26,
+                "gfx_mhz": 2914.0,
+                "mem_mhz": 13801.0,
+                "temp_c": 43.6,
+                "power_w": 185.01,
+                "vram_max_mib": 15687.0
+              },
+              "on": {
+                "n": 23,
+                "gfx_mhz": 2918.7,
+                "mem_mhz": 13801.0,
+                "temp_c": 43.1,
+                "power_w": 166.79,
+                "vram_max_mib": 15683.0
+              }
+            },
+            {
+              "pair": 1,
+              "order": "BA",
+              "off": {
+                "n": 25,
+                "gfx_mhz": 2913.5,
+                "mem_mhz": 13801.0,
+                "temp_c": 43.8,
+                "power_w": 187.54,
+                "vram_max_mib": 15687.0
+              },
+              "on": {
+                "n": 23,
+                "gfx_mhz": 2919.7,
+                "mem_mhz": 13801.0,
+                "temp_c": 43.0,
+                "power_w": 168.36,
+                "vram_max_mib": 15683.0
+              }
+            },
+            {
+              "pair": 2,
+              "order": "BA",
+              "off": {
+                "n": 26,
+                "gfx_mhz": 2914.6,
+                "mem_mhz": 13801.0,
+                "temp_c": 43.5,
+                "power_w": 184.09,
+                "vram_max_mib": 15687.0
+              },
+              "on": {
+                "n": 23,
+                "gfx_mhz": 2917.8,
+                "mem_mhz": 13801.0,
+                "temp_c": 43.1,
+                "power_w": 176.06,
+                "vram_max_mib": 15683.0
+              }
+            },
+            {
+              "pair": 3,
+              "order": "AB",
+              "off": {
+                "n": 26,
+                "gfx_mhz": 2913.2,
+                "mem_mhz": 13801.0,
+                "temp_c": 44.1,
+                "power_w": 192.83,
+                "vram_max_mib": 15687.0
+              },
+              "on": {
+                "n": 24,
+                "gfx_mhz": 2919.0,
+                "mem_mhz": 13801.0,
+                "temp_c": 43.1,
+                "power_w": 173.04,
+                "vram_max_mib": 15683.0
+              }
+            }
+          ]
+        },
+        {
+          "label": "g4_26b_q80_tg128_d1024",
+          "n_pairs": 4,
+          "orders": [
+            "AB",
+            "BA",
+            "BA",
+            "AB"
+          ],
+          "stock_off_ts": 292.661,
+          "orion_on_ts": 391.452,
+          "delta_pct": 33.756,
+          "delta_us": -862.33,
+          "wins": 4,
+          "off_vals": [
+            293.336,
+            292.538,
+            291.167,
+            293.604
+          ],
+          "on_vals": [
+            392.867,
+            391.894,
+            389.106,
+            391.943
+          ],
+          "stats": {
+            "n_pairs": 4,
+            "higher_is_better": true,
+            "mean_off": 292.6615,
+            "mean_on": 391.4523,
+            "std_off": 1.094,
+            "std_on": 1.6273,
+            "cv_off_pct": 0.374,
+            "cv_on_pct": 0.416,
+            "pair_deltas_pct": [
+              33.931,
+              33.963,
+              33.636,
+              33.494
+            ],
+            "wins": 4,
+            "mean_delta_pct": 33.756,
+            "median_delta_pct": 33.784,
+            "std_delta_pct": 0.229,
+            "sem_delta_pct": 0.151,
+            "t_crit_95": 3.1824,
+            "t_ci95_low_pct": 33.275,
+            "t_ci95_high_pct": 34.237,
+            "boot_ci95_low_pct": 33.565,
+            "boot_ci95_high_pct": 33.947,
+            "perm_p_two_sided": 0.125,
+            "observed_mde95_pct": 0.481,
+            "calibrated_noise_floor_pct": null,
+            "thermal_drift_off_pct_per_pair": -0.019,
+            "drift_warning": false,
+            "required_pairs_for_0p5_pct": 5,
+            "required_pairs_for_1p0_pct": 3,
+            "required_pairs_for_observed_effect": 3,
+            "stat_verdict": "STAT_WIN",
+            "summary_line": "+33.76% +/- 0.48% (95% t-CI [+33.27%, +34.24%], wins 4/4, MDE95=0.48%, p_perm=0.125) -> STAT_WIN",
+            "pair_orders": [
+              "AB",
+              "BA",
+              "BA",
+              "AB"
+            ],
+            "first_arm_balanced": true,
+            "first_arm_imbalance_warning": false,
+            "position_bias": {
+              "n_pairs": 4,
+              "n_ab": 2,
+              "n_ba": 2,
+              "first_arm_balanced": true,
+              "mean_ab_delta_pct": 33.7122,
+              "mean_ba_delta_pct": 33.7997,
+              "ab_minus_ba_gap_pct": -0.0875,
+              "within_pair_position_effect_pct": -0.0437,
+              "raw_mean_delta_pct": 33.756,
+              "debiased_mean_delta_pct": 33.756,
+              "induced_schedule_bias_pct": 0.0,
+              "position_bias_warning": false,
+              "schedule_imbalance_contaminated": false,
+              "note": "Position effect within threshold.",
+              "orders_inferred": false
+            },
+            "autocorrelation": {
+              "ljung_box": {
+                "n": 4,
+                "q_stat": 0.598303,
+                "df": 1,
+                "p_value": 0.439226,
+                "alpha": 0.05,
+                "rho_1": 0.273474,
+                "autocorrelations": [
+                  0.273474
+                ],
+                "bartlett_n_eff": 2.282,
+                "white_noise_pass": true,
+                "autocorrelation_warning": true
+              },
+              "rho_1": 0.273474,
+              "bartlett_n_eff": 2.282,
+              "sem_iid_pct": 0.1143,
+              "sem_hac_pct": 0.1513,
+              "hac_lag": 1,
+              "hac_inflation_factor": 1.3239,
+              "hac_applied": true
+            },
+            "telemetry_correlation": null
+          },
+          "telem": [
+            {
+              "pair": 0,
+              "order": "AB",
+              "off": {
+                "n": 27,
+                "gfx_mhz": 2913.3,
+                "mem_mhz": 13801.0,
+                "temp_c": 43.8,
+                "power_w": 196.41,
+                "vram_max_mib": 15749.0
+              },
+              "on": {
+                "n": 24,
+                "gfx_mhz": 2916.1,
+                "mem_mhz": 13801.0,
+                "temp_c": 43.2,
+                "power_w": 175.77,
+                "vram_max_mib": 15745.0
+              }
+            },
+            {
+              "pair": 1,
+              "order": "BA",
+              "off": {
+                "n": 26,
+                "gfx_mhz": 2912.8,
+                "mem_mhz": 13801.0,
+                "temp_c": 43.8,
+                "power_w": 196.65,
+                "vram_max_mib": 15749.0
+              },
+              "on": {
+                "n": 25,
+                "gfx_mhz": 2916.4,
+                "mem_mhz": 13801.0,
+                "temp_c": 43.8,
+                "power_w": 165.67,
+                "vram_max_mib": 15745.0
+              }
+            },
+            {
+              "pair": 2,
+              "order": "BA",
+              "off": {
+                "n": 27,
+                "gfx_mhz": 2911.3,
+                "mem_mhz": 13801.0,
+                "temp_c": 43.7,
+                "power_w": 189.86,
+                "vram_max_mib": 15749.0
+              },
+              "on": {
+                "n": 28,
+                "gfx_mhz": 2915.8,
+                "mem_mhz": 13801.0,
+                "temp_c": 43.3,
+                "power_w": 171.26,
+                "vram_max_mib": 15745.0
+              }
+            },
+            {
+              "pair": 3,
+              "order": "AB",
+              "off": {
+                "n": 26,
+                "gfx_mhz": 2911.3,
+                "mem_mhz": 13801.0,
+                "temp_c": 44.3,
+                "power_w": 191.57,
+                "vram_max_mib": 15749.0
+              },
+              "on": {
+                "n": 24,
+                "gfx_mhz": 2915.1,
+                "mem_mhz": 13801.0,
+                "temp_c": 43.8,
+                "power_w": 176.28,
+                "vram_max_mib": 15745.0
+              }
+            }
+          ]
+        },
+        {
+          "label": "g4_26b_q80_tg128_d4096",
+          "n_pairs": 4,
+          "orders": [
+            "AB",
+            "BA",
+            "BA",
+            "AB"
+          ],
+          "stock_off_ts": 283.31,
+          "orion_on_ts": 366.288,
+          "delta_pct": 29.289,
+          "delta_us": -799.62,
+          "wins": 4,
+          "off_vals": [
+            284.88,
+            284.137,
+            284.359,
+            279.864
+          ],
+          "on_vals": [
+            366.235,
+            363.224,
+            368.148,
+            367.545
+          ],
+          "stats": {
+            "n_pairs": 4,
+            "higher_is_better": true,
+            "mean_off": 283.3098,
+            "mean_on": 366.2883,
+            "std_off": 2.3184,
+            "std_on": 2.1932,
+            "cv_off_pct": 0.818,
+            "cv_on_pct": 0.599,
+            "pair_deltas_pct": [
+              28.558,
+              27.834,
+              29.466,
+              31.33
+            ],
+            "wins": 4,
+            "mean_delta_pct": 29.297,
+            "median_delta_pct": 29.012,
+            "std_delta_pct": 1.511,
+            "sem_delta_pct": 0.899,
+            "t_crit_95": 3.1824,
+            "t_ci95_low_pct": 26.437,
+            "t_ci95_high_pct": 32.157,
+            "boot_ci95_low_pct": 28.196,
+            "boot_ci95_high_pct": 30.637,
+            "perm_p_two_sided": 0.125,
+            "observed_mde95_pct": 2.86,
+            "calibrated_noise_floor_pct": null,
+            "thermal_drift_off_pct_per_pair": -0.523,
+            "drift_warning": false,
+            "required_pairs_for_0p5_pct": 104,
+            "required_pairs_for_1p0_pct": 28,
+            "required_pairs_for_observed_effect": 3,
+            "stat_verdict": "STAT_WIN",
+            "summary_line": "+29.30% +/- 2.86% (95% t-CI [+26.44%, +32.16%], wins 4/4, MDE95=2.86%, p_perm=0.125) -> STAT_WIN",
+            "pair_orders": [
+              "AB",
+              "BA",
+              "BA",
+              "AB"
+            ],
+            "first_arm_balanced": true,
+            "first_arm_imbalance_warning": false,
+            "position_bias": {
+              "n_pairs": 4,
+              "n_ab": 2,
+              "n_ba": 2,
+              "first_arm_balanced": true,
+              "mean_ab_delta_pct": 29.9439,
+              "mean_ba_delta_pct": 28.6502,
+              "ab_minus_ba_gap_pct": 1.2937,
+              "within_pair_position_effect_pct": 0.6468,
+              "raw_mean_delta_pct": 29.2971,
+              "debiased_mean_delta_pct": 29.2971,
+              "induced_schedule_bias_pct": 0.0,
+              "position_bias_warning": false,
+              "schedule_imbalance_contaminated": false,
+              "note": "Position effect within threshold.",
+              "orders_inferred": false
+            },
+            "autocorrelation": {
+              "ljung_box": {
+                "n": 4,
+                "q_stat": 0.236698,
+                "df": 1,
+                "p_value": 0.626601,
+                "alpha": 0.05,
+                "rho_1": 0.172009,
+                "autocorrelations": [
+                  0.172009
+                ],
+                "bartlett_n_eff": 2.8259,
+                "white_noise_pass": true,
+                "autocorrelation_warning": false
+              },
+              "rho_1": 0.172009,
+              "bartlett_n_eff": 2.8259,
+              "sem_iid_pct": 0.7554,
+              "sem_hac_pct": 0.8988,
+              "hac_lag": 1,
+              "hac_inflation_factor": 1.1897,
+              "hac_applied": true
+            },
+            "telemetry_correlation": null
+          },
+          "telem": [
+            {
+              "pair": 0,
+              "order": "AB",
+              "off": {
+                "n": 28,
+                "gfx_mhz": 2908.2,
+                "mem_mhz": 13801.0,
+                "temp_c": 44.5,
+                "power_w": 205.2,
+                "vram_max_mib": 15803.0
+              },
+              "on": {
+                "n": 27,
+                "gfx_mhz": 2915.0,
+                "mem_mhz": 13801.0,
+                "temp_c": 44.7,
+                "power_w": 190.62,
+                "vram_max_mib": 15799.0
+              }
+            },
+            {
+              "pair": 1,
+              "order": "BA",
+              "off": {
+                "n": 29,
+                "gfx_mhz": 2913.4,
+                "mem_mhz": 13801.0,
+                "temp_c": 45.5,
+                "power_w": 205.3,
+                "vram_max_mib": 15803.0
+              },
+              "on": {
+                "n": 26,
+                "gfx_mhz": 2913.1,
+                "mem_mhz": 13801.0,
+                "temp_c": 44.0,
+                "power_w": 185.48,
+                "vram_max_mib": 15836.0
+              }
+            },
+            {
+              "pair": 2,
+              "order": "BA",
+              "off": {
+                "n": 28,
+                "gfx_mhz": 2908.2,
+                "mem_mhz": 13801.0,
+                "temp_c": 45.6,
+                "power_w": 208.32,
+                "vram_max_mib": 15803.0
+              },
+              "on": {
+                "n": 26,
+                "gfx_mhz": 2910.7,
+                "mem_mhz": 13801.0,
+                "temp_c": 44.3,
+                "power_w": 191.89,
+                "vram_max_mib": 15799.0
+              }
+            },
+            {
+              "pair": 3,
+              "order": "AB",
+              "off": {
+                "n": 28,
+                "gfx_mhz": 2902.1,
+                "mem_mhz": 13801.0,
+                "temp_c": 44.9,
+                "power_w": 213.16,
+                "vram_max_mib": 15803.0
+              },
+              "on": {
+                "n": 26,
+                "gfx_mhz": 2914.3,
+                "mem_mhz": 13801.0,
+                "temp_c": 45.5,
+                "power_w": 188.36,
+                "vram_max_mib": 15799.0
+              }
+            }
+          ]
+        },
+        {
+          "label": "g4_26b_q80_pp512_d0",
+          "n_pairs": 4,
+          "orders": [
+            "AB",
+            "BA",
+            "BA",
+            "AB"
+          ],
+          "stock_off_ts": 15408.12,
+          "orion_on_ts": 13517.484,
+          "delta_pct": -12.27,
+          "delta_us": 9.08,
+          "wins": 0,
+          "off_vals": [
+            15392.182,
+            15157.122,
+            15577.414,
+            15505.762
+          ],
+          "on_vals": [
+            13877.621,
+            13282.931,
+            13343.876,
+            13565.509
+          ],
+          "stats": {
+            "n_pairs": 4,
+            "higher_is_better": true,
+            "mean_off": 15408.12,
+            "mean_on": 13517.4843,
+            "std_off": 183.8916,
+            "std_on": 269.0479,
+            "cv_off_pct": 1.193,
+            "cv_on_pct": 1.99,
+            "pair_deltas_pct": [
+              -9.84,
+              -12.365,
+              -14.338,
+              -12.513
+            ],
+            "wins": 0,
+            "mean_delta_pct": -12.264,
+            "median_delta_pct": -12.439,
+            "std_delta_pct": 1.849,
+            "sem_delta_pct": 0.969,
+            "t_crit_95": 3.1824,
+            "t_ci95_low_pct": -15.347,
+            "t_ci95_high_pct": -9.181,
+            "boot_ci95_low_pct": -13.845,
+            "boot_ci95_high_pct": -10.508,
+            "perm_p_two_sided": 0.125,
+            "observed_mde95_pct": 3.083,
+            "calibrated_noise_floor_pct": null,
+            "thermal_drift_off_pct_per_pair": 0.494,
+            "drift_warning": false,
+            "required_pairs_for_0p5_pct": 120,
+            "required_pairs_for_1p0_pct": 32,
+            "required_pairs_for_observed_effect": 3,
+            "stat_verdict": "STAT_REGRESSION",
+            "summary_line": "-12.26% +/- 3.08% (95% t-CI [-15.35%, -9.18%], wins 0/4, MDE95=3.08%, p_perm=0.125) -> STAT_REGRESSION",
+            "pair_orders": [
+              "AB",
+              "BA",
+              "BA",
+              "AB"
+            ],
+            "first_arm_balanced": true,
+            "first_arm_imbalance_warning": false,
+            "position_bias": {
+              "n_pairs": 4,
+              "n_ab": 2,
+              "n_ba": 2,
+              "first_arm_balanced": true,
+              "mean_ab_delta_pct": -11.1765,
+              "mean_ba_delta_pct": -13.3517,
+              "ab_minus_ba_gap_pct": 2.1752,
+              "within_pair_position_effect_pct": 1.0876,
+              "raw_mean_delta_pct": -12.2641,
+              "debiased_mean_delta_pct": -12.2641,
+              "induced_schedule_bias_pct": 0.0,
+              "position_bias_warning": true,
+              "schedule_imbalance_contaminated": false,
+              "note": "Position effect detected but cancelled by balanced 50/50 schedule.",
+              "orders_inferred": false
+            },
+            "autocorrelation": {
+              "ljung_box": {
+                "n": 4,
+                "q_stat": 0.017625,
+                "df": 1,
+                "p_value": 0.894383,
+                "alpha": 0.05,
+                "rho_1": 0.046938,
+                "autocorrelations": [
+                  0.046938
+                ],
+                "bartlett_n_eff": 3.6413,
+                "white_noise_pass": true,
+                "autocorrelation_warning": false
+              },
+              "rho_1": 0.046938,
+              "bartlett_n_eff": 3.6413,
+              "sem_iid_pct": 0.9243,
+              "sem_hac_pct": 0.9687,
+              "hac_lag": 1,
+              "hac_inflation_factor": 1.0481,
+              "hac_applied": true
+            },
+            "telemetry_correlation": null
+          },
+          "telem": [
+            {
+              "pair": 0,
+              "order": "AB",
+              "off": {
+                "n": 17,
+                "gfx_mhz": 2912.9,
+                "mem_mhz": 13801.0,
+                "temp_c": 43.4,
+                "power_w": 139.26,
+                "vram_max_mib": 15649.0
+              },
+              "on": {
+                "n": 16,
+                "gfx_mhz": 2914.6,
+                "mem_mhz": 13801.0,
+                "temp_c": 43.1,
+                "power_w": 122.27,
+                "vram_max_mib": 15653.0
+              }
+            },
+            {
+              "pair": 1,
+              "order": "BA",
+              "off": {
+                "n": 19,
+                "gfx_mhz": 2917.1,
+                "mem_mhz": 13801.0,
+                "temp_c": 42.3,
+                "power_w": 121.32,
+                "vram_max_mib": 15649.0
+              },
+              "on": {
+                "n": 18,
+                "gfx_mhz": 2916.7,
+                "mem_mhz": 13801.0,
+                "temp_c": 43.0,
+                "power_w": 132.35,
+                "vram_max_mib": 15653.0
+              }
+            },
+            {
+              "pair": 2,
+              "order": "BA",
+              "off": {
+                "n": 19,
+                "gfx_mhz": 2919.8,
+                "mem_mhz": 13801.0,
+                "temp_c": 42.3,
+                "power_w": 120.55,
+                "vram_max_mib": 15651.0
+              },
+              "on": {
+                "n": 16,
+                "gfx_mhz": 2917.5,
+                "mem_mhz": 13801.0,
+                "temp_c": 42.3,
+                "power_w": 119.91,
+                "vram_max_mib": 15653.0
+              }
+            },
+            {
+              "pair": 3,
+              "order": "AB",
+              "off": {
+                "n": 16,
+                "gfx_mhz": 2917.9,
+                "mem_mhz": 13801.0,
+                "temp_c": 42.0,
+                "power_w": 124.28,
+                "vram_max_mib": 15651.0
+              },
+              "on": {
+                "n": 16,
+                "gfx_mhz": 2920.2,
+                "mem_mhz": 13801.0,
+                "temp_c": 42.0,
+                "power_w": 119.14,
+                "vram_max_mib": 15651.0
+              }
+            }
+          ]
+        },
+        {
+          "label": "g4_26b_q80_tg64_d32768",
+          "n_pairs": 2,
+          "orders": [
+            "AB",
+            "BA"
+          ],
+          "stock_off_ts": 220.988,
+          "orion_on_ts": 312.49,
+          "delta_pct": 41.406,
+          "delta_us": -1325.02,
+          "wins": 2,
+          "off_vals": [
+            219.075,
+            222.901
+          ],
+          "on_vals": [
+            312.994,
+            311.986
+          ],
+          "stats": {
+            "n_pairs": 2,
+            "higher_is_better": true,
+            "mean_off": 220.9882,
+            "mean_on": 312.4897,
+            "std_off": 2.705,
+            "std_on": 0.713,
+            "cv_off_pct": 1.224,
+            "cv_on_pct": 0.228,
+            "pair_deltas_pct": [
+              42.87,
+              39.966
+            ],
+            "wins": 2,
+            "mean_delta_pct": 41.418,
+            "median_delta_pct": 41.418,
+            "std_delta_pct": 2.054,
+            "sem_delta_pct": 1.452,
+            "t_crit_95": 12.7062,
+            "t_ci95_low_pct": 22.966,
+            "t_ci95_high_pct": 59.87,
+            "boot_ci95_low_pct": 39.966,
+            "boot_ci95_high_pct": 42.87,
+            "perm_p_two_sided": 0.5,
+            "observed_mde95_pct": 18.452,
+            "calibrated_noise_floor_pct": null,
+            "thermal_drift_off_pct_per_pair": 0.0,
+            "drift_warning": false,
+            "required_pairs_for_0p5_pct": 135,
+            "required_pairs_for_1p0_pct": 35,
+            "required_pairs_for_observed_effect": 3,
+            "stat_verdict": "STAT_WIN",
+            "summary_line": "+41.42% +/- 18.45% (95% t-CI [+22.97%, +59.87%], wins 2/2, MDE95=18.45%, p_perm=0.500) -> STAT_WIN",
+            "pair_orders": [
+              "AB",
+              "BA"
+            ],
+            "first_arm_balanced": true,
+            "first_arm_imbalance_warning": false,
+            "position_bias": {
+              "n_pairs": 2,
+              "n_ab": 1,
+              "n_ba": 1,
+              "first_arm_balanced": true,
+              "mean_ab_delta_pct": 42.8704,
+              "mean_ba_delta_pct": 39.966,
+              "ab_minus_ba_gap_pct": 2.9044,
+              "within_pair_position_effect_pct": 1.4522,
+              "raw_mean_delta_pct": 41.4182,
+              "debiased_mean_delta_pct": 41.4182,
+              "induced_schedule_bias_pct": 0.0,
+              "position_bias_warning": true,
+              "schedule_imbalance_contaminated": false,
+              "note": "Position effect detected but cancelled by balanced 50/50 schedule.",
+              "orders_inferred": false
+            },
+            "autocorrelation": {
+              "ljung_box": null,
+              "rho_1": 0.0,
+              "bartlett_n_eff": 2.0,
+              "sem_iid_pct": 1.4522,
+              "sem_hac_pct": 1.4522,
+              "hac_lag": 0,
+              "hac_inflation_factor": 1.0,
+              "hac_applied": false
+            },
+            "telemetry_correlation": null
+          },
+          "telem": [
+            {
+              "pair": 0,
+              "order": "AB",
+              "off": {
+                "n": 42,
+                "gfx_mhz": 2892.0,
+                "mem_mhz": 13801.0,
+                "temp_c": 46.6,
+                "power_w": 275.79,
+                "vram_max_mib": 16129.0
+              },
+              "on": {
+                "n": 40,
+                "gfx_mhz": 2896.2,
+                "mem_mhz": 13801.0,
+                "temp_c": 48.2,
+                "power_w": 282.49,
+                "vram_max_mib": 16125.0
+              }
+            },
+            {
+              "pair": 1,
+              "order": "BA",
+              "off": {
+                "n": 39,
+                "gfx_mhz": 2882.5,
+                "mem_mhz": 13801.0,
+                "temp_c": 50.1,
+                "power_w": 296.16,
+                "vram_max_mib": 16131.0
+              },
+              "on": {
+                "n": 39,
+                "gfx_mhz": 2896.2,
+                "mem_mhz": 13801.0,
+                "temp_c": 48.7,
+                "power_w": 286.46,
+                "vram_max_mib": 16127.0
+              }
+            }
+          ]
+        },
+        {
+          "label": "g4_26b_q80_tg32_d131072",
+          "n_pairs": 2,
+          "orders": [
+            "AB",
+            "BA"
+          ],
+          "stock_off_ts": 117.735,
+          "orion_on_ts": 216.625,
+          "delta_pct": 83.994,
+          "delta_us": -3877.38,
+          "wins": 2,
+          "off_vals": [
+            118.228,
+            117.242
+          ],
+          "on_vals": [
+            216.346,
+            216.903
+          ],
+          "stats": {
+            "n_pairs": 2,
+            "higher_is_better": true,
+            "mean_off": 117.7349,
+            "mean_on": 216.6246,
+            "std_off": 0.6972,
+            "std_on": 0.3935,
+            "cv_off_pct": 0.592,
+            "cv_on_pct": 0.182,
+            "pair_deltas_pct": [
+              82.991,
+              85.005
+            ],
+            "wins": 2,
+            "mean_delta_pct": 83.998,
+            "median_delta_pct": 83.998,
+            "std_delta_pct": 1.424,
+            "sem_delta_pct": 1.007,
+            "t_crit_95": 12.7062,
+            "t_ci95_low_pct": 71.205,
+            "t_ci95_high_pct": 96.791,
+            "boot_ci95_low_pct": 82.991,
+            "boot_ci95_high_pct": 85.005,
+            "perm_p_two_sided": 0.5,
+            "observed_mde95_pct": 12.793,
+            "calibrated_noise_floor_pct": null,
+            "thermal_drift_off_pct_per_pair": 0.0,
+            "drift_warning": false,
+            "required_pairs_for_0p5_pct": 66,
+            "required_pairs_for_1p0_pct": 18,
+            "required_pairs_for_observed_effect": 3,
+            "stat_verdict": "STAT_WIN",
+            "summary_line": "+84.00% +/- 12.79% (95% t-CI [+71.20%, +96.79%], wins 2/2, MDE95=12.79%, p_perm=0.500) -> STAT_WIN",
+            "pair_orders": [
+              "AB",
+              "BA"
+            ],
+            "first_arm_balanced": true,
+            "first_arm_imbalance_warning": false,
+            "position_bias": {
+              "n_pairs": 2,
+              "n_ab": 1,
+              "n_ba": 1,
+              "first_arm_balanced": true,
+              "mean_ab_delta_pct": 82.991,
+              "mean_ba_delta_pct": 85.0046,
+              "ab_minus_ba_gap_pct": -2.0136,
+              "within_pair_position_effect_pct": -1.0068,
+              "raw_mean_delta_pct": 83.9978,
+              "debiased_mean_delta_pct": 83.9978,
+              "induced_schedule_bias_pct": 0.0,
+              "position_bias_warning": true,
+              "schedule_imbalance_contaminated": false,
+              "note": "Position effect detected but cancelled by balanced 50/50 schedule.",
+              "orders_inferred": false
+            },
+            "autocorrelation": {
+              "ljung_box": null,
+              "rho_1": 0.0,
+              "bartlett_n_eff": 2.0,
+              "sem_iid_pct": 1.0068,
+              "sem_hac_pct": 1.0068,
+              "hac_lag": 0,
+              "hac_inflation_factor": 1.0,
+              "hac_applied": false
+            },
+            "telemetry_correlation": null
+          },
+          "telem": [
+            {
+              "pair": 0,
+              "order": "AB",
+              "off": {
+                "n": 163,
+                "gfx_mhz": 2870.8,
+                "mem_mhz": 13801.0,
+                "temp_c": 56.7,
+                "power_w": 429.64,
+                "vram_max_mib": 17277.0
+              },
+              "on": {
+                "n": 167,
+                "gfx_mhz": 2877.5,
+                "mem_mhz": 13801.0,
+                "temp_c": 60.3,
+                "power_w": 430.37,
+                "vram_max_mib": 17273.0
+              }
+            },
+            {
+              "pair": 1,
+              "order": "BA",
+              "off": {
+                "n": 163,
+                "gfx_mhz": 2856.6,
+                "mem_mhz": 13801.0,
+                "temp_c": 64.6,
+                "power_w": 443.97,
+                "vram_max_mib": 17273.0
+              },
+              "on": {
+                "n": 167,
+                "gfx_mhz": 2871.5,
+                "mem_mhz": 13801.0,
+                "temp_c": 62.9,
+                "power_w": 432.88,
+                "vram_max_mib": 17273.0
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "qwen38_35b_iq3m": {
+      "repo": "empero-ai/Qwen3.8-35B-A3B-Distill-GGUF",
+      "file": "Qwen3.8-35B-A3B-IQ3_M.gguf",
+      "download_s": 57.3,
+      "cases": [
+        {
+          "label": "q38_35b_iq3m_tg128_d0",
+          "n_pairs": 4,
+          "orders": [
+            "AB",
+            "BA",
+            "BA",
+            "AB"
+          ],
+          "stock_off_ts": 281.927,
+          "orion_on_ts": 338.197,
+          "delta_pct": 19.959,
+          "delta_us": -590.15,
+          "wins": 4,
+          "off_vals": [
+            284.393,
+            277.596,
+            280.64,
+            285.08
+          ],
+          "on_vals": [
+            328.685,
+            341.517,
+            342.31,
+            340.274
+          ],
+          "stats": {
+            "n_pairs": 4,
+            "higher_is_better": true,
+            "mean_off": 281.9273,
+            "mean_on": 338.1967,
+            "std_off": 3.4852,
+            "std_on": 6.3962,
+            "cv_off_pct": 1.236,
+            "cv_on_pct": 1.891,
+            "pair_deltas_pct": [
+              15.574,
+              23.027,
+              21.975,
+              19.361
+            ],
+            "wins": 4,
+            "mean_delta_pct": 19.984,
+            "median_delta_pct": 20.668,
+            "std_delta_pct": 3.319,
+            "sem_delta_pct": 1.66,
+            "t_crit_95": 3.1824,
+            "t_ci95_low_pct": 14.702,
+            "t_ci95_high_pct": 25.266,
+            "boot_ci95_low_pct": 17.174,
+            "boot_ci95_high_pct": 22.501,
+            "perm_p_two_sided": 0.125,
+            "observed_mde95_pct": 5.282,
+            "calibrated_noise_floor_pct": null,
+            "thermal_drift_off_pct_per_pair": 0.181,
+            "drift_warning": false,
+            "required_pairs_for_0p5_pct": null,
+            "required_pairs_for_1p0_pct": 89,
+            "required_pairs_for_observed_effect": 3,
+            "stat_verdict": "STAT_WIN",
+            "summary_line": "+19.98% +/- 5.28% (95% t-CI [+14.70%, +25.27%], wins 4/4, MDE95=5.28%, p_perm=0.125) -> STAT_WIN",
+            "pair_orders": [
+              "AB",
+              "BA",
+              "BA",
+              "AB"
+            ],
+            "first_arm_balanced": true,
+            "first_arm_imbalance_warning": false,
+            "position_bias": {
+              "n_pairs": 4,
+              "n_ab": 2,
+              "n_ba": 2,
+              "first_arm_balanced": true,
+              "mean_ab_delta_pct": 17.4675,
+              "mean_ba_delta_pct": 22.5008,
+              "ab_minus_ba_gap_pct": -5.0333,
+              "within_pair_position_effect_pct": -2.5166,
+              "raw_mean_delta_pct": 19.9842,
+              "debiased_mean_delta_pct": 19.9842,
+              "induced_schedule_bias_pct": 0.0,
+              "position_bias_warning": true,
+              "schedule_imbalance_contaminated": false,
+              "note": "Position effect detected but cancelled by balanced 50/50 schedule.",
+              "orders_inferred": false
+            },
+            "autocorrelation": {
+              "ljung_box": {
+                "n": 4,
+                "q_stat": 0.541734,
+                "df": 1,
+                "p_value": 0.461715,
+                "alpha": 0.05,
+                "rho_1": -0.260224,
+                "autocorrelations": [
+                  -0.260224
+                ],
+                "bartlett_n_eff": 4.0,
+                "white_noise_pass": true,
+                "autocorrelation_warning": false
+              },
+              "rho_1": -0.260224,
+              "bartlett_n_eff": 4.0,
+              "sem_iid_pct": 1.6597,
+              "sem_hac_pct": 1.6597,
+              "hac_lag": 0,
+              "hac_inflation_factor": 1.0,
+              "hac_applied": false
+            },
+            "telemetry_correlation": null
+          },
+          "telem": [
+            {
+              "pair": 0,
+              "order": "AB",
+              "off": {
+                "n": 23,
+                "gfx_mhz": 2911.8,
+                "mem_mhz": 13801.0,
+                "temp_c": 43.0,
+                "power_w": 175.79,
+                "vram_max_mib": 16105.0
+              },
+              "on": {
+                "n": 23,
+                "gfx_mhz": 2917.7,
+                "mem_mhz": 13801.0,
+                "temp_c": 42.5,
+                "power_w": 179.72,
+                "vram_max_mib": 16105.0
+              }
+            },
+            {
+              "pair": 1,
+              "order": "BA",
+              "off": {
+                "n": 25,
+                "gfx_mhz": 2909.8,
+                "mem_mhz": 13801.0,
+                "temp_c": 43.4,
+                "power_w": 190.42,
+                "vram_max_mib": 16105.0
+              },
+              "on": {
+                "n": 21,
+                "gfx_mhz": 2917.0,
+                "mem_mhz": 13801.0,
+                "temp_c": 42.6,
+                "power_w": 162.81,
+                "vram_max_mib": 16105.0
+              }
+            },
+            {
+              "pair": 2,
+              "order": "BA",
+              "off": {
+                "n": 23,
+                "gfx_mhz": 2907.8,
+                "mem_mhz": 13801.0,
+                "temp_c": 44.0,
+                "power_w": 198.24,
+                "vram_max_mib": 16105.0
+              },
+              "on": {
+                "n": 21,
+                "gfx_mhz": 2915.5,
+                "mem_mhz": 13801.0,
+                "temp_c": 43.1,
+                "power_w": 176.46,
+                "vram_max_mib": 16105.0
+              }
+            },
+            {
+              "pair": 3,
+              "order": "AB",
+              "off": {
+                "n": 23,
+                "gfx_mhz": 2905.5,
+                "mem_mhz": 13801.0,
+                "temp_c": 44.8,
+                "power_w": 212.37,
+                "vram_max_mib": 16105.0
+              },
+              "on": {
+                "n": 21,
+                "gfx_mhz": 2916.0,
+                "mem_mhz": 13801.0,
+                "temp_c": 44.4,
+                "power_w": 179.96,
+                "vram_max_mib": 16105.0
+              }
+            }
+          ]
+        },
+        {
+          "label": "q38_35b_iq3m_pp7_d0",
+          "n_pairs": 4,
+          "orders": [
+            "AB",
+            "BA",
+            "BA",
+            "AB"
+          ],
+          "stock_off_ts": 1036.979,
+          "orion_on_ts": 1071.404,
+          "delta_pct": 3.32,
+          "delta_us": -30.99,
+          "wins": 4,
+          "off_vals": [
+            1038.198,
+            1034.206,
+            1034.341,
+            1041.17
+          ],
+          "on_vals": [
+            1073.283,
+            1070.906,
+            1069.657,
+            1071.772
+          ],
+          "stats": {
+            "n_pairs": 4,
+            "higher_is_better": true,
+            "mean_off": 1036.9789,
+            "mean_on": 1071.4042,
+            "std_off": 3.3515,
+            "std_on": 1.524,
+            "cv_off_pct": 0.323,
+            "cv_on_pct": 0.142,
+            "pair_deltas_pct": [
+              3.379,
+              3.549,
+              3.414,
+              2.939
+            ],
+            "wins": 4,
+            "mean_delta_pct": 3.32,
+            "median_delta_pct": 3.397,
+            "std_delta_pct": 0.264,
+            "sem_delta_pct": 0.132,
+            "t_crit_95": 3.1824,
+            "t_ci95_low_pct": 2.9,
+            "t_ci95_high_pct": 3.741,
+            "boot_ci95_low_pct": 3.058,
+            "boot_ci95_high_pct": 3.506,
+            "perm_p_two_sided": 0.125,
+            "observed_mde95_pct": 0.421,
+            "calibrated_noise_floor_pct": null,
+            "thermal_drift_off_pct_per_pair": 0.087,
+            "drift_warning": false,
+            "required_pairs_for_0p5_pct": 5,
+            "required_pairs_for_1p0_pct": 3,
+            "required_pairs_for_observed_effect": 3,
+            "stat_verdict": "STAT_WIN",
+            "summary_line": "+3.32% +/- 0.42% (95% t-CI [+2.90%, +3.74%], wins 4/4, MDE95=0.42%, p_perm=0.125) -> STAT_WIN",
+            "pair_orders": [
+              "AB",
+              "BA",
+              "BA",
+              "AB"
+            ],
+            "first_arm_balanced": true,
+            "first_arm_imbalance_warning": false,
+            "position_bias": {
+              "n_pairs": 4,
+              "n_ab": 2,
+              "n_ba": 2,
+              "first_arm_balanced": true,
+              "mean_ab_delta_pct": 3.1593,
+              "mean_ba_delta_pct": 3.4814,
+              "ab_minus_ba_gap_pct": -0.3221,
+              "within_pair_position_effect_pct": -0.1611,
+              "raw_mean_delta_pct": 3.3203,
+              "debiased_mean_delta_pct": 3.3203,
+              "induced_schedule_bias_pct": 0.0,
+              "position_bias_warning": false,
+              "schedule_imbalance_contaminated": false,
+              "note": "Position effect within threshold.",
+              "orders_inferred": false
+            },
+            "autocorrelation": {
+              "ljung_box": {
+                "n": 4,
+                "q_stat": 0.000143,
+                "df": 1,
+                "p_value": 0.990444,
+                "alpha": 0.05,
+                "rho_1": -0.004234,
+                "autocorrelations": [
+                  -0.004234
+                ],
+                "bartlett_n_eff": 4.0,
+                "white_noise_pass": true,
+                "autocorrelation_warning": false
+              },
+              "rho_1": -0.004234,
+              "bartlett_n_eff": 4.0,
+              "sem_iid_pct": 0.1322,
+              "sem_hac_pct": 0.1322,
+              "hac_lag": 0,
+              "hac_inflation_factor": 1.0,
+              "hac_applied": false
+            },
+            "telemetry_correlation": null
+          },
+          "telem": [
+            {
+              "pair": 0,
+              "order": "AB",
+              "off": {
+                "n": 13,
+                "gfx_mhz": 2921.5,
+                "mem_mhz": 13801.0,
+                "temp_c": 42.6,
+                "power_w": 138.39,
+                "vram_max_mib": 16025.0
+              },
+              "on": {
+                "n": 14,
+                "gfx_mhz": 2921.8,
+                "mem_mhz": 13801.0,
+                "temp_c": 42.0,
+                "power_w": 104.36,
+                "vram_max_mib": 15921.0
+              }
+            },
+            {
+              "pair": 1,
+              "order": "BA",
+              "off": {
+                "n": 14,
+                "gfx_mhz": 2923.9,
+                "mem_mhz": 13801.0,
+                "temp_c": 41.9,
+                "power_w": 102.77,
+                "vram_max_mib": 16025.0
+              },
+              "on": {
+                "n": 14,
+                "gfx_mhz": 2923.3,
+                "mem_mhz": 13801.0,
+                "temp_c": 42.0,
+                "power_w": 105.21,
+                "vram_max_mib": 15985.0
+              }
+            },
+            {
+              "pair": 2,
+              "order": "BA",
+              "off": {
+                "n": 14,
+                "gfx_mhz": 2923.3,
+                "mem_mhz": 13801.0,
+                "temp_c": 41.0,
+                "power_w": 103.14,
+                "vram_max_mib": 16025.0
+              },
+              "on": {
+                "n": 14,
+                "gfx_mhz": 2923.9,
+                "mem_mhz": 13801.0,
+                "temp_c": 41.4,
+                "power_w": 102.94,
+                "vram_max_mib": 15921.0
+              }
+            },
+            {
+              "pair": 3,
+              "order": "AB",
+              "off": {
+                "n": 15,
+                "gfx_mhz": 2923.4,
+                "mem_mhz": 13801.0,
+                "temp_c": 41.1,
+                "power_w": 101.8,
+                "vram_max_mib": 16025.0
+              },
+              "on": {
+                "n": 13,
+                "gfx_mhz": 2925.0,
+                "mem_mhz": 13801.0,
+                "temp_c": 41.2,
+                "power_w": 101.85,
+                "vram_max_mib": 15987.0
+              }
+            }
+          ]
+        },
+        {
+          "label": "q38_35b_iq3m_pp512_d0",
+          "n_pairs": 4,
+          "orders": [
+            "AB",
+            "BA",
+            "BA",
+            "AB"
+          ],
+          "stock_off_ts": 11245.703,
+          "orion_on_ts": 10873.657,
+          "delta_pct": -3.308,
+          "delta_us": 3.04,
+          "wins": 1,
+          "off_vals": [
+            11478.065,
+            10635.595,
+            11464.38,
+            11404.773
+          ],
+          "on_vals": [
+            10719.521,
+            10912.228,
+            10978.627,
+            10884.253
+          ],
+          "stats": {
+            "n_pairs": 4,
+            "higher_is_better": true,
+            "mean_off": 11245.7031,
+            "mean_on": 10873.6573,
+            "std_off": 407.9815,
+            "std_on": 110.1163,
+            "cv_off_pct": 3.628,
+            "cv_on_pct": 1.013,
+            "pair_deltas_pct": [
+              -6.609,
+              2.601,
+              -4.237,
+              -4.564
+            ],
+            "wins": 1,
+            "mean_delta_pct": -3.202,
+            "median_delta_pct": -4.401,
+            "std_delta_pct": 4.009,
+            "sem_delta_pct": 2.004,
+            "t_crit_95": 3.1824,
+            "t_ci95_low_pct": -9.581,
+            "t_ci95_high_pct": 3.176,
+            "boot_ci95_low_pct": -6.016,
+            "boot_ci95_high_pct": 0.81,
+            "perm_p_two_sided": 0.25,
+            "observed_mde95_pct": 6.378,
+            "calibrated_noise_floor_pct": null,
+            "thermal_drift_off_pct_per_pair": 0.541,
+            "drift_warning": false,
+            "required_pairs_for_0p5_pct": null,
+            "required_pairs_for_1p0_pct": 128,
+            "required_pairs_for_observed_effect": 15,
+            "stat_verdict": "NEUTRAL_OR_UNDERPOWERED",
+            "summary_line": "-3.20% +/- 6.38% (95% t-CI [-9.58%, +3.18%], wins 1/4, MDE95=6.38%, p_perm=0.250) -> NEUTRAL_OR_UNDERPOWERED",
+            "pair_orders": [
+              "AB",
+              "BA",
+              "BA",
+              "AB"
+            ],
+            "first_arm_balanced": true,
+            "first_arm_imbalance_warning": false,
+            "position_bias": {
+              "n_pairs": 4,
+              "n_ab": 2,
+              "n_ba": 2,
+              "first_arm_balanced": true,
+              "mean_ab_delta_pct": -5.5863,
+              "mean_ba_delta_pct": -0.818,
+              "ab_minus_ba_gap_pct": -4.7683,
+              "within_pair_position_effect_pct": -2.3842,
+              "raw_mean_delta_pct": -3.2022,
+              "debiased_mean_delta_pct": -3.2022,
+              "induced_schedule_bias_pct": 0.0,
+              "position_bias_warning": true,
+              "schedule_imbalance_contaminated": false,
+              "note": "Position effect detected but cancelled by balanced 50/50 schedule.",
+              "orders_inferred": false
+            },
+            "autocorrelation": {
+              "ljung_box": {
+                "n": 4,
+                "q_stat": 2.043582,
+                "df": 1,
+                "p_value": 0.152849,
+                "alpha": 0.05,
+                "rho_1": -0.505418,
+                "autocorrelations": [
+                  -0.505418
+                ],
+                "bartlett_n_eff": 4.0,
+                "white_noise_pass": true,
+                "autocorrelation_warning": false
+              },
+              "rho_1": -0.505418,
+              "bartlett_n_eff": 4.0,
+              "sem_iid_pct": 2.0043,
+              "sem_hac_pct": 2.0043,
+              "hac_lag": 0,
+              "hac_inflation_factor": 1.0,
+              "hac_applied": false
+            },
+            "telemetry_correlation": null
+          },
+          "telem": [
+            {
+              "pair": 0,
+              "order": "AB",
+              "off": {
+                "n": 15,
+                "gfx_mhz": 2920.4,
+                "mem_mhz": 13801.0,
+                "temp_c": 41.1,
+                "power_w": 108.71,
+                "vram_max_mib": 16551.0
+              },
+              "on": {
+                "n": 18,
+                "gfx_mhz": 2920.0,
+                "mem_mhz": 13801.0,
+                "temp_c": 41.2,
+                "power_w": 122.98,
+                "vram_max_mib": 16551.0
+              }
+            },
+            {
+              "pair": 1,
+              "order": "BA",
+              "off": {
+                "n": 15,
+                "gfx_mhz": 2921.5,
+                "mem_mhz": 13801.0,
+                "temp_c": 41.5,
+                "power_w": 126.58,
+                "vram_max_mib": 16551.0
+              },
+              "on": {
+                "n": 16,
+                "gfx_mhz": 2918.4,
+                "mem_mhz": 13801.0,
+                "temp_c": 42.1,
+                "power_w": 135.31,
+                "vram_max_mib": 16553.0
+              }
+            },
+            {
+              "pair": 2,
+              "order": "BA",
+              "off": {
+                "n": 15,
+                "gfx_mhz": 2922.0,
+                "mem_mhz": 13801.0,
+                "temp_c": 41.5,
+                "power_w": 129.66,
+                "vram_max_mib": 16547.0
+              },
+              "on": {
+                "n": 16,
+                "gfx_mhz": 2916.6,
+                "mem_mhz": 13801.0,
+                "temp_c": 42.1,
+                "power_w": 133.12,
+                "vram_max_mib": 16553.0
+              }
+            },
+            {
+              "pair": 3,
+              "order": "AB",
+              "off": {
+                "n": 15,
+                "gfx_mhz": 2919.0,
+                "mem_mhz": 13801.0,
+                "temp_c": 42.3,
+                "power_w": 133.35,
+                "vram_max_mib": 16551.0
+              },
+              "on": {
+                "n": 16,
+                "gfx_mhz": 2923.5,
+                "mem_mhz": 13801.0,
+                "temp_c": 42.1,
+                "power_w": 129.8,
+                "vram_max_mib": 16553.0
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "qwen38_27b_q4kxl": {
+      "repo": "unsloth/Qwen3.8-27B-GGUF",
+      "file": "Qwen3.8-27B-UD-Q4_K_XL.gguf",
+      "download_s": 64.3,
+      "cases": [
+        {
+          "label": "q38_27b_tg128_d0",
+          "n_pairs": 4,
+          "orders": [
+            "AB",
+            "BA",
+            "BA",
+            "AB"
+          ],
+          "stock_off_ts": 78.82,
+          "orion_on_ts": 79.897,
+          "delta_pct": 1.367,
+          "delta_us": -171.1,
+          "wins": 4,
+          "off_vals": [
+            78.693,
+            78.923,
+            78.849,
+            78.814
+          ],
+          "on_vals": [
+            79.97,
+            79.808,
+            79.873,
+            79.938
+          ],
+          "stats": {
+            "n_pairs": 4,
+            "higher_is_better": true,
+            "mean_off": 78.8198,
+            "mean_on": 79.8973,
+            "std_off": 0.0957,
+            "std_on": 0.072,
+            "cv_off_pct": 0.121,
+            "cv_on_pct": 0.09,
+            "pair_deltas_pct": [
+              1.623,
+              1.121,
+              1.299,
+              1.426
+            ],
+            "wins": 4,
+            "mean_delta_pct": 1.367,
+            "median_delta_pct": 1.362,
+            "std_delta_pct": 0.211,
+            "sem_delta_pct": 0.106,
+            "t_crit_95": 3.1824,
+            "t_ci95_low_pct": 1.031,
+            "t_ci95_high_pct": 1.703,
+            "boot_ci95_low_pct": 1.198,
+            "boot_ci95_high_pct": 1.542,
+            "perm_p_two_sided": 0.125,
+            "observed_mde95_pct": 0.336,
+            "calibrated_noise_floor_pct": null,
+            "thermal_drift_off_pct_per_pair": 0.037,
+            "drift_warning": false,
+            "required_pairs_for_0p5_pct": 4,
+            "required_pairs_for_1p0_pct": 3,
+            "required_pairs_for_observed_effect": 3,
+            "stat_verdict": "STAT_WIN",
+            "summary_line": "+1.37% +/- 0.34% (95% t-CI [+1.03%, +1.70%], wins 4/4, MDE95=0.34%, p_perm=0.125) -> STAT_WIN",
+            "pair_orders": [
+              "AB",
+              "BA",
+              "BA",
+              "AB"
+            ],
+            "first_arm_balanced": true,
+            "first_arm_imbalance_warning": false,
+            "position_bias": {
+              "n_pairs": 4,
+              "n_ab": 2,
+              "n_ba": 2,
+              "first_arm_balanced": true,
+              "mean_ab_delta_pct": 1.5244,
+              "mean_ba_delta_pct": 1.2101,
+              "ab_minus_ba_gap_pct": 0.3143,
+              "within_pair_position_effect_pct": 0.1571,
+              "raw_mean_delta_pct": 1.3672,
+              "debiased_mean_delta_pct": 1.3672,
+              "induced_schedule_bias_pct": -0.0,
+              "position_bias_warning": false,
+              "schedule_imbalance_contaminated": false,
+              "note": "Position effect within threshold.",
+              "orders_inferred": false
+            },
+            "autocorrelation": {
+              "ljung_box": {
+                "n": 4,
+                "q_stat": 1.116331,
+                "df": 1,
+                "p_value": 0.29071,
+                "alpha": 0.05,
+                "rho_1": -0.373552,
+                "autocorrelations": [
+                  -0.373552
+                ],
+                "bartlett_n_eff": 4.0,
+                "white_noise_pass": true,
+                "autocorrelation_warning": false
+              },
+              "rho_1": -0.373552,
+              "bartlett_n_eff": 4.0,
+              "sem_iid_pct": 0.1056,
+              "sem_hac_pct": 0.1056,
+              "hac_lag": 0,
+              "hac_inflation_factor": 1.0,
+              "hac_applied": false
+            },
+            "telemetry_correlation": null
+          },
+          "telem": [
+            {
+              "pair": 0,
+              "order": "AB",
+              "off": {
+                "n": 52,
+                "gfx_mhz": 2892.9,
+                "mem_mhz": 13801.0,
+                "temp_c": 43.6,
+                "power_w": 367.34,
+                "vram_max_mib": 17513.0
+              },
+              "on": {
+                "n": 52,
+                "gfx_mhz": 2890.6,
+                "mem_mhz": 13801.0,
+                "temp_c": 46.9,
+                "power_w": 369.07,
+                "vram_max_mib": 17515.0
+              }
+            },
+            {
+              "pair": 1,
+              "order": "BA",
+              "off": {
+                "n": 51,
+                "gfx_mhz": 2882.0,
+                "mem_mhz": 13801.0,
+                "temp_c": 51.8,
+                "power_w": 393.89,
+                "vram_max_mib": 17513.0
+              },
+              "on": {
+                "n": 51,
+                "gfx_mhz": 2885.7,
+                "mem_mhz": 13801.0,
+                "temp_c": 49.3,
+                "power_w": 379.3,
+                "vram_max_mib": 17515.0
+              }
+            },
+            {
+              "pair": 2,
+              "order": "BA",
+              "off": {
+                "n": 51,
+                "gfx_mhz": 2880.1,
+                "mem_mhz": 13801.0,
+                "temp_c": 54.5,
+                "power_w": 395.08,
+                "vram_max_mib": 17513.0
+              },
+              "on": {
+                "n": 51,
+                "gfx_mhz": 2883.3,
+                "mem_mhz": 13801.0,
+                "temp_c": 52.8,
+                "power_w": 379.23,
+                "vram_max_mib": 17515.0
+              }
+            },
+            {
+              "pair": 3,
+              "order": "AB",
+              "off": {
+                "n": 51,
+                "gfx_mhz": 2878.0,
+                "mem_mhz": 13801.0,
+                "temp_c": 55.7,
+                "power_w": 396.65,
+                "vram_max_mib": 17513.0
+              },
+              "on": {
+                "n": 51,
+                "gfx_mhz": 2880.5,
+                "mem_mhz": 13801.0,
+                "temp_c": 56.5,
+                "power_w": 384.49,
+                "vram_max_mib": 17515.0
+              }
+            }
+          ]
+        },
+        {
+          "label": "q38_27b_pp512_d0",
+          "n_pairs": 4,
+          "orders": [
+            "AB",
+            "BA",
+            "BA",
+            "AB"
+          ],
+          "stock_off_ts": 4429.027,
+          "orion_on_ts": 4535.336,
+          "delta_pct": 2.4,
+          "delta_us": -5.29,
+          "wins": 4,
+          "off_vals": [
+            4372.761,
+            4468.537,
+            4411.813,
+            4462.996
+          ],
+          "on_vals": [
+            4483.04,
+            4570.275,
+            4481.481,
+            4606.547
+          ],
+          "stats": {
+            "n_pairs": 4,
+            "higher_is_better": true,
+            "mean_off": 4429.0265,
+            "mean_on": 4535.3357,
+            "std_off": 45.3767,
+            "std_on": 63.0528,
+            "cv_off_pct": 1.025,
+            "cv_on_pct": 1.39,
+            "pair_deltas_pct": [
+              2.522,
+              2.277,
+              1.579,
+              3.216
+            ],
+            "wins": 4,
+            "mean_delta_pct": 2.399,
+            "median_delta_pct": 2.399,
+            "std_delta_pct": 0.676,
+            "sem_delta_pct": 0.338,
+            "t_crit_95": 3.1824,
+            "t_ci95_low_pct": 1.323,
+            "t_ci95_high_pct": 3.474,
+            "boot_ci95_low_pct": 1.815,
+            "boot_ci95_high_pct": 2.982,
+            "perm_p_two_sided": 0.125,
+            "observed_mde95_pct": 1.075,
+            "calibrated_noise_floor_pct": null,
+            "thermal_drift_off_pct_per_pair": 0.483,
+            "drift_warning": false,
+            "required_pairs_for_0p5_pct": 17,
+            "required_pairs_for_1p0_pct": 6,
+            "required_pairs_for_observed_effect": 3,
+            "stat_verdict": "STAT_WIN",
+            "summary_line": "+2.40% +/- 1.08% (95% t-CI [+1.32%, +3.47%], wins 4/4, MDE95=1.08%, p_perm=0.125) -> STAT_WIN",
+            "pair_orders": [
+              "AB",
+              "BA",
+              "BA",
+              "AB"
+            ],
+            "first_arm_balanced": true,
+            "first_arm_imbalance_warning": false,
+            "position_bias": {
+              "n_pairs": 4,
+              "n_ab": 2,
+              "n_ba": 2,
+              "first_arm_balanced": true,
+              "mean_ab_delta_pct": 2.8692,
+              "mean_ba_delta_pct": 1.9279,
+              "ab_minus_ba_gap_pct": 0.9413,
+              "within_pair_position_effect_pct": 0.4706,
+              "raw_mean_delta_pct": 2.3986,
+              "debiased_mean_delta_pct": 2.3986,
+              "induced_schedule_bias_pct": 0.0,
+              "position_bias_warning": false,
+              "schedule_imbalance_contaminated": false,
+              "note": "Position effect within threshold.",
+              "orders_inferred": false
+            },
+            "autocorrelation": {
+              "ljung_box": {
+                "n": 4,
+                "q_stat": 1.45975,
+                "df": 1,
+                "p_value": 0.22697,
+                "alpha": 0.05,
+                "rho_1": -0.427164,
+                "autocorrelations": [
+                  -0.427164
+                ],
+                "bartlett_n_eff": 4.0,
+                "white_noise_pass": true,
+                "autocorrelation_warning": false
+              },
+              "rho_1": -0.427164,
+              "bartlett_n_eff": 4.0,
+              "sem_iid_pct": 0.3379,
+              "sem_hac_pct": 0.3379,
+              "hac_lag": 0,
+              "hac_inflation_factor": 1.0,
+              "hac_applied": false
+            },
+            "telemetry_correlation": null
+          },
+          "telem": [
+            {
+              "pair": 0,
+              "order": "AB",
+              "off": {
+                "n": 21,
+                "gfx_mhz": 2898.1,
+                "mem_mhz": 13801.0,
+                "temp_c": 52.6,
+                "power_w": 171.13,
+                "vram_max_mib": 17947.0
+              },
+              "on": {
+                "n": 21,
+                "gfx_mhz": 2894.9,
+                "mem_mhz": 13801.0,
+                "temp_c": 52.1,
+                "power_w": 182.28,
+                "vram_max_mib": 17949.0
+              }
+            },
+            {
+              "pair": 1,
+              "order": "BA",
+              "off": {
+                "n": 21,
+                "gfx_mhz": 2868.5,
+                "mem_mhz": 13801.0,
+                "temp_c": 50.2,
+                "power_w": 192.6,
+                "vram_max_mib": 17947.0
+              },
+              "on": {
+                "n": 21,
+                "gfx_mhz": 2895.6,
+                "mem_mhz": 13801.0,
+                "temp_c": 51.4,
+                "power_w": 183.89,
+                "vram_max_mib": 17949.0
+              }
+            },
+            {
+              "pair": 2,
+              "order": "BA",
+              "off": {
+                "n": 21,
+                "gfx_mhz": 2891.8,
+                "mem_mhz": 13801.0,
+                "temp_c": 49.1,
+                "power_w": 166.89,
+                "vram_max_mib": 17947.0
+              },
+              "on": {
+                "n": 23,
+                "gfx_mhz": 2895.2,
+                "mem_mhz": 13801.0,
+                "temp_c": 49.6,
+                "power_w": 182.31,
+                "vram_max_mib": 17949.0
+              }
+            },
+            {
+              "pair": 3,
+              "order": "AB",
+              "off": {
+                "n": 20,
+                "gfx_mhz": 2892.7,
+                "mem_mhz": 13801.0,
+                "temp_c": 48.8,
+                "power_w": 177.88,
+                "vram_max_mib": 17947.0
+              },
+              "on": {
+                "n": 21,
+                "gfx_mhz": 2884.9,
+                "mem_mhz": 13801.0,
+                "temp_c": 47.9,
+                "power_w": 168.18,
+                "vram_max_mib": 17949.0
+              }
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "status": "COMPLETE"
+}

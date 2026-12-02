@@ -1,0 +1,1114 @@
+diff --git a/ggml/src/ggml-cuda/gemma4-mega.cu b/ggml/src/ggml-cuda/gemma4-mega.cu
+--- a/ggml/src/ggml-cuda/gemma4-mega.cu
++++ b/ggml/src/ggml-cuda/gemma4-mega.cu
+@@ -18,8 +18,10 @@
+ #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && \
+     __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE && __CUDA_ARCH__ < GGML_CUDA_CC_RUBIN
+ #define ORION_G4_MEGA_DEVICE_ENABLED 1
++#define ORION_G4_S1V9_MIN_BLKS       6
+ #else
+ #define ORION_G4_MEGA_DEVICE_ENABLED 0
++#define ORION_G4_S1V9_MIN_BLKS       4
+ #endif
+ 
+ namespace {
+@@ -214,6 +216,33 @@
+     unsigned int   * lm_done;
+ };
+ 
++// Compact 160-byte scratch descriptor dedicated to the 40-reg zero-SMEM V9 Stage-1 FFN+MoE pipeline.
++struct G4Stage1Scratch {
++    g4_block_q8_1  * cur_mlp_q8;    // [88]
++    g4_block_q8_1  * cur_moe_q8;    // [88]
++    g4_block_q8_1  * dense_glu_q8;  // [66]
++    g4_block_q8_1  * moe_glu_q8;    // [8 * 22]
++    float          * router_inp;    // [2816]
++    float          * router_logits; // [128]
++    int32_t        * ids;           // [8]
++    float          * weights;       // [8]
++    float          * exp_scales;    // [8]
++    float          * dense_glu;     // [2112]
++    float          * dense_down;    // [2816]
++    float          * moe_glu;       // [8 * 704]
++    float          * moe_part;      // [8 * 2816] (90 KB L2-resident)
++    float          * moe_out;       // [2816]
++    float          * comb_buf;      // [2816]
++    float          * ss_dd_part;    // [176] fixed-order deterministic partial sums
++    float          * ss_mo_part;    // [11]  fixed-order deterministic partial sums
++    float          * ss_comb_part;  // [11]  fixed-order deterministic partial sums
++    unsigned int   * bar_cnt;       // [1]
++    unsigned int   * bar_sense;     // [1]
++    unsigned int   * router_done;   // [1]
++    unsigned int   * dgu_blk_done;  // [66]
++    unsigned int   * mgu_blk_done;  // [176]
++};
++
+ // ============================================================================
+ // Zero-Spill Device Primitives (Ampere sm_80 .. Blackwell sm_120, < Rubin)
+ // ============================================================================
+@@ -265,6 +294,12 @@
+     return old;
+ }
+ 
++static __device__ __forceinline__ float g4_ld_cg_f32(const float * p) {
++    float v;
++    asm volatile("ld.global.cg.f32 %0, [%1];" : "=f"(v) : "l"(p) : "memory");
++    return v;
++}
++
+ static __device__ __forceinline__ void g4_persistent_grid_barrier(
+         unsigned int * __restrict__ bar_cnt,
+         unsigned int * __restrict__ bar_sense,
+@@ -337,17 +372,17 @@
+     const int extra_off   = is_odd ? -2 : 8;
+     const char * p        = base0 + (is_odd ? 2 : 0) + 8 * t;
+ 
+-    uint32_t a0 = __ldg((const uint32_t *) p + 0);
+-    uint32_t b0 = __ldg((const uint32_t *) p + 1);
+-    uint16_t e0 = need_extra ? __ldg((const uint16_t *)(p + extra_off)) : 0;
++    uint32_t a0 = __ldcs((const uint32_t *) p + 0);
++    uint32_t b0 = __ldcs((const uint32_t *) p + 1);
++    uint16_t e0 = need_extra ? __ldcs((const uint16_t *)(p + extra_off)) : 0;
+     p += 8u * 18u;
+ 
+     float acc = 0.0f;
+ #pragma unroll 1
+     for (int it = 0; it < N_FULL - 1; ++it) {
+-        const uint32_t a1 = __ldg((const uint32_t *) p + 0);
+-        const uint32_t b1 = __ldg((const uint32_t *) p + 1);
+-        const uint16_t e1 = need_extra ? __ldg((const uint16_t *)(p + extra_off)) : 0;
++        const uint32_t a1 = __ldcs((const uint32_t *) p + 0);
++        const uint32_t b1 = __ldcs((const uint32_t *) p + 1);
++        const uint16_t e1 = need_extra ? __ldcs((const uint16_t *)(p + extra_off)) : 0;
+         p += 8u * 18u;
+ 
+         acc += g4_m9_dp4a_q4_0_2L_consume(a0, b0, e0, is_odd, t, s_y + it * 8 + kbx0);
+@@ -358,9 +393,9 @@
+         uint32_t a1 = 0u, b1 = 0u;
+         uint16_t e1 = 0u;
+         if (kbx0 < REM) {
+-            a1 = __ldg((const uint32_t *) p + 0);
+-            b1 = __ldg((const uint32_t *) p + 1);
+-            e1 = need_extra ? __ldg((const uint16_t *)(p + extra_off)) : 0;
++            a1 = __ldcs((const uint32_t *) p + 0);
++            b1 = __ldcs((const uint32_t *) p + 1);
++            e1 = need_extra ? __ldcs((const uint16_t *)(p + extra_off)) : 0;
+         }
+         acc += g4_m9_dp4a_q4_0_2L_consume(a0, b0, e0, is_odd, t, s_y + (N_FULL - 1) * 8 + kbx0);
+         if (kbx0 < REM) {
+@@ -378,6 +413,91 @@
+     return v;
+ }
+ 
++// Zero-SMEM L1-cached UNROLL2 Q4_0 subwarp16 dot product for V9 Stage 1 (<= 40 regs, 0 spills):
++// streams 1-shot Q4_0 weights via __ldcs (preserving L2 hot activations) while reading Q8_1 via __ldg.
++static __device__ __forceinline__ void g4_s1v9_m9_ldcs(
++        const char * p, const bool is_odd, const bool need_extra, const int extra_off,
++        uint32_t & a, uint32_t & b, uint16_t & e) {
++    a = __ldcs((const uint32_t *)p + 0);
++    b = __ldcs((const uint32_t *)p + 1);
++    e = need_extra ? __ldcs((const uint16_t *)(p + extra_off)) : 0u;
++}
++
++static __device__ __forceinline__ float g4_s1v9_m9_consume_ldg(
++        const uint32_t a, const uint32_t b, const uint16_t extra16,
++        const bool is_odd, const int t, const g4_block_q8_1 * __restrict__ yb) {
++    const uint32_t shfl_in  = (is_odd && t == 0) ? (uint32_t)extra16 : a;
++    const uint32_t shfl_out = __shfl_xor_sync(__activemask(), shfl_in, 1, 2);
++    const uint16_t d_u16 = is_odd
++        ? ((t == 0) ? extra16 : (uint16_t)shfl_out)
++        : (uint16_t)(((t == 0) ? a : shfl_out) & 0xFFFFu);
++    const uint32_t c  = (t == 1) ? (uint32_t)extra16 : shfl_out;
++    const uint32_t v0 = is_odd ? a : __byte_perm(a, b, 0x5432);
++    const uint32_t v1 = is_odd ? b : __byte_perm(b, c, 0x5432);
++    const float d4 = __half2float(__ushort_as_half(d_u16));
++    const int * yq = (const int *)(((const char *)yb) + 4 + 8 * t);
++    const int u0 = __ldg(yq + 0);
++    const int u1 = __ldg(yq + 4);
++    const int u2 = __ldg(yq + 1);
++    const int u3 = __ldg(yq + 5);
++    const float2 ds = __half22float2(__ldg(&yb->ds));
++    int s = __dp4a((int)(v0 & 0x0F0F0F0Fu), u0, 0);
++    s = __dp4a((int)((v0 >> 4) & 0x0F0F0F0Fu), u1, s);
++    s = __dp4a((int)(v1 & 0x0F0F0F0Fu), u2, s);
++    s = __dp4a((int)((v1 >> 4) & 0x0F0F0F0Fu), u3, s);
++    return d4 * ((float)s * ds.x - 4.0f * ds.y);
++}
++
++template <int K_BLKS>
++static __device__ __forceinline__ float g4_s1v9_sw16_dot_l1(
++        const g4_block_q4_0 * __restrict__ row_ptr,
++        const g4_block_q8_1 * __restrict__ y_q8,
++        const int sl) {
++    constexpr int N_FULL      = K_BLKS >> 3;
++    constexpr int REM         = K_BLKS & 7;
++    constexpr uint32_t STEP_B = 8u * 18u;
++    const int t               = sl & 1;
++    const int kbx0            = sl >> 1;
++    const char * base0        = (const char *)(row_ptr + kbx0);
++    const bool is_odd         = (((uintptr_t)base0 >> 1) & 1) != 0;
++    const bool need_extra     = (t == (is_odd ? 0 : 1));
++    const int extra_off       = is_odd ? -2 : 8;
++    const char * p            = base0 + (is_odd ? 2 : 0) + 8 * t;
++
++    float acc = 0.0f;
++#pragma unroll 1
++    for (int it = 0; it < (N_FULL >> 1); ++it) {
++        uint32_t a0, b0, a1, b1;
++        uint16_t e0, e1;
++        g4_s1v9_m9_ldcs(p,          is_odd, need_extra, extra_off, a0, b0, e0);
++        g4_s1v9_m9_ldcs(p + STEP_B, is_odd, need_extra, extra_off, a1, b1, e1);
++        p += 2u * STEP_B;
++        acc += g4_s1v9_m9_consume_ldg(a0, b0, e0, is_odd, t, y_q8 + (it * 2 + 0) * 8 + kbx0);
++        acc += g4_s1v9_m9_consume_ldg(a1, b1, e1, is_odd, t, y_q8 + (it * 2 + 1) * 8 + kbx0);
++    }
++    if constexpr ((N_FULL & 1) != 0) {
++        uint32_t a0, b0;
++        uint16_t e0;
++        g4_s1v9_m9_ldcs(p, is_odd, need_extra, extra_off, a0, b0, e0);
++        p += STEP_B;
++        acc += g4_s1v9_m9_consume_ldg(a0, b0, e0, is_odd, t, y_q8 + (N_FULL - 1) * 8 + kbx0);
++    }
++    if constexpr (REM > 0) {
++        if (kbx0 < REM) {
++            uint32_t a0, b0;
++            uint16_t e0;
++            g4_s1v9_m9_ldcs(p, is_odd, need_extra, extra_off, a0, b0, e0);
++            acc += g4_s1v9_m9_consume_ldg(a0, b0, e0, is_odd, t, y_q8 + N_FULL * 8 + kbx0);
++        }
++    }
++    float v = acc;
++#pragma unroll
++    for (int o = 8; o > 0; o >>= 1) {
++        v += __shfl_xor_sync(__activemask(), v, o, 16);
++    }
++    return v;
++}
++
+ static __device__ __forceinline__ float g4_block256_rms_scale_2816_smem(
+         const float4 * __restrict__ x4, float * __restrict__ s_sum32, const float eps) {
+     const int tid  = threadIdx.x;
+@@ -1946,325 +2066,466 @@
+ }
+ 
+ // ============================================================================
+-// Stage 1: Single-Layer FFN + MoE Persistent Super-Kernel (3 grid barriers)
+-// Used when ORION_G4_MEGA_STAGE=1 or as automatic fallback if Stage 2 is ineligible.
++// Stage 1 (V9): 100%-Occupancy Zero-SMEM <=40-Reg FFN + MoE 5-Kernel Pipeline
++// Replaces the legacy 62-reg 3-barrier persistent Stage-1 kernel:
++//   P0 (26x256, 20 regs): Parallel TriNorm (11 MLP + 11 MoE + 4 Router_inp) + reset ss
++//   P1 (392x256, 40 regs): 128 balanced Router CTAs + Top-8 || 264 DGU + 4-CTA inline Q8_1
++//   P2 (880x256, 40 regs): 176 Dense Down + ss_dd || 704 MGU + 4-CTA inline Q8_1
++//   P3 (1408x256, 39 regs): Expert-Contiguous MoE Down -> 90 KB L2 moe_part[8][2816]
++//   P4 (11x256, 39 regs coop or 3x11x256 zero-coop fallback): Fused PostNorm1/2/Post+Res+Scale
+ // ============================================================================
+-__launch_bounds__(256, 4)
+-static __global__ void k_mega_ffn_moe_1L(
++__launch_bounds__(256, ORION_G4_S1V9_MIN_BLKS)
++static __global__ void k_g4_s1v9_p0_trinorm(
+         __grid_constant__ const G4Stage1LayerParams L,
+-        __grid_constant__ const G4MegaScratch m) {
++        __grid_constant__ const G4Stage1Scratch m) {
+ #if ORION_G4_MEGA_DEVICE_ENABLED
+     const int tid  = threadIdx.x;
+     const int bx   = blockIdx.x;
+-    const int grid = gridDim.x;
+     const int lane = tid & 31;
+     const int wid  = tid >> 5;
++    __shared__ float s_w[8];
+ 
+-    __shared__ __align__(16) union {
+-        float epil[G4_N_EMBD];
+-        struct {
+-            g4_block_q8_1 q8[88];
+-            int32_t ids[8];
+-        } p12;
+-        struct {
+-            g4_block_q8_1 moe_q8[8][22];
+-            int32_t ids[8];
+-            float   exp_scale[8];
+-            float   w[8];
+-            float   red[2][2][8];
+-        } md;
+-    } s_u;
+-    __shared__ __align__(16) float s_sum32[32];
+-    __shared__ unsigned int s_sense;
+-    __shared__ bool         s_flag;
+-
+-    if (tid == 0) {
+-        s_sense = g4_ld_acquire_gpu_u32(m.bar_sense);
++    float ss = 0.0f;
++#pragma unroll 1
++    for (int i = tid; i < G4_N_EMBD_4; i += 256) {
++        const float4 v = __ldg((const float4 *)L.d_attn_in + i);
++        ss += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
++    }
++    ss = g4_warp_reduce_sum(ss);
++    if (lane == 0) {
++        s_w[wid] = ss;
+     }
+     __syncthreads();
+-
+-    // PHASE F1: Tri-Norm + Router || Dense GateUp + cur_moe_q8
+-    if (bx == 0) {
+-        for (int i = tid; i < G4_N_EMBD_4; i += 256) {
+-            const float4 v = ((const float4 *)L.d_attn_in)[i];
+-            ((float4 *)s_u.epil)[i] = v;
+-            ((float4 *)m.attn_cur)[i] = v;
+-        }
+-        __syncthreads();
+-        const float rms_sc = g4_block256_rms_scale_2816_smem((const float4 *)s_u.epil, s_sum32, L.rms_eps);
+-        if (tid == 0) {
+-            *(m.rms_sc) = rms_sc;
+-        }
+-        __syncthreads();
+-        if (tid == 0) {
+-            g4_st_release_gpu_u32(m.ffn_epil_ready, 1u);
+-        }
+-    } else if (bx <= 12) {
+-        float w_pre = 0.0f;
+-        int b_idx = 0, elem = 0;
+-        if (bx <= 11) {
+-            b_idx = (bx - 1) * 8 + wid;
+-            elem  = b_idx * 32 + lane;
+-            w_pre = __ldg(L.ffn_norm + elem);
+-        }
+-        if (tid == 0) {
+-            while (g4_ld_acquire_gpu_u32(m.ffn_epil_ready) < 1u) {}
+-        }
+-        __syncthreads();
+-        const float rms_sc = *(m.rms_sc);
+-        if (bx <= 11) {
+-            const float xi = (rms_sc * m.attn_cur[elem]) * w_pre;
+-            g4_warp_quantize_q8_1_one(xi, m.cur_mlp_q8 + b_idx, lane);
+-        } else {
+-            const float rs = rms_sc * L.router_inv_sqrt_d;
+-            const float4 * a4  = (const float4 *)m.attn_cur;
+-            const float4 * ws4 = (const float4 *)L.ffn_gate_inp_s;
+-            float4 * dst4      = (float4 *)m.router_inp;
+-            for (int i = tid; i < G4_N_EMBD_4; i += 256) {
+-                const float4 ax = a4[i];
+-                const float4 nw = __ldg(ws4 + i);
+-                dst4[i] = make_float4((rs * ax.x) * nw.x, (rs * ax.y) * nw.y,
+-                                      (rs * ax.z) * nw.z, (rs * ax.w) * nw.w);
+-            }
+-        }
+-        __syncthreads();
+-        if (tid == 0) {
+-            if (g4_atom_add_acq_rel_gpu_u32(m.ffn_triq_done, 1u) == 11u) {
+-                *(m.ffn_triq_done) = 0u;
+-                g4_st_release_gpu_u32(m.ffn_triq_ready, 1u);
+-            }
++    if (wid == 0) {
++        float t = (lane < 8) ? s_w[lane] : 0.0f;
++        t = g4_warp_reduce_sum(t);
++        if (lane == 0) {
++            s_w[0] = rsqrtf(t * (1.0f / float(G4_N_EMBD)) + L.rms_eps);
+         }
+     }
+-    if (tid == 0) {
+-        while (g4_ld_acquire_gpu_u32(m.ffn_triq_ready) < 1u) {}
+-    }
+     __syncthreads();
++    const float sc = s_w[0];
+ 
+-    const int r_step = max(2, grid / G4_MEGA_R_BLOCKS);
+-    const bool is_r  = ((bx % r_step) == 0) && (bx < G4_MEGA_R_BLOCKS * r_step);
+-    if (is_r) {
+-        const int r_idx = bx / r_step;
+-        const float4 * src_r = (const float4 *)m.router_inp;
+-        for (int i = tid; i < G4_N_EMBD_4; i += 256) {
+-            ((float4 *)s_u.epil)[i] = src_r[i];
++    if (bx < 11) {
++        const int b    = bx * 8 + wid;
++        const int elem = b * 32 + lane;
++        const float xi = (sc * __ldg(L.d_attn_in + elem)) * __ldg(L.ffn_norm + elem);
++        g4_warp_quantize_q8_1_one(xi, m.cur_mlp_q8 + b, lane);
++    } else if (bx < 22) {
++        const int b    = (bx - 11) * 8 + wid;
++        const int elem = b * 32 + lane;
++        const float xi = (sc * __ldg(L.d_attn_in + elem)) * __ldg(L.pre_ffw_norm_2 + elem);
++        g4_warp_quantize_q8_1_one(xi, m.cur_moe_q8 + b, lane);
++    } else {
++        const int rb   = bx - 22; // 0..3 -> 176 float4s per CTA (704 total)
++        const float rs = sc * L.router_inv_sqrt_d;
++        const int i    = rb * 176 + tid;
++        if (tid < 176) {
++            const float4 ax = __ldg((const float4 *)L.d_attn_in + i);
++            const float4 nw = __ldg((const float4 *)L.ffn_gate_inp_s + i);
++            ((float4 *)m.router_inp)[i] = make_float4(
++                (rs * ax.x) * nw.x, (rs * ax.y) * nw.y,
++                (rs * ax.z) * nw.z, (rs * ax.w) * nw.w);
+         }
+-        __syncthreads();
++        // Partial sum arrays are written deterministically per CTA in P2/P4 (no zeroing needed).
++    }
++#else
++    GGML_UNUSED(L);
++    GGML_UNUSED(m);
++#endif
++}
+ 
+-        const int half_id = wid >> 2;
+-        const int sub_tid = (wid & 3) * 32 + lane;
+-        const int row     = r_idx * 2 + half_id;
+-        const float4 * w_row = (const float4 *)L.ffn_gate_inp + (size_t)row * G4_N_EMBD_4;
+-        const float4 * x4    = (const float4 *)s_u.epil;
++__launch_bounds__(256, ORION_G4_S1V9_MIN_BLKS)
++static __global__ void k_g4_s1v9_p1_router_dgu(
++        __grid_constant__ const G4Stage1LayerParams L,
++        __grid_constant__ const G4Stage1Scratch m) {
++#if ORION_G4_MEGA_DEVICE_ENABLED
++    // Grid = 392 CTAs: bx in [0, 128) -> Router (1 row/CTA) + last-CTA Top-8;
++    //                  bx in [128, 392) -> Dense Gate+Up+GEGLU (8 rows/CTA) + 4-CTA inline Q8_1.
++    const int tid  = threadIdx.x;
++    const int bx   = blockIdx.x;
++    const int lane = tid & 31;
++    const int wid  = tid >> 5;
++    __shared__ float s_w[8];
++    __shared__ bool  s_flag;
+ 
+-        float4 a0 = __ldg(w_row + sub_tid);
+-        float4 b0 = x4[sub_tid];
++    if (bx < 128) {
++        const float4 * x4    = (const float4 *)m.router_inp;
++        const float4 * w_row = (const float4 *)L.ffn_gate_inp + (size_t)bx * G4_N_EMBD_4;
+         float sum = 0.0f;
+ #pragma unroll 1
+-        for (int it = 0; it < 4; ++it) {
+-            const int ni = (it + 1) * 128 + sub_tid;
+-            const float4 a1 = __ldg(w_row + ni);
+-            const float4 b1 = x4[ni];
+-            sum += a0.x * b0.x + a0.y * b0.y + a0.z * b0.z + a0.w * b0.w;
+-            a0 = a1; b0 = b1;
+-        }
+-        float4 at = make_float4(0, 0, 0, 0), bt = make_float4(0, 0, 0, 0);
+-        if (sub_tid < 64) {
+-            at = __ldg(w_row + 640 + sub_tid);
+-            bt = x4[640 + sub_tid];
+-        }
+-        sum += a0.x * b0.x + a0.y * b0.y + a0.z * b0.z + a0.w * b0.w;
+-        if (sub_tid < 64) {
+-            sum += at.x * bt.x + at.y * bt.y + at.z * bt.z + at.w * bt.w;
++        for (int i = tid; i < G4_N_EMBD_4; i += 256) {
++            const float4 a = __ldcs(w_row + i);
++            const float4 b = __ldg(x4 + i);
++            sum += a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+         }
+         sum = g4_warp_reduce_sum(sum);
+-        if (lane == 0) s_sum32[wid] = sum;
++        if (lane == 0) {
++            s_w[wid] = sum;
++        }
+         __syncthreads();
+-        float * r_logits = m.router_logits;
+-        if (sub_tid == 0) {
+-            r_logits[row] = s_sum32[half_id * 4 + 0] + s_sum32[half_id * 4 + 1] +
+-                            s_sum32[half_id * 4 + 2] + s_sum32[half_id * 4 + 3];
++        if (wid == 0) {
++            float t = (lane < 8) ? s_w[lane] : 0.0f;
++            t = g4_warp_reduce_sum(t);
++            if (lane == 0) {
++                m.router_logits[bx] = t;
++            }
+         }
+         __syncthreads();
+-        unsigned int * r_done = m.router_done;
+         if (tid == 0) {
+-            s_flag = (g4_atom_add_acq_rel_gpu_u32(r_done, 1u) == (unsigned int)(G4_MEGA_R_BLOCKS - 1));
++            s_flag = (g4_atom_add_acq_rel_gpu_u32(m.router_done, 1u) == 127u);
+         }
+         __syncthreads();
+         if (s_flag) {
+-            if (tid == 0) *r_done = 0u;
++            if (tid == 0) {
++                *(m.router_done) = 0u;
++            }
+             if (wid == 0) {
+                 g4_router_128_topk8_softmax_warp(
+-                    r_logits[lane + 0], r_logits[lane + 32],
+-                    r_logits[lane + 64], r_logits[lane + 96],
++                    g4_ld_cg_f32(m.router_logits + lane + 0),
++                    g4_ld_cg_f32(m.router_logits + lane + 32),
++                    g4_ld_cg_f32(m.router_logits + lane + 64),
++                    g4_ld_cg_f32(m.router_logits + lane + 96),
+                     L.down_exps_s, m.ids, m.weights, m.exp_scales, L.moe_norm_min);
+             }
+         }
+-        if (r_idx < 11) {
+-            const int b_idx = r_idx * 8 + wid;
+-            const int elem  = b_idx * 32 + lane;
+-            const float xi  = (*(m.rms_sc) * m.attn_cur[elem]) * __ldg(L.pre_ffw_norm_2 + elem);
+-            g4_warp_quantize_q8_1_one(xi, m.cur_moe_q8 + b_idx, lane);
+-        }
+     } else {
+-        const int dgu_idx      = (bx < G4_MEGA_R_BLOCKS * r_step) ? (bx - (bx / r_step + 1)) : (bx - G4_MEGA_R_BLOCKS);
+-        const int dgu_stride_w = (grid - G4_MEGA_R_BLOCKS) * 8;
+-        const uint32_t * src_u32 = (const uint32_t *)m.cur_mlp_q8;
+-        uint32_t * dst_u32       = (uint32_t *)s_u.p12.q8;
+-        for (int i = tid; i < G4_NB_EMBD * 9; i += 256) dst_u32[i] = src_u32[i];
++        const int dgu_bx = bx - 128;
++        const int row    = dgu_bx * 8 + wid;
++        const int hw     = lane >> 4;
++        const int sl     = lane & 15;
++        const g4_block_q4_0 * rp = (hw == 0)
++            ? (L.ffn_gate + (size_t)row * G4_NB_EMBD)
++            : (L.ffn_up   + (size_t)row * G4_NB_EMBD);
++        const float val = g4_s1v9_sw16_dot_l1<G4_NB_EMBD>(rp, m.cur_mlp_q8, sl);
++        const float upv = __shfl_down_sync(0xFFFFFFFFu, val, 16);
++        if (lane == 0) {
++            m.dense_glu[row] = upv * g4_gelu_single(val);
++        }
+         __syncthreads();
+-
+-        const int hw = lane >> 4;
+-        const int sl = lane & 15;
+-#pragma unroll 1
+-        for (int row = dgu_idx * 8 + wid; row < G4_N_FF_DENSE; row += dgu_stride_w) {
+-            const g4_block_q4_0 * rp = (hw == 0) ? (L.ffn_gate + (size_t)row * G4_NB_EMBD)
+-                                                 : (L.ffn_up   + (size_t)row * G4_NB_EMBD);
+-            const float val = g4_subwarp16_dot_q4_0_smem_db<G4_NB_EMBD>(rp, s_u.p12.q8, sl);
+-            const float upv = __shfl_down_sync(0xFFFFFFFFu, val, 16);
+-            if (lane == 0) m.dense_glu[row] = upv * g4_gelu_single(val);
++        const int blk = dgu_bx >> 2; // 4 CTAs * 8 = 32 floats -> 66 blocks exact
++        if (tid == 0) {
++            s_flag = (g4_atom_add_acq_rel_gpu_u32(m.dgu_blk_done + blk, 1u) == 3u);
++        }
++        __syncthreads();
++        if (s_flag) {
++            if (tid == 0) {
++                m.dgu_blk_done[blk] = 0u;
++            }
++            if (wid == 0) {
++                g4_warp_quantize_q8_1_one(g4_ld_cg_f32(m.dense_glu + blk * 32 + lane), m.dense_glu_q8 + blk, lane);
++            }
+         }
+     }
++#else
++    GGML_UNUSED(L);
++    GGML_UNUSED(m);
++#endif
++}
+ 
+-    // BARRIER 1
+-    g4_persistent_grid_barrier(m.bar_cnt, m.bar_sense, s_sense);
+-    if (bx == 0 && tid == 0) {
+-        *(m.ffn_epil_ready) = 0u;
+-        *(m.ffn_triq_ready) = 0u;
+-    }
++__launch_bounds__(256, ORION_G4_S1V9_MIN_BLKS)
++static __global__ void k_g4_s1v9_p2_dd_mgu(
++        __grid_constant__ const G4Stage1LayerParams L,
++        __grid_constant__ const G4Stage1Scratch m) {
++#if ORION_G4_MEGA_DEVICE_ENABLED
++    // Grid = 880 CTAs: bx in [0, 176) -> Dense Down (16 rows/CTA) + inline ss_dd;
++    //                  bx in [176, 880) -> MoE Gate+Up+GEGLU (8 pairs/CTA) + 4-CTA inline Q8_1.
++    const int tid  = threadIdx.x;
++    const int bx   = blockIdx.x;
++    const int lane = tid & 31;
++    const int wid  = tid >> 5;
+ 
+-    // PHASE F2: Dense Down || MoE GateUp/GEGLU
+-    const int dd_blocks = max(16, (grid * 59) / 328);
+-    const int dd_step   = max(2, grid / dd_blocks);
+-    const bool is_dd    = ((bx % dd_step) == 0) && (bx < dd_blocks * dd_step);
+-    if (is_dd) {
+-        const int dd_idx = bx / dd_step;
+-        const float * d_glu = m.dense_glu;
+-        for (int b = wid; b < G4_NB_FF_DENSE; b += 8) {
+-            g4_warp_quantize_q8_1_one(d_glu[b * 32 + lane], &s_u.p12.q8[b], lane);
++    if (bx < 176) {
++        __shared__ float s_sq[8];
++        const int row = bx * 16 + (tid >> 4);
++        const int sl  = tid & 15;
++        const float v = g4_s1v9_sw16_dot_l1<G4_NB_FF_DENSE>(
++            L.ffn_down + (size_t)row * G4_NB_FF_DENSE, m.dense_glu_q8, sl);
++        float sq = 0.0f;
++        if (sl == 0) {
++            m.dense_down[row] = v;
++            sq = v * v;
++        }
++        sq = g4_warp_reduce_sum(sq);
++        if (lane == 0) {
++            s_sq[wid] = sq;
+         }
+         __syncthreads();
+-        const int hw_id  = dd_idx * 16 + (tid >> 4);
+-        const int sl     = tid & 15;
+-        const int dd_hws = dd_blocks * 16;
+-        const g4_block_q4_0 * w_dd = L.ffn_down;
+-        float * d_dn = m.dense_down;
+-#pragma unroll 1
+-        for (int row = hw_id; row < G4_N_EMBD; row += dd_hws) {
+-            const float v = g4_subwarp16_dot_q4_0_smem_db<G4_NB_FF_DENSE>(
+-                w_dd + (size_t)row * G4_NB_FF_DENSE, s_u.p12.q8, sl);
+-            if (sl == 0) d_dn[row] = v;
++        if (wid == 0) {
++            float t = (lane < 8) ? s_sq[lane] : 0.0f;
++            t = g4_warp_reduce_sum(t);
++            if (lane == 0) {
++                m.ss_dd_part[bx] = t;
++            }
+         }
+     } else {
+-        const int mgu_idx = (bx < dd_blocks * dd_step) ? (bx - (bx / dd_step + 1)) : (bx - dd_blocks);
+-        if (tid < G4_N_EXPERT_USED) s_u.p12.ids[tid] = m.ids[tid];
+-        const uint32_t * src_u32 = (const uint32_t *)m.cur_moe_q8;
+-        uint32_t * dst_u32       = (uint32_t *)s_u.p12.q8;
+-        for (int i = tid; i < G4_NB_EMBD * 9; i += 256) dst_u32[i] = src_u32[i];
+-        __syncthreads();
+-
+-        const int mg_warp  = mgu_idx * 8 + wid;
+-        const int mg_warps = (grid - dd_blocks) * 8;
+-        const g4_block_q4_0 * gu_exps = L.gate_up_exps;
+-        float * m_glu = m.moe_glu;
+-        const int hw = lane >> 4;
+-        const int sl = lane & 15;
+-#pragma unroll 1
+-        for (int task = mg_warp; task < G4_N_EXPERT_USED * G4_N_FF_EXP; task += mg_warps) {
+-            const int k   = task / G4_N_FF_EXP;
+-            const int r   = task % G4_N_FF_EXP;
+-            const int eid = s_u.p12.ids[k];
+-            const g4_block_q4_0 * rp = gu_exps + ((size_t)eid * 1408 + (size_t)(r + hw * G4_N_FF_EXP)) * G4_NB_EMBD;
+-            const float val = g4_subwarp16_dot_q4_0_smem_db<G4_NB_EMBD>(rp, s_u.p12.q8, sl);
+-            const float upv = __shfl_down_sync(0xFFFFFFFFu, val, 16);
+-            if (lane == 0) m_glu[task] = upv * g4_gelu_single(val);
++        const int mbx  = bx - 176;
++        const int task = mbx * 8 + wid;
++        const int k    = task / G4_N_FF_EXP;
++        const int r    = task % G4_N_FF_EXP;
++        const int eid  = __ldg(m.ids + k);
++        const int hw   = lane >> 4;
++        const int sl   = lane & 15;
++        const g4_block_q4_0 * rp = L.gate_up_exps +
++            ((size_t)eid * 1408 + (size_t)(r + hw * G4_N_FF_EXP)) * G4_NB_EMBD;
++        const float val = g4_s1v9_sw16_dot_l1<G4_NB_EMBD>(rp, m.cur_moe_q8, sl);
++        const float upv = __shfl_down_sync(0xFFFFFFFFu, val, 16);
++        if (lane == 0) {
++            m.moe_glu[task] = upv * g4_gelu_single(val);
+         }
+-    }
+-
+-    // BARRIER 2
+-    g4_persistent_grid_barrier(m.bar_cnt, m.bar_sense, s_sense);
+-
+-    // PHASE F3: 22-CTA MoE GLU Quant -> MoE Down + Overlapped PostNorm1
+-    if (bx < 22) {
+-        const int b = bx * 8 + wid;
+-        g4_warp_quantize_q8_1_one(m.moe_glu[(size_t)b * 32 + lane], m.moe_glu_q8 + b, lane);
++        __shared__ bool s_flag;
+         __syncthreads();
++        const int blk = mbx >> 2; // 4 CTAs * 8 = 32 floats -> 176 blocks exact
+         if (tid == 0) {
+-            if (g4_atom_add_acq_rel_gpu_u32(m.p3q_done, 1u) == 21u) {
+-                *(m.p3q_done) = 0u;
+-                g4_st_release_gpu_u32(m.p3q_ready, 1u);
++            s_flag = (g4_atom_add_acq_rel_gpu_u32(m.mgu_blk_done + blk, 1u) == 3u);
++        }
++        __syncthreads();
++        if (s_flag) {
++            if (tid == 0) {
++                m.mgu_blk_done[blk] = 0u;
++            }
++            if (wid == 0) {
++                g4_warp_quantize_q8_1_one(g4_ld_cg_f32(m.moe_glu + blk * 32 + lane), m.moe_glu_q8 + blk, lane);
+             }
+         }
+     }
++#else
++    GGML_UNUSED(L);
++    GGML_UNUSED(m);
++#endif
++}
++
++__launch_bounds__(256, ORION_G4_S1V9_MIN_BLKS)
++static __global__ void k_g4_s1v9_p3_moe_down(
++        __grid_constant__ const G4Stage1LayerParams L,
++        __grid_constant__ const G4Stage1Scratch m) {
++#if ORION_G4_MEGA_DEVICE_ENABLED
++    // Grid = 1408 CTAs (8 experts * 176 row-blocks of 16 rows):
++    // Expert-contiguous, 0 SMEM, 0 barriers, writes deterministic 90 KB L2 moe_part[8][2816].
++    const int bx    = blockIdx.x;
++    const int tid   = threadIdx.x;
++    const int k     = bx / 176;
++    const int r_blk = bx % 176;
++    const int eid   = __ldg(m.ids + k);
++    const float sw  = __ldg(m.exp_scales + k) * __ldg(m.weights + k);
++    const int row   = r_blk * 16 + (tid >> 4);
++    const int sl    = tid & 15;
++    const float val = g4_s1v9_sw16_dot_l1<G4_NB_FF_EXP>(
++        L.down_exps + ((size_t)eid * G4_N_EMBD + (size_t)row) * G4_NB_FF_EXP,
++        m.moe_glu_q8 + k * G4_NB_FF_EXP, sl);
++    if (sl == 0) {
++        m.moe_part[(size_t)k * G4_N_EMBD + row] = val * sw;
++    }
++#else
++    GGML_UNUSED(L);
++    GGML_UNUSED(m);
++#endif
++}
++
++__launch_bounds__(256, 4)
++static __global__ void k_g4_s1v9_p4_epil_coop(
++        __grid_constant__ const G4Stage1LayerParams L,
++        __grid_constant__ const G4Stage1Scratch m) {
++#if ORION_G4_MEGA_DEVICE_ENABLED
++    // Grid = 11 CTAs x 256 thr = 2816 threads exact (verified gridDim.x <= occ * nsm before launch).
++    const int tid  = threadIdx.x;
++    const int bx   = blockIdx.x;
++    const int lane = tid & 31;
++    const int wid  = tid >> 5;
++    const int elem = bx * 256 + tid;
++    __shared__ float        s_w[8];
++    __shared__ unsigned int s_sense;
++
+     if (tid == 0) {
+-        while (g4_ld_acquire_gpu_u32(m.p3q_ready) < 1u) {}
++        s_sense = g4_ld_acquire_gpu_u32(m.bar_sense);
+     }
+     __syncthreads();
+ 
+-    if (tid < G4_N_EXPERT_USED) {
+-        s_u.md.ids[tid]       = m.ids[tid];
+-        s_u.md.exp_scale[tid] = m.exp_scales[tid];
+-        s_u.md.w[tid]         = m.weights[tid];
++    float mo = 0.0f;
++#pragma unroll
++    for (int k = 0; k < G4_N_EXPERT_USED; ++k) {
++        mo += __ldg(m.moe_part + (size_t)k * G4_N_EMBD + elem);
++    }
++    const float dv = __ldg(m.dense_down + elem);
++    const float p1 = __ldg(L.post_ffw_norm_1 + elem);
++    const float p2 = __ldg(L.post_ffw_norm_2 + elem);
++    const float pv = __ldg(L.post_ffw_norm + elem);
++    const float av = __ldg(L.d_attn_in + elem);
++
++    float sm = g4_warp_reduce_sum(mo * mo);
++    if (lane == 0) {
++        s_w[wid] = sm;
+     }
+-    const uint32_t * src_mq8 = (const uint32_t *)m.moe_glu_q8;
+-    uint32_t * dst_mq8       = (uint32_t *)s_u.md.moe_q8;
+-    for (int i = tid; i < G4_N_EXPERT_USED * G4_NB_FF_EXP * 9; i += 256) dst_mq8[i] = src_mq8[i];
+     __syncthreads();
++    if (wid == 0) {
++        float t = (lane < 8) ? s_w[lane] : 0.0f;
++        t = g4_warp_reduce_sum(t);
++        if (lane == 0) {
++            m.ss_mo_part[bx] = t;
++        }
++    }
++    g4_persistent_grid_barrier(m.bar_cnt, m.bar_sense, s_sense);
+ 
+-    const int grp   = tid >> 7;
+-    const int exp_k = (tid >> 4) & 7;
+-    const int sl    = tid & 15;
+-    const g4_block_q4_0 * dn_exp_base = L.down_exps + (size_t)s_u.md.ids[exp_k] * G4_N_EMBD * G4_NB_FF_EXP;
+-    const float exp_sw = s_u.md.exp_scale[exp_k] * s_u.md.w[exp_k];
++    if (wid == 0) {
++        float dsum = 0.0f;
++#pragma unroll
++        for (int i = lane; i < 176; i += 32) {
++            dsum += __ldg(m.ss_dd_part + i);
++        }
++        dsum = g4_warp_reduce_sum(dsum);
++        float msum = (lane < 11) ? g4_ld_cg_f32(m.ss_mo_part + lane) : 0.0f;
++        msum = g4_warp_reduce_sum(msum);
++        if (lane == 0) {
++            s_w[0] = rsqrtf(dsum * (1.0f / float(G4_N_EMBD)) + L.rms_eps);
++            s_w[1] = rsqrtf(msum * (1.0f / float(G4_N_EMBD)) + L.rms_eps);
++        }
++    }
++    __syncthreads();
++    const float sc1 = s_w[0];
++    const float sc2 = s_w[1];
++    const float cv  = sc1 * dv * p1 + sc2 * mo * p2;
+ 
+-    const uint32_t stride_rows = (uint32_t)grid * 2u;
+-    int slot = 0;
+-#pragma unroll 1
+-    for (uint32_t row0 = (uint32_t)bx * 2u; row0 < (uint32_t)G4_N_EMBD; row0 += stride_rows) {
+-        const uint32_t row = row0 + (uint32_t)grp;
+-        if (row < (uint32_t)G4_N_EMBD) {
+-            const float val = g4_subwarp16_dot_q4_0_smem_db<G4_NB_FF_EXP>(
+-                dn_exp_base + (size_t)row * G4_NB_FF_EXP, s_u.md.moe_q8[exp_k], sl);
+-            if (sl == 0) s_u.md.red[slot][grp][exp_k] = val * exp_sw;
++    float sc = g4_warp_reduce_sum(cv * cv);
++    if (lane == 0) {
++        s_w[wid] = sc;
++    }
++    __syncthreads();
++    if (wid == 0) {
++        float t = (lane < 8) ? s_w[lane] : 0.0f;
++        t = g4_warp_reduce_sum(t);
++        if (lane == 0) {
++            m.ss_comb_part[bx] = t;
+         }
+-        __syncthreads();
+-        if (tid < 2 && (row0 + (uint32_t)tid) < (uint32_t)G4_N_EMBD) {
+-            float sum = s_u.md.red[slot][tid][0];
+-#pragma unroll
+-            for (int k = 1; k < 8; ++k) sum += s_u.md.red[slot][tid][k];
+-            m.moe_out[row0 + tid] = sum;
++    }
++    g4_persistent_grid_barrier(m.bar_cnt, m.bar_sense, s_sense);
++
++    if (wid == 0) {
++        float csum = (lane < 11) ? g4_ld_cg_f32(m.ss_comb_part + lane) : 0.0f;
++        csum = g4_warp_reduce_sum(csum);
++        if (lane == 0) {
++            s_w[0] = rsqrtf(csum * (1.0f / float(G4_N_EMBD)) + L.rms_eps);
+         }
+-        slot ^= 1;
+     }
++    __syncthreads();
++    const float sc_post = s_w[0];
++    const float os      = L.out_scale ? __ldg(L.out_scale) : 1.0f;
++    L.d_l_out[elem]     = (sc_post * cv * pv + av) * os;
++#else
++    GGML_UNUSED(L);
++    GGML_UNUSED(m);
++#endif
++}
+ 
+-    const uint32_t tail_ctas = (((uint32_t)G4_N_EMBD % stride_rows) + 1u) >> 1;
+-    const int pn1_bx = (tail_ctas < (uint32_t)grid) ? (int)tail_ctas : (grid - 1);
+-    if (bx == pn1_bx) {
+-        const float * d_dn  = m.dense_down;
+-        const float * w_pn1 = L.post_ffw_norm_1;
+-        float * c_mlp_n     = m.cur_mlp_norm;
+-        const float sc1 = g4_block256_rms_scale_2816_smem((const float4 *)d_dn, s_sum32, L.rms_eps);
+-#pragma unroll 1
+-        for (int i = tid; i < G4_N_EMBD_4; i += 256) {
+-            const float4 dv = ((const float4 *)d_dn)[i];
+-            const float4 wv = __ldg((const float4 *)w_pn1 + i);
+-            ((float4 *)c_mlp_n)[i] = make_float4(
+-                sc1 * dv.x * wv.x, sc1 * dv.y * wv.y, sc1 * dv.z * wv.z, sc1 * dv.w * wv.w);
++// Universal zero-cooperative fallback epilogue (used only if device lacks cooperative launch).
++__launch_bounds__(256, ORION_G4_S1V9_MIN_BLKS)
++static __global__ void k_g4_s1v9_p4_epil_a(
++        __grid_constant__ const G4Stage1LayerParams L,
++        __grid_constant__ const G4Stage1Scratch m) {
++#if ORION_G4_MEGA_DEVICE_ENABLED
++    GGML_UNUSED(L);
++    const int tid  = threadIdx.x;
++    const int bx   = blockIdx.x;
++    const int lane = tid & 31;
++    const int wid  = tid >> 5;
++    const int elem = bx * 256 + tid;
++    __shared__ float s_w[8];
++
++    float mo = 0.0f;
++#pragma unroll
++    for (int k = 0; k < G4_N_EXPERT_USED; ++k) {
++        mo += __ldg(m.moe_part + (size_t)k * G4_N_EMBD + elem);
++    }
++    m.moe_out[elem] = mo;
++    float s = g4_warp_reduce_sum(mo * mo);
++    if (lane == 0) {
++        s_w[wid] = s;
++    }
++    __syncthreads();
++    if (wid == 0) {
++        float t = (lane < 8) ? s_w[lane] : 0.0f;
++        t = g4_warp_reduce_sum(t);
++        if (lane == 0) {
++            m.ss_mo_part[bx] = t;
+         }
+     }
++#else
++    GGML_UNUSED(L);
++    GGML_UNUSED(m);
++#endif
++}
+ 
+-    // BARRIER 3
+-    g4_persistent_grid_barrier(m.bar_cnt, m.bar_sense, s_sense);
+-    if (bx == 0) {
+-        if (tid == 0) {
+-            *(m.p3q_ready) = 0u;
++__launch_bounds__(256, ORION_G4_S1V9_MIN_BLKS)
++static __global__ void k_g4_s1v9_p4_epil_b(
++        __grid_constant__ const G4Stage1LayerParams L,
++        __grid_constant__ const G4Stage1Scratch m) {
++#if ORION_G4_MEGA_DEVICE_ENABLED
++    const int tid  = threadIdx.x;
++    const int bx   = blockIdx.x;
++    const int lane = tid & 31;
++    const int wid  = tid >> 5;
++    const int elem = bx * 256 + tid;
++    __shared__ float s_w[8];
++
++    if (wid == 0) {
++        float dsum = 0.0f;
++#pragma unroll
++        for (int i = lane; i < 176; i += 32) {
++            dsum += __ldg(m.ss_dd_part + i);
+         }
+-        g4_cta256_ffn_epilogue_to_smem(
+-            L.post_ffw_norm_2, L.post_ffw_norm, L.out_scale,
+-            m.moe_out, m.cur_mlp_norm, m.attn_cur, s_u.epil, s_sum32, L.rms_eps);
+-        for (int i = tid; i < G4_N_EMBD_4; i += 256) {
+-            ((float4 *)L.d_l_out)[i] = ((const float4 *)s_u.epil)[i];
++        dsum = g4_warp_reduce_sum(dsum);
++        float msum = (lane < 11) ? __ldg(m.ss_mo_part + lane) : 0.0f;
++        msum = g4_warp_reduce_sum(msum);
++        if (lane == 0) {
++            s_w[0] = rsqrtf(dsum * (1.0f / float(G4_N_EMBD)) + L.rms_eps);
++            s_w[1] = rsqrtf(msum * (1.0f / float(G4_N_EMBD)) + L.rms_eps);
+         }
+     }
++    __syncthreads();
++    const float sc1 = s_w[0];
++    const float sc2 = s_w[1];
++    const float cv  = sc1 * __ldg(m.dense_down + elem) * __ldg(L.post_ffw_norm_1 + elem)
++                    + sc2 * __ldg(m.moe_out + elem)    * __ldg(L.post_ffw_norm_2 + elem);
++    m.comb_buf[elem] = cv;
++    float s = g4_warp_reduce_sum(cv * cv);
++    if (lane == 0) {
++        s_w[wid] = s;
++    }
++    __syncthreads();
++    if (wid == 0) {
++        float t = (lane < 8) ? s_w[lane] : 0.0f;
++        t = g4_warp_reduce_sum(t);
++        if (lane == 0) {
++            m.ss_comb_part[bx] = t;
++        }
++    }
++#else
++    GGML_UNUSED(L);
++    GGML_UNUSED(m);
++#endif
++}
++
++__launch_bounds__(256, ORION_G4_S1V9_MIN_BLKS)
++static __global__ void k_g4_s1v9_p4_epil_c(
++        __grid_constant__ const G4Stage1LayerParams L,
++        __grid_constant__ const G4Stage1Scratch m) {
++#if ORION_G4_MEGA_DEVICE_ENABLED
++    const int tid  = threadIdx.x;
++    const int lane = tid & 31;
++    const int wid  = tid >> 5;
++    const int elem = blockIdx.x * 256 + tid;
++    __shared__ float s_sc;
++    if (wid == 0) {
++        float csum = (lane < 11) ? __ldg(m.ss_comb_part + lane) : 0.0f;
++        csum = g4_warp_reduce_sum(csum);
++        if (lane == 0) {
++            s_sc = rsqrtf(csum * (1.0f / float(G4_N_EMBD)) + L.rms_eps);
++        }
++    }
++    __syncthreads();
++    const float sc_post = s_sc;
++    const float os      = L.out_scale ? __ldg(L.out_scale) : 1.0f;
++    L.d_l_out[elem]     = (sc_post * __ldg(m.comb_buf + elem) * __ldg(L.post_ffw_norm + elem)
++                           + __ldg(L.d_attn_in + elem)) * os;
+ #else
+     GGML_UNUSED(L);
+     GGML_UNUSED(m);
+@@ -2309,6 +2570,14 @@
+     return force;
+ }
+ 
++static bool g4_mega_stage1_graph_disabled() {
++    static const bool disabled = []() {
++        const char * e = std::getenv("ORION_DISABLE_G4_STAGE1_GRAPH");
++        return e != nullptr && e[0] != '\0' && e[0] != '0';
++    }();
++    return disabled;
++}
++
+ static bool g4_mega_arch_eligible(const int device) {
+ #if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+     GGML_UNUSED(device);
+@@ -2899,8 +3168,9 @@
+     int             device       = -1;
+     void          * slab_ptr     = nullptr;
+     size_t          slab_bytes   = 0;
+-    G4MegaScratch   scratch      = {};
+-    G4LayerParams * d_layers_pool = nullptr;
++    G4MegaScratch   scratch        = {};
++    G4Stage1Scratch stage1_scratch = {};
++    G4LayerParams * d_layers_pool  = nullptr;
+     std::vector<std::array<G4LayerParams, G4_N_LAYERS>> h_layers_pool;
+     std::vector<G4LayerParams *>                        d_layers_ptrs;
+     std::vector<G4LayerParams *>                        overflow_d_layers;
+@@ -2913,11 +3183,12 @@
+     float           uploaded_scale_full       = 0.0f;
+ 
+     // Runtime occupancy verified grids (0 = ineligible / fallback to standard graph)
+-    bool            occ_probed   = false;
+-    int             grid_full_q8 = 0;
++    bool            occ_probed    = false;
++    int             grid_full_q8  = 0;
+     int             grid_full_f16 = 0;
+-    int             grid_stage1  = 0;
+-    bool            debug_logged = false;
++    bool            stage1_ready  = false;
++    bool            epil_coop_ok  = false;
++    bool            debug_logged  = false;
+ 
+     G4PreparedFull   full;
+     G4PreparedStage1 stage1;
+@@ -2982,15 +3253,26 @@
+         };
+         st.grid_full_q8  = probe_grid((const void *)k_mega_full_30L<false>);
+         st.grid_full_f16 = probe_grid((const void *)k_mega_full_30L<true>);
+-        st.grid_stage1   = probe_grid((const void *)k_mega_ffn_moe_1L);
++        st.stage1_ready  = true;
++        st.epil_coop_ok  = false;
++        if (coop_ok != 0) {
++            int epil_occ = 0;
++            cudaError_t epil_err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(
++                &epil_occ, (const void *)k_g4_s1v9_p4_epil_coop, 256, 0);
++            if (epil_err == cudaSuccess && epil_occ > 0 && epil_occ * nsm >= 11) {
++                st.epil_coop_ok = true;
++            } else if (epil_err != cudaSuccess) {
++                (void)cudaGetLastError();
++            }
++        }
+ 
+         if (g4_mega_debug_enabled()) {
+-            GGML_LOG_INFO("g4-mega[dev=%d,nsm=%d]: runtime occupancy grids full_q8=%d full_f16=%d stage1=%d\n",
+-                device, nsm, st.grid_full_q8, st.grid_full_f16, st.grid_stage1);
++            GGML_LOG_INFO("g4-mega[dev=%d,nsm=%d]: runtime occupancy grids full_q8=%d full_f16=%d s1v9_ready=%d s1v9_epil_coop=%d\n",
++                device, nsm, st.grid_full_q8, st.grid_full_f16, st.stage1_ready ? 1 : 0, st.epil_coop_ok ? 1 : 0);
+         }
+     }
+ 
+-    if (st.grid_full_q8 == 0 && st.grid_full_f16 == 0 && st.grid_stage1 == 0) {
++    if (st.grid_full_q8 == 0 && st.grid_full_f16 == 0 && !st.stage1_ready) {
+         return false;
+     }
+ 
+@@ -3035,7 +3317,11 @@
+     const size_t o_argmax_id     = reserve((size_t)G4_MAX_GRID * sizeof(int32_t));
+     const size_t o_inv_freq_swa  = reserve(128 * sizeof(float));
+     const size_t o_inv_freq_full = reserve(256 * sizeof(float));
+-    const size_t o_sync_base     = reserve(64 * sizeof(unsigned int));
++    const size_t o_dense_glu_q8  = reserve(G4_NB_FF_DENSE * sizeof(g4_block_q8_1));
++    const size_t o_moe_part      = reserve((size_t)G4_N_EXPERT_USED * G4_N_EMBD * sizeof(float));
++    const size_t o_comb_buf      = reserve(G4_N_EMBD * sizeof(float));
++    const size_t o_s1_ss         = reserve(224 * sizeof(float));
++    const size_t o_sync_base     = reserve(384 * sizeof(unsigned int));
+     const size_t o_d_layers      = reserve((size_t)G4_LAYER_POOL_SLOTS * G4_N_LAYERS * sizeof(G4LayerParams));
+ 
+     void * ptr = nullptr;
+@@ -3110,6 +3396,32 @@
+     s.lm_q8_ready    = u + 47;
+     s.lm_done        = u + 48;
+ 
++    G4Stage1Scratch & s1s = st.stage1_scratch;
++    s1s.cur_mlp_q8    = s.cur_mlp_q8;
++    s1s.cur_moe_q8    = s.cur_moe_q8;
++    s1s.dense_glu_q8  = (g4_block_q8_1 *)at(o_dense_glu_q8);
++    s1s.moe_glu_q8    = s.moe_glu_q8;
++    s1s.router_inp    = s.router_inp;
++    s1s.router_logits = s.router_logits;
++    s1s.ids           = s.ids;
++    s1s.weights       = s.weights;
++    s1s.exp_scales    = s.exp_scales;
++    s1s.dense_glu     = s.dense_glu;
++    s1s.dense_down    = s.dense_down;
++    s1s.moe_glu       = s.moe_glu;
++    s1s.moe_part      = (float *)at(o_moe_part);
++    s1s.moe_out       = s.moe_out;
++    s1s.comb_buf      = (float *)at(o_comb_buf);
++    float * s1_ss     = (float *)at(o_s1_ss);
++    s1s.ss_dd_part    = s1_ss + 0;   // [176]
++    s1s.ss_mo_part    = s1_ss + 192; // [11]
++    s1s.ss_comb_part  = s1_ss + 208; // [11]
++    s1s.bar_cnt       = u + 64;
++    s1s.bar_sense     = u + 65;
++    s1s.router_done   = u + 66;
++    s1s.dgu_blk_done  = u + 80;  // 66 counters: [80..146)
++    s1s.mgu_blk_done  = u + 160; // 176 counters: [160..336)
++
+     st.d_layers_pool = (G4LayerParams *)at(o_d_layers);
+     return true;
+ }
+@@ -3852,14 +4164,8 @@
+     if (req_stage >= 2) {
+         G4PreparedFull cand = {};
+         if (g4_match_full_cgraph(cgraph, cuda_ctx->device, cand)) {
+-            if (use_cuda_graph && cand.kv_is_f16 && !g4_mega_force()) {
+-                if (g4_mega_debug_enabled() && !st->debug_logged) {
+-                    st->debug_logged = true;
+-                    GGML_LOG_INFO("g4-mega[dev=%d]: auto-skipping F16 KV under CUDA Graph (set ORION_G4_MEGA_FORCE=1 to force)\n",
+-                        cuda_ctx->device);
+-                }
+-                return;
+-            }
++            const bool skip_s2_f16_graph = (use_cuda_graph && cand.kv_is_f16 && !g4_mega_force());
++            if (!skip_s2_f16_graph) {
+             cudaStream_t stream = cuda_ctx->stream();
+             if (g4_mega_ensure_allocated(*st, cuda_ctx->device, stream)) {
+                 const int grid = cand.kv_is_f16 ? st->grid_full_f16 : st->grid_full_q8;
+@@ -3939,19 +4245,31 @@
+                     }
+                 }
+             }
++            } // !skip_s2_f16_graph
+         }
+     }
+ 
+-    // Fallback (or explicit ORION_G4_MEGA_STAGE=1): scan for per-layer Stage 1 FFN+MoE blocks
++    // Stage 1 V9 (100%-occ <=40-reg 5-kernel FFN+MoE): active for F16 KV CUDA Graph,
++    // rotated Q8_0 KV CUDA Graph, explicit ORION_G4_MEGA_STAGE=1, or non-Stage-2 graphs
++    // unless ORION_DISABLE_G4_STAGE1_GRAPH=1 disables Stage 1 under CUDA Graphs.
++    if (use_cuda_graph && req_stage >= 2 && g4_mega_stage1_graph_disabled()) {
++        if (g4_mega_debug_enabled() && !st->debug_logged) {
++            st->debug_logged = true;
++            GGML_LOG_INFO("g4-mega[dev=%d]: Stage 1 under CUDA Graph disabled via ORION_DISABLE_G4_STAGE1_GRAPH=1\n",
++                cuda_ctx->device);
++        }
++        return;
++    }
++
+     G4PreparedStage1 s1 = {};
+     if (g4_scan_stage1_cgraph(cgraph, cuda_ctx->device, s1)) {
+-        if (g4_mega_ensure_allocated(*st, cuda_ctx->device, cuda_ctx->stream()) && st->grid_stage1 >= 128) {
+-            s1.grid_size = st->grid_stage1;
++        if (g4_mega_ensure_allocated(*st, cuda_ctx->device, cuda_ctx->stream()) && st->stage1_ready) {
++            s1.grid_size = st->epil_coop_ok ? 11 : 0;
+             st->stage1   = std::move(s1);
+             if (g4_mega_debug_enabled() && !st->debug_logged) {
+                 st->debug_logged = true;
+-                GGML_LOG_INFO("g4-mega[dev=%d]: armed Stage 1 FFN+MoE fallback (grid=%d, blocks=%zu, slab=%.2f MiB)\n",
+-                    cuda_ctx->device, st->grid_stage1, st->stage1.entries.size(),
++                GGML_LOG_INFO("g4-mega[dev=%d]: armed Stage 1 V9 FFN+MoE (5-kernel 40r 100%%-occ, epil_coop=%d, blocks=%zu, slab=%.2f MiB)\n",
++                    cuda_ctx->device, st->epil_coop_ok ? 1 : 0, st->stage1.entries.size(),
+                     (double)st->slab_bytes / (1024.0 * 1024.0));
+             }
+         }
+@@ -4029,13 +4347,23 @@
+     if (it == st->stage1.entries.end()) {
+         return 0;
+     }
+-    GGML_ASSERT(st->stage1.grid_size >= 128 && st->stage1.grid_size <= G4_MAX_GRID);
++    cudaStream_t        stream      = cuda_ctx->stream();
+     G4Stage1LayerParams params_arg  = it->second.params;
+-    G4MegaScratch       scratch_arg = st->scratch;
+-    void * args[] = { (void *)&params_arg, (void *)&scratch_arg };
+-    CUDA_CHECK(cudaLaunchCooperativeKernel(
+-        (const void *)k_mega_ffn_moe_1L, dim3((unsigned int)st->stage1.grid_size), dim3(256u),
+-        args, 0, cuda_ctx->stream()));
++    G4Stage1Scratch     scratch_arg = st->stage1_scratch;
++    k_g4_s1v9_p0_trinorm<<<26, 256, 0, stream>>>(params_arg, scratch_arg);
++    k_g4_s1v9_p1_router_dgu<<<392, 256, 0, stream>>>(params_arg, scratch_arg);
++    k_g4_s1v9_p2_dd_mgu<<<880, 256, 0, stream>>>(params_arg, scratch_arg);
++    k_g4_s1v9_p3_moe_down<<<1408, 256, 0, stream>>>(params_arg, scratch_arg);
++    if (st->epil_coop_ok) {
++        void * args[] = { (void *)&params_arg, (void *)&scratch_arg };
++        CUDA_CHECK(cudaLaunchCooperativeKernel(
++            (const void *)k_g4_s1v9_p4_epil_coop, dim3(11u), dim3(256u),
++            args, 0, stream));
++    } else {
++        k_g4_s1v9_p4_epil_a<<<11, 256, 0, stream>>>(params_arg, scratch_arg);
++        k_g4_s1v9_p4_epil_b<<<11, 256, 0, stream>>>(params_arg, scratch_arg);
++        k_g4_s1v9_p4_epil_c<<<11, 256, 0, stream>>>(params_arg, scratch_arg);
++    }
+     return it->second.nodes_to_skip;
+ }
+ 

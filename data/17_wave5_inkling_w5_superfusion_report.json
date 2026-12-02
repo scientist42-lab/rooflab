@@ -1,0 +1,622 @@
+{
+  "patch": {
+    "name": "17_wave5_inkling_w5_superfusion.patch",
+    "wave": "Wave 5",
+    "target_model": "Inkling-2-Mini-UD-IQ4_XS (26.07B 48L 2-pass looped MoE)",
+    "size_bytes": 120547,
+    "sha256": "ec6077d055c7f71f850597fd05916c8bba03706834be651ae1866b6706157ae9",
+    "sha256_short": "ec6077d055c7f71f",
+    "files": [
+      "ggml/src/ggml-cuda/ggml-cuda.cu",
+      "ggml/src/ggml-cuda/inkling2-opt.cu",
+      "ggml/src/ggml-cuda/inkling2-opt.cuh"
+    ],
+    "diffstat": "+1859/-273",
+    "arch_guard": "__CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE && __CUDA_ARCH__ < GGML_CUDA_CC_RUBIN",
+    "kill_switches": {
+      "master": "ORION_DISABLE_INKLING_W5=1",
+      "q8_soa": "ORION_DISABLE_INKLING_Q8_SOA=1",
+      "nvfp4_v4": "ORION_DISABLE_INKLING_NVFP4_V4=1",
+      "router_w5": "ORION_DISABLE_INKLING_ROUTER_W5=1"
+    },
+    "commutativity": {
+      "live_head_forward_check": "PASS (--whitespace=error)",
+      "live_head_reverse_check": "PASS (--whitespace=error)",
+      "pairwise_with_16_18_19a_20_both_orders": "PASS (8/8)",
+      "stack_19a_18_20_16_17": "PASS",
+      "stack_17_19a_18_20_16": "PASS",
+      "stack_16_17_18_19a_20": "PASS"
+    },
+    "vram_overhead_bytes": 0,
+    "scope_guard": "Q8_0 SoA repack strictly gated on has_any_nvfp4 (zero touch on Gemma-4 / Qwen / LFM2.5)"
+  },
+  "components": [
+    {
+      "id": "W5-A",
+      "name": "Coalesced 128B-Aligned SoA-Q8_0 Attention/Gate/Wo Stack",
+      "kernels": [
+        "inkling2_q8_0_repack_soa_kernel",
+        "inkling2_q8_soa_dequant_fp16_kernel",
+        "inkling2_q8_soa_gemm_b8_kernel<6, 4|8>",
+        "inkling2_q8_soa_gemv_2t_f32_kernel<6>",
+        "inkling2_wo_preq_unary_kernel<UOP, FWHT_N>",
+        "inkling2_norm_preq_1cta_kernel<DO_NORM, WRITE_NORM>",
+        "inkling2_q8_soa_gemv_2t_kernel<6, HAS_SC4, HAS_RES_ADD>",
+        "inkling2_super_qgrkv_3in_soa_q8_kernel<6>"
+      ],
+      "ablation_rtx3090_q8_delta_us": -275.1,
+      "standalone_exact_max_err": 0.0
+    },
+    {
+      "id": "W5-B",
+      "name": "SoA-NVFP4 v4 Tail-Wave Elimination & Streaming Loads",
+      "kernels": [
+        "inkling2_nvfp4_soa_gu_situ_q8_kernel<3, ..., USE_LDCS=true, MIN_BLKS=6>",
+        "inkling2_nvfp4_soa_dn_reduce8_kernel<6, ..., USE_LDCS=true, SMEM_IDS=true>"
+      ],
+      "ablation_rtx3090_q8_delta_us": -211.6
+    },
+    {
+      "id": "W5-C",
+      "name": "64-CTA Split-K F32 MoE Router + Parallel PreQ & Single-Read RES_MIX",
+      "kernels": [
+        "inkling2_resmix_norm_preq_1cta_kernel",
+        "inkling2_pure_router_f32_topk_kernel<2, 2, DO_TOPK>",
+        "inkling2_norm_router_parpreq_f32_kernel<2, 2, WRITE_PREQUANT, DO_TOPK>"
+      ],
+      "ablation_rtx3090_q8_delta_us": -142.0
+    },
+    {
+      "id": "W5-D",
+      "name": "5-Arch Zero-Spill Hardening (sm_90 + sm_120)",
+      "summary": "Eliminated pre-existing 8B sm_90 spills on norm_router_f32 & norm_super_qgrkv_q8_0 plus 8B sm_120 spill on rmsnorm_concat_ctrl_down_ksplit_q8_0 via SMEM live-range shortening."
+    }
+  ],
+  "falsified_and_dropped": [
+    {
+      "name": "ffn_ctrl_w5 (72-CTA global fence + serial norm + pure_router)",
+      "result": "Regressed +107 us/tok vs loop_ctrl_gf + 64-CTA parallel norm_router_parpreq_f32; dropped."
+    },
+    {
+      "name": "SMEM m16n8k16 IMMA for B=2..16 (288-barrier overhead)",
+      "result": "Regressed pp8 -15.9%; replaced with barrier-free 0-SMEM-weight inkling2_q8_soa_gemm_b8_kernel<6, 4|8>."
+    }
+  ],
+  "ptxas_5arch_audit": {
+    "all_pass": true,
+    "total_kernels_audited": 680,
+    "archs": {
+      "sm_80": {
+        "rc": 0,
+        "n_kernels": 136,
+        "max_regs": 162,
+        "max_stack_bytes": 0,
+        "max_spill_stores": 0,
+        "max_spill_loads": 0,
+        "n_spillers": 0,
+        "spillers": [],
+        "own_warnings": 0,
+        "pass": true
+      },
+      "sm_86": {
+        "rc": 0,
+        "n_kernels": 136,
+        "max_regs": 166,
+        "max_stack_bytes": 0,
+        "max_spill_stores": 0,
+        "max_spill_loads": 0,
+        "n_spillers": 0,
+        "spillers": [],
+        "own_warnings": 0,
+        "pass": true
+      },
+      "sm_89": {
+        "rc": 0,
+        "n_kernels": 136,
+        "max_regs": 166,
+        "max_stack_bytes": 0,
+        "max_spill_stores": 0,
+        "max_spill_loads": 0,
+        "n_spillers": 0,
+        "spillers": [],
+        "own_warnings": 0,
+        "pass": true
+      },
+      "sm_90": {
+        "rc": 0,
+        "n_kernels": 136,
+        "max_regs": 162,
+        "max_stack_bytes": 0,
+        "max_spill_stores": 0,
+        "max_spill_loads": 0,
+        "n_spillers": 0,
+        "spillers": [],
+        "own_warnings": 0,
+        "pass": true
+      },
+      "sm_120": {
+        "rc": 0,
+        "n_kernels": 136,
+        "max_regs": 160,
+        "max_stack_bytes": 0,
+        "max_spill_stores": 0,
+        "max_spill_loads": 0,
+        "n_spillers": 0,
+        "spillers": [],
+        "own_warnings": 0,
+        "pass": true
+      }
+    }
+  },
+  "test_backend_ops": {
+    "MUL_MAT_a40_cuda0": {
+      "rc": 0,
+      "elapsed_s": 128.73,
+      "summary": "2819/2819 tests passed"
+    },
+    "MUL_MAT_ID_a40_cuda0": {
+      "rc": 0,
+      "elapsed_s": 131.91,
+      "summary": "1077/1077 tests passed"
+    },
+    "RMS_NORM_a40_cuda0": {
+      "rc": 0,
+      "elapsed_s": 2.24,
+      "summary": "121/121 tests passed"
+    },
+    "SWIGLU_rtx3090_cuda0": {
+      "rc": 0,
+      "summary": "CUDA0 OK (2/2 backends passed)"
+    },
+    "all_pass": true
+  },
+  "rtx3090_n6_ab_ba": {
+    "gpu": "NVIDIA GeForce RTX 3090 (sm_86, 82 SMs)",
+    "execution_mode": "Isolated shadow libggml-cuda.so via LD_LIBRARY_PATH (zero edits to live llama.cpp)",
+    "f16": {
+      "tg128": {
+        "off_mean": 125.566,
+        "on_mean": 136.721,
+        "off_std": 1.223,
+        "on_std": 0.306,
+        "delta_ts": 11.155,
+        "delta_pct": 8.884,
+        "us_off": 7963.9,
+        "us_on": 7314.2,
+        "delta_us": -649.8,
+        "p_perm_2sided": 0.03125,
+        "wins": "6/6",
+        "off_vals": [
+          123.159,
+          126.483,
+          126.082,
+          126.122,
+          126.078,
+          125.472
+        ],
+        "on_vals": [
+          137.127,
+          136.442,
+          136.752,
+          137.007,
+          136.35,
+          136.646
+        ]
+      },
+      "pp512": {
+        "off_mean": 2635.075,
+        "on_mean": 2578.11,
+        "off_std": 9.289,
+        "on_std": 6.859,
+        "delta_ts": -56.965,
+        "delta_pct": -2.162,
+        "us_off": 379.5,
+        "us_on": 387.9,
+        "delta_us": 8.4,
+        "p_perm_2sided": 0.03125,
+        "wins": "0/6",
+        "off_vals": [
+          2646.788,
+          2646.927,
+          2628.9,
+          2628.555,
+          2632.291,
+          2626.99
+        ],
+        "on_vals": [
+          2582.29,
+          2585.541,
+          2581.63,
+          2577.53,
+          2566.148,
+          2575.521
+        ]
+      },
+      "pp8": {
+        "off_mean": 254.347,
+        "on_mean": 249.695,
+        "off_std": 1.355,
+        "on_std": 5.392,
+        "delta_ts": -4.651,
+        "delta_pct": -1.829,
+        "us_off": 3931.6,
+        "us_on": 4004.9,
+        "delta_us": 73.2,
+        "p_perm_2sided": 0.125,
+        "wins": "2/6",
+        "off_vals": [
+          252.692,
+          256.006,
+          254.09,
+          255.427,
+          254.961,
+          252.905
+        ],
+        "on_vals": [
+          252.958,
+          249.642,
+          254.251,
+          254.993,
+          242.609,
+          243.72
+        ]
+      }
+    },
+    "q8_0": {
+      "tg128": {
+        "off_mean": 121.726,
+        "on_mean": 132.852,
+        "off_std": 2.213,
+        "on_std": 0.39,
+        "delta_ts": 11.126,
+        "delta_pct": 9.14,
+        "us_off": 8215.2,
+        "us_on": 7527.2,
+        "delta_us": -688.0,
+        "p_perm_2sided": 0.03125,
+        "wins": "6/6",
+        "off_vals": [
+          123.431,
+          117.514,
+          122.961,
+          121.256,
+          123.137,
+          122.055
+        ],
+        "on_vals": [
+          132.869,
+          133.364,
+          132.606,
+          133.261,
+          132.627,
+          132.384
+        ]
+      },
+      "pp512": {
+        "off_mean": 2603.653,
+        "on_mean": 2502.516,
+        "off_std": 9.914,
+        "on_std": 75.278,
+        "delta_ts": -101.137,
+        "delta_pct": -3.884,
+        "us_off": 384.1,
+        "us_on": 399.6,
+        "delta_us": 15.5,
+        "p_perm_2sided": 0.03125,
+        "wins": "0/6",
+        "off_vals": [
+          2612.009,
+          2585.436,
+          2609.579,
+          2601.306,
+          2610.628,
+          2602.959
+        ],
+        "on_vals": [
+          2375.269,
+          2552.28,
+          2444.214,
+          2545.759,
+          2556.341,
+          2541.233
+        ]
+      },
+      "pp8": {
+        "off_mean": 242.181,
+        "on_mean": 236.961,
+        "off_std": 5.891,
+        "on_std": 16.258,
+        "delta_ts": -5.22,
+        "delta_pct": -2.155,
+        "us_off": 4129.1,
+        "us_on": 4220.1,
+        "delta_us": 91.0,
+        "p_perm_2sided": 0.40625,
+        "wins": "2/6",
+        "off_vals": [
+          243.865,
+          232.444,
+          248.715,
+          244.734,
+          238.049,
+          245.281
+        ],
+        "on_vals": [
+          248.54,
+          204.374,
+          240.602,
+          243.391,
+          240.059,
+          244.803
+        ]
+      }
+    },
+    "final_binary_post_sm120_fix_smoke_f16_tg128_ts": 135.88,
+    "final_binary_post_sm120_fix_smoke_f16_tg128_std": 0.62,
+    "telemetry_summary": {
+      "clk_gr_mhz_mode": 1935.0,
+      "clk_mem_mhz": 10001.0,
+      "temp_c_range": [
+        48.0,
+        52.0
+      ]
+    }
+  },
+  "rtx3090_ablation_q8_0_tg128": {
+    "all_off_w4_base": {
+      "tg128": 122.501,
+      "us_per_tok": 8163.2
+    },
+    "all_on_w5_full": {
+      "tg128": 132.439,
+      "us_per_tok": 7550.6
+    },
+    "disable_q8_soa": {
+      "tg128": 127.784,
+      "us_per_tok": 7825.7
+    },
+    "disable_nvfp4_v4": {
+      "tg128": 128.829,
+      "us_per_tok": 7762.2
+    },
+    "disable_router_w5": {
+      "tg128": 129.995,
+      "us_per_tok": 7692.6
+    }
+  },
+  "a40_stage1_cross_gpu": {
+    "gpu": "NVIDIA A40 (sm_86)",
+    "f16": {
+      "off": {
+        "pp512": 2300.03883,
+        "tg128": 97.039271,
+        "pp8": 220.562587
+      },
+      "on": {
+        "pp512": 2242.76396,
+        "tg128": 104.361887,
+        "pp8": 234.199579
+      }
+    },
+    "q8_0": {
+      "off": {
+        "pp512": 2295.499615,
+        "tg128": 95.272403,
+        "pp8": 212.049042
+      },
+      "on": {
+        "pp512": 2212.063477,
+        "tg128": 102.366186,
+        "pp8": 214.076784
+      }
+    }
+  },
+  "rtx3090_server_parity_and_nan_forensic": {
+    "f16": {
+      "b1_exact_prompts": "1/4",
+      "b1_matched_tokens": "229/512",
+      "b1_mean_top32_kld": 0.0035186,
+      "b1_max_top32_kld": 0.1310318,
+      "b1_max_top_logprob_diff": 3.27319,
+      "b1_nans": 0,
+      "b1_determinism_on": false,
+      "b8_concurrent_exact": "7/8",
+      "b8_concurrent_mean_kld": 0.0104409,
+      "b8_concurrent_nans": 0,
+      "vmswap_kb_off": 0,
+      "vmswap_kb_on": 0,
+      "prompts": {
+        "en": {
+          "text_exact": false,
+          "matched_tokens": "52/128",
+          "first_tok_kld": 0.1310318,
+          "mean_kld": 0.006041,
+          "math_91_ok": true,
+          "preview_on": "  sobes.tech AI  Answer from AI  Memory coalescing is the process of combining memory accesses from "
+        },
+        "de": {
+          "text_exact": false,
+          "matched_tokens": "4/128",
+          "first_tok_kld": 0.0409564,
+          "mean_kld": 0.0173811,
+          "math_91_ok": true,
+          "preview_on": "  Antwort vom  Die Speicherbandbreite ist entscheidend, weil gro\u00dfe Sprachmodelle gro\u00dfe Datenmengen v"
+        },
+        "math": {
+          "text_exact": true,
+          "matched_tokens": "128/128",
+          "first_tok_kld": 0.0164878,
+          "mean_kld": 0.0026298,
+          "math_91_ok": true,
+          "preview_on": " 7 * 13 = ?  Difficulty: Easy  Correct Answer: 91  Explanation:   Introduction / Context: This is a "
+        },
+        "code": {
+          "text_exact": false,
+          "matched_tokens": "45/128",
+          "first_tok_kld": 8.6e-06,
+          "mean_kld": 0.0001522,
+          "math_91_ok": true,
+          "preview_on": "def fib(n):     if n <= 0:         return 0     elif n == 1:         return 1     else:         a, b"
+        }
+      }
+    },
+    "q8_0": {
+      "b1_exact_prompts": "1/4",
+      "b1_matched_tokens": "284/512",
+      "b1_mean_top32_kld": 0.00357,
+      "b1_max_top32_kld": 0.1912308,
+      "b1_max_top_logprob_diff": 2.485593,
+      "b1_nans": 0,
+      "b1_determinism_on": true,
+      "b8_concurrent_exact": "6/8",
+      "b8_concurrent_mean_kld": 0.018549,
+      "b8_concurrent_nans": 0,
+      "vmswap_kb_off": 0,
+      "vmswap_kb_on": 0,
+      "prompts": {
+        "en": {
+          "text_exact": false,
+          "matched_tokens": "46/128",
+          "first_tok_kld": 0.1912308,
+          "mean_kld": 0.0079282,
+          "math_91_ok": true,
+          "preview_on": "  sobes.tech AI  Answer from AI  Memory coalescing is the process of combining memory accesses from "
+        },
+        "de": {
+          "text_exact": false,
+          "matched_tokens": "69/128",
+          "first_tok_kld": 0.0259428,
+          "mean_kld": 0.0028777,
+          "math_91_ok": true,
+          "preview_on": "  Antwort vom  Die Speicherbandbreite ist entscheidend, weil gro\u00dfe Sprachmodelle gro\u00dfe Datenmengen v"
+        },
+        "math": {
+          "text_exact": true,
+          "matched_tokens": "128/128",
+          "first_tok_kld": 0.0321331,
+          "mean_kld": 0.0032941,
+          "math_91_ok": true,
+          "preview_on": " 7 * 13 = ?  Difficulty: Easy  Correct Answer: 91  Explanation:   Introduction / Context: This is a "
+        },
+        "code": {
+          "text_exact": false,
+          "matched_tokens": "41/128",
+          "first_tok_kld": 0.0004664,
+          "mean_kld": 0.0001799,
+          "math_91_ok": true,
+          "preview_on": "def fib(n):     if n <= 0:         return 0     elif n == 1:         return 1     else:         a, b"
+        }
+      }
+    },
+    "forensic_subkernel_isolation_f16_32tok": {
+      "on_w5_no_q8_vs_off_w4": {
+        "en_17": {
+          "tok0_kld": 0.0,
+          "max_lpd": 0.0,
+          "exact_32tok": true
+        },
+        "math_15": {
+          "tok0_kld": 0.0,
+          "max_lpd": 0.0,
+          "exact_32tok": true
+        },
+        "code_26": {
+          "tok0_kld": 0.0,
+          "max_lpd": 0.0,
+          "exact_32tok": true
+        }
+      },
+      "on_w5_full_vs_off_w4": {
+        "en_17": {
+          "tok0_kld": 0.131,
+          "max_lpd": 0.27,
+          "exact_32tok": true
+        },
+        "math_15": {
+          "tok0_kld": 0.0165,
+          "max_lpd": 0.296,
+          "exact_32tok": true
+        },
+        "code_26": {
+          "tok0_kld": 8.55e-06,
+          "max_lpd": 0.158,
+          "exact_32tok": true
+        }
+      },
+      "on_w5_full_vs_stock": {
+        "en_17": {
+          "tok0_kld": 0.0655,
+          "max_lpd": 0.209,
+          "exact_32tok": false
+        },
+        "math_15": {
+          "tok0_kld": 0.015,
+          "max_lpd": 0.244,
+          "exact_32tok": true
+        },
+        "code_26": {
+          "tok0_kld": 0.000766,
+          "max_lpd": 0.483,
+          "exact_32tok": true
+        }
+      },
+      "off_w4_vs_stock": {
+        "en_17": {
+          "tok0_kld": 0.0598,
+          "max_lpd": 0.378,
+          "exact_32tok": false
+        },
+        "math_15": {
+          "tok0_kld": 0.0,
+          "max_lpd": 0.162,
+          "exact_32tok": true
+        },
+        "code_26": {
+          "tok0_kld": 0.000775,
+          "max_lpd": 0.469,
+          "exact_32tok": true
+        }
+      },
+      "self_determinism_en_17_32tok": {
+        "stock_np1": {
+          "exact": false,
+          "tok0_kld": 0.0,
+          "max_lpd": 0.0977
+        },
+        "off_w4_np8": {
+          "exact": false,
+          "tok0_kld": 0.0673,
+          "max_lpd": 0.1465
+        },
+        "on_w5_no_q8_np8": {
+          "exact": false,
+          "tok0_kld": 0.0673,
+          "max_lpd": 0.1465
+        },
+        "on_w5_full_np1": {
+          "exact": true,
+          "tok0_kld": 0.0773,
+          "max_lpd": 0.2446
+        }
+      },
+      "issue_1476_nan_conclusion": "Confirmed zero numeric NaNs across all B=1 and B=8 concurrent F16 and Q8_0 KV logits (0/0 NaNs, VmSwap 0/0 kB). The #1476 inkling_48l_564_parity.json nan_count was solely a text-regex \\binf\\b match on Python float('inf') / math.inf."
+    }
+  },
+  "cross_model_non_regression": {
+    "model": "google/gemma-4-26B-A4B-it (UD-Q4_K_XL)",
+    "off_tg128": 275.88,
+    "on_tg128": 276.03,
+    "delta_pct": 0.06
+  },
+  "cloud_spend_and_teardown": {
+    "provider": "Runpod",
+    "pod_id": "bmdsxsb4j9gp6k",
+    "gpu": "NVIDIA A40 (48 GB)",
+    "rate_usd_per_hr": 0.59,
+    "estimated_spend_usd": 0.87,
+    "budget_cap_usd": 2.0,
+    "delete_http_status": 204,
+    "verify_get_http_status": 404,
+    "active_pods_remaining": 0
+  }
+}

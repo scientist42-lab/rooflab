@@ -1,0 +1,87 @@
+# RTX 3090 Founders Edition (24 GiB GDDR6X @ 912 GB/s P2 / 936 GB/s P0, sm_86)
+# Hardware-measured models.ini template for llama.cpp b12631+ (CUDA Graphs ON, default MMVQ + few-row MMQ).
+#
+# Measured live on RTX 3090 FE (single-stream B=1 / multi-slot --parallel 4):
+#   - lfm24b-ngram     : 297.9 t/s B=1 (Zero-VRAM N-Gram beats DSpark by +19 pct) | 418.7 t/s agg (-np 4)
+#   - gemma4-26b-mtp   : 232.1 t/s B=1 (Stock-MTP n=3, 73.0 pct acc, 15.1 GiB)    | 273.9 t/s agg (-np 4)
+#   - qwen36-35b-dflash: 175.9 t/s B=1 (DFlash2 n=3, 63.1 pct acc, 20.8 GiB)      | 232.2 t/s agg (-np 4)
+#   - gemma4-e2b       : 247.0 t/s B=1 (2.2 GiB VRAM)
+#   - inkling2-mini    :  83.6 t/s B=1 (17.0 GiB VRAM)
+#
+# Key roofline findings on sm_86:
+#   1) Keep spec-draft-n-max = 3 on sparse MoEs (n=5..9 loses due to E_unique(B) expert fan-out).
+#   2) Keep ubatch-size = 512..1024 on Gemma-4-26B / Qwen3.6-35B (ubatch-size = 2048 causes a -13 pct cliff).
+#   3) Do NOT set GGML_CUDA_FORCE_MMQ=1 with speculative decoding (loses -2.5 pct to -11.8 pct vs default).
+#   4) Always pass CUDA_DEVICE_ORDER=PCI_BUS_ID on multi-GPU hosts.
+
+version = 1
+
+[*]
+flash-attn = on
+host = 127.0.0.1
+port = 8081
+cache-type-k = q8_0
+cache-type-v = q8_0
+
+[lfm24b-ngram]
+model = /path/to/LFM2.5-24B-A2B-QAD-Q4_0.gguf
+n-gpu-layers = 99
+ctx-size = 32768
+ubatch-size = 2048
+cache-type-k = f16
+cache-type-v = f16
+spec-type = ngram-map-k,ngram-mod
+spec-draft-n-max = 6
+spec-ngram-mod-n-min = 2
+spec-ngram-mod-n-max = 6
+spec-ngram-map-k-size-m = 4
+
+[gemma4-26b-mtp]
+model = /path/to/gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf
+model-draft = /path/to/mtp-gemma-4-26B-A4B-it.gguf
+n-gpu-layers = 99
+n-gpu-layers-draft = 99
+ctx-size = 32768
+ubatch-size = 1024
+spec-type = ngram-suffix,draft-mtp
+spec-draft-n-max = 3
+spec-draft-p-min = 0
+
+[qwen36-35b-dflash]
+model = /path/to/Qwen3.6-35B-A3B-UD-Q4_K_S.gguf
+model-draft = /path/to/Qwen3.6-35B-A3B-DFlash2-Q4_K_M.gguf
+n-gpu-layers = 99
+n-gpu-layers-draft = 99
+ctx-size = 16384
+ubatch-size = 1024
+spec-type = ngram-suffix,draft-dflash2
+spec-draft-n-max = 3
+spec-draft-n-ubatch = 128
+
+[gemma4-26b-batch4]
+# Multi-slot throughput profile: 273.9 t/s aggregate (72.3 t/s x 4 slots, 15.4 GiB VRAM)
+model = /path/to/gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf
+n-gpu-layers = 99
+ctx-size = 32768
+ubatch-size = 1024
+parallel = 4
+
+[lfm24b-batch4]
+# Multi-slot throughput profile: 418.7 t/s aggregate (114.6 t/s x 4 slots, 14.3 GiB VRAM)
+model = /path/to/LFM2.5-24B-A2B-QAD-Q4_0.gguf
+n-gpu-layers = 99
+ctx-size = 32768
+ubatch-size = 2048
+cache-type-k = f16
+cache-type-v = f16
+parallel = 4
+
+[qwen35-122b-hybrid]
+# Models > 24 GiB reuse the Orion Hybrid MoE Cache (17 GiB hot cache in GDDR6X + DDR4 spill)
+model = /path/to/Qwen3.5-122B-A10B-Q4_K_M.gguf
+n-gpu-layers = 99
+override-tensor = \.ffn_.*_exps=CPU
+moe-cache-mib = 17000
+moe-cache-cpu-share = 0.98
+ctx-size = 32768
+ubatch-size = 1024

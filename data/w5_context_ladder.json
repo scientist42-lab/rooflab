@@ -1,0 +1,164 @@
+{
+  "schema_version": "orion_w5_context_ladder_v1",
+  "timestamp_utc": "2026-12-02T20:27:57Z",
+  "elapsed_s": 317.6,
+  "protocol": "llama-bench -dev CUDA0 -sm none -ngl 99 -fa 1 -ctk q8_0 -ctv q8_0 -bs 1 (pp2048 r=2; d=32K/64K/128K n=32 r=2)",
+  "models": {
+    "Gemma-4-26B": {
+      "file": "gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf",
+      "provenance": "official google/gemma-4-26B-A4B-it (UD-Q4_K_XL)",
+      "kv_type": "q8_0",
+      "points": {
+        "pp2048": {
+          "status": "ok",
+          "pp2048_tps": 5768.77,
+          "pp2048_std": 9.53,
+          "telemetry": {
+            "n_samples": 108,
+            "sm_mhz_mean": 1769.6,
+            "sm_mhz_min": 210.0,
+            "sm_mhz_max": 1950.0,
+            "mem_mhz_mean": 9404.9,
+            "temp_c_max": 50.0,
+            "power_w_mean": 117.16,
+            "peak_vram_mib": 14647.2,
+            "j_per_tok": 0.0203,
+            "vm_swap_kb_max": 0
+          }
+        },
+        "tg32_d32k": {
+          "status": "ok",
+          "depth": 32768,
+          "tg32_tps": 176.63,
+          "tg32_std": 13.37,
+          "telemetry": {
+            "n_samples": 164,
+            "sm_mhz_mean": 1832.6,
+            "sm_mhz_min": 1665.0,
+            "sm_mhz_max": 1950.0,
+            "mem_mhz_mean": 9757.1,
+            "temp_c_max": 53.0,
+            "power_w_mean": 182.87,
+            "peak_vram_mib": 14991.2,
+            "j_per_tok": 1.0353,
+            "vm_swap_kb_max": 0
+          }
+        },
+        "tg32_d64k": {
+          "status": "ok",
+          "depth": 65536,
+          "tg32_tps": 158.56,
+          "tg32_std": 5.07,
+          "telemetry": {
+            "n_samples": 255,
+            "sm_mhz_mean": 1810.5,
+            "sm_mhz_min": 1650.0,
+            "sm_mhz_max": 1965.0,
+            "mem_mhz_mean": 9754.9,
+            "temp_c_max": 56.0,
+            "power_w_mean": 215.2,
+            "peak_vram_mib": 15365.2,
+            "j_per_tok": 1.3572,
+            "vm_swap_kb_max": 0
+          }
+        },
+        "tg32_d128k": {
+          "status": "ok",
+          "depth": 131072,
+          "tg32_tps": 120.37,
+          "tg32_std": 2.76,
+          "telemetry": {
+            "n_samples": 551,
+            "sm_mhz_mean": 1807.3,
+            "sm_mhz_min": 1635.0,
+            "sm_mhz_max": 1965.0,
+            "mem_mhz_mean": 9752.8,
+            "temp_c_max": 60.0,
+            "power_w_mean": 240.72,
+            "peak_vram_mib": 16137.2,
+            "j_per_tok": 1.9998,
+            "vm_swap_kb_max": 0
+          }
+        }
+      }
+    },
+    "Qwen3.8-35B-A3B": {
+      "file": "Qwen3.8-35B-A3B-IQ3_M.gguf",
+      "provenance": "community distill empero-ai/Qwen3.8-35B-A3B-Distill (base Qwen3.6-35B, IQ3_M)",
+      "kv_type": "q8_0",
+      "points": {
+        "pp2048": {
+          "status": "ok",
+          "pp2048_tps": 4163.65,
+          "pp2048_std": 230.84,
+          "telemetry": {
+            "n_samples": 120,
+            "sm_mhz_mean": 1864.9,
+            "sm_mhz_min": 1695.0,
+            "sm_mhz_max": 1950.0,
+            "mem_mhz_mean": 9759.3,
+            "temp_c_max": 58.0,
+            "power_w_mean": 137.82,
+            "peak_vram_mib": 15439.2,
+            "j_per_tok": 0.0331,
+            "vm_swap_kb_max": 0
+          }
+        },
+        "tg32_d32k": {
+          "status": "ok",
+          "depth": 32768,
+          "tg32_tps": 168.65,
+          "tg32_std": 16.09,
+          "telemetry": {
+            "n_samples": 180,
+            "sm_mhz_mean": 1818.6,
+            "sm_mhz_min": 1680.0,
+            "sm_mhz_max": 1950.0,
+            "mem_mhz_mean": 9756.6,
+            "temp_c_max": 60.0,
+            "power_w_mean": 188.45,
+            "peak_vram_mib": 15775.2,
+            "j_per_tok": 1.1174,
+            "vm_swap_kb_max": 0
+          }
+        },
+        "tg32_d64k": {
+          "status": "ok",
+          "depth": 65536,
+          "tg32_tps": 125.64,
+          "tg32_std": 8.47,
+          "telemetry": {
+            "n_samples": 272,
+            "sm_mhz_mean": 1794.6,
+            "sm_mhz_min": 1665.0,
+            "sm_mhz_max": 1950.0,
+            "mem_mhz_mean": 9754.7,
+            "temp_c_max": 61.0,
+            "power_w_mean": 219.56,
+            "peak_vram_mib": 16147.2,
+            "j_per_tok": 1.7475,
+            "vm_swap_kb_max": 0
+          }
+        },
+        "tg32_d128k": {
+          "status": "ok",
+          "depth": 131072,
+          "tg32_tps": 82.0,
+          "tg32_std": 3.94,
+          "telemetry": {
+            "n_samples": 540,
+            "sm_mhz_mean": 1761.1,
+            "sm_mhz_min": 1650.0,
+            "sm_mhz_max": 1950.0,
+            "mem_mhz_mean": 9752.9,
+            "temp_c_max": 65.0,
+            "power_w_mean": 247.29,
+            "peak_vram_mib": 16893.2,
+            "j_per_tok": 3.0158,
+            "vm_swap_kb_max": 2304
+          }
+        }
+      }
+    }
+  }
+}

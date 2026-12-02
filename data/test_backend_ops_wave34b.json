@@ -1,0 +1,66 @@
+{
+  "tag": "wave34b",
+  "gpu": {
+    "name": "NVIDIA GeForce RTX 4090",
+    "vram_total_mib": 24564.0,
+    "vram_used_mib": 1.0,
+    "temp_c": 34.0,
+    "power_w": 62.53,
+    "sm_mhz": 2520.0,
+    "mem_mhz": 10251.0,
+    "compute_cap": "8.9"
+  },
+  "elapsed_s": 714.36,
+  "rc_full": 1,
+  "unit_tests": {
+    "test-spec-k-controller": {
+      "rc": 0,
+      "passed": true,
+      "tail": [
+        "test-spec-k-controller: ALL TESTS PASSED"
+      ]
+    },
+    "test-spec-v2-tree": {
+      "rc": 0,
+      "passed": true,
+      "tail": [
+        "~llama_context:  CUDA_Host compute buffer size is   0.0217 MiB, matches expectation of   0.0217 MiB",
+        "~llama_context:      CUDA0 compute buffer size is   0.0107 MiB, matches expectation of   0.0107 MiB",
+        "~llama_context:  CUDA_Host compute buffer size is   0.0216 MiB, matches expectation of   0.0216 MiB",
+        "~llama_context:      CUDA0 compute buffer size is   0.0107 MiB, matches expectation of   0.0107 MiB",
+        "~llama_context:  CUDA_Host compute buffer size is   0.0261 MiB, matches expectation of   0.0261 MiB"
+      ]
+    }
+  },
+  "tbo": {
+    "total_passed": 21095,
+    "total_tests": 21097,
+    "pass1_core_passed": 0,
+    "pass1_core_total": 0,
+    "pass2_fused_passed": 0,
+    "pass2_fused_total": 0,
+    "pass1_plus_pass2_passed": 0,
+    "pass1_plus_pass2_total": 0,
+    "failing_tests": [
+      "GATED_DELTA_NET(type=f32,head_count=16,head_size=128,n_seq_tokens=300,n_seqs=1,v_repeat=3,permuted=0,kda=0,K=5,correlated=0,padded_v=0,padded_q=0,permuted_k=0,g_min=-0.050000)",
+      "GATED_DELTA_NET(type=f32,head_count=16,head_size=128,n_seq_tokens=2048,n_seqs=1,v_repeat=3,permuted=0,kda=0,K=5,correlated=0,padded_v=0,padded_q=0,permuted_k=0,g_min=-0.050000)"
+    ],
+    "per_op_summary": {}
+  },
+  "stock_baseline_check": {
+    "GATED_DELTA_NET": {
+      "stock_rc": 1,
+      "stock_passed": 82,
+      "stock_total": 84,
+      "stock_failing_tests": [
+        "GATED_DELTA_NET(type=f32,head_count=16,head_size=128,n_seq_tokens=300,n_seqs=1,v_repeat=3,permuted=0,kda=0,K=5,correlated=0,padded_v=0,padded_q=0,permuted_k=0,g_min=-0.050000)",
+        "GATED_DELTA_NET(type=f32,head_count=16,head_size=128,n_seq_tokens=2048,n_seqs=1,v_repeat=3,permuted=0,kda=0,K=5,correlated=0,padded_v=0,padded_q=0,permuted_k=0,g_min=-0.050000)"
+      ],
+      "orion_new_regressions": []
+    }
+  },
+  "orion_regressions_count": 0,
+  "orion_regressions": [],
+  "gate_pass": true,
+  "vmswap_kb": 0
+}

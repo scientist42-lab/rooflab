@@ -1,0 +1,151 @@
+{
+  "phase": "qwen38_27b_mtp_v3",
+  "teacher_repo": "Qwen/Qwen3.8-27B",
+  "train_shards": 2389,
+  "n_hard_3x": 0,
+  "epochs": 2,
+  "lora_rank": 32,
+  "horizon_k": 8,
+  "topk_kl": 128,
+  "stock_k6": {
+    "biomedical_clinical": 3.065,
+    "chat_markdown": 3.0928,
+    "code_refactor": 3.2589,
+    "de_prose": 2.5606,
+    "en_prose": 2.8833,
+    "git_diff_patch": 3.5829,
+    "json_agent": 4.0664,
+    "long_ctx_rag": 1.0,
+    "math": 4.0544,
+    "stem_science": 3.4878,
+    "_mean": 3.1052
+  },
+  "stock_k8": {
+    "biomedical_clinical": 3.0824,
+    "chat_markdown": 3.1716,
+    "code_refactor": 3.2886,
+    "de_prose": 2.546,
+    "en_prose": 2.896,
+    "git_diff_patch": 3.6162,
+    "json_agent": 4.165,
+    "long_ctx_rag": 1.0,
+    "math": 4.1165,
+    "stem_science": 3.5455,
+    "_mean": 3.1428
+  },
+  "v2_k6": {
+    "biomedical_clinical": 3.1122,
+    "chat_markdown": 3.0617,
+    "code_refactor": 3.17,
+    "de_prose": 2.5972,
+    "en_prose": 2.8806,
+    "git_diff_patch": 3.3535,
+    "json_agent": 4.0805,
+    "long_ctx_rag": 1.0,
+    "math": 4.0922,
+    "stem_science": 3.5011,
+    "_mean": 3.0849
+  },
+  "v2_k8": {
+    "biomedical_clinical": 3.1324,
+    "chat_markdown": 3.0886,
+    "code_refactor": 3.1892,
+    "de_prose": 2.6074,
+    "en_prose": 2.8938,
+    "git_diff_patch": 3.3615,
+    "json_agent": 4.1677,
+    "long_ctx_rag": 1.0,
+    "math": 4.1864,
+    "stem_science": 3.575,
+    "_mean": 3.1202
+  },
+  "v3_k6": {
+    "biomedical_clinical": 3.195,
+    "chat_markdown": 3.1417,
+    "code_refactor": 3.3156,
+    "de_prose": 2.6244,
+    "en_prose": 3.0117,
+    "git_diff_patch": 3.5543,
+    "json_agent": 4.2358,
+    "long_ctx_rag": 1.0,
+    "math": 4.3106,
+    "stem_science": 3.6111,
+    "_mean": 3.2
+  },
+  "v3_k8": {
+    "biomedical_clinical": 3.2432,
+    "chat_markdown": 3.221,
+    "code_refactor": 3.3653,
+    "de_prose": 2.6256,
+    "en_prose": 3.0381,
+    "git_diff_patch": 3.5876,
+    "json_agent": 4.3839,
+    "long_ctx_rag": 1.0,
+    "math": 4.5318,
+    "stem_science": 3.7205,
+    "_mean": 3.2717
+  },
+  "delta_v3_vs_stock_k6": 0.0948,
+  "delta_v3_vs_stock_k8": 0.1289,
+  "delta_v3_vs_v2_k6": 0.1151,
+  "delta_v3_vs_v2_k8": 0.1515,
+  "beats_v2_gate_passed": true,
+  "recommended_export": "v3",
+  "conf_dynk_calibration": [
+    {
+      "conf_thresh": 0.0,
+      "mean_etau": 3.1722,
+      "mean_drafted_k": 8.0,
+      "accept_per_draft": 0.2715
+    },
+    {
+      "conf_thresh": 0.25,
+      "mean_etau": 3.0,
+      "mean_drafted_k": 3.739,
+      "accept_per_draft": 0.5349
+    },
+    {
+      "conf_thresh": 0.35,
+      "mean_etau": 2.9,
+      "mean_drafted_k": 2.883,
+      "accept_per_draft": 0.659
+    },
+    {
+      "conf_thresh": 0.45,
+      "mean_etau": 2.8444,
+      "mean_drafted_k": 2.544,
+      "accept_per_draft": 0.7249
+    },
+    {
+      "conf_thresh": 0.55,
+      "mean_etau": 2.7167,
+      "mean_drafted_k": 2.233,
+      "accept_per_draft": 0.7687
+    },
+    {
+      "conf_thresh": 0.65,
+      "mean_etau": 2.6056,
+      "mean_drafted_k": 2.028,
+      "accept_per_draft": 0.7918
+    },
+    {
+      "conf_thresh": 0.75,
+      "mean_etau": 2.4833,
+      "mean_drafted_k": 1.811,
+      "accept_per_draft": 0.819
+    }
+  ],
+  "merge_max_abs_diff": 1.33514404296875e-05,
+  "lora_npz": {
+    "path": "qwen38_27b_mtp_v3_r32.lora.npz",
+    "bytes": 15866598,
+    "sha256": "aff34ee0d52ccb439633ce2e4dbc93ff3e843dce526c855ac047f895e4cd5d2a"
+  },
+  "lora_gguf": {
+    "path": "qwen38-27b-mtp-v3-r32.lora.gguf",
+    "bytes": 7931200,
+    "n_tensors": 16,
+    "sha256": "aff9b57bf93a1ad1c6a95ba27ef8973f92c1d86869a8695fe7062e972d1eca7a"
+  },
+  "elapsed_s": 3055.68
+}

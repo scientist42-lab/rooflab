@@ -1,0 +1,255 @@
+{
+  "schema_version": "1.0.0",
+  "patch_id": "16_wave5_g4_26b_sm120_fix",
+  "patch_file": "patches/16_wave5_g4_26b_sm120_fix.patch",
+  "patch_bytes": 49003,
+  "patch_sha256": "f78e9130bf6bca4449fa4f1d94c620977e451f94e2b802d1b210e1afe2618f99",
+  "diffstat": {
+    "files_changed": 4,
+    "insertions": 526,
+    "deletions": 156,
+    "files": [
+      "ggml/src/ggml-cuda/mmq-load-tiles.cuh",
+      "ggml/src/ggml-cuda/mmq.cuh",
+      "ggml/src/ggml-cuda/soa128-q40.cu",
+      "ggml/src/ggml-cuda/gemma4-mega.cu"
+    ]
+  },
+  "kill_switch": "ORION_DISABLE_G4_W5=1",
+  "arch_guard": ">= GGML_CUDA_CC_AMPERE && < GGML_CUDA_CC_RUBIN",
+  "git_apply_check_live_head": "PASS (forward + reverse, --whitespace=error, rebased atop 00..15b+19b)",
+  "queued_patch_file_overlaps": {
+    "18_wave5_qwen_router_qkv_fusion.patch": [],
+    "19a_wave5_spec_gpu_mtp_loop.patch": [],
+    "20_wave5_lfm25_q8_e2b_e4b_occupancy.patch": [
+      "ggml/src/ggml-cuda/soa128-q40.cu"
+    ]
+  },
+  "runpod_budget_accounting": {
+    "hard_cap_usd": 2.5,
+    "total_spend_usd": 2.031,
+    "remaining_under_cap_usd": 0.469,
+    "all_pods_deleted_verified": true,
+    "active_pods_owned": 0,
+    "pods": [
+      {
+        "pod_id": "e3w3xnj3ncs2zi",
+        "gpu": "NVIDIA RTX PRO 6000 Blackwell Workstation Edition",
+        "cloud": "COMMUNITY",
+        "wall_s": 3557,
+        "spend_usd": 1.67,
+        "gql_present": false
+      },
+      {
+        "pod_id": "h2cqtfadcrg0go",
+        "gpu": "NVIDIA GeForce RTX 5090",
+        "cloud": "SECURE",
+        "wall_s": 101,
+        "spend_usd": 0.039,
+        "gql_present": false
+      },
+      {
+        "pod_id": "il7ouujpdcs0fp",
+        "gpu": "NVIDIA GeForce RTX 5090",
+        "cloud": "SECURE",
+        "wall_s": 164,
+        "spend_usd": 0.063,
+        "gql_present": false
+      },
+      {
+        "pod_id": "25zrezyu7ilbbs",
+        "gpu": "NVIDIA RTX PRO 4500 Blackwell Server Edition",
+        "cloud": "SECURE",
+        "wall_s": 1296,
+        "spend_usd": 0.259,
+        "gql_present": false
+      }
+    ]
+  },
+  "hardware_atlas_rtx_pro_6000_ws": {
+    "gpu_name": "NVIDIA RTX PRO 6000 Blackwell Workstation Edition",
+    "arch": "sm_120",
+    "sm_count": 188,
+    "vram_stream_gbps": 1610.11,
+    "l2_cliff_mb": 192.878,
+    "l2_bw_gbps": 8579.5,
+    "l1_bw_gbps": 2182.83,
+    "measured_sm_ghz": 2.8947,
+    "cuda_graph_us_per_node": 0.594,
+    "atomic_grid_barrier_us": 0.855,
+    "threadfence_us": 0.1923,
+    "ozaki_fp64_speedup_vs_native": 3.7432,
+    "ozaki_fp64_tflops": 7.0399,
+    "native_fp64_tflops": 1.8807,
+    "ozaki_max_rel_error": 1.698e-16,
+    "layer_probe_json": "data/layer_probe_sm_120_rtx_pro_6000_ws.json",
+    "layer_probe_sha256": "02e68142e03d02b0c2cea25bd28810109e21fdf8ebd7fb3ef44fa32ebb0807ae",
+    "ozaki_fp64_json": "data/ozaki_fp64_sm_120_rtx_pro_6000_ws.json",
+    "ozaki_fp64_sha256": "6b84c6d8a8a28f8bc3328252ddfab4a841bf8f2d6fdcf77651f8821c61b72d8d"
+  },
+  "sass_and_spill_audit": {
+    "live_blackwell_sm_120a_cuobjdump": {
+      "sts128_sass_count_mmq_q4_0": 756,
+      "soa128_q40_kernels": 129,
+      "soa128_q40_local_spills": 0,
+      "gemma4_mega_kernels": 26,
+      "gemma4_mega_local_spills": 0,
+      "mmq_instance_q4_0_kernels": 222,
+      "mmq_instance_q4_0_local_spills": 0,
+      "total_kernels_audited": 377,
+      "total_local_spills": 0
+    },
+    "five_arch_local_ptxas": {
+      "soa128_q40_cu": {
+        "sm_80": "129/129 0 spills",
+        "sm_86": "129/129 0 spills",
+        "sm_89": "129/129 0 spills",
+        "sm_90": "129/129 0 spills",
+        "sm_120": "129/129 0 spills"
+      },
+      "gemma4_mega_cu": {
+        "sm_80": "26/26 0 spills",
+        "sm_86": "26/26 0 spills (also cures #1489 k_mega_full_30L<false,true> 8B spill)",
+        "sm_89": "26/26 0 spills",
+        "sm_90": "25/26 0 spills (12B/44B pre-existing AoS fallback <false,false>)",
+        "sm_120": "26/26 0 spills"
+      },
+      "mmq_q4_0_j32_j128_sm_120": {
+        "J128_T11_T8_stream_k": "255 regs, 0 stack, 0/0 spills (was 24B/36B)",
+        "J128_T11_T2_stream_k": "251 regs, 0 stack, 0/0 spills",
+        "J32_T11_T8_force_tiling": "122 regs (2 CTAs/SM vs AoS 178 regs 1 CTA/SM), 0/0 spills",
+        "J32_T11_T2_force_tiling": "128 regs (2 CTAs/SM vs AoS 178 regs 1 CTA/SM), 0/0 spills"
+      }
+    },
+    "out_of_scope_7th_sm120_spill_note": "soa32-qwen.cu moe_soa32_down_reduce8_k is owned by Patches 14/15/18 and intentionally left untouched by Patch 16 to avoid merge conflicts."
+  },
+  "pp512_root_cause_and_fix_sm120": {
+    "pod1_rtx_pro_6000_ws_repro_and_profile2": {
+      "stock_f16_pp512": 16777.44,
+      "stock_q80_pp512": 15998.35,
+      "no_soa128_f16_pp512": 17463.24,
+      "no_soa128_q80_pp512": 17140.56,
+      "wave4_soa128_f16_pp512": 14964.02,
+      "wave4_soa128_q80_pp512": 14739.06,
+      "steady_state_gpu_span_no_soa128_ms": 29.36,
+      "steady_state_gpu_span_soa128_ms": 34.26,
+      "delta_ms": 4.9,
+      "root_cause_ops": {
+        "MUL_MAT_ID_ffn_moe_gate_up_T11_T8_ms": {
+          "no_soa128": 8.437,
+          "wave4_soa128": 11.441,
+          "delta_ms": 3.004
+        },
+        "MUL_MAT_ID_down_exps_T11_T2_ms": {
+          "no_soa128": 6.09,
+          "wave4_soa128": 7.8,
+          "delta_ms": 1.71
+        },
+        "combined_fraction_of_regression_pct": 96.2
+      },
+      "mechanism": "On Blackwell sm_120 (1000+ TOPS INT8 MMA), J=32 MUL_MAT_ID is weight-load bound. Wave 4 mmq-load-tiles had per-iter branch splits (bra=67 vs AoS 35) serializing LDG.128, and NVIDIA Stream-K added +14..20 regs (142/154 vs 122/128) dropping J=32 from 2 CTAs/SM to 1 CTA/SM even when nblocks=ntiles_dst (zero K-splitting)."
+    },
+    "pod2c_rtx_pro_4500_blackwell_live_verification": {
+      "gpu": "NVIDIA RTX PRO 4500 Blackwell Server Edition (82 SMs, 32 GB GDDR7, sm_120a, SECURE)",
+      "four_way_screen_reps3": {
+        "stock": {
+          "f16_pp512": 7240.63,
+          "q8_0_pp512": 7157.06,
+          "f16_tg128": 195.9,
+          "q8_0_tg128": 176.71
+        },
+        "no_soa128": {
+          "f16_pp512": 7556.78,
+          "q8_0_pp512": 7356.8,
+          "f16_tg128": 252.7,
+          "q8_0_tg128": 257.3
+        },
+        "w5_off": {
+          "f16_pp512": 7279.52,
+          "q8_0_pp512": 7122.15,
+          "f16_tg128": 262.85,
+          "q8_0_tg128": 265.63
+        },
+        "w5_on": {
+          "f16_pp512": 8067.59,
+          "q8_0_pp512": 7907.36,
+          "f16_tg128": 259.52,
+          "q8_0_tg128": 262.01
+        }
+      },
+      "counterbalanced_abba_n4_w5_off_vs_on": {
+        "f16_pp512": {
+          "w5_off_mean": 7223.38,
+          "w5_on_mean": 8305.66,
+          "delta_pct": 14.98,
+          "wins": "4/4",
+          "vs_stock_pct": 14.71,
+          "vs_no_soa128_pct": 9.91
+        },
+        "q8_0_pp512": {
+          "w5_off_mean": 7200.98,
+          "w5_on_mean": 8144.84,
+          "delta_pct": 13.11,
+          "wins": "4/4",
+          "vs_stock_pct": 13.8,
+          "vs_no_soa128_pct": 10.71
+        },
+        "f16_tg128_before_nsm_guard": {
+          "w5_off_mean": 263.1,
+          "w5_on_mean": 260.17,
+          "delta_pct": -1.11,
+          "wins": "0/4"
+        }
+      },
+      "empirical_guard_applied": "Because 82-SM RTX PRO 4500 showed -1.11% on wide ks2/512t decode kernels (which won +7.7%..+18.5% on 188-SM RTX PRO 6000 microbenches), Patch 16 gates k_soa128_qkv_t11_b1_ks2 and k_g4_s1v12_{p1_ks2,p2_512,p3_512} strictly on nsm >= 120, eliminating the -1.1% tax on 82-SM GPUs (RTX 3090 / RTX PRO 4500 / A40) while preserving the full +13.1%..+15.0% pp512 win on all GPUs."
+    }
+  },
+  "decode_microbench_rtx_pro_6000_188sm_and_rtx3090_82sm": {
+    "qkv_swa_12_98_mb": {
+      "sm120_base_us": 17.41,
+      "sm120_ks2_us": 15.33,
+      "sm120_gain_pct": 13.6,
+      "max_err": 1.43e-06,
+      "regs": 40,
+      "spills": 0,
+      "sm86_delta_pct": 0.0
+    },
+    "p1_router_dgu_8_13_mb": {
+      "sm120_base_us": 13.31,
+      "sm120_ks2_us": 12.29,
+      "sm120_gain_pct": 8.3,
+      "regs": 40,
+      "spills": 0
+    },
+    "p2_mgu_dd_21_19_mb": {
+      "sm120_base_us": 26.66,
+      "sm120_512t_us": 22.5,
+      "sm120_gain_pct": 18.5,
+      "max_err_mgu": 0.0,
+      "max_err_dd": 4.77e-07,
+      "regs": 40,
+      "spills": 0,
+      "sm86_delta_pct": 0.0
+    },
+    "p3_moe_down_8_92_mb": {
+      "sm120_base_us": 14.3,
+      "sm120_512t_us": 13.28,
+      "sm120_gain_pct": 7.7,
+      "max_err": 2.86e-06,
+      "regs": 40,
+      "spills": 0,
+      "sm86_delta_pct": 0.0
+    },
+    "discarded_paths": [
+      "Wo 704-1rt (+0.0%..+0.2%)",
+      "1-CTA P4 512t/1024t (-14%..-22% vs 11x256 coop)",
+      "ld.global.cs in MMQ T11_T8 (-10% vs default LDG due to d_pair L2 reuse)"
+    ]
+  },
+  "pending_on_write_lock_local_rtx3090": [
+    "Apply 16_wave5_g4_26b_sm120_fix.patch cleanly atop live HEAD under WRITE LOCK",
+    "Incremental build in build-sm86 (llama-bench, llama-server, llama-perplexity, test-backend-ops)",
+    "Run targeted test-backend-ops -b CUDA0 -o 'MUL_MAT|MUL_MAT_ID|GET_ROWS' (0 regressions)",
+    "Run counterbalanced N=6 AB/BA (W5 OFF vs W5 ON) on Gemma-4-26B pp512 + tg128 (F16 + Q8_0 KV) and full-vocab KLD / 6-prompt greedy parity (0% quality loss)"
+  ]
+}

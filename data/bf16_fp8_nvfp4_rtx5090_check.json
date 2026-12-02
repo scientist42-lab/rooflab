@@ -1,0 +1,33 @@
+{
+  "schema_version": "1.0.0",
+  "arch": "sm_120",
+  "gpu_name": "NVIDIA GeForce RTX 5090",
+  "driver_version": "595.112.07",
+  "power_limit_w": 575.0,
+  "nvcc_version": "Build cuda_12.8.r12.8/compiler.35583870_0",
+  "nvfp4_repo": "nvidia/Qwen3.8-27B-NVFP4",
+  "torch_version": "2.9.1+cu128",
+  "cuda_version": "12.8",
+  "device_capability": [
+    12,
+    0
+  ],
+  "total_vram_gb": 31.36,
+  "multi_processor_count": 170,
+  "has_float8_e4m3fn": true,
+  "has_float4_e2m1fn_x2": true,
+  "bf16_gemm_4096x17408x5120_tflops": 243.02,
+  "fp8_e4m3_gemm_4096x17408x5120_tflops": 465.71,
+  "bf16_gemm_8192x8192x8192_tflops": 229.69,
+  "fp8_e4m3_gemm_8192x8192x8192_tflops": 470.68,
+  "nvfp4_scaled_mm_4096x17408x5120_tflops": 1380.9,
+  "nvfp4_quant_producer": {
+    "name": "modelopt",
+    "version": "0.47.0.dev80+g913f5e224"
+  },
+  "nvfp4_layer_algo_counts": {
+    "FP8": 208,
+    "NVFP4": 193
+  },
+  "nvfp4_total_size_gb": 21.921
+}

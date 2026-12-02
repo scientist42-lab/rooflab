@@ -1,0 +1,985 @@
+diff --git a/ggml/src/ggml-cuda/mmq-load-tiles.cuh b/ggml/src/ggml-cuda/mmq-load-tiles.cuh
+--- a/ggml/src/ggml-cuda/mmq-load-tiles.cuh
++++ b/ggml/src/ggml-cuda/mmq-load-tiles.cuh
+@@ -285,45 +285,86 @@
+     const int lane = threadIdx.x;
+ 
+     auto store_u4 = [&](const int row, const int kbx, const uint4 qv, const float dv) {
+-        int * dst_q = x_qs + row * sram_stride + kbx * (2 * QI4_0);
+-        const int q0 = (int) qv.x;
+-        const int q1 = (int) qv.y;
+-        const int q2 = (int) qv.z;
+-        const int q3 = (int) qv.w;
+-        dst_q[0]         = __vsub4((q0 >> 0) & 0x0F0F0F0F, 0x08080808);
+-        dst_q[1]         = __vsub4((q1 >> 0) & 0x0F0F0F0F, 0x08080808);
+-        dst_q[2]         = __vsub4((q2 >> 0) & 0x0F0F0F0F, 0x08080808);
+-        dst_q[3]         = __vsub4((q3 >> 0) & 0x0F0F0F0F, 0x08080808);
+-        dst_q[QI4_0 + 0] = __vsub4((q0 >> 4) & 0x0F0F0F0F, 0x08080808);
+-        dst_q[QI4_0 + 1] = __vsub4((q1 >> 4) & 0x0F0F0F0F, 0x08080808);
+-        dst_q[QI4_0 + 2] = __vsub4((q2 >> 4) & 0x0F0F0F0F, 0x08080808);
+-        dst_q[QI4_0 + 3] = __vsub4((q3 >> 4) & 0x0F0F0F0F, 0x08080808);
++        int4 * dst_q4 = reinterpret_cast<int4 *>(x_qs + row * sram_stride + kbx * (2 * QI4_0));
++        dst_q4[0] = make_int4(
++            __vsub4((int)(qv.x & 0x0F0F0F0Fu), 0x08080808),
++            __vsub4((int)(qv.y & 0x0F0F0F0Fu), 0x08080808),
++            __vsub4((int)(qv.z & 0x0F0F0F0Fu), 0x08080808),
++            __vsub4((int)(qv.w & 0x0F0F0F0Fu), 0x08080808));
++        dst_q4[1] = make_int4(
++            __vsub4((int)((qv.x >> 4) & 0x0F0F0F0Fu), 0x08080808),
++            __vsub4((int)((qv.y >> 4) & 0x0F0F0F0Fu), 0x08080808),
++            __vsub4((int)((qv.z >> 4) & 0x0F0F0F0Fu), 0x08080808),
++            __vsub4((int)((qv.w >> 4) & 0x0F0F0F0Fu), 0x08080808));
+         x_df[row * sram_stride + kbx] = dv;
+     };
+ 
+     if constexpr (SOA128_KIND == G4_SOA128_T11_T8) {
+         // 4 rows x 8 blocks per warp = 100% coalesced 512B uint4 load + 128B d_pair load!
+-        const int r_loc = lane >> 3;
+-        const int kbx   = lane & 7;
+-        const int step  = kb0 >> 3;
++        // For J <= 64, batch all LDG.128 + scale loads in branch-free loops before STS.128 to maximize MLP.
++        const int r_loc  = lane >> 3;
++        const int kbx    = lane & 7;
++        const int step   = kb0 >> 3;
+         const int rt_max = i_max >> 2;
+-#pragma unroll
+-        for (int rt = threadIdx.y; rt < I / 4; rt += nwarps) {
+-            const int rt_cl = fallback ? min(rt, rt_max) : rt;
+-            const G4Soa128Tile11 * t = ((const G4Soa128Tile11 *) x_tile_base) + rt_cl;
+-            const uint4 qv = t->qs[step][lane];
+-            uint16_t hbits;
++        constexpr int N_IT = (I / 4) / nwarps;
++        if constexpr (J <= 64 && ((I / 4) % nwarps == 0) && N_IT <= 4) {
++            uint4    qv_arr[N_IT];
++            uint16_t hb_arr[N_IT];
++#pragma unroll
++            for (int it = 0; it < N_IT; ++it) {
++                const int rt    = threadIdx.y + it * nwarps;
++                const int rt_cl = fallback ? min(rt, rt_max) : rt;
++                const G4Soa128Tile11 * t = ((const G4Soa128Tile11 *) x_tile_base) + rt_cl;
++                qv_arr[it] = t->qs[step][lane];
++            }
+             if (step < 10) {
+-                const uint32_t dp = t->d_pair[step >> 1][lane];
+-                hbits = (step & 1) ? (uint16_t)(dp >> 16) : (uint16_t)(dp & 0xFFFFu);
++                const int d_idx = step >> 1;
++                const int d_hi  = step & 1;
++                uint32_t dp_arr[N_IT];
++#pragma unroll
++                for (int it = 0; it < N_IT; ++it) {
++                    const int rt    = threadIdx.y + it * nwarps;
++                    const int rt_cl = fallback ? min(rt, rt_max) : rt;
++                    const G4Soa128Tile11 * t = ((const G4Soa128Tile11 *) x_tile_base) + rt_cl;
++                    dp_arr[it] = t->d_pair[d_idx][lane];
++                }
++#pragma unroll
++                for (int it = 0; it < N_IT; ++it) {
++                    hb_arr[it] = d_hi ? (uint16_t)(dp_arr[it] >> 16) : (uint16_t)(dp_arr[it] & 0xFFFFu);
++                }
+             } else {
+-                hbits = t->d_10[lane];
++#pragma unroll
++                for (int it = 0; it < N_IT; ++it) {
++                    const int rt    = threadIdx.y + it * nwarps;
++                    const int rt_cl = fallback ? min(rt, rt_max) : rt;
++                    const G4Soa128Tile11 * t = ((const G4Soa128Tile11 *) x_tile_base) + rt_cl;
++                    hb_arr[it] = t->d_10[lane];
++                }
++            }
++#pragma unroll
++            for (int it = 0; it < N_IT; ++it) {
++                const int row = (threadIdx.y + it * nwarps) * 4 + r_loc;
++                store_u4(row, kbx, qv_arr[it], __half2float(__ushort_as_half(hb_arr[it])));
++            }
++        } else {
++#pragma unroll 1
++            for (int rt = threadIdx.y; rt < I / 4; rt += nwarps) {
++                const int rt_cl = fallback ? min(rt, rt_max) : rt;
++                const G4Soa128Tile11 * t = ((const G4Soa128Tile11 *) x_tile_base) + rt_cl;
++                const uint4 qv = t->qs[step][lane];
++                uint16_t hbits;
++                if (step < 10) {
++                    const uint32_t dp = t->d_pair[step >> 1][lane];
++                    hbits = (step & 1) ? (uint16_t)(dp >> 16) : (uint16_t)(dp & 0xFFFFu);
++                } else {
++                    hbits = t->d_10[lane];
++                }
++                store_u4(rt * 4 + r_loc, kbx, qv, __half2float(__ushort_as_half(hbits)));
+             }
+-            const int row = rt * 4 + r_loc;
+-            store_u4(row, kbx, qv, __half2float(__ushort_as_half(hbits)));
+         }
+     } else if constexpr (SOA128_KIND == G4_SOA128_T11_T2) {
+         // 16 rows x 2 blocks per step = 100% coalesced 512B uint4 load across all 16 rows!
++        // Single loop keeps J=32 force_tiling <= 128 regs (2 CTAs/SM!) and J=128 at 0 spills.
+         const int r_loc  = lane >> 1;
+         const int lc     = lane & 1;
+         const int n_kt   = (stride == 22) ? 1 : 3;
+@@ -333,12 +374,12 @@
+             const int rt_cl = fallback ? min(rt, rt_max) : rt;
+             const int row   = rt * 16 + r_loc;
+             const G4Soa128Tile11 * row_tiles = ((const G4Soa128Tile11 *) x_tile_base) + (size_t) rt_cl * n_kt;
+-#pragma unroll
++#pragma unroll 1
+             for (int s4 = 0; s4 < 4; ++s4) {
+                 const int kbx = s4 * 2 + lc;
+                 const int kb_even = kb0 + s4 * 2;
+                 if (kb_even < stride) {
+-                    const int kt   = (kb_even >= 44) ? 2 : ((kb_even >= 22) ? 1 : 0);
++                    const int kt   = (stride == 22) ? 0 : ((kb_even >= 44) ? 2 : ((kb_even >= 22) ? 1 : 0));
+                     const int step = (kb_even - kt * 22) >> 1;
+                     const G4Soa128Tile11 * t = row_tiles + kt;
+                     const uint4 qv = t->qs[step][lane];
+@@ -382,7 +423,7 @@
+             const int rt_cl = fallback ? min(rt, rt_max) : rt;
+             const int row   = rt * 16 + r_loc;
+             const G4Soa128Tile8 * row_tiles = ((const G4Soa128Tile8 *) x_tile_base) + (size_t) rt_cl * n_kt;
+-#pragma unroll
++#pragma unroll 1
+             for (int s4 = 0; s4 < 4; ++s4) {
+                 const int kbx     = s4 * 2 + lc;
+                 const int kb_even = kb0 + s4 * 2;
+diff --git a/ggml/src/ggml-cuda/mmq.cuh b/ggml/src/ggml-cuda/mmq.cuh
+--- a/ggml/src/ggml-cuda/mmq.cuh
++++ b/ggml/src/ggml-cuda/mmq.cuh
+@@ -1681,16 +1681,36 @@
+     const int stream_k_blocks = GGML_CUDA_CC_IS_GCN(cc) ? nsm * config.occupancy : nsm;
+ 
+     const int k_chunks = (args.ncols_x + config.K_vram - 1) / config.K_vram;
++    static const bool disable_g4_w5 = []() {
++        const char * e = getenv("ORION_DISABLE_G4_W5");
++        return e != nullptr && e[0] != '\0' && e[0] != '0';
++    }();
+     // Use tiling when Stream-K is unlikely to improve performance:
+     // With at least 2 full waves of tiles, tiling already saturates the device and Stream-K only adds overhead.
+     // With few K chunks per tile, the extra parallelism of Stream-K is not needed.
+-    const bool force_tiling = GGML_CUDA_CC_IS_GCN(cc) &&
+-        (tiles_efficiency_percent >= 90 || ntiles_dst >= 2*stream_k_blocks ||
+-         k_chunks <= config.occupancy * tiles_nwaves);
++    // Wave 5 P16: On NVIDIA MoE MUL_MAT_ID with SoA-128 Q4_0 and >=90% wave efficiency, Stream-K sets
++    // nblocks=ntiles_dst (0 splitting) while adding +14..20 regs that drop J=32 from 2 CTAs/SM to 1 CTA/SM.
++    const bool force_tiling =
++        (GGML_CUDA_CC_IS_GCN(cc) &&
++            (tiles_efficiency_percent >= 90 || ntiles_dst >= 2*stream_k_blocks ||
++             k_chunks <= config.occupancy * tiles_nwaves)) ||
++        (!disable_g4_w5 && SOA128_KIND != 0 && GGML_CUDA_CC_IS_NVIDIA(cc) &&
++            args.ids_dst != nullptr && tiles_efficiency_percent >= 90 && nti <= 65535);
+ 
+     if (force_tiling) {
+         GGML_ASSERT(nti <= 65535);
+         CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q<type, J, fallback, prec_src1, has_fusion, true, false, SOA128_KIND, soa_s_blks>), nbytes_shared);
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++        if constexpr (SOA128_KIND != 0 && J <= 32) {
++            static bool carveout_set[GGML_CUDA_MAX_DEVICES] = {};
++            if (id >= 0 && id < GGML_CUDA_MAX_DEVICES && !carveout_set[id]) {
++                (void) cudaFuncSetAttribute(
++                    mul_mat_q<type, J, fallback, prec_src1, has_fusion, true, false, SOA128_KIND, soa_s_blks>,
++                    cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
++                carveout_set[id] = true;
++            }
++        }
++#endif
+         mul_mat_q<type, J, fallback, prec_src1, has_fusion, true, false, SOA128_KIND, soa_s_blks><<<block_nums_xy_tiling, block_dims, nbytes_shared, stream>>>
+             (args.x, (const char *) args.fusion.gate, args.y, args.ids_dst, args.tile_spec, args.dst, nullptr,
+              args.y_scale, args.fusion.glu_op, args.fusion.glu_limit, (const float *) args.fusion.x_scale, (const float *) args.fusion.gate_scale,
+diff --git a/ggml/src/ggml-cuda/soa128-q40.cu b/ggml/src/ggml-cuda/soa128-q40.cu
+--- a/ggml/src/ggml-cuda/soa128-q40.cu
++++ b/ggml/src/ggml-cuda/soa128-q40.cu
+@@ -166,6 +166,51 @@
+     return acc;
+ }
+ 
++template <int T_LANES, int HALF>
++static __device__ __forceinline__ float soa_dot11_half(
++        const G4Soa128Tile11 * __restrict__ tile, const SoaQ8Smem88 & smem, const int lane) {
++    const int lc = lane & (T_LANES - 1);
++    float acc = 0.0f;
++    if constexpr (HALF == 0) {
++        uint4    q_cur = soa_ld_cs_u4(&tile->qs[0][lane]);
++        uint32_t dp    = soa_ld_cs_u32(&tile->d_pair[0][lane]);
++#pragma unroll 1
++        for (int pair = 0; pair < 3; ++pair) {
++            const uint4 q_nxt = soa_ld_cs_u4(&tile->qs[pair * 2 + 1][lane]);
++            half2 hd;
++            memcpy(&hd, &dp, 4);
++            const float2 fd = __half22float2(hd);
++            const int b0 = (pair * 2) * T_LANES + lc;
++            acc += soa_dp4a_smem(q_cur, fd.x, smem, b0);
++            if (pair < 2) {
++                q_cur = soa_ld_cs_u4(&tile->qs[pair * 2 + 2][lane]);
++                dp    = soa_ld_cs_u32(&tile->d_pair[pair + 1][lane]);
++            }
++            acc += soa_dp4a_smem(q_nxt, fd.y, smem, b0 + T_LANES);
++        }
++    } else {
++        uint4    q_cur = soa_ld_cs_u4(&tile->qs[6][lane]);
++        uint32_t dp    = soa_ld_cs_u32(&tile->d_pair[3][lane]);
++#pragma unroll 1
++        for (int pair = 3; pair < 5; ++pair) {
++            const uint4 q_nxt = soa_ld_cs_u4(&tile->qs[pair * 2 + 1][lane]);
++            half2 hd;
++            memcpy(&hd, &dp, 4);
++            const float2 fd = __half22float2(hd);
++            const int b0 = (pair * 2) * T_LANES + lc;
++            acc += soa_dp4a_smem(q_cur, fd.x, smem, b0);
++            q_cur = soa_ld_cs_u4(&tile->qs[pair * 2 + 2][lane]);
++            if (pair < 4) {
++                dp = soa_ld_cs_u32(&tile->d_pair[pair + 1][lane]);
++            }
++            acc += soa_dp4a_smem(q_nxt, fd.y, smem, b0 + T_LANES);
++        }
++        const uint16_t h10 = soa_ld_cs_u16(&tile->d_10[lane]);
++        acc += soa_dp4a_smem(q_cur, __half2float(__ushort_as_half(h10)), smem, 10 * T_LANES + lc);
++    }
++    return acc;
++}
++
+ template <int T_LANES, typename SM>
+ static __device__ __forceinline__ float soa_dot8(
+         const G4Soa128Tile8 * __restrict__ tile, const SM & smem, const int lane, const int b_off = 0) {
+@@ -1070,17 +1115,13 @@
+         // Entire X_q8 (<= 88 blocks: E2B 48, LFM2.5 64, E4B 80!) loads ONCE into SMEM -> 0 inner syncs, 6 blks/SM!
+         soa_load_q8_ldg(X_q8, smem, n_k_tiles * BLKS_PER_TILE);
+         __syncthreads();
+-        const int p_end = s_part[1], rt_step = s_part[2];
+-        for (int rt = s_part[0] + wid; rt < p_end; rt += rt_step) {
++#pragma unroll 1
++        for (int rt = s_part[0] + wid; rt < s_part[1]; rt += s_part[2]) {
+             float acc = 0.0f;
+-            if (n_k_tiles == 1) {
+-                acc = soa_dot8<T_LANES>(W + rt, smem, lane, 0);
+-            } else {
+-                const G4Soa128Tile8 * w_row = W + (size_t)rt * n_k_tiles;
++            const G4Soa128Tile8 * w_row = W + (size_t)rt * n_k_tiles;
+ #pragma unroll 1
+-                for (int kt = 0; kt < n_k_tiles; ++kt) {
+-                    acc += soa_dot8<T_LANES>(w_row + kt, smem, lane, kt * BLKS_PER_TILE);
+-                }
++            for (int kt = 0; kt < n_k_tiles; ++kt) {
++                acc += soa_dot8<T_LANES>(w_row + kt, smem, lane, kt * BLKS_PER_TILE);
+             }
+             acc = soa_subwarp_sum<T_LANES>(acc);
+             if (lc == 0) {
+@@ -1878,6 +1919,57 @@
+ #endif
+ }
+ 
++// Wave 5 P16: K-split=2 Q+K+(V) B=1 (4 tiles/CTA x 2 warps/tile -> 512/576 CTAs, 0 idle warps, <=40 regs!)
++template <int T_LANES>
++__launch_bounds__(256, 6)
++static __global__ void k_soa128_qkv_t11_b1_ks2(
++        const block_q8_1 * __restrict__ X_q8,
++        const G4Soa128Tile11 * __restrict__ W0, float * __restrict__ D0, int rt0,
++        const G4Soa128Tile11 * __restrict__ W1, float * __restrict__ D1, int rt1,
++        const G4Soa128Tile11 * __restrict__ W2, float * __restrict__ D2, int rt2) {
++#if ORION_SOA128_DEVICE_ENABLED
++    constexpr int BLKS_PER_TILE = 11 * T_LANES;
++    constexpr int R_PER_WARP    = 32 / T_LANES;
++    __shared__ SoaQ8Smem88 smem;
++    __shared__ float s_red[4][R_PER_WARP];
++    soa_load_q8_ldg(X_q8, smem, BLKS_PER_TILE);
++    __syncthreads();
++    const int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
++    const int t4 = wid & 3, h = wid >> 2;
++    const int gw = blockIdx.x * 4 + t4;
++    const int tot_rt = rt0 + rt1 + rt2;
++    const int lr = lane / T_LANES, lc = lane & (T_LANES - 1);
++    float acc = 0.0f;
++    float * dp = nullptr;
++    int rt = 0;
++    if (gw < tot_rt) {
++        const G4Soa128Tile11 * wp;
++        if (gw < rt0) {
++            wp = W0; dp = D0; rt = gw;
++        } else if (gw < rt0 + rt1) {
++            wp = W1; dp = D1; rt = gw - rt0;
++        } else {
++            wp = W2; dp = D2; rt = gw - rt0 - rt1;
++        }
++        const float part = (h == 0)
++            ? soa_dot11_half<T_LANES, 0>(wp + rt, smem, lane)
++            : soa_dot11_half<T_LANES, 1>(wp + rt, smem, lane);
++        acc = soa_subwarp_sum<T_LANES>(part);
++        if (h == 1 && lc == 0) {
++            s_red[t4][lr] = acc;
++        }
++    }
++    __syncthreads();
++    if (h == 0 && lc == 0 && gw < tot_rt) {
++        dp[rt * R_PER_WARP + lr] = acc + s_red[t4][lr];
++    }
++#else
++    GGML_UNUSED(X_q8); GGML_UNUSED(W0); GGML_UNUSED(D0); GGML_UNUSED(rt0);
++    GGML_UNUSED(W1); GGML_UNUSED(D1); GGML_UNUSED(rt1);
++    GGML_UNUSED(W2); GGML_UNUSED(D2); GGML_UNUSED(rt2);
++#endif
++}
++
+ template <int T_LANES>
+ __launch_bounds__(256, 6)
+ static __global__ void k_soa128_qkv_t8_b1(
+@@ -2507,6 +2599,14 @@
+ // ============================================================================
+ // Public API Implementations
+ // ============================================================================
++static bool soa128_g4_w5_disabled() {
++    static const bool dis = []() {
++        const char * e = getenv("ORION_DISABLE_G4_W5");
++        return e != nullptr && e[0] != '\0' && e[0] != '0';
++    }();
++    return dis;
++}
++
+ bool ggml_cuda_soa128_disabled() {
+     if (soa128_env_disabled()) return true;
+     const auto & info = ggml_cuda_info();
+@@ -3014,14 +3114,7 @@
+     if (src1->ne[1] != 1) {
+         const int n_tok = (int)src1->ne[1];
+         const bool w5_on = !ggml_cuda_soa128_verify_w5_disabled();
+-        const bool is_t8 = (e0.kind == G4_SOA128_T11_T8 || e0.kind == G4_SOA128_T8_T8);
+-        // H.2 + Wave 5 Patch 19B:
+-        // - T11_T8 / T8_T8 non-preq B>=4: hand off to W5_OPT 0-bank-conflict XOR mmq-few (0 K-loop syncs, +6.5% pp12!).
+-        // - T11_T2 / T8_T2 (and preq T8) B=4..12: share 1 Q8_1 quant across Q+K+V via soa128-verify.cuh!
+-        if (n_tok >= 4 && is_t8 && w0->ne[0] >= 8 * QK_K &&
+-                !soa128_src1_is_preq(ctx, src1) && !soa128_verify_w5_direct_t8_enabled()) {
+-            return false;
+-        }
++        // Wave 5 Patch 19B: share 1 Q8_1 quant across Q+K+V and run 0-bank-conflict cp.async.cg.L2::128B + lop3 + mma.sync (B=4..12)!
+         if (w5_on && n_tok >= 4 && n_tok <= 12) {
+             ggml_cuda_pool_alloc<char> tmp_q8;
+             int q8_stride = 0;
+@@ -3033,6 +3126,11 @@
+             }
+             return true;
+         }
++        // H.2: For B >= 4 on T11_T8 / T8_T8 (when W5 disabled or B > 12), let Q/K/V run zero-unpack INT8 IMMA mmq-few!
++        if (n_tok >= 4 && (e0.kind == G4_SOA128_T11_T8 || e0.kind == G4_SOA128_T8_T8) && w0->ne[0] >= 8 * QK_K &&
++                !soa128_src1_is_preq(ctx, src1)) {
++            return false;
++        }
+         // For B=2..3 (or T11_T2/T8_T2 when W5 disabled), run each projection via batch SoA-128 (sharing single Q8_1 quant!)
+         ggml_cuda_pool_alloc<char> tmp_q8;
+         int q8_stride = 0;
+@@ -3052,6 +3150,14 @@
+     const int nsm = ggml_cuda_info().devices[ctx.device].nsm;
+     cudaStream_t stream = ctx.stream();
+     if (e0.kind == G4_SOA128_T11_T8 && e0.n_k_tiles == 1) {
++        if (!soa128_g4_w5_disabled() && nsm >= 120 && tot_rt >= 512) {
++            const int ks2_grid = (tot_rt + 3) / 4;
++            k_soa128_qkv_t11_b1_ks2<8><<<ks2_grid, 256, 0, stream>>>(
++                x_q8, (const G4Soa128Tile11 *)w0->data, (float *)d0->data, rt0,
++                      (const G4Soa128Tile11 *)w1->data, (float *)d1->data, rt1,
++                      w2 ? (const G4Soa128Tile11 *)w2->data : nullptr, d2 ? (float *)d2->data : nullptr, rt2);
++            return true;
++        }
+         // Wave-balanced grid = 4*nsm (328 CTAs on RTX 3090 -> 0 4th-wave tail cliff!)
+         const int grid = (tot_rt >= nsm * 16) ? (nsm * 4) : ((tot_rt + 7) / 8);
+         k_soa128_qkv_t11_b1<8><<<grid, 256, 0, stream>>>(
+diff --git a/ggml/src/ggml-cuda/gemma4-mega.cu b/ggml/src/ggml-cuda/gemma4-mega.cu
+--- a/ggml/src/ggml-cuda/gemma4-mega.cu
++++ b/ggml/src/ggml-cuda/gemma4-mega.cu
+@@ -417,37 +417,23 @@
+     const int extra_off   = is_odd ? -2 : 8;
+     const char * p        = base0 + (is_odd ? 2 : 0) + 8 * t;
+ 
+-    uint32_t a0 = __ldcs((const uint32_t *) p + 0);
+-    uint32_t b0 = __ldcs((const uint32_t *) p + 1);
+-    uint16_t e0 = need_extra ? __ldcs((const uint16_t *)(p + extra_off)) : 0;
+-    p += 8u * 18u;
+-
+     float acc = 0.0f;
+ #pragma unroll 1
+-    for (int it = 0; it < N_FULL - 1; ++it) {
+-        const uint32_t a1 = __ldcs((const uint32_t *) p + 0);
+-        const uint32_t b1 = __ldcs((const uint32_t *) p + 1);
+-        const uint16_t e1 = need_extra ? __ldcs((const uint16_t *)(p + extra_off)) : 0;
++    for (int it = 0; it < N_FULL; ++it) {
++        const uint32_t a0 = __ldcs((const uint32_t *) p + 0);
++        const uint32_t b0 = __ldcs((const uint32_t *) p + 1);
++        const uint16_t e0 = need_extra ? __ldcs((const uint16_t *)(p + extra_off)) : 0;
+         p += 8u * 18u;
+-
+         acc += g4_m9_dp4a_q4_0_2L_consume(a0, b0, e0, is_odd, t, s_y + it * 8 + kbx0);
+-        a0 = a1; b0 = b1; e0 = e1;
+     }
+ 
+     if constexpr (REM > 0) {
+-        uint32_t a1 = 0u, b1 = 0u;
+-        uint16_t e1 = 0u;
+-        if (kbx0 < REM) {
+-            a1 = __ldcs((const uint32_t *) p + 0);
+-            b1 = __ldcs((const uint32_t *) p + 1);
+-            e1 = need_extra ? __ldcs((const uint16_t *)(p + extra_off)) : 0;
+-        }
+-        acc += g4_m9_dp4a_q4_0_2L_consume(a0, b0, e0, is_odd, t, s_y + (N_FULL - 1) * 8 + kbx0);
+         if (kbx0 < REM) {
++            const uint32_t a1 = __ldcs((const uint32_t *) p + 0);
++            const uint32_t b1 = __ldcs((const uint32_t *) p + 1);
++            const uint16_t e1 = need_extra ? __ldcs((const uint16_t *)(p + extra_off)) : 0;
+             acc += g4_m9_dp4a_q4_0_2L_consume(a1, b1, e1, is_odd, t, s_y + N_FULL * 8 + kbx0);
+         }
+-    } else {
+-        acc += g4_m9_dp4a_q4_0_2L_consume(a0, b0, e0, is_odd, t, s_y + (N_FULL - 1) * 8 + kbx0);
+     }
+ 
+     float v = acc;
+@@ -909,7 +895,9 @@
+ 
+ static __device__ __forceinline__ void g4_fa_step_swa_1tok_f16(
+         const half * __restrict__ kb,
+-        const half * __restrict__ vb,
++        const uint8_t * __restrict__ v_head_base,
++        const uint32_t v_ts,
++        const int t_tok,
+         const int lane,
+         const float kq_scale,
+         const float mask_v,
+@@ -945,6 +933,7 @@
+     l1 = l1 * al1 + w1; m1 = mn1;
+     g4_fa_scale_v8(o1, al1);
+ 
++    const half * vb = reinterpret_cast<const half *>(v_head_base + (size_t)(uint32_t)t_tok * (size_t)v_ts);
+     const half2 * vh2 = reinterpret_cast<const half2 *>(vb + base);
+ #pragma unroll
+     for (int j = 0; j < 4; ++j) {
+@@ -1095,20 +1084,18 @@
+         const int lane, const int b_off = 0) {
+     const int lc = lane & (T_LANES - 1);
+     float acc = 0.0f;
+-    uint4    q_cur = g4_s2_ld_cs_u4(&tile->qs[0][lane]);
+-    uint32_t dp    = g4_s2_ld_cs_u32(&tile->d_pair[0][lane]);
+ #pragma unroll 1
+-    for (int pair = 0; pair < 5; ++pair) {
+-        const uint4 q_nxt = g4_s2_ld_cs_u4(&tile->qs[pair * 2 + 1][lane]);
+-        half2 hd; memcpy(&hd, &dp, 4);
+-        const float2 fd = __half22float2(hd);
+-        const int b0 = b_off + (pair * 2) * T_LANES + lc;
+-        acc += g4_s2_dp4a(q_cur, fd.x, qs, ds, b0);
+-        q_cur = g4_s2_ld_cs_u4(&tile->qs[pair * 2 + 2][lane]);
+-        if (pair < 4) dp = g4_s2_ld_cs_u32(&tile->d_pair[pair + 1][lane]);
+-        acc += g4_s2_dp4a(q_nxt, fd.y, qs, ds, b0 + T_LANES);
++    for (int step = 0; step < 11; ++step) {
++        const uint4 qv = g4_s2_ld_cs_u4(&tile->qs[step][lane]);
++        uint16_t hb;
++        if (step < 10) {
++            const uint32_t dp = g4_s2_ld_cs_u32(&tile->d_pair[step >> 1][lane]);
++            hb = (step & 1) ? (uint16_t)(dp >> 16) : (uint16_t)(dp & 0xFFFFu);
++        } else {
++            hb = g4_s2_ld_cs_u16(&tile->d_10[lane]);
++        }
++        acc += g4_s2_dp4a(qv, __half2float(__ushort_as_half(hb)), qs, ds, b_off + step * T_LANES + lc);
+     }
+-    acc += g4_s2_dp4a(q_cur, __half2float(__ushort_as_half(g4_s2_ld_cs_u16(&tile->d_10[lane]))), qs, ds, b_off + 10 * T_LANES + lc);
+     return acc;
+ }
+ 
+@@ -1118,14 +1105,14 @@
+         const int4 (*qs)[2], const float2 * ds, const int lane) {
+     const int lc = lane & 7;
+     float acc = 0.0f;
+-#pragma unroll
++#pragma unroll 1
+     for (int p = 0; p < N_PAIRS; ++p) {
+-        const uint4    q0 = g4_s2_ld_cs_u4(&tile->qs[s0 + p * 2 + 0][lane]);
+-        const uint4    q1 = g4_s2_ld_cs_u4(&tile->qs[s0 + p * 2 + 1][lane]);
+         const uint32_t dp = g4_s2_ld_cs_u32(&tile->d_pair[(s0 >> 1) + p][lane]);
+         half2 hd; memcpy(&hd, &dp, 4);
+         const float2 fd = __half22float2(hd);
++        const uint4 q0 = g4_s2_ld_cs_u4(&tile->qs[s0 + p * 2 + 0][lane]);
+         acc += g4_s2_dp4a(q0, fd.x, qs, ds, (p * 2 + 0) * 8 + lc);
++        const uint4 q1 = g4_s2_ld_cs_u4(&tile->qs[s0 + p * 2 + 1][lane]);
+         acc += g4_s2_dp4a(q1, fd.y, qs, ds, (p * 2 + 1) * 8 + lc);
+     }
+     return acc;
+@@ -1501,12 +1488,12 @@
+                             }
+                         }
+                         const void * kb = s_fa.k_head_base + (size_t)(uint32_t)t * (size_t)s_fa.k_ts;
+-                        const void * vb = s_fa.v_head_base + (size_t)(uint32_t)t * (size_t)s_fa.v_ts;
+                         if constexpr (KV_IS_F16) {
+                             g4_fa_step_swa_1tok_f16(
+-                                (const half *)kb, (const half *)vb, lane, s_fa.kq_sc, mv,
++                                (const half *)kb, s_fa.v_head_base, s_fa.v_ts, t, lane, s_fa.kq_sc, mv,
+                                 s_u.fa.Q, m0, l0, o0, m1, l1, o1);
+                         } else {
++                            const void * vb = s_fa.v_head_base + (size_t)(uint32_t)t * (size_t)s_fa.v_ts;
+                             g4_fa_step_swa_1tok_q8_0(
+                                 (const g4_block_q8_0 *)kb, (const g4_block_q8_0 *)vb, lane, s_fa.kq_sc, mv,
+                                 s_u.fa.sub.q8q, m0, l0, o0, m1, l1, o1);
+@@ -1521,19 +1508,20 @@
+                     }
+                     __syncthreads();
+ 
+-                    float M0 = -INFINITY, L0 = 0.0f, M1 = -INFINITY, L1 = 0.0f;
++                    float M0 = -INFINITY, M1 = -INFINITY;
+ #pragma unroll 1
+                     for (int w = 0; w < 8; ++w) {
+                         M0 = fmaxf(M0, s_sum32[w]);
+                         M1 = fmaxf(M1, s_sum32[w + 16]);
+                     }
+-#pragma unroll 1
+-                    for (int w = 0; w < 8; ++w) {
+-                        if (s_sum32[w + 8]  > 0.0f) L0 += s_sum32[w + 8]  * __expf(s_sum32[w]      - M0);
+-                        if (s_sum32[w + 24] > 0.0f) L1 += s_sum32[w + 24] * __expf(s_sum32[w + 16] - M1);
+-                    }
+                     const int sp_idx = bx * 2;
+                     if (tid == 0) {
++                        float L0 = 0.0f, L1 = 0.0f;
++#pragma unroll 1
++                        for (int w = 0; w < 8; ++w) {
++                            if (s_sum32[w + 8]  > 0.0f) L0 += s_sum32[w + 8]  * __expf(s_sum32[w]      - M0);
++                            if (s_sum32[w + 24] > 0.0f) L1 += s_sum32[w + 24] * __expf(s_sum32[w + 16] - M1);
++                        }
+                         m.fa_m[sp_idx + 0] = M0; m.fa_m[sp_idx + 1] = M1;
+                         m.fa_l[sp_idx + 0] = L0; m.fa_l[sp_idx + 1] = L1;
+                     }
+@@ -2029,9 +2017,11 @@
+ #pragma unroll 1
+                     for (int rt = dd_idx * 8 + wid; rt < (G4_N_EMBD / 16); rt += dd_warps) {
+                         const G4Soa128Tile11 * tp = w_dd + (size_t)rt * 3;
+-                        float acc = g4_s2_dot11<2>(tp + 0, s_u.soa88.qs, s_u.soa88.ds, lane, 0);
+-                        acc      += g4_s2_dot11<2>(tp + 1, s_u.soa88.qs, s_u.soa88.ds, lane, 22);
+-                        acc      += g4_s2_dot11<2>(tp + 2, s_u.soa88.qs, s_u.soa88.ds, lane, 44);
++                        float acc = 0.0f;
++#pragma unroll 1
++                        for (int kt = 0; kt < 3; ++kt) {
++                            acc += g4_s2_dot11<2>(tp + kt, s_u.soa88.qs, s_u.soa88.ds, lane, kt * 22);
++                        }
+                         acc = g4_s2_subwarp_sum<2>(acc);
+                         if (lc == 0) {
+                             m.dense_down[rt * 16 + lr] = acc;
+@@ -2048,13 +2038,11 @@
+                     const int lr = lane >> 3, lc = lane & 7;
+                     const int is_up = wid >> 2;
+                     const int loc_w = wid & 3;
+-                    const G4Soa128Tile11 * gu_exps = (const G4Soa128Tile11 *)Lp->gate_up_exps;
+ #pragma unroll 1
+                     for (int task = mgu_idx; task < (G4_N_EXPERT_USED * (G4_N_FF_EXP / 16)); task += mgu_ctas) {
+                         const int k   = task / (G4_N_FF_EXP / 16);
+                         const int t16 = task % (G4_N_FF_EXP / 16);
+-                        const int eid = s_idx8[k];
+-                        const G4Soa128Tile11 * wp = gu_exps + (size_t)eid * 352 + (is_up ? 176 : 0) + t16 * 4 + loc_w;
++                        const G4Soa128Tile11 * wp = ((const G4Soa128Tile11 *)Lp->gate_up_exps) + (size_t)s_idx8[k] * 352 + (is_up ? 176 : 0) + t16 * 4 + loc_w;
+                         const float val = g4_s2_subwarp_sum<8>(g4_s2_dot11<8>(wp, s_u.soa88.qs, s_u.soa88.ds, lane));
+                         if (lc == 0) {
+                             s_sum32[is_up * 16 + loc_w * 4 + lr] = val;
+@@ -2173,13 +2161,12 @@
+                 __syncthreads();
+ 
+                 const int lr = lane >> 1, lc = lane & 1;
+-                const G4Soa128Tile11 * dn_exp = ((const G4Soa128Tile11 *)Lp->down_exps) + (size_t)s_u.md_soa.ids[wid] * (G4_N_EMBD / 16);
+-                const float exp_sw = s_u.md_soa.exp_sw[wid];
+ #pragma unroll 1
+                 for (int rt = bx; rt < (G4_N_EMBD / 16); rt += grid) {
++                    const G4Soa128Tile11 * dn_exp = ((const G4Soa128Tile11 *)Lp->down_exps) + (size_t)s_u.md_soa.ids[wid] * (G4_N_EMBD / 16);
+                     const float val = g4_s2_subwarp_sum<2>(g4_s2_dot11<2>(dn_exp + rt, s_u.md_soa.qs[wid], s_u.md_soa.ds[wid], lane));
+                     if (lc == 0) {
+-                        s_u.md_soa.red[wid][lr] = val * exp_sw;
++                        s_u.md_soa.red[wid][lr] = val * s_u.md_soa.exp_sw[wid];
+                     }
+                     __syncthreads();
+                     if (tid < 16) {
+@@ -2207,8 +2194,6 @@
+                 const int grp   = tid >> 7;
+                 const int exp_k = (tid >> 4) & 7;
+                 const int sl    = tid & 15;
+-                const g4_block_q4_0 * dn_exp_base = Lp->down_exps + (size_t)s_u.md.ids[exp_k] * G4_N_EMBD * G4_NB_FF_EXP;
+-                const float exp_sw = s_u.md.exp_scale[exp_k] * s_u.md.w[exp_k];
+ 
+                 const uint32_t stride_rows = (uint32_t)grid * 2u;
+                 int slot = 0;
+@@ -2216,10 +2201,11 @@
+                 for (uint32_t row0 = (uint32_t)bx * 2u; row0 < (uint32_t)G4_N_EMBD; row0 += stride_rows) {
+                     const uint32_t row = row0 + (uint32_t)grp;
+                     if (row < (uint32_t)G4_N_EMBD) {
++                        const g4_block_q4_0 * dn_exp_base = Lp->down_exps + (size_t)s_u.md.ids[exp_k] * G4_N_EMBD * G4_NB_FF_EXP;
+                         const float val = g4_subwarp16_dot_q4_0_smem_db<G4_NB_FF_EXP>(
+                             dn_exp_base + (size_t)row * G4_NB_FF_EXP, s_u.md.moe_q8[exp_k], sl);
+                         if (sl == 0) {
+-                            s_u.md.red[slot][grp][exp_k] = val * exp_sw;
++                            s_u.md.red[slot][grp][exp_k] = val * (s_u.md.exp_scale[exp_k] * s_u.md.w[exp_k]);
+                         }
+                     }
+                     __syncthreads();
+@@ -2310,51 +2296,40 @@
+         }
+         __syncthreads();
+ 
+-        float * d_logits           = tail.d_logits;
+-        const float softcap        = tail.softcap;
+-        const float inv_softcap    = (softcap > 0.0f) ? (1.0f / softcap) : 0.0f;
+-
+         float   best_v = -INFINITY;
+         int32_t best_i = INT32_MAX;
+ 
+         if constexpr (USE_SOA128) {
++            if (tid == 0) {
++                constexpr int n_rt = G4_VOCAB / 4;
++                const int p        = bx % 12;
++                const int b_in_p   = bx / 12;
++                const int n_b_in_p = (grid - 1 - p) / 12 + 1;
++                s_idx8[0] = (n_rt * p) / 12 + b_in_p * 8;
++                s_idx8[1] = (n_rt * (p + 1)) / 12;
++                s_idx8[2] = n_b_in_p * 8;
++                s_sum32[16] = (tail.softcap > 0.0f) ? (1.0f / tail.softcap) : 0.0f;
++            }
+             g4_s2_load_q8_smem(m.attn_in_q8, s_u.soa88.qs, s_u.soa88.ds, G4_NB_EMBD);
+             __syncthreads();
+ 
+-            const G4Soa128Tile11 * lm_t = (const G4Soa128Tile11 *)tail.lm_head;
+-            constexpr int n_rt = G4_VOCAB / 4;
+-            const int p        = bx % 12;
+-            const int b_in_p   = bx / 12;
+-            const int n_b_in_p = (grid - 1 - p) / 12 + 1;
+-            const int p_start  = (n_rt * p) / 12;
+-            const int p_end    = (n_rt * (p + 1)) / 12;
+             const int lr = lane >> 3, lc = lane & 7;
+-            const bool mono_only = (tail.d_top1_id != nullptr && tail.logits_needed == 0);
+-
+-            if (mono_only) {
+ #pragma unroll 1
+-                for (int rt = p_start + b_in_p * 8 + wid; rt < p_end; rt += n_b_in_p * 8) {
+-                    const float raw = g4_s2_subwarp_sum<8>(g4_s2_dot11<8>(lm_t + rt, s_u.soa88.qs, s_u.soa88.ds, lane));
+-                    if (lc == 0) {
+-                        const int row = rt * 4 + lr;
+-                        if (raw > best_v || (raw == best_v && row < best_i)) {
+-                            best_v = raw;
+-                            best_i = row;
+-                        }
++            for (int rt = s_idx8[0] + wid; rt < s_idx8[1]; rt += s_idx8[2]) {
++                const float raw = g4_s2_subwarp_sum<8>(g4_s2_dot11<8>(
++                    ((const G4Soa128Tile11 *)tail.lm_head) + rt, s_u.soa88.qs, s_u.soa88.ds, lane));
++                if (lc == 0) {
++                    const int row = rt * 4 + lr;
++                    const bool mono_only = (tail.d_top1_id != nullptr && tail.logits_needed == 0);
++                    const float val = mono_only
++                        ? raw
++                        : ((tail.softcap > 0.0f) ? (tail.softcap * tanhf(raw * s_sum32[16])) : raw);
++                    if (!mono_only) {
++                        tail.d_logits[row] = val;
+                     }
+-                }
+-            } else {
+-#pragma unroll 1
+-                for (int rt = p_start + b_in_p * 8 + wid; rt < p_end; rt += n_b_in_p * 8) {
+-                    const float raw = g4_s2_subwarp_sum<8>(g4_s2_dot11<8>(lm_t + rt, s_u.soa88.qs, s_u.soa88.ds, lane));
+-                    if (lc == 0) {
+-                        const int row = rt * 4 + lr;
+-                        const float sc = (softcap > 0.0f) ? (softcap * tanhf(raw * inv_softcap)) : raw;
+-                        d_logits[row] = sc;
+-                        if (sc > best_v || (sc == best_v && row < best_i)) {
+-                            best_v = sc;
+-                            best_i = row;
+-                        }
++                    if (val > best_v || (val == best_v && row < best_i)) {
++                        best_v = val;
++                        best_i = row;
+                     }
+                 }
+             }
+@@ -2369,15 +2344,14 @@
+             const int hw_id   = bx * 16 + (tid >> 4);
+             const int sl      = tid & 15;
+             const int tot_hws = grid * 16;
+-            const g4_block_q4_0 * lm_w = tail.lm_head;
+ 
+ #pragma unroll 1
+             for (int row = hw_id; row < G4_VOCAB; row += tot_hws) {
+                 const float raw = g4_subwarp16_dot_q4_0_smem_db<G4_NB_EMBD>(
+-                    lm_w + (size_t)row * G4_NB_EMBD, s_u.p12.q8, sl);
++                    tail.lm_head + (size_t)row * G4_NB_EMBD, s_u.p12.q8, sl);
+                 if (sl == 0) {
+-                    const float sc = (softcap > 0.0f) ? (softcap * tanhf(raw * inv_softcap)) : raw;
+-                    d_logits[row] = sc;
++                    const float sc = (tail.softcap > 0.0f) ? (tail.softcap * tanhf(raw / tail.softcap)) : raw;
++                    tail.d_logits[row] = sc;
+                     if (sc > best_v || (sc == best_v && row < best_i)) {
+                         best_v = sc;
+                         best_i = row;
+@@ -3570,6 +3544,46 @@
+     return acc;
+ }
+ 
++template <int T_LANES, int HALF, typename SM>
++static __device__ __forceinline__ float g4_v11_dot11_half(
++        const G4Soa128Tile11 * __restrict__ tile, const SM & smem, const int lane, const int blk_off = 0) {
++    const int lc = lane & (T_LANES - 1);
++    float acc = 0.0f;
++    if constexpr (HALF == 0) {
++        uint4    q_cur = g4_v11_ld_cs_u4(&tile->qs[0][lane]);
++        uint32_t dp    = g4_v11_ld_cs_u32(&tile->d_pair[0][lane]);
++#pragma unroll 1
++        for (int pair = 0; pair < 3; ++pair) {
++            const uint4 q_nxt = g4_v11_ld_cs_u4(&tile->qs[pair * 2 + 1][lane]);
++            half2 hd; memcpy(&hd, &dp, 4);
++            const float2 fd = __half22float2(hd);
++            const int b0 = blk_off + (pair * 2) * T_LANES + lc;
++            acc += g4_v11_dp4a(q_cur, fd.x, smem, b0);
++            if (pair < 2) {
++                q_cur = g4_v11_ld_cs_u4(&tile->qs[pair * 2 + 2][lane]);
++                dp    = g4_v11_ld_cs_u32(&tile->d_pair[pair + 1][lane]);
++            }
++            acc += g4_v11_dp4a(q_nxt, fd.y, smem, b0 + T_LANES);
++        }
++    } else {
++        uint4    q_cur = g4_v11_ld_cs_u4(&tile->qs[6][lane]);
++        uint32_t dp    = g4_v11_ld_cs_u32(&tile->d_pair[3][lane]);
++#pragma unroll 1
++        for (int pair = 3; pair < 5; ++pair) {
++            const uint4 q_nxt = g4_v11_ld_cs_u4(&tile->qs[pair * 2 + 1][lane]);
++            half2 hd; memcpy(&hd, &dp, 4);
++            const float2 fd = __half22float2(hd);
++            const int b0 = blk_off + (pair * 2) * T_LANES + lc;
++            acc += g4_v11_dp4a(q_cur, fd.x, smem, b0);
++            q_cur = g4_v11_ld_cs_u4(&tile->qs[pair * 2 + 2][lane]);
++            if (pair < 4) dp = g4_v11_ld_cs_u32(&tile->d_pair[pair + 1][lane]);
++            acc += g4_v11_dp4a(q_nxt, fd.y, smem, b0 + T_LANES);
++        }
++        acc += g4_v11_dp4a(q_cur, __half2float(__ushort_as_half(g4_v11_ld_cs_u16(&tile->d_10[lane]))), smem, blk_off + 10 * T_LANES + lc);
++    }
++    return acc;
++}
++
+ template <int T_LANES>
+ static __device__ __forceinline__ float g4_v11_subwarp_sum(float v) {
+ #pragma unroll
+@@ -3962,6 +3976,173 @@
+ #endif
+ }
+ 
++// Wave 5 P16 Stage-1 V12: 392-CTA K-split=2 Router(128) + DGU(264) (<=40 regs, 0 spills, 2x DGU concurrency!)
++__launch_bounds__(256, ORION_G4_S1V9_MIN_BLKS)
++static __global__ void k_g4_s1v12_p1_router_dgu_ks2(
++        __grid_constant__ const G4Stage1LayerParams L,
++        __grid_constant__ const G4Stage1Scratch m) {
++#if ORION_G4_MEGA_DEVICE_ENABLED
++    const int tid = threadIdx.x, bx = blockIdx.x, lane = tid & 31, wid = tid >> 5;
++    __shared__ G4V11Q8Smem88 smem;
++    __shared__ float s_buf[32];
++    if (bx < 128) {
++        const float4 * x4 = reinterpret_cast<const float4 *>(m.router_inp);
++        const float4 * wr = reinterpret_cast<const float4 *>(L.ffn_gate_inp) + (size_t)bx * G4_N_EMBD_4;
++        float sum = 0.0f;
++#pragma unroll 1
++        for (int i = tid; i < G4_N_EMBD_4; i += 256) {
++            const float4 a = g4_v11_ld_cs_f4(wr + i);
++            const float4 b = __ldg(x4 + i);
++            sum += a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
++        }
++        sum = g4_warp_reduce_sum(sum);
++        if (lane == 0) s_buf[wid] = sum;
++        __syncthreads();
++        if (wid == 0) {
++            float t = g4_warp_reduce_sum((lane < 8) ? s_buf[lane] : 0.0f);
++            if (lane == 0) {
++                m.router_logits[bx] = t;
++                s_buf[0] = (g4_atom_add_acq_rel_gpu_u32(m.router_done, 1u) == 127u) ? 1.0f : 0.0f;
++                if (s_buf[0] > 0.5f) *m.router_done = 0u;
++            }
++        }
++        __syncthreads();
++        if (s_buf[0] > 0.5f && wid == 0) {
++            g4_router_128_topk8_softmax_warp(
++                g4_ld_cg_f32(m.router_logits + lane),
++                g4_ld_cg_f32(m.router_logits + lane + 32),
++                g4_ld_cg_f32(m.router_logits + lane + 64),
++                g4_ld_cg_f32(m.router_logits + lane + 96),
++                L.down_exps_s, m.ids, m.weights, m.exp_scales, L.moe_norm_min);
++        }
++    } else {
++        const int dgu_idx = bx - 128; // 0..263 (2 tiles = 8 rows each)
++        g4_v11_load_q8_ldg(m.cur_mlp_q8, smem, G4_NB_EMBD);
++        __syncthreads();
++        const int is_up = wid >> 2;
++        const int h     = (wid >> 1) & 1;
++        const int t2    = wid & 1;
++        const int rt    = dgu_idx * 2 + t2;
++        const G4Soa128Tile11 * wp = reinterpret_cast<const G4Soa128Tile11 *>(is_up ? L.ffn_up : L.ffn_gate) + rt;
++        const float val = g4_v11_subwarp_sum<8>(
++            h == 0 ? g4_v11_dot11_half<8, 0>(wp, smem, lane)
++                   : g4_v11_dot11_half<8, 1>(wp, smem, lane));
++        if ((lane & 7) == 0) s_buf[(is_up * 2 + h) * 8 + t2 * 4 + (lane >> 3)] = val;
++        __syncthreads();
++        if (tid < 8) {
++            const float g = s_buf[0 + tid] + s_buf[8 + tid];
++            const float u = s_buf[16 + tid] + s_buf[24 + tid];
++            m.dense_glu[dgu_idx * 8 + tid] = u * g4_gelu_single(g);
++        }
++    }
++#else
++    GGML_UNUSED(L); GGML_UNUSED(m);
++#endif
++}
++
++// Wave 5 P16 Stage-1 V12: 242-CTA x 512-thr (16-warp) MGU(gate||up inline Q8_1) + DD(K-split=2) (<=40 regs, 0 spills!)
++__launch_bounds__(512, 3)
++static __global__ void k_g4_s1v12_p2_mgu_dd_512(
++        __grid_constant__ const G4Stage1LayerParams L,
++        __grid_constant__ const G4Stage1Scratch m) {
++#if ORION_G4_MEGA_DEVICE_ENABLED
++    const int tid = threadIdx.x, bx = blockIdx.x, lane = tid & 31, wid = tid >> 5;
++    __shared__ G4V11Q8Smem88 smem;
++    __shared__ float s_tmp[128];
++    __shared__ float s_glu[32];
++    if (bx < 176) {
++        g4_v11_load_q8_ldg(m.cur_moe_q8, smem, G4_NB_EMBD);
++        __syncthreads();
++        const int k = bx / 22, rb = bx - k * 22;
++        const int eid = __ldg(m.ids + k);
++        const G4Soa128Tile11 * base = reinterpret_cast<const G4Soa128Tile11 *>(L.gate_up_exps) + (size_t)eid * 352;
++        const int is_up = wid >> 3, w8 = wid & 7;
++        const int rt = rb * 8 + w8;
++        const float val = g4_v11_subwarp_sum<8>(g4_v11_dot11<8>(base + (is_up ? 176 : 0) + rt, smem, lane));
++        if (!is_up && (lane & 7) == 0) s_tmp[w8 * 4 + (lane >> 3)] = val;
++        __syncthreads();
++        if (is_up && (lane & 7) == 0) {
++            const int r32 = w8 * 4 + (lane >> 3);
++            s_glu[r32] = val * g4_gelu_single(s_tmp[r32]);
++        }
++        __syncthreads();
++        if (wid == 0) g4_warp_quantize_q8_1_one(s_glu[lane], m.moe_glu_q8 + k * 22 + rb, lane);
++    } else {
++        const int d = bx - 176, kt = d / 22, cb = d - kt * 22;
++        if (wid < 8) {
++            g4_v11_quant_f32_smem_ldg(m.dense_glu + kt * G4_N_FF_EXP, smem, G4_NB_FF_EXP, wid, lane);
++        }
++        __syncthreads();
++        const int h = wid >> 3, w8 = wid & 7;
++        const int rt = cb * 8 + w8, lr = lane >> 1, lc = lane & 1;
++        const G4Soa128Tile11 * dd_soa = reinterpret_cast<const G4Soa128Tile11 *>(L.ffn_down) + (size_t)rt * 3 + kt;
++        const float acc = g4_v11_subwarp_sum<2>(
++            h == 0 ? g4_v11_dot11_half<2, 0>(dd_soa, smem, lane)
++                   : g4_v11_dot11_half<2, 1>(dd_soa, smem, lane));
++        if (h == 0 && lc == 0) s_tmp[w8 * 16 + lr] = acc;
++        __syncthreads();
++        if (h == 1 && lc == 0) {
++            m.dd_part[(size_t)kt * G4_N_EMBD + rt * 16 + lr] = acc + s_tmp[w8 * 16 + lr];
++        }
++    }
++#else
++    GGML_UNUSED(L); GGML_UNUSED(m);
++#endif
++}
++
++// Wave 5 P16 Stage-1 V12: 176-CTA x 512-thr (16-warp = 8 experts x 2 K-split) SMEM-reduced MoE Down (<=40 regs, 0 spills!)
++__launch_bounds__(512, 3)
++static __global__ void k_g4_s1v12_p3_smem8_512(
++        __grid_constant__ const G4Stage1LayerParams L,
++        __grid_constant__ const G4Stage1Scratch m) {
++#if ORION_G4_MEGA_DEVICE_ENABLED
++    __shared__ G4V11Q8Smem176 smem;
++    __shared__ float   s_red[16][16];
++    __shared__ int32_t s_ids[8];
++    __shared__ float   s_esw[8];
++    const int tid = threadIdx.x, bx = blockIdx.x, lane = tid & 31, wid = tid >> 5;
++    g4_v11_load_q8_ldg(m.moe_glu_q8, smem, G4_N_EXPERT_USED * G4_NB_FF_EXP);
++    if (tid < G4_N_EXPERT_USED) {
++        s_ids[tid] = __ldg(m.ids + tid);
++        s_esw[tid] = __ldg(m.exp_scales + tid) * __ldg(m.weights + tid);
++    }
++    __syncthreads();
++
++    const int k = wid & 7, h = wid >> 3;
++    const int eid = s_ids[k];
++    const float esw = s_esw[k];
++    const int lr = lane >> 1, lc = lane & 1;
++    const G4Soa128Tile11 * de_soa = reinterpret_cast<const G4Soa128Tile11 *>(L.down_exps) + (size_t)eid * 176 + bx;
++    const float acc = g4_v11_subwarp_sum<2>(
++        h == 0 ? g4_v11_dot11_half<2, 0>(de_soa, smem, lane, k * G4_NB_FF_EXP)
++               : g4_v11_dot11_half<2, 1>(de_soa, smem, lane, k * G4_NB_FF_EXP));
++    if (lc == 0) s_red[wid][lr] = acc * esw;
++    __syncthreads();
++
++    if (tid < 16) {
++        const int row = bx * 16 + tid;
++        float mo = 0.0f;
++#pragma unroll
++        for (int i = 0; i < 16; ++i) mo += s_red[i][tid];
++        const float dv = __ldg(m.dd_part + row) + __ldg(m.dd_part + G4_N_EMBD + row) + __ldg(m.dd_part + 2 * G4_N_EMBD + row);
++        m.moe_out[row]    = mo;
++        m.dense_down[row] = dv;
++        float sm = mo * mo, sd = dv * dv;
++#pragma unroll
++        for (int o = 8; o > 0; o >>= 1) {
++            sm += __shfl_xor_sync(0xFFFFu, sm, o);
++            sd += __shfl_xor_sync(0xFFFFu, sd, o);
++        }
++        if (tid == 0) {
++            m.ss_mo_part_176[bx] = sm;
++            m.ss_dd_part[bx]     = sd;
++        }
++    }
++#else
++    GGML_UNUSED(L); GGML_UNUSED(m);
++#endif
++}
++
+ // Wave 4A Stage-1 V12: 2-barrier 11-CTA P4 Epilogue (reads 22 KB dense_down+moe_out + ss_part[176]!)
+ __launch_bounds__(256, ORION_G4_S1V9_MIN_BLKS)
+ static __global__ void k_g4_s1v12_p4_epil_2bar_coop(
+@@ -4076,6 +4257,14 @@
+     return disabled;
+ }
+ 
++static bool g4_mega_w5_disabled() {
++    static const bool disabled = []() {
++        const char * e = std::getenv("ORION_DISABLE_G4_W5");
++        return e != nullptr && e[0] != '\0' && e[0] != '0';
++    }();
++    return disabled;
++}
++
+ static bool g4_mega_s2_soa128_disabled() {
+     static const bool disabled = []() {
+         const char * e = std::getenv("ORION_DISABLE_G4_S2_SOA128");
+@@ -6284,25 +6473,39 @@
+         } else {
+             k_g4_s1v9_p0_trinorm<<<26, 256, 0, stream>>>(params_arg, scratch_arg);
+         }
+-        k_g4_s1v11_p1_router_dgu<<<260, 256, 0, stream>>>(params_arg, scratch_arg);
+-        k_g4_s1v11_p2_mgu_dd<<<242, 256, 0, stream>>>(params_arg, scratch_arg);
+-        if (use_v12) {
+-            k_g4_s1v12_p3_smem8<<<176, 256, 0, stream>>>(params_arg, scratch_arg);
++        const int nsm = ggml_cuda_info().devices[cuda_ctx->device].nsm;
++        // Wave 5 P16 wide-GPU decode kernels (ks2/512t): empirically +7.7%..+18.5% on 188-SM Blackwell
++        // (removing wave starvation), while 82-SM GPUs (RTX 3090 / RTX PRO 4500) stay on 256t baseline (-1.1% avoided).
++        const bool use_w5 = use_v12 && !g4_mega_w5_disabled() && nsm >= 120;
++        if (use_w5) {
++            k_g4_s1v12_p1_router_dgu_ks2<<<392, 256, 0, stream>>>(params_arg, scratch_arg);
++            k_g4_s1v12_p2_mgu_dd_512<<<242, 512, 0, stream>>>(params_arg, scratch_arg);
++            k_g4_s1v12_p3_smem8_512<<<176, 512, 0, stream>>>(params_arg, scratch_arg);
+             void * args[] = { (void *)&params_arg, (void *)&scratch_arg };
+             CUDA_CHECK(cudaLaunchCooperativeKernel(
+                 (const void *)k_g4_s1v12_p4_epil_2bar_coop, dim3(11u), dim3(256u),
+                 args, 0, stream));
+         } else {
+-            k_g4_s1v11_p3_moe_down<<<176, 256, 0, stream>>>(params_arg, scratch_arg);
+-            if (st->epil_coop_ok) {
++            k_g4_s1v11_p1_router_dgu<<<260, 256, 0, stream>>>(params_arg, scratch_arg);
++            k_g4_s1v11_p2_mgu_dd<<<242, 256, 0, stream>>>(params_arg, scratch_arg);
++            if (use_v12) {
++                k_g4_s1v12_p3_smem8<<<176, 256, 0, stream>>>(params_arg, scratch_arg);
+                 void * args[] = { (void *)&params_arg, (void *)&scratch_arg };
+                 CUDA_CHECK(cudaLaunchCooperativeKernel(
+-                    (const void *)k_g4_s1v11_p4_epil_coop, dim3(11u), dim3(256u),
++                    (const void *)k_g4_s1v12_p4_epil_2bar_coop, dim3(11u), dim3(256u),
+                     args, 0, stream));
+             } else {
+-                k_g4_s1v11_p4_epil_a<<<11, 256, 0, stream>>>(params_arg, scratch_arg);
+-                k_g4_s1v9_p4_epil_b<<<11, 256, 0, stream>>>(params_arg, scratch_arg);
+-                k_g4_s1v9_p4_epil_c<<<11, 256, 0, stream>>>(params_arg, scratch_arg);
++                k_g4_s1v11_p3_moe_down<<<176, 256, 0, stream>>>(params_arg, scratch_arg);
++                if (st->epil_coop_ok) {
++                    void * args[] = { (void *)&params_arg, (void *)&scratch_arg };
++                    CUDA_CHECK(cudaLaunchCooperativeKernel(
++                        (const void *)k_g4_s1v11_p4_epil_coop, dim3(11u), dim3(256u),
++                        args, 0, stream));
++                } else {
++                    k_g4_s1v11_p4_epil_a<<<11, 256, 0, stream>>>(params_arg, scratch_arg);
++                    k_g4_s1v9_p4_epil_b<<<11, 256, 0, stream>>>(params_arg, scratch_arg);
++                    k_g4_s1v9_p4_epil_c<<<11, 256, 0, stream>>>(params_arg, scratch_arg);
++                }
+             }
+         }
+     } else if (s1_mode == 0 && st->s1_wq_grid >= 11 && !it->second.p0_inplace) {

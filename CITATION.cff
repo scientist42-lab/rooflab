@@ -1,0 +1,26 @@
+cff-version: 1.2.0
+title: "rooflab"
+message: "If you use rooflab, its physical roofline models, or benchmark artifacts in your research, please cite this repository."
+type: software
+authors:
+  - name: "scientist42-lab"
+repository-code: "https://github.com/scientist42-lab/rooflab"
+url: "https://github.com/scientist42-lab/rooflab"
+license: MIT
+version: 0.4.1
+abstract: >-
+  rooflab is a zero-dependency hardware roofline, GGUF weight-space inspection,
+  3-stage MoE-aware parity gating, paired AB/BA statistical certification, and
+  falsifiable local LLM optimization toolkit spanning CUDA, AMD UMA, Apple Metal,
+  and CPU backends.
+keywords:
+  - llm
+  - inference
+  - roofline
+  - benchmarking
+  - llama-cpp
+  - vllm
+  - sglang
+  - speculative-decoding
+  - moe
+  - gguf

@@ -1,0 +1,204 @@
+{
+  "tag": "w34b_plus_3p",
+  "model_key": "gemma4_26b",
+  "display_name": "Gemma-4-26B",
+  "hf_repo": "unsloth/gemma-4-26B-A4B-it-qat-GGUF",
+  "gguf_file": "gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf",
+  "gguf_size_gib": 13.27,
+  "download_s": 16.3,
+  "total_elapsed_s": 618.54,
+  "applied_stack_commits": [
+    "c354751 apply_11_wave4d_qwen_gdn_superfusion",
+    "fdfdeb1 apply_09_wave4a_lfm25_g4_megakernel",
+    "1685cdc reapply_10_wave4c_inkling_superfusion",
+    "a22e4e7 wave34b_live"
+  ],
+  "gpu": {
+    "name": "NVIDIA GeForce RTX 4090",
+    "vram_total_mib": 24564.0,
+    "vram_used_mib": 1.0,
+    "temp_c": 47.0,
+    "power_w": 109.35,
+    "sm_mhz": 2685.0,
+    "mem_mhz": 10251.0,
+    "compute_cap": "8.9"
+  },
+  "full_vocab_kld": {
+    "f16": {
+      "stock_ub256_vs_ub1_floor": {
+        "ppl_cand": 1256.189544,
+        "ppl_base": 781.229659,
+        "ppl_corr_pct": 97.72,
+        "kld_mean": 0.086334,
+        "kld_se": 0.012709,
+        "kld_max": 1.809536,
+        "kld_median": 0.024652,
+        "rms_dp_pct": 6.183,
+        "same_top1_pct": 89.804,
+        "has_nan": false
+      },
+      "orion_vs_stock_decode_ub1": {
+        "ppl_cand": 1109.636337,
+        "ppl_base": 781.229659,
+        "ppl_corr_pct": 98.0,
+        "kld_mean": 0.043175,
+        "kld_se": 0.010315,
+        "kld_max": 2.052845,
+        "kld_median": 0.006908,
+        "rms_dp_pct": 3.494,
+        "same_top1_pct": 94.118,
+        "has_nan": false
+      },
+      "orion_vs_stock_prefill_ub256": {
+        "ppl_cand": 1285.412391,
+        "ppl_base": 913.985111,
+        "ppl_corr_pct": 97.61,
+        "kld_mean": 0.059394,
+        "kld_se": 0.014082,
+        "kld_max": 2.642229,
+        "kld_median": 0.006164,
+        "rms_dp_pct": 2.68,
+        "same_top1_pct": 91.765,
+        "has_nan": false
+      }
+    },
+    "q8_0": {
+      "stock_ub256_vs_ub1_floor": {
+        "ppl_cand": 1129.814193,
+        "ppl_base": 812.747677,
+        "ppl_corr_pct": 97.85,
+        "kld_mean": 0.048612,
+        "kld_se": 0.009894,
+        "kld_max": 1.881129,
+        "kld_median": 0.006932,
+        "rms_dp_pct": 5.102,
+        "same_top1_pct": 92.549,
+        "has_nan": false
+      },
+      "orion_vs_stock_decode_ub1": {
+        "ppl_cand": 1281.60801,
+        "ppl_base": 812.747677,
+        "ppl_corr_pct": 97.65,
+        "kld_mean": 0.087667,
+        "kld_se": 0.010542,
+        "kld_max": 1.329632,
+        "kld_median": 0.024655,
+        "rms_dp_pct": 6.99,
+        "same_top1_pct": 90.98,
+        "has_nan": false
+      },
+      "orion_vs_stock_prefill_ub256": {
+        "ppl_cand": 1225.6674,
+        "ppl_base": 826.779469,
+        "ppl_corr_pct": 97.74,
+        "kld_mean": 0.067296,
+        "kld_se": 0.00765,
+        "kld_max": 1.122695,
+        "kld_median": 0.020192,
+        "rms_dp_pct": 6.205,
+        "same_top1_pct": 92.549,
+        "has_nan": false
+      }
+    }
+  },
+  "quality_564": {
+    "kv_mode": "q8_0",
+    "budget_truncated": false,
+    "arm_meta": {
+      "stock": {
+        "elapsed_s": 305.37,
+        "active_np": 8,
+        "nan_count": 0,
+        "vmswap_kb": 0,
+        "gpu": {
+          "name": "NVIDIA GeForce RTX 4090",
+          "vram_total_mib": 24564.0,
+          "vram_used_mib": 15626.0,
+          "temp_c": 52.0,
+          "power_w": 192.95,
+          "sm_mhz": 2685.0,
+          "mem_mhz": 10251.0,
+          "compute_cap": "8.9"
+        }
+      },
+      "orion": {
+        "elapsed_s": 219.59,
+        "active_np": 8,
+        "nan_count": 0,
+        "vmswap_kb": 0,
+        "gpu": {
+          "name": "NVIDIA GeForce RTX 4090",
+          "vram_total_mib": 24564.0,
+          "vram_used_mib": 16052.0,
+          "temp_c": 50.0,
+          "power_w": 187.65,
+          "sm_mhz": 2685.0,
+          "mem_mhz": 10251.0,
+          "compute_cap": "8.9"
+        }
+      }
+    },
+    "benchmarks": {
+      "gsm8k": {
+        "n": 100,
+        "stock_correct": 94,
+        "orion_correct": 94,
+        "stock_acc_pct": 94.0,
+        "orion_acc_pct": 94.0,
+        "delta_acc_pct": 0.0,
+        "exact_text_match": "34/100",
+        "exact_verdict_match": "98/100",
+        "stock_mean_tps": 55.76,
+        "orion_mean_tps": 81.67
+      },
+      "humaneval": {
+        "n": 164,
+        "stock_correct": 147,
+        "orion_correct": 150,
+        "stock_acc_pct": 89.63,
+        "orion_acc_pct": 91.46,
+        "delta_acc_pct": 1.83,
+        "exact_text_match": "123/164",
+        "exact_verdict_match": "161/164",
+        "stock_mean_tps": 51.96,
+        "orion_mean_tps": 75.19
+      },
+      "mmlu": {
+        "n": 200,
+        "stock_correct": 154,
+        "orion_correct": 153,
+        "stock_acc_pct": 77.0,
+        "orion_acc_pct": 76.5,
+        "delta_acc_pct": -0.5,
+        "exact_text_match": "195/200",
+        "exact_verdict_match": "197/200",
+        "stock_mean_tps": 53.89,
+        "orion_mean_tps": 71.23
+      },
+      "scibench": {
+        "n": 100,
+        "stock_correct": 17,
+        "orion_correct": 19,
+        "stock_acc_pct": 17.0,
+        "orion_acc_pct": 19.0,
+        "delta_acc_pct": 2.0,
+        "exact_text_match": "10/100",
+        "exact_verdict_match": "88/100",
+        "stock_mean_tps": 59.48,
+        "orion_mean_tps": 91.53
+      }
+    },
+    "overall": {
+      "total_prompts": 564,
+      "stock_correct": 412,
+      "orion_correct": 416,
+      "stock_acc_pct": 73.05,
+      "orion_acc_pct": 73.76,
+      "delta_acc_pct": 0.71,
+      "exact_text_match": "362/564",
+      "exact_verdict_match": "544/564",
+      "total_nan_count": 0
+    }
+  },
+  "vmswap_kb": 0
+}

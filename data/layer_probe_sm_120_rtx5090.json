@@ -1,0 +1,775 @@
+{
+  "schema_version": "1.0.0",
+  "ok": true,
+  "probe_vector": {
+    "gpu_name": "NVIDIA GeForce RTX 5090",
+    "cc_major": 12,
+    "cc_minor": 0,
+    "sm_count": 170,
+    "alpha_fma_vs_add_shfl": 1.0603,
+    "max_co_resident_blocks": 2040,
+    "L1_bw_gbps": 2225.98,
+    "L1_cliff_mb": 0.125,
+    "L2_cliff_mb": 105.929,
+    "L2_bw_gbps": 6934.73,
+    "cuda_graph_us_per_node": 0.6301,
+    "cuda_graph_launch_overhead_us": 1.548,
+    "atomic_grid_barrier_us": 0.8723,
+    "threadfence_us": 0.18835,
+    "vram_stream_gbps": 1671.2,
+    "vram_stream_ldg_gbps": 1665.73,
+    "vram_stream_ldcs_gbps": 1665.73,
+    "pcie_d2h_gbps": 56.35,
+    "pcie_h2d_gbps": 56.33,
+    "pcie_logits_1mb_d2h_us": 20.35,
+    "measured_sm_ghz": 2.9616,
+    "l2_hw_mb": 96.0,
+    "barrier_safe_grid": 170,
+    "barrier_max_blocks_per_sm": 12,
+    "barrier_timed_out": false
+  },
+  "cache_paths": {
+    "ldg_l1_l2": {
+      "peak_gbps": 2225.98,
+      "cliff_mb": 0.125,
+      "stream_gbps": 1665.73
+    },
+    "ldcg_l2_only": {
+      "peak_gbps": 6934.73,
+      "cliff_mb": 105.929,
+      "stream_gbps": 1671.2
+    },
+    "ldcs_streaming": {
+      "stream_gbps": 1665.73,
+      "ws_2mb_gbps": 15169.27
+    }
+  },
+  "occupancy_matrix": [
+    {
+      "profile": "low_reg",
+      "regs": 12,
+      "local_bytes": 0,
+      "smem_bytes": 0,
+      "blocks_per_sm_128": 12,
+      "blocks_per_sm_256": 6,
+      "grid_blocks_128": 2040,
+      "grid_blocks_256": 1020
+    },
+    {
+      "profile": "low_reg",
+      "regs": 12,
+      "local_bytes": 0,
+      "smem_bytes": 16384,
+      "blocks_per_sm_128": 5,
+      "blocks_per_sm_256": 5,
+      "grid_blocks_128": 850,
+      "grid_blocks_256": 850
+    },
+    {
+      "profile": "low_reg",
+      "regs": 12,
+      "local_bytes": 0,
+      "smem_bytes": 32768,
+      "blocks_per_sm_128": 3,
+      "blocks_per_sm_256": 3,
+      "grid_blocks_128": 510,
+      "grid_blocks_256": 510
+    },
+    {
+      "profile": "low_reg",
+      "regs": 12,
+      "local_bytes": 0,
+      "smem_bytes": 49152,
+      "blocks_per_sm_128": 2,
+      "blocks_per_sm_256": 2,
+      "grid_blocks_128": 340,
+      "grid_blocks_256": 340
+    },
+    {
+      "profile": "low_reg",
+      "regs": 12,
+      "local_bytes": 0,
+      "smem_bytes": 65536,
+      "blocks_per_sm_128": 1,
+      "blocks_per_sm_256": 1,
+      "grid_blocks_128": 170,
+      "grid_blocks_256": 170
+    },
+    {
+      "profile": "med_reg",
+      "regs": 40,
+      "local_bytes": 0,
+      "smem_bytes": 0,
+      "blocks_per_sm_128": 12,
+      "blocks_per_sm_256": 6,
+      "grid_blocks_128": 2040,
+      "grid_blocks_256": 1020
+    },
+    {
+      "profile": "med_reg",
+      "regs": 40,
+      "local_bytes": 0,
+      "smem_bytes": 16384,
+      "blocks_per_sm_128": 5,
+      "blocks_per_sm_256": 5,
+      "grid_blocks_128": 850,
+      "grid_blocks_256": 850
+    },
+    {
+      "profile": "med_reg",
+      "regs": 40,
+      "local_bytes": 0,
+      "smem_bytes": 32768,
+      "blocks_per_sm_128": 3,
+      "blocks_per_sm_256": 3,
+      "grid_blocks_128": 510,
+      "grid_blocks_256": 510
+    },
+    {
+      "profile": "med_reg",
+      "regs": 40,
+      "local_bytes": 0,
+      "smem_bytes": 49152,
+      "blocks_per_sm_128": 2,
+      "blocks_per_sm_256": 2,
+      "grid_blocks_128": 340,
+      "grid_blocks_256": 340
+    },
+    {
+      "profile": "med_reg",
+      "regs": 40,
+      "local_bytes": 0,
+      "smem_bytes": 65536,
+      "blocks_per_sm_128": 1,
+      "blocks_per_sm_256": 1,
+      "grid_blocks_128": 170,
+      "grid_blocks_256": 170
+    },
+    {
+      "profile": "high_reg",
+      "regs": 48,
+      "local_bytes": 0,
+      "smem_bytes": 0,
+      "blocks_per_sm_128": 10,
+      "blocks_per_sm_256": 5,
+      "grid_blocks_128": 1700,
+      "grid_blocks_256": 850
+    },
+    {
+      "profile": "high_reg",
+      "regs": 48,
+      "local_bytes": 0,
+      "smem_bytes": 16384,
+      "blocks_per_sm_128": 5,
+      "blocks_per_sm_256": 5,
+      "grid_blocks_128": 850,
+      "grid_blocks_256": 850
+    },
+    {
+      "profile": "high_reg",
+      "regs": 48,
+      "local_bytes": 0,
+      "smem_bytes": 32768,
+      "blocks_per_sm_128": 3,
+      "blocks_per_sm_256": 3,
+      "grid_blocks_128": 510,
+      "grid_blocks_256": 510
+    },
+    {
+      "profile": "high_reg",
+      "regs": 48,
+      "local_bytes": 0,
+      "smem_bytes": 49152,
+      "blocks_per_sm_128": 2,
+      "blocks_per_sm_256": 2,
+      "grid_blocks_128": 340,
+      "grid_blocks_256": 340
+    },
+    {
+      "profile": "high_reg",
+      "regs": 48,
+      "local_bytes": 0,
+      "smem_bytes": 65536,
+      "blocks_per_sm_128": 1,
+      "blocks_per_sm_256": 1,
+      "grid_blocks_128": 170,
+      "grid_blocks_256": 170
+    }
+  ],
+  "l1_l2_ldg_curve": [
+    {
+      "ws_mb": 0.03125,
+      "gbps": 556.79,
+      "passes": 4096,
+      "kernel_us": 241.06,
+      "t_start_ms": 184.3,
+      "t_end_ms": 185.5
+    },
+    {
+      "ws_mb": 0.0625,
+      "gbps": 1113.88,
+      "passes": 4096,
+      "kernel_us": 240.99,
+      "t_start_ms": 185.5,
+      "t_end_ms": 186.8
+    },
+    {
+      "ws_mb": 0.125,
+      "gbps": 2225.98,
+      "passes": 4096,
+      "kernel_us": 241.18,
+      "t_start_ms": 186.8,
+      "t_end_ms": 188.0
+    },
+    {
+      "ws_mb": 0.25,
+      "gbps": 4393.09,
+      "passes": 2048,
+      "kernel_us": 122.21,
+      "t_start_ms": 188.0,
+      "t_end_ms": 188.6
+    },
+    {
+      "ws_mb": 0.5,
+      "gbps": 8503.4,
+      "passes": 1024,
+      "kernel_us": 63.14,
+      "t_start_ms": 188.6,
+      "t_end_ms": 189.0
+    },
+    {
+      "ws_mb": 1.0,
+      "gbps": 14820.86,
+      "passes": 512,
+      "kernel_us": 36.22,
+      "t_start_ms": 189.0,
+      "t_end_ms": 189.2
+    },
+    {
+      "ws_mb": 4.0,
+      "gbps": 27594.11,
+      "passes": 128,
+      "kernel_us": 19.46,
+      "t_start_ms": 189.2,
+      "t_end_ms": 189.3
+    },
+    {
+      "ws_mb": 16.0,
+      "gbps": 16594.67,
+      "passes": 32,
+      "kernel_us": 32.35,
+      "t_start_ms": 189.3,
+      "t_end_ms": 189.5
+    }
+  ],
+  "l2_sweep_curve": [
+    {
+      "ws_mb": 0.25,
+      "gbps": 1416.52,
+      "passes": 2048,
+      "kernel_us": 379.01,
+      "t_start_ms": 189.6,
+      "t_end_ms": 191.5
+    },
+    {
+      "ws_mb": 0.5,
+      "gbps": 2818.04,
+      "passes": 2048,
+      "kernel_us": 381.02,
+      "t_start_ms": 191.5,
+      "t_end_ms": 193.4
+    },
+    {
+      "ws_mb": 1.0,
+      "gbps": 4866.49,
+      "passes": 1024,
+      "kernel_us": 220.64,
+      "t_start_ms": 193.4,
+      "t_end_ms": 194.6
+    },
+    {
+      "ws_mb": 2.0,
+      "gbps": 6431.75,
+      "passes": 512,
+      "kernel_us": 166.94,
+      "t_start_ms": 194.6,
+      "t_end_ms": 195.4
+    },
+    {
+      "ws_mb": 3.0,
+      "gbps": 5413.71,
+      "passes": 341,
+      "kernel_us": 198.14,
+      "t_start_ms": 195.4,
+      "t_end_ms": 196.5
+    },
+    {
+      "ws_mb": 4.0,
+      "gbps": 6440.39,
+      "passes": 256,
+      "kernel_us": 166.72,
+      "t_start_ms": 196.5,
+      "t_end_ms": 197.3
+    },
+    {
+      "ws_mb": 5.0,
+      "gbps": 6238.03,
+      "passes": 204,
+      "kernel_us": 171.46,
+      "t_start_ms": 197.3,
+      "t_end_ms": 198.2
+    },
+    {
+      "ws_mb": 6.0,
+      "gbps": 6164.4,
+      "passes": 170,
+      "kernel_us": 173.5,
+      "t_start_ms": 198.2,
+      "t_end_ms": 199.1
+    },
+    {
+      "ws_mb": 8.0,
+      "gbps": 6633.93,
+      "passes": 128,
+      "kernel_us": 161.86,
+      "t_start_ms": 199.1,
+      "t_end_ms": 200.0
+    },
+    {
+      "ws_mb": 12.0,
+      "gbps": 6696.73,
+      "passes": 85,
+      "kernel_us": 159.71,
+      "t_start_ms": 200.0,
+      "t_end_ms": 200.8
+    },
+    {
+      "ws_mb": 16.0,
+      "gbps": 6656.3,
+      "passes": 64,
+      "kernel_us": 161.31,
+      "t_start_ms": 200.8,
+      "t_end_ms": 201.6
+    },
+    {
+      "ws_mb": 24.0,
+      "gbps": 6728.49,
+      "passes": 42,
+      "kernel_us": 157.09,
+      "t_start_ms": 201.6,
+      "t_end_ms": 202.5
+    },
+    {
+      "ws_mb": 32.0,
+      "gbps": 6829.72,
+      "passes": 32,
+      "kernel_us": 157.22,
+      "t_start_ms": 202.5,
+      "t_end_ms": 203.3
+    },
+    {
+      "ws_mb": 48.0,
+      "gbps": 6934.73,
+      "passes": 21,
+      "kernel_us": 152.42,
+      "t_start_ms": 203.3,
+      "t_end_ms": 204.1
+    },
+    {
+      "ws_mb": 64.0,
+      "gbps": 6917.01,
+      "passes": 16,
+      "kernel_us": 155.23,
+      "t_start_ms": 204.1,
+      "t_end_ms": 204.9
+    },
+    {
+      "ws_mb": 128.0,
+      "gbps": 2926.94,
+      "passes": 8,
+      "kernel_us": 366.85,
+      "t_start_ms": 205.1,
+      "t_end_ms": 207.4
+    },
+    {
+      "ws_mb": 256.0,
+      "gbps": 1687.76,
+      "passes": 4,
+      "kernel_us": 636.19,
+      "t_start_ms": 207.7,
+      "t_end_ms": 210.9
+    }
+  ],
+  "cross_layer_couplings": {
+    "schema_version": "1.0.0",
+    "layers": {
+      "layer0_registers_exec": {
+        "alpha_fma_vs_add_shfl": 1.0603,
+        "cycles_fma_per_op": 6.3943,
+        "cycles_add_shfl_per_op": 6.7801,
+        "measured_sm_ghz": 2.9616,
+        "max_co_resident_blocks": 2040
+      },
+      "layer1_smem_l1_l2": {
+        "l1_bw_gbps": 2225.98,
+        "l1_cliff_mb": 0.125,
+        "l2_hw_mb": 96.0,
+        "l2_cliff_mb": 105.929,
+        "l2_bw_gbps": 6934.73,
+        "vram_stream_ldcs_gbps": 1665.73,
+        "smem_per_sm_bytes": 102400,
+        "smem_single_block_cliff_bytes": 65536
+      },
+      "layer2_vram_graph_sync": {
+        "vram_stream_gbps": 1671.2,
+        "cuda_graph_launch_overhead_us": 1.548,
+        "cuda_graph_us_per_node": 0.6301,
+        "atomic_grid_barrier_us": 0.8723,
+        "threadfence_us": 0.18835
+      },
+      "layer3_pcie_host": {
+        "pcie_d2h_gbps": 56.35,
+        "pcie_h2d_gbps": 56.33,
+        "pcie_logits_1mb_d2h_us": 20.35
+      }
+    },
+    "couplings": {
+      "regs_to_occupancy_to_vram_bw": {
+        "low_reg_blocks_per_sm_128": 12,
+        "med_reg_blocks_per_sm_128": 12,
+        "high_reg_blocks_per_sm_128": 10,
+        "high_vs_low_occupancy_ratio": 0.833,
+        "vram_stream_gbps": 1671.2,
+        "finding": "High register pressure drops co-residency from 12 to 10 blks/SM (83% retention); target <= 64 regs/thread to keep memory-level parallelism saturating 1671.2 GB/s."
+      },
+      "smem_to_co_residency_and_spills": {
+        "smem_per_sm_bytes": 102400,
+        "single_block_cliff_bytes": 65536,
+        "spilled_probe_kernels": 0,
+        "finding": "Shared memory >= 64 KiB drops SM residency to <= 1 block/SM (smem_per_sm=100 KiB); keep persistent/MMQ tiles <= 48 KiB and enforce 0 B local spills."
+      },
+      "batch_b_to_moe_mmvq_mmq_and_pcie_d2h": {
+        "pcie_d2h_gbps": 56.35,
+        "logits_1mb_d2h_us": 20.35,
+        "alpha_fma_vs_add_shfl": 1.0603,
+        "batch_sweep": [
+          {
+            "batch_size": 1,
+            "vocab_262k_d2h_bytes": 1048576,
+            "est_pcie_d2h_us": 20.35,
+            "recommended_kernel_regime": "MMVQ_bandwidth_bound"
+          },
+          {
+            "batch_size": 4,
+            "vocab_262k_d2h_bytes": 4194304,
+            "est_pcie_d2h_us": 76.17,
+            "recommended_kernel_regime": "MMQ_few_hybrid"
+          },
+          {
+            "batch_size": 8,
+            "vocab_262k_d2h_bytes": 8388608,
+            "est_pcie_d2h_us": 150.61,
+            "recommended_kernel_regime": "MMQ_few_hybrid"
+          },
+          {
+            "batch_size": 16,
+            "vocab_262k_d2h_bytes": 16777216,
+            "est_pcie_d2h_us": 299.47,
+            "recommended_kernel_regime": "MMQ_TensorCore_compute"
+          }
+        ],
+        "finding": "B=1 logits D2H costs ~20.4 us (56.35 GB/s) and scales to ~150.6 us at B=8 verify; GPU-Argmax (-bs) removes D2H while B>=2 shifts MoE GEMV to mmq-few."
+      },
+      "graph_cap_to_gpu_starvation": {
+        "graph_529op_overhead_us": 334.87,
+        "persistent_150bar_overhead_us": 132.39,
+        "non_graph_starvation_floor_us": 1322.5,
+        "barrier_safe_grid": 170,
+        "finding": "CUDA Graph (529 ops * 0.630 us/node + 1.5 us) vs 150 persistent barriers (0.87 us/bar = 132.4 us); graph VRAM cap triggers +1322 us CPU launch starvation."
+      }
+    }
+  },
+  "arch": "sm_120",
+  "binary": "orion_layer_probe_sm_120_09b1b268624aa50a",
+  "compile_s": 1.758,
+  "run_s": 0.775,
+  "warmup_performed": true,
+  "ptxas_zero_spills": true,
+  "ptxas_kernels": 12,
+  "telemetry_correlation": {
+    "available": true,
+    "n_iterations": 17,
+    "n_samples": 3,
+    "correlations": {
+      "temp_c_r": 0.7838,
+      "clk_sm_mhz_r": 0.7838,
+      "clk_mem_mhz_r": 0.7838,
+      "power_w_r": 0.7838,
+      "throttle_r": null
+    },
+    "ols_adjustment": {
+      "predictors": [
+        "clk_sm_mhz"
+      ],
+      "within_arm_ols": false,
+      "slope_clk_sm_us_per_mhz": 0.19155,
+      "slope_temp_us_per_c": 0.0,
+      "r2_explained": 0.6144,
+      "ref_clk_sm_mhz": 356.47,
+      "ref_temp_c": 26.12,
+      "raw_cv_pct": 56.793,
+      "adjusted_cv_pct": 35.267,
+      "clock_adjusted_latencies_us": [
+        404.194,
+        406.204,
+        245.824,
+        192.124,
+        223.324,
+        191.904,
+        196.644,
+        198.684,
+        187.044,
+        184.894,
+        186.494,
+        182.274,
+        182.404,
+        177.604,
+        180.414,
+        392.034,
+        233.254
+      ]
+    },
+    "raw_gain_pct": null,
+    "clock_adjusted_gain_pct": null,
+    "confound_warning": false,
+    "confound_reasons": [],
+    "sensor_summary": {
+      "temp_min_c": 26.0,
+      "temp_max_c": 28.0,
+      "power_max_w": 29.1,
+      "clk_sm_min_mhz": 225.0,
+      "clk_sm_max_mhz": 2460.0,
+      "clk_mem_min_mhz": 405.0,
+      "clk_mem_max_mhz": 14001.0,
+      "pcie_link_width": 16,
+      "pcie_link_width_max": 16,
+      "max_vm_swap_kb": 0,
+      "max_process_vm_swap_kb": 0,
+      "max_host_swap_used_kb": 0,
+      "max_host_swap_delta_kb": 0,
+      "throttled_sample_count": 0
+    },
+    "recommendations": [
+      {
+        "code": "P2_MEM_CLOCK_CLAMP",
+        "signal": "clk_mem=405/14001 MHz",
+        "action": "Memory clock below P0 peak (CUDA Force P2 State); verify P0 under load."
+      },
+      {
+        "code": "L2_CLIFF_SHRINK_TILE",
+        "signal": "ws=256.0 MB > L2_cliff=105.93 MB",
+        "action": "Working set exceeds L2 cliff; shrink K/N tile working set below L2 capacity."
+      }
+    ],
+    "aligned_iterations": [
+      {
+        "iter": 0,
+        "latency_us": 379.01,
+        "arm": null,
+        "temp_c": 26.0,
+        "clk_sm_mhz": 225.0,
+        "clk_mem_mhz": 405.0,
+        "power_w": 10.01,
+        "throttled": false
+      },
+      {
+        "iter": 1,
+        "latency_us": 381.02,
+        "arm": null,
+        "temp_c": 26.0,
+        "clk_sm_mhz": 225.0,
+        "clk_mem_mhz": 405.0,
+        "power_w": 10.01,
+        "throttled": false
+      },
+      {
+        "iter": 2,
+        "latency_us": 220.64,
+        "arm": null,
+        "temp_c": 26.0,
+        "clk_sm_mhz": 225.0,
+        "clk_mem_mhz": 405.0,
+        "power_w": 10.01,
+        "throttled": false
+      },
+      {
+        "iter": 3,
+        "latency_us": 166.94,
+        "arm": null,
+        "temp_c": 26.0,
+        "clk_sm_mhz": 225.0,
+        "clk_mem_mhz": 405.0,
+        "power_w": 10.01,
+        "throttled": false
+      },
+      {
+        "iter": 4,
+        "latency_us": 198.14,
+        "arm": null,
+        "temp_c": 26.0,
+        "clk_sm_mhz": 225.0,
+        "clk_mem_mhz": 405.0,
+        "power_w": 10.01,
+        "throttled": false
+      },
+      {
+        "iter": 5,
+        "latency_us": 166.72,
+        "arm": null,
+        "temp_c": 26.0,
+        "clk_sm_mhz": 225.0,
+        "clk_mem_mhz": 405.0,
+        "power_w": 10.01,
+        "throttled": false
+      },
+      {
+        "iter": 6,
+        "latency_us": 171.46,
+        "arm": null,
+        "temp_c": 26.0,
+        "clk_sm_mhz": 225.0,
+        "clk_mem_mhz": 405.0,
+        "power_w": 10.01,
+        "throttled": false
+      },
+      {
+        "iter": 7,
+        "latency_us": 173.5,
+        "arm": null,
+        "temp_c": 26.0,
+        "clk_sm_mhz": 225.0,
+        "clk_mem_mhz": 405.0,
+        "power_w": 10.01,
+        "throttled": false
+      },
+      {
+        "iter": 8,
+        "latency_us": 161.86,
+        "arm": null,
+        "temp_c": 26.0,
+        "clk_sm_mhz": 225.0,
+        "clk_mem_mhz": 405.0,
+        "power_w": 10.01,
+        "throttled": false
+      },
+      {
+        "iter": 9,
+        "latency_us": 159.71,
+        "arm": null,
+        "temp_c": 26.0,
+        "clk_sm_mhz": 225.0,
+        "clk_mem_mhz": 405.0,
+        "power_w": 10.01,
+        "throttled": false
+      },
+      {
+        "iter": 10,
+        "latency_us": 161.31,
+        "arm": null,
+        "temp_c": 26.0,
+        "clk_sm_mhz": 225.0,
+        "clk_mem_mhz": 405.0,
+        "power_w": 10.01,
+        "throttled": false
+      },
+      {
+        "iter": 11,
+        "latency_us": 157.09,
+        "arm": null,
+        "temp_c": 26.0,
+        "clk_sm_mhz": 225.0,
+        "clk_mem_mhz": 405.0,
+        "power_w": 10.01,
+        "throttled": false
+      },
+      {
+        "iter": 12,
+        "latency_us": 157.22,
+        "arm": null,
+        "temp_c": 26.0,
+        "clk_sm_mhz": 225.0,
+        "clk_mem_mhz": 405.0,
+        "power_w": 10.01,
+        "throttled": false
+      },
+      {
+        "iter": 13,
+        "latency_us": 152.42,
+        "arm": null,
+        "temp_c": 26.0,
+        "clk_sm_mhz": 225.0,
+        "clk_mem_mhz": 405.0,
+        "power_w": 10.01,
+        "throttled": false
+      },
+      {
+        "iter": 14,
+        "latency_us": 155.23,
+        "arm": null,
+        "temp_c": 26.0,
+        "clk_sm_mhz": 225.0,
+        "clk_mem_mhz": 405.0,
+        "power_w": 10.01,
+        "throttled": false
+      },
+      {
+        "iter": 15,
+        "latency_us": 366.85,
+        "arm": null,
+        "temp_c": 26.0,
+        "clk_sm_mhz": 225.0,
+        "clk_mem_mhz": 405.0,
+        "power_w": 10.01,
+        "throttled": false
+      },
+      {
+        "iter": 16,
+        "latency_us": 636.19,
+        "arm": null,
+        "temp_c": 28.0,
+        "clk_sm_mhz": 2460.0,
+        "clk_mem_mhz": 13801.0,
+        "power_w": 29.09,
+        "throttled": false
+      }
+    ]
+  },
+  "telemetry_summary": {
+    "temp_min_c": 26.0,
+    "temp_max_c": 28.0,
+    "power_max_w": 29.1,
+    "clk_sm_min_mhz": 225.0,
+    "clk_sm_max_mhz": 2460.0,
+    "clk_mem_min_mhz": 405.0,
+    "clk_mem_max_mhz": 14001.0,
+    "pcie_link_width": 16,
+    "pcie_link_width_max": 16,
+    "max_vm_swap_kb": 0,
+    "max_process_vm_swap_kb": 0,
+    "max_host_swap_used_kb": 0,
+    "max_host_swap_delta_kb": 0,
+    "throttled_sample_count": 0
+  },
+  "telemetry_recommendations": [
+    {
+      "code": "P2_MEM_CLOCK_CLAMP",
+      "signal": "clk_mem=405/14001 MHz",
+      "action": "Memory clock below P0 peak (CUDA Force P2 State); verify P0 under load."
+    },
+    {
+      "code": "L2_CLIFF_SHRINK_TILE",
+      "signal": "ws=256.0 MB > L2_cliff=105.93 MB",
+      "action": "Working set exceeds L2 cliff; shrink K/N tile working set below L2 capacity."
+    }
+  ]
+}

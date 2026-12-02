@@ -1,0 +1,1472 @@
+{
+  "schema_version": "orion_engine_compare_vllm_v1",
+  "created_utc": "2026-12-02T17:52:46Z",
+  "gpu": {
+    "name": "NVIDIA RTX 6000 Ada Generation",
+    "compute_cap": "8.9",
+    "vram_total_mib": 49140.0,
+    "vram_used_mib": 2.0,
+    "temp_c": 35.0,
+    "power_w": 83.64,
+    "power_limit_w": 300.0,
+    "sm_mhz": 540.0,
+    "mem_mhz": 5001.0,
+    "max_sm_mhz": 3105.0,
+    "max_mem_mhz": 10001.0,
+    "driver_version": "595.112.07"
+  },
+  "setup": {
+    "status": "ok",
+    "arch": "sm_89",
+    "gpu": {
+      "name": "NVIDIA RTX 6000 Ada Generation",
+      "compute_cap": "8.9",
+      "vram_total_mib": 49140.0,
+      "vram_used_mib": 2.0,
+      "temp_c": 24.0,
+      "power_w": 18.81,
+      "power_limit_w": 300.0,
+      "sm_mhz": 210.0,
+      "mem_mhz": 405.0,
+      "max_sm_mhz": 3105.0,
+      "max_mem_mhz": 10001.0,
+      "driver_version": "595.112.07"
+    },
+    "nvcc": "/usr/local/cuda/bin/nvcc",
+    "llama_build_sec": 728.43,
+    "total_setup_sec": 730.04,
+    "vllm_version": "0.34.0",
+    "vllm_torch_version": "2.14.0+cu130"
+  },
+  "selected_model": {
+    "key": "gemma4_26b",
+    "display_name": "Gemma-4-26B-A4B-it",
+    "gguf_repo": "unsloth/gemma-4-26B-A4B-it-qat-GGUF",
+    "gguf_file": "gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf",
+    "gguf_quant_label": "UD-Q4_K_XL (QAT)",
+    "vllm_repo": "RedHatAI/gemma-4-26B-A4B-it-FP8-dynamic",
+    "vllm_quant_mode": "fp8_prequant",
+    "vllm_weights_gib": 26.67
+  },
+  "candidate_probe_notes": [
+    {
+      "candidate": "gemma4_26b",
+      "vllm_repo": "RedHatAI/gemma-4-26B-A4B-it-FP8-dynamic",
+      "qmode": "fp8_prequant",
+      "status": "ok"
+    }
+  ],
+  "benchmark_protocol": {
+    "tool": "rooflab bench-api + rooflab engine-compare + TelemetrySampler (100ms)",
+    "concurrency_levels": [
+      1,
+      2,
+      4,
+      8
+    ],
+    "max_tokens": 128,
+    "rounds": 2,
+    "warmup": 2,
+    "cache_mode": "cold",
+    "temperature": 0.0,
+    "seed": 42,
+    "orion_disable_flag_count": 146,
+    "llama_server_stack": "Frozen Wave 4 (00..12) + Patch 13 + Patch 15"
+  },
+  "comparison_matrix": [
+    {
+      "concurrency": 1,
+      "orion_agg_tps": 247.82,
+      "orion_stream_tps": 290.65,
+      "orion_ttft_p50_ms": 78.37,
+      "orion_tpot_ms": 3.441,
+      "orion_j_per_tok": 0.8595,
+      "orion_vram_mib": 15763.2,
+      "stock_agg_tps": 152.56,
+      "stock_stream_tps": 167.56,
+      "stock_ttft_p50_ms": 80.34,
+      "stock_tpot_ms": 5.968,
+      "stock_j_per_tok": 1.4885,
+      "stock_vram_mib": 15583.2,
+      "vllm_agg_tps": 135.41,
+      "vllm_stream_tps": 142.69,
+      "vllm_ttft_p50_ms": 54.18,
+      "vllm_tpot_ms": 7.008,
+      "vllm_j_per_tok": 1.6458,
+      "vllm_vram_mib": 42919.2,
+      "orion_vs_stock_ratio": 1.6244,
+      "orion_vs_stock_gain_pct": 62.44,
+      "orion_vs_vllm_ratio": 1.8301,
+      "winner_by_agg_tps": "orion_llamacpp"
+    },
+    {
+      "concurrency": 2,
+      "orion_agg_tps": 307.08,
+      "orion_stream_tps": 210.58,
+      "orion_ttft_p50_ms": 228.27,
+      "orion_tpot_ms": 4.749,
+      "orion_j_per_tok": 0.6936,
+      "orion_vram_mib": 15763.2,
+      "stock_agg_tps": 225.9,
+      "stock_stream_tps": 132.7,
+      "stock_ttft_p50_ms": 174.88,
+      "stock_tpot_ms": 7.536,
+      "stock_j_per_tok": 1.0052,
+      "stock_vram_mib": 15583.2,
+      "vllm_agg_tps": 212.82,
+      "vllm_stream_tps": 113.52,
+      "vllm_ttft_p50_ms": 78.87,
+      "vllm_tpot_ms": 8.809,
+      "vllm_j_per_tok": 1.0472,
+      "vllm_vram_mib": 42919.2,
+      "orion_vs_stock_ratio": 1.3594,
+      "orion_vs_stock_gain_pct": 35.94,
+      "orion_vs_vllm_ratio": 1.4429,
+      "winner_by_agg_tps": "orion_llamacpp"
+    },
+    {
+      "concurrency": 4,
+      "orion_agg_tps": 426.75,
+      "orion_stream_tps": 153.71,
+      "orion_ttft_p50_ms": 369.08,
+      "orion_tpot_ms": 6.506,
+      "orion_j_per_tok": 0.4991,
+      "orion_vram_mib": 15763.2,
+      "stock_agg_tps": 300.29,
+      "stock_stream_tps": 90.34,
+      "stock_ttft_p50_ms": 296.53,
+      "stock_tpot_ms": 11.069,
+      "stock_j_per_tok": 0.7562,
+      "stock_vram_mib": 15583.2,
+      "vllm_agg_tps": 262.15,
+      "vllm_stream_tps": 90.02,
+      "vllm_ttft_p50_ms": 536.49,
+      "vllm_tpot_ms": 11.109,
+      "vllm_j_per_tok": 0.8501,
+      "vllm_vram_mib": 42919.2,
+      "orion_vs_stock_ratio": 1.4211,
+      "orion_vs_stock_gain_pct": 42.11,
+      "orion_vs_vllm_ratio": 1.6279,
+      "winner_by_agg_tps": "orion_llamacpp"
+    },
+    {
+      "concurrency": 8,
+      "orion_agg_tps": 627.82,
+      "orion_stream_tps": 125.07,
+      "orion_ttft_p50_ms": 609.0,
+      "orion_tpot_ms": 7.996,
+      "orion_j_per_tok": 0.3393,
+      "orion_vram_mib": 15763.2,
+      "stock_agg_tps": 403.91,
+      "stock_stream_tps": 62.58,
+      "stock_ttft_p50_ms": 501.22,
+      "stock_tpot_ms": 15.98,
+      "stock_j_per_tok": 0.5622,
+      "stock_vram_mib": 15583.2,
+      "vllm_agg_tps": 475.59,
+      "vllm_stream_tps": 77.97,
+      "vllm_ttft_p50_ms": 516.12,
+      "vllm_tpot_ms": 12.825,
+      "vllm_j_per_tok": 0.4686,
+      "vllm_vram_mib": 42919.2,
+      "orion_vs_stock_ratio": 1.5544,
+      "orion_vs_stock_gain_pct": 55.44,
+      "orion_vs_vllm_ratio": 1.3201,
+      "winner_by_agg_tps": "orion_llamacpp"
+    }
+  ],
+  "parity_summary": {
+    "n_prompts": 4,
+    "orion_vs_stock_exact_matches": 4,
+    "orion_vs_stock_cer": 0.0,
+    "vllm_vs_orion_cross_quant_cer": 0.800654,
+    "notes": "Orion vs Stock uses the exact same GGUF weights and chat template. vLLM uses native FP8 safetensors weights, so cross-quant token divergence is expected and transparently reported.",
+    "orion_spec_c1_vs_stock_exact_matches": 4,
+    "orion_spec_c1_vs_stock_cer": 0.0,
+    "chat_template_note": "llama-server arms (Orion, Stock, Orion+MTP) share identical GGUF weights and Gemma-4 thinking-enabled chat template (4/4 exact match, CER=0.0). vLLM 0.34.0 served RedHatAI/gemma-4-26B-A4B-it-FP8-dynamic in direct-answer mode without thinking preamble, so vllm_vs_orion_cross_quant_cer (0.8007) reflects both FP8 vs Q4_K_XL quantization and thinking-mode template difference."
+  },
+  "rooflab_engine_compare_by_concurrency": {
+    "c1": {
+      "concurrency": 1,
+      "three_way_compare": {
+        "schema_version": "1.0.0",
+        "baseline_engine": "stock_llamacpp",
+        "cer_tol": 1.0,
+        "require_parity": false,
+        "telemetry_sample_count": 237,
+        "confound_warning": true,
+        "verdict": "VOID_CONFOUND",
+        "void": true,
+        "void_reasons": [
+          "[llamacpp] telemetry_confound",
+          "[vllm] telemetry_confound"
+        ],
+        "winner": "stock_llamacpp",
+        "engines": [
+          {
+            "engine": "stock_llamacpp",
+            "label": "Stock llama-server (all ORION_DISABLE_*=1)",
+            "is_baseline": true,
+            "tps": 152.56,
+            "ppm": null,
+            "peak_vram_mib": 15583.2,
+            "j_per_tok": 1.4885,
+            "avg_power_w": 227.08,
+            "clk_sm_mean_mhz": 2750.2,
+            "vm_swap_kb": 0,
+            "ttft_ms": 80.34,
+            "raw_gain_pct": 0.0,
+            "clock_adjusted_gain_pct": 0.0,
+            "telemetry_confound": false,
+            "parity": {
+              "status": "BASELINE",
+              "passed": true,
+              "cer": 0.0,
+              "token_mismatch_count": 0,
+              "method": "baseline_reference"
+            },
+            "eligible": true,
+            "void_reasons": []
+          },
+          {
+            "engine": "llamacpp",
+            "label": "Orion llama-server (W4+P13+P15)",
+            "is_baseline": false,
+            "tps": 247.82,
+            "ppm": null,
+            "peak_vram_mib": 15763.2,
+            "j_per_tok": 0.8595,
+            "avg_power_w": 213.0,
+            "clk_sm_mean_mhz": 2760.0,
+            "vm_swap_kb": 0,
+            "ttft_ms": 78.37,
+            "raw_gain_pct": 62.44,
+            "clock_adjusted_gain_pct": 0.0,
+            "telemetry_confound": true,
+            "parity": {
+              "status": "PASS",
+              "passed": true,
+              "cer": 0.0,
+              "token_mismatch_count": null,
+              "method": "cer_levenshtein"
+            },
+            "eligible": false,
+            "void_reasons": [
+              "telemetry_confound"
+            ]
+          },
+          {
+            "engine": "vllm",
+            "label": "vLLM (fp8_prequant)",
+            "is_baseline": false,
+            "tps": 135.41,
+            "ppm": null,
+            "peak_vram_mib": 42919.2,
+            "j_per_tok": 1.6458,
+            "avg_power_w": 222.86,
+            "clk_sm_mean_mhz": 2760.0,
+            "vm_swap_kb": 0,
+            "ttft_ms": 54.18,
+            "raw_gain_pct": -11.24,
+            "clock_adjusted_gain_pct": 0.0,
+            "telemetry_confound": true,
+            "parity": {
+              "status": "PASS",
+              "passed": true,
+              "cer": 0.800654,
+              "token_mismatch_count": 0,
+              "method": "reported_parity"
+            },
+            "eligible": false,
+            "void_reasons": [
+              "telemetry_confound"
+            ]
+          }
+        ]
+      },
+      "orion_vs_stock_strict_compare": {
+        "schema_version": "1.0.0",
+        "baseline_engine": "stock_llamacpp",
+        "cer_tol": 0.05,
+        "require_parity": true,
+        "telemetry_sample_count": 237,
+        "confound_warning": true,
+        "verdict": "VOID_CONFOUND",
+        "void": true,
+        "void_reasons": [
+          "[llamacpp] telemetry_confound"
+        ],
+        "winner": "stock_llamacpp",
+        "engines": [
+          {
+            "engine": "stock_llamacpp",
+            "label": "Stock llama-server (all ORION_DISABLE_*=1)",
+            "is_baseline": true,
+            "tps": 152.56,
+            "ppm": null,
+            "peak_vram_mib": 15583.2,
+            "j_per_tok": 1.4885,
+            "avg_power_w": 227.08,
+            "clk_sm_mean_mhz": 2750.2,
+            "vm_swap_kb": 0,
+            "ttft_ms": 80.34,
+            "raw_gain_pct": 0.0,
+            "clock_adjusted_gain_pct": 0.0,
+            "telemetry_confound": false,
+            "parity": {
+              "status": "BASELINE",
+              "passed": true,
+              "cer": 0.0,
+              "token_mismatch_count": 0,
+              "method": "baseline_reference"
+            },
+            "eligible": true,
+            "void_reasons": []
+          },
+          {
+            "engine": "llamacpp",
+            "label": "Orion llama-server (W4+P13+P15)",
+            "is_baseline": false,
+            "tps": 247.82,
+            "ppm": null,
+            "peak_vram_mib": 15763.2,
+            "j_per_tok": 0.8595,
+            "avg_power_w": 213.0,
+            "clk_sm_mean_mhz": 2760.0,
+            "vm_swap_kb": 0,
+            "ttft_ms": 78.37,
+            "raw_gain_pct": 62.44,
+            "clock_adjusted_gain_pct": 0.0,
+            "telemetry_confound": true,
+            "parity": {
+              "status": "PASS",
+              "passed": true,
+              "cer": 0.0,
+              "token_mismatch_count": null,
+              "method": "cer_levenshtein"
+            },
+            "eligible": false,
+            "void_reasons": [
+              "telemetry_confound"
+            ]
+          }
+        ]
+      }
+    },
+    "c2": {
+      "concurrency": 2,
+      "three_way_compare": {
+        "schema_version": "1.0.0",
+        "baseline_engine": "stock_llamacpp",
+        "cer_tol": 1.0,
+        "require_parity": false,
+        "telemetry_sample_count": 237,
+        "confound_warning": true,
+        "verdict": "VOID_CONFOUND",
+        "void": true,
+        "void_reasons": [
+          "[llamacpp] telemetry_confound",
+          "[vllm] telemetry_confound"
+        ],
+        "winner": "stock_llamacpp",
+        "engines": [
+          {
+            "engine": "stock_llamacpp",
+            "label": "Stock llama-server (all ORION_DISABLE_*=1)",
+            "is_baseline": true,
+            "tps": 225.9,
+            "ppm": null,
+            "peak_vram_mib": 15583.2,
+            "j_per_tok": 1.0052,
+            "avg_power_w": 227.08,
+            "clk_sm_mean_mhz": 2750.2,
+            "vm_swap_kb": 0,
+            "ttft_ms": 174.88,
+            "raw_gain_pct": 0.0,
+            "clock_adjusted_gain_pct": 0.0,
+            "telemetry_confound": false,
+            "parity": {
+              "status": "BASELINE",
+              "passed": true,
+              "cer": 0.0,
+              "token_mismatch_count": 0,
+              "method": "baseline_reference"
+            },
+            "eligible": true,
+            "void_reasons": []
+          },
+          {
+            "engine": "llamacpp",
+            "label": "Orion llama-server (W4+P13+P15)",
+            "is_baseline": false,
+            "tps": 307.08,
+            "ppm": null,
+            "peak_vram_mib": 15763.2,
+            "j_per_tok": 0.6936,
+            "avg_power_w": 213.0,
+            "clk_sm_mean_mhz": 2760.0,
+            "vm_swap_kb": 0,
+            "ttft_ms": 228.27,
+            "raw_gain_pct": 35.94,
+            "clock_adjusted_gain_pct": 0.0,
+            "telemetry_confound": true,
+            "parity": {
+              "status": "PASS",
+              "passed": true,
+              "cer": 0.0,
+              "token_mismatch_count": null,
+              "method": "cer_levenshtein"
+            },
+            "eligible": false,
+            "void_reasons": [
+              "telemetry_confound"
+            ]
+          },
+          {
+            "engine": "vllm",
+            "label": "vLLM (fp8_prequant)",
+            "is_baseline": false,
+            "tps": 212.82,
+            "ppm": null,
+            "peak_vram_mib": 42919.2,
+            "j_per_tok": 1.0472,
+            "avg_power_w": 222.86,
+            "clk_sm_mean_mhz": 2760.0,
+            "vm_swap_kb": 0,
+            "ttft_ms": 78.87,
+            "raw_gain_pct": -5.79,
+            "clock_adjusted_gain_pct": 0.0,
+            "telemetry_confound": true,
+            "parity": {
+              "status": "PASS",
+              "passed": true,
+              "cer": 0.800654,
+              "token_mismatch_count": 0,
+              "method": "reported_parity"
+            },
+            "eligible": false,
+            "void_reasons": [
+              "telemetry_confound"
+            ]
+          }
+        ]
+      },
+      "orion_vs_stock_strict_compare": {
+        "schema_version": "1.0.0",
+        "baseline_engine": "stock_llamacpp",
+        "cer_tol": 0.05,
+        "require_parity": true,
+        "telemetry_sample_count": 237,
+        "confound_warning": true,
+        "verdict": "VOID_CONFOUND",
+        "void": true,
+        "void_reasons": [
+          "[llamacpp] telemetry_confound"
+        ],
+        "winner": "stock_llamacpp",
+        "engines": [
+          {
+            "engine": "stock_llamacpp",
+            "label": "Stock llama-server (all ORION_DISABLE_*=1)",
+            "is_baseline": true,
+            "tps": 225.9,
+            "ppm": null,
+            "peak_vram_mib": 15583.2,
+            "j_per_tok": 1.0052,
+            "avg_power_w": 227.08,
+            "clk_sm_mean_mhz": 2750.2,
+            "vm_swap_kb": 0,
+            "ttft_ms": 174.88,
+            "raw_gain_pct": 0.0,
+            "clock_adjusted_gain_pct": 0.0,
+            "telemetry_confound": false,
+            "parity": {
+              "status": "BASELINE",
+              "passed": true,
+              "cer": 0.0,
+              "token_mismatch_count": 0,
+              "method": "baseline_reference"
+            },
+            "eligible": true,
+            "void_reasons": []
+          },
+          {
+            "engine": "llamacpp",
+            "label": "Orion llama-server (W4+P13+P15)",
+            "is_baseline": false,
+            "tps": 307.08,
+            "ppm": null,
+            "peak_vram_mib": 15763.2,
+            "j_per_tok": 0.6936,
+            "avg_power_w": 213.0,
+            "clk_sm_mean_mhz": 2760.0,
+            "vm_swap_kb": 0,
+            "ttft_ms": 228.27,
+            "raw_gain_pct": 35.94,
+            "clock_adjusted_gain_pct": 0.0,
+            "telemetry_confound": true,
+            "parity": {
+              "status": "PASS",
+              "passed": true,
+              "cer": 0.0,
+              "token_mismatch_count": null,
+              "method": "cer_levenshtein"
+            },
+            "eligible": false,
+            "void_reasons": [
+              "telemetry_confound"
+            ]
+          }
+        ]
+      }
+    },
+    "c4": {
+      "concurrency": 4,
+      "three_way_compare": {
+        "schema_version": "1.0.0",
+        "baseline_engine": "stock_llamacpp",
+        "cer_tol": 1.0,
+        "require_parity": false,
+        "telemetry_sample_count": 237,
+        "confound_warning": true,
+        "verdict": "VOID_CONFOUND",
+        "void": true,
+        "void_reasons": [
+          "[llamacpp] telemetry_confound",
+          "[vllm] telemetry_confound"
+        ],
+        "winner": "stock_llamacpp",
+        "engines": [
+          {
+            "engine": "stock_llamacpp",
+            "label": "Stock llama-server (all ORION_DISABLE_*=1)",
+            "is_baseline": true,
+            "tps": 300.29,
+            "ppm": null,
+            "peak_vram_mib": 15583.2,
+            "j_per_tok": 0.7562,
+            "avg_power_w": 227.08,
+            "clk_sm_mean_mhz": 2750.2,
+            "vm_swap_kb": 0,
+            "ttft_ms": 296.53,
+            "raw_gain_pct": 0.0,
+            "clock_adjusted_gain_pct": 0.0,
+            "telemetry_confound": false,
+            "parity": {
+              "status": "BASELINE",
+              "passed": true,
+              "cer": 0.0,
+              "token_mismatch_count": 0,
+              "method": "baseline_reference"
+            },
+            "eligible": true,
+            "void_reasons": []
+          },
+          {
+            "engine": "llamacpp",
+            "label": "Orion llama-server (W4+P13+P15)",
+            "is_baseline": false,
+            "tps": 426.75,
+            "ppm": null,
+            "peak_vram_mib": 15763.2,
+            "j_per_tok": 0.4991,
+            "avg_power_w": 213.0,
+            "clk_sm_mean_mhz": 2760.0,
+            "vm_swap_kb": 0,
+            "ttft_ms": 369.08,
+            "raw_gain_pct": 42.11,
+            "clock_adjusted_gain_pct": 0.0,
+            "telemetry_confound": true,
+            "parity": {
+              "status": "PASS",
+              "passed": true,
+              "cer": 0.0,
+              "token_mismatch_count": null,
+              "method": "cer_levenshtein"
+            },
+            "eligible": false,
+            "void_reasons": [
+              "telemetry_confound"
+            ]
+          },
+          {
+            "engine": "vllm",
+            "label": "vLLM (fp8_prequant)",
+            "is_baseline": false,
+            "tps": 262.15,
+            "ppm": null,
+            "peak_vram_mib": 42919.2,
+            "j_per_tok": 0.8501,
+            "avg_power_w": 222.86,
+            "clk_sm_mean_mhz": 2760.0,
+            "vm_swap_kb": 0,
+            "ttft_ms": 536.49,
+            "raw_gain_pct": -12.7,
+            "clock_adjusted_gain_pct": 0.0,
+            "telemetry_confound": true,
+            "parity": {
+              "status": "PASS",
+              "passed": true,
+              "cer": 0.800654,
+              "token_mismatch_count": 0,
+              "method": "reported_parity"
+            },
+            "eligible": false,
+            "void_reasons": [
+              "telemetry_confound"
+            ]
+          }
+        ]
+      },
+      "orion_vs_stock_strict_compare": {
+        "schema_version": "1.0.0",
+        "baseline_engine": "stock_llamacpp",
+        "cer_tol": 0.05,
+        "require_parity": true,
+        "telemetry_sample_count": 237,
+        "confound_warning": true,
+        "verdict": "VOID_CONFOUND",
+        "void": true,
+        "void_reasons": [
+          "[llamacpp] telemetry_confound"
+        ],
+        "winner": "stock_llamacpp",
+        "engines": [
+          {
+            "engine": "stock_llamacpp",
+            "label": "Stock llama-server (all ORION_DISABLE_*=1)",
+            "is_baseline": true,
+            "tps": 300.29,
+            "ppm": null,
+            "peak_vram_mib": 15583.2,
+            "j_per_tok": 0.7562,
+            "avg_power_w": 227.08,
+            "clk_sm_mean_mhz": 2750.2,
+            "vm_swap_kb": 0,
+            "ttft_ms": 296.53,
+            "raw_gain_pct": 0.0,
+            "clock_adjusted_gain_pct": 0.0,
+            "telemetry_confound": false,
+            "parity": {
+              "status": "BASELINE",
+              "passed": true,
+              "cer": 0.0,
+              "token_mismatch_count": 0,
+              "method": "baseline_reference"
+            },
+            "eligible": true,
+            "void_reasons": []
+          },
+          {
+            "engine": "llamacpp",
+            "label": "Orion llama-server (W4+P13+P15)",
+            "is_baseline": false,
+            "tps": 426.75,
+            "ppm": null,
+            "peak_vram_mib": 15763.2,
+            "j_per_tok": 0.4991,
+            "avg_power_w": 213.0,
+            "clk_sm_mean_mhz": 2760.0,
+            "vm_swap_kb": 0,
+            "ttft_ms": 369.08,
+            "raw_gain_pct": 42.11,
+            "clock_adjusted_gain_pct": 0.0,
+            "telemetry_confound": true,
+            "parity": {
+              "status": "PASS",
+              "passed": true,
+              "cer": 0.0,
+              "token_mismatch_count": null,
+              "method": "cer_levenshtein"
+            },
+            "eligible": false,
+            "void_reasons": [
+              "telemetry_confound"
+            ]
+          }
+        ]
+      }
+    },
+    "c8": {
+      "concurrency": 8,
+      "three_way_compare": {
+        "schema_version": "1.0.0",
+        "baseline_engine": "stock_llamacpp",
+        "cer_tol": 1.0,
+        "require_parity": false,
+        "telemetry_sample_count": 237,
+        "confound_warning": true,
+        "verdict": "VOID_CONFOUND",
+        "void": true,
+        "void_reasons": [
+          "[llamacpp] telemetry_confound",
+          "[vllm] telemetry_confound"
+        ],
+        "winner": "stock_llamacpp",
+        "engines": [
+          {
+            "engine": "stock_llamacpp",
+            "label": "Stock llama-server (all ORION_DISABLE_*=1)",
+            "is_baseline": true,
+            "tps": 403.91,
+            "ppm": null,
+            "peak_vram_mib": 15583.2,
+            "j_per_tok": 0.5622,
+            "avg_power_w": 227.08,
+            "clk_sm_mean_mhz": 2750.2,
+            "vm_swap_kb": 0,
+            "ttft_ms": 501.22,
+            "raw_gain_pct": 0.0,
+            "clock_adjusted_gain_pct": 0.0,
+            "telemetry_confound": false,
+            "parity": {
+              "status": "BASELINE",
+              "passed": true,
+              "cer": 0.0,
+              "token_mismatch_count": 0,
+              "method": "baseline_reference"
+            },
+            "eligible": true,
+            "void_reasons": []
+          },
+          {
+            "engine": "llamacpp",
+            "label": "Orion llama-server (W4+P13+P15)",
+            "is_baseline": false,
+            "tps": 627.82,
+            "ppm": null,
+            "peak_vram_mib": 15763.2,
+            "j_per_tok": 0.3393,
+            "avg_power_w": 213.0,
+            "clk_sm_mean_mhz": 2760.0,
+            "vm_swap_kb": 0,
+            "ttft_ms": 609.0,
+            "raw_gain_pct": 55.44,
+            "clock_adjusted_gain_pct": 0.0,
+            "telemetry_confound": true,
+            "parity": {
+              "status": "PASS",
+              "passed": true,
+              "cer": 0.0,
+              "token_mismatch_count": null,
+              "method": "cer_levenshtein"
+            },
+            "eligible": false,
+            "void_reasons": [
+              "telemetry_confound"
+            ]
+          },
+          {
+            "engine": "vllm",
+            "label": "vLLM (fp8_prequant)",
+            "is_baseline": false,
+            "tps": 475.59,
+            "ppm": null,
+            "peak_vram_mib": 42919.2,
+            "j_per_tok": 0.4686,
+            "avg_power_w": 222.86,
+            "clk_sm_mean_mhz": 2760.0,
+            "vm_swap_kb": 0,
+            "ttft_ms": 516.12,
+            "raw_gain_pct": 17.75,
+            "clock_adjusted_gain_pct": 0.0,
+            "telemetry_confound": true,
+            "parity": {
+              "status": "PASS",
+              "passed": true,
+              "cer": 0.800654,
+              "token_mismatch_count": 0,
+              "method": "reported_parity"
+            },
+            "eligible": false,
+            "void_reasons": [
+              "telemetry_confound"
+            ]
+          }
+        ]
+      },
+      "orion_vs_stock_strict_compare": {
+        "schema_version": "1.0.0",
+        "baseline_engine": "stock_llamacpp",
+        "cer_tol": 0.05,
+        "require_parity": true,
+        "telemetry_sample_count": 237,
+        "confound_warning": true,
+        "verdict": "VOID_CONFOUND",
+        "void": true,
+        "void_reasons": [
+          "[llamacpp] telemetry_confound"
+        ],
+        "winner": "stock_llamacpp",
+        "engines": [
+          {
+            "engine": "stock_llamacpp",
+            "label": "Stock llama-server (all ORION_DISABLE_*=1)",
+            "is_baseline": true,
+            "tps": 403.91,
+            "ppm": null,
+            "peak_vram_mib": 15583.2,
+            "j_per_tok": 0.5622,
+            "avg_power_w": 227.08,
+            "clk_sm_mean_mhz": 2750.2,
+            "vm_swap_kb": 0,
+            "ttft_ms": 501.22,
+            "raw_gain_pct": 0.0,
+            "clock_adjusted_gain_pct": 0.0,
+            "telemetry_confound": false,
+            "parity": {
+              "status": "BASELINE",
+              "passed": true,
+              "cer": 0.0,
+              "token_mismatch_count": 0,
+              "method": "baseline_reference"
+            },
+            "eligible": true,
+            "void_reasons": []
+          },
+          {
+            "engine": "llamacpp",
+            "label": "Orion llama-server (W4+P13+P15)",
+            "is_baseline": false,
+            "tps": 627.82,
+            "ppm": null,
+            "peak_vram_mib": 15763.2,
+            "j_per_tok": 0.3393,
+            "avg_power_w": 213.0,
+            "clk_sm_mean_mhz": 2760.0,
+            "vm_swap_kb": 0,
+            "ttft_ms": 609.0,
+            "raw_gain_pct": 55.44,
+            "clock_adjusted_gain_pct": 0.0,
+            "telemetry_confound": true,
+            "parity": {
+              "status": "PASS",
+              "passed": true,
+              "cer": 0.0,
+              "token_mismatch_count": null,
+              "method": "cer_levenshtein"
+            },
+            "eligible": false,
+            "void_reasons": [
+              "telemetry_confound"
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "arms": {
+    "orion_llamacpp": {
+      "arm_key": "orion_llamacpp",
+      "engine": "llamacpp",
+      "label": "Orion llama-server (W4+P13+P15)",
+      "status": "ok",
+      "model_id": "/workspace/models/gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf",
+      "quant_disclosure": "Orion Wave 4 (00..12) + Patch 13 + Patch 15 llama-server, unsloth/gemma-4-26B-A4B-it-qat-GGUF:gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf (UD-Q4_K_XL (QAT)), Q8_0 KV, -bs enabled",
+      "load_sec": 4.01,
+      "t_start_ms": 1344547466.758552,
+      "t_end_ms": 1344556180.975779,
+      "levels_by_c": {
+        "c1": {
+          "concurrency": 1,
+          "requests_ok": 2,
+          "requests_total": 2,
+          "aggregate_tps": 247.82,
+          "per_stream_decode_tps": 290.65,
+          "tpot_ms": 3.441,
+          "ttft_p50_ms": 78.37,
+          "ttft_p95_ms": 82.24,
+          "itl_p50_ms": 3.52,
+          "itl_p95_ms": 3.62,
+          "scaling_vs_c1": 1.0,
+          "j_per_tok": 0.8595,
+          "avg_power_w": 213.0,
+          "peak_vram_mib": 15763.2,
+          "vm_swap_kb": 0
+        },
+        "c2": {
+          "concurrency": 2,
+          "requests_ok": 4,
+          "requests_total": 4,
+          "aggregate_tps": 307.08,
+          "per_stream_decode_tps": 210.58,
+          "tpot_ms": 4.749,
+          "ttft_p50_ms": 228.27,
+          "ttft_p95_ms": 306.71,
+          "itl_p50_ms": 4.79,
+          "itl_p95_ms": 5.04,
+          "scaling_vs_c1": 1.239,
+          "j_per_tok": 0.6936,
+          "avg_power_w": 213.0,
+          "peak_vram_mib": 15763.2,
+          "vm_swap_kb": 0
+        },
+        "c4": {
+          "concurrency": 4,
+          "requests_ok": 8,
+          "requests_total": 8,
+          "aggregate_tps": 426.75,
+          "per_stream_decode_tps": 153.71,
+          "tpot_ms": 6.506,
+          "ttft_p50_ms": 369.08,
+          "ttft_p95_ms": 453.87,
+          "itl_p50_ms": 6.52,
+          "itl_p95_ms": 7.08,
+          "scaling_vs_c1": 1.722,
+          "j_per_tok": 0.4991,
+          "avg_power_w": 213.0,
+          "peak_vram_mib": 15763.2,
+          "vm_swap_kb": 0
+        },
+        "c8": {
+          "concurrency": 8,
+          "requests_ok": 16,
+          "requests_total": 16,
+          "aggregate_tps": 627.82,
+          "per_stream_decode_tps": 125.07,
+          "tpot_ms": 7.996,
+          "ttft_p50_ms": 609.0,
+          "ttft_p95_ms": 758.22,
+          "itl_p50_ms": 7.93,
+          "itl_p95_ms": 9.63,
+          "scaling_vs_c1": 2.533,
+          "j_per_tok": 0.3393,
+          "avg_power_w": 213.0,
+          "peak_vram_mib": 15763.2,
+          "vm_swap_kb": 0
+        }
+      },
+      "api_bench_summary": null,
+      "roofline_verdict": null,
+      "telemetry_summary": {
+        "sample_count": 56,
+        "interval_ms": 100.0,
+        "avg_power_w": 213.0,
+        "avg_sm_mhz": 2760.0,
+        "max_temp_c": 41.0,
+        "peak_vram_mib": 15763.2,
+        "vm_swap_kb": 0
+      },
+      "parity_outputs": [
+        {
+          "id": "math_mod",
+          "text": "The goal is to multiply 17 by 23 and show the step-by-step process, ending with the final integer.\n\n    *   Method 1: Long Multiplication (Standard Algorithm)\n    *   Method 2: Distributive Property (Breaking numbers down)\n    *",
+          "content": "",
+          "reasoning_content": "The goal is to multiply 17 by 23 and show the step-by-step process, ending with the final integer.\n\n    *   Method 1: Long Multiplication (Standard Algorithm)\n    *   Method 2: Distributive Property (Breaking numbers down)\n    *",
+          "completion_tokens": 64,
+          "wall_ms": 418.1
+        },
+        {
+          "id": "code_binsearch",
+          "text": "*   Goal: Write a Python function `binary_search(arr, target)`.\n    *   Functionality: Perform a binary search on a sorted array.\n    *   Return value: The index of the target if found, otherwise -1.\n    *   Constraint: \"Conc",
+          "content": "",
+          "reasoning_content": "*   Goal: Write a Python function `binary_search(arr, target)`.\n    *   Functionality: Perform a binary search on a sorted array.\n    *   Return value: The index of the target if found, otherwise -1.\n    *   Constraint: \"Conc",
+          "completion_tokens": 64,
+          "wall_ms": 295.12
+        },
+        {
+          "id": "bw_roofline",
+          "text": "*   Topic: Memory bandwidth roofline formula for single-stream LLM token decoding.\n*   Constraint 1: State the formula.\n*   Constraint 2: Exactly two sentences.\n\n    *   LLM token decoding (inference) is typically memory-bandwidth bound.\n    *",
+          "content": "",
+          "reasoning_content": "*   Topic: Memory bandwidth roofline formula for single-stream LLM token decoding.\n*   Constraint 1: State the formula.\n*   Constraint 2: Exactly two sentences.\n\n    *   LLM token decoding (inference) is typically memory-bandwidth bound.\n    *",
+          "completion_tokens": 64,
+          "wall_ms": 290.48
+        },
+        {
+          "id": "json_kv",
+          "text": "*   Goal: Output a minimal valid JSON object.\n    *   Keys required: `engine`, `lossless`, `status`.\n    *   Values required: `engine` (unspecified, but usually a string), `lossless` (unspecified, but usually a boolean), `",
+          "content": "",
+          "reasoning_content": "*   Goal: Output a minimal valid JSON object.\n    *   Keys required: `engine`, `lossless`, `status`.\n    *   Values required: `engine` (unspecified, but usually a string), `lossless` (unspecified, but usually a boolean), `",
+          "completion_tokens": 64,
+          "wall_ms": 281.25
+        }
+      ],
+      "cli_args": [
+        "llama-server",
+        "-m",
+        "/workspace/models/gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "18088",
+        "-ngl",
+        "999",
+        "-fa",
+        "on",
+        "-ctk",
+        "q8_0",
+        "-ctv",
+        "q8_0",
+        "-np",
+        "8",
+        "-c",
+        "32768",
+        "-b",
+        "2048",
+        "-ub",
+        "512",
+        "-kvu",
+        "-cb",
+        "-bs"
+      ]
+    },
+    "stock_llamacpp": {
+      "arm_key": "stock_llamacpp",
+      "engine": "stock_llamacpp",
+      "label": "Stock llama-server (all ORION_DISABLE_*=1)",
+      "status": "ok",
+      "model_id": "/workspace/models/gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf",
+      "quant_disclosure": "Stock baseline (146 ORION_DISABLE_*=1 + --no-backend-sampling), identical GGUF gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf, Q8_0 KV",
+      "load_sec": 6.06,
+      "t_start_ms": 1344567721.2026942,
+      "t_end_ms": 1344580645.0889769,
+      "levels_by_c": {
+        "c1": {
+          "concurrency": 1,
+          "requests_ok": 2,
+          "requests_total": 2,
+          "aggregate_tps": 152.56,
+          "per_stream_decode_tps": 167.56,
+          "tpot_ms": 5.968,
+          "ttft_p50_ms": 80.34,
+          "ttft_p95_ms": 84.81,
+          "itl_p50_ms": 5.96,
+          "itl_p95_ms": 7.26,
+          "scaling_vs_c1": 1.0,
+          "j_per_tok": 1.4885,
+          "avg_power_w": 227.08,
+          "peak_vram_mib": 15583.2,
+          "vm_swap_kb": 0
+        },
+        "c2": {
+          "concurrency": 2,
+          "requests_ok": 4,
+          "requests_total": 4,
+          "aggregate_tps": 225.9,
+          "per_stream_decode_tps": 132.7,
+          "tpot_ms": 7.536,
+          "ttft_p50_ms": 174.88,
+          "ttft_p95_ms": 232.11,
+          "itl_p50_ms": 7.5,
+          "itl_p95_ms": 9.54,
+          "scaling_vs_c1": 1.481,
+          "j_per_tok": 1.0052,
+          "avg_power_w": 227.08,
+          "peak_vram_mib": 15583.2,
+          "vm_swap_kb": 0
+        },
+        "c4": {
+          "concurrency": 4,
+          "requests_ok": 8,
+          "requests_total": 8,
+          "aggregate_tps": 300.29,
+          "per_stream_decode_tps": 90.34,
+          "tpot_ms": 11.069,
+          "ttft_p50_ms": 296.53,
+          "ttft_p95_ms": 331.14,
+          "itl_p50_ms": 10.7,
+          "itl_p95_ms": 15.69,
+          "scaling_vs_c1": 1.968,
+          "j_per_tok": 0.7562,
+          "avg_power_w": 227.08,
+          "peak_vram_mib": 15583.2,
+          "vm_swap_kb": 0
+        },
+        "c8": {
+          "concurrency": 8,
+          "requests_ok": 16,
+          "requests_total": 16,
+          "aggregate_tps": 403.91,
+          "per_stream_decode_tps": 62.58,
+          "tpot_ms": 15.98,
+          "ttft_p50_ms": 501.22,
+          "ttft_p95_ms": 613.22,
+          "itl_p50_ms": 15.44,
+          "itl_p95_ms": 22.88,
+          "scaling_vs_c1": 2.648,
+          "j_per_tok": 0.5622,
+          "avg_power_w": 227.08,
+          "peak_vram_mib": 15583.2,
+          "vm_swap_kb": 0
+        }
+      },
+      "api_bench_summary": null,
+      "roofline_verdict": null,
+      "telemetry_summary": {
+        "sample_count": 87,
+        "interval_ms": 100.0,
+        "avg_power_w": 227.08,
+        "avg_sm_mhz": 2750.2,
+        "max_temp_c": 45.0,
+        "peak_vram_mib": 15583.2,
+        "vm_swap_kb": 0
+      },
+      "parity_outputs": [
+        {
+          "id": "math_mod",
+          "text": "The goal is to multiply 17 by 23 and show the step-by-step process, ending with the final integer.\n\n    *   Method 1: Long Multiplication (Standard Algorithm)\n    *   Method 2: Distributive Property (Breaking numbers down)\n    *",
+          "content": "",
+          "reasoning_content": "The goal is to multiply 17 by 23 and show the step-by-step process, ending with the final integer.\n\n    *   Method 1: Long Multiplication (Standard Algorithm)\n    *   Method 2: Distributive Property (Breaking numbers down)\n    *",
+          "completion_tokens": 64,
+          "wall_ms": 553.56
+        },
+        {
+          "id": "code_binsearch",
+          "text": "*   Goal: Write a Python function `binary_search(arr, target)`.\n    *   Functionality: Perform a binary search on a sorted array.\n    *   Return value: The index of the target if found, otherwise -1.\n    *   Constraint: \"Conc",
+          "content": "",
+          "reasoning_content": "*   Goal: Write a Python function `binary_search(arr, target)`.\n    *   Functionality: Perform a binary search on a sorted array.\n    *   Return value: The index of the target if found, otherwise -1.\n    *   Constraint: \"Conc",
+          "completion_tokens": 64,
+          "wall_ms": 446.91
+        },
+        {
+          "id": "bw_roofline",
+          "text": "*   Topic: Memory bandwidth roofline formula for single-stream LLM token decoding.\n*   Constraint 1: State the formula.\n*   Constraint 2: Exactly two sentences.\n\n    *   LLM token decoding (inference) is typically memory-bandwidth bound.\n    *",
+          "content": "",
+          "reasoning_content": "*   Topic: Memory bandwidth roofline formula for single-stream LLM token decoding.\n*   Constraint 1: State the formula.\n*   Constraint 2: Exactly two sentences.\n\n    *   LLM token decoding (inference) is typically memory-bandwidth bound.\n    *",
+          "completion_tokens": 64,
+          "wall_ms": 442.31
+        },
+        {
+          "id": "json_kv",
+          "text": "*   Goal: Output a minimal valid JSON object.\n    *   Keys required: `engine`, `lossless`, `status`.\n    *   Values required: `engine` (unspecified, but usually a string), `lossless` (unspecified, but usually a boolean), `",
+          "content": "",
+          "reasoning_content": "*   Goal: Output a minimal valid JSON object.\n    *   Keys required: `engine`, `lossless`, `status`.\n    *   Values required: `engine` (unspecified, but usually a string), `lossless` (unspecified, but usually a boolean), `",
+          "completion_tokens": 64,
+          "wall_ms": 445.82
+        }
+      ],
+      "cli_args": [
+        "llama-server",
+        "-m",
+        "/workspace/models/gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "18088",
+        "-ngl",
+        "999",
+        "-fa",
+        "on",
+        "-ctk",
+        "q8_0",
+        "-ctv",
+        "q8_0",
+        "-np",
+        "8",
+        "-c",
+        "32768",
+        "-b",
+        "2048",
+        "-ub",
+        "512",
+        "-kvu",
+        "-cb",
+        "--no-backend-sampling"
+      ]
+    },
+    "vllm_native": {
+      "arm_key": "vllm_native",
+      "engine": "vllm",
+      "label": "vLLM (fp8_prequant)",
+      "status": "ok",
+      "model_id": "RedHatAI/gemma-4-26B-A4B-it-FP8-dynamic",
+      "quant_disclosure": "vLLM 0.34.0 native fp8_prequant from HF repo RedHatAI/gemma-4-26B-A4B-it-FP8-dynamic (26.67 GiB safetensors)",
+      "load_sec": 239.16,
+      "t_start_ms": 1344507238.199869,
+      "t_end_ms": 1344521144.1283379,
+      "levels_by_c": {
+        "c1": {
+          "concurrency": 1,
+          "requests_ok": 2,
+          "requests_total": 2,
+          "aggregate_tps": 135.41,
+          "per_stream_decode_tps": 142.69,
+          "tpot_ms": 7.008,
+          "ttft_p50_ms": 54.18,
+          "ttft_p95_ms": 55.97,
+          "itl_p50_ms": 7.02,
+          "itl_p95_ms": 9.11,
+          "scaling_vs_c1": 1.0,
+          "j_per_tok": 1.6458,
+          "avg_power_w": 222.86,
+          "peak_vram_mib": 42919.2,
+          "vm_swap_kb": 0
+        },
+        "c2": {
+          "concurrency": 2,
+          "requests_ok": 4,
+          "requests_total": 4,
+          "aggregate_tps": 212.82,
+          "per_stream_decode_tps": 113.52,
+          "tpot_ms": 8.809,
+          "ttft_p50_ms": 78.87,
+          "ttft_p95_ms": 80.43,
+          "itl_p50_ms": 8.86,
+          "itl_p95_ms": 11.58,
+          "scaling_vs_c1": 1.572,
+          "j_per_tok": 1.0472,
+          "avg_power_w": 222.86,
+          "peak_vram_mib": 42919.2,
+          "vm_swap_kb": 0
+        },
+        "c4": {
+          "concurrency": 4,
+          "requests_ok": 8,
+          "requests_total": 8,
+          "aggregate_tps": 262.15,
+          "per_stream_decode_tps": 90.02,
+          "tpot_ms": 11.109,
+          "ttft_p50_ms": 536.49,
+          "ttft_p95_ms": 978.23,
+          "itl_p50_ms": 11.12,
+          "itl_p95_ms": 12.32,
+          "scaling_vs_c1": 1.936,
+          "j_per_tok": 0.8501,
+          "avg_power_w": 222.86,
+          "peak_vram_mib": 42919.2,
+          "vm_swap_kb": 0
+        },
+        "c8": {
+          "concurrency": 8,
+          "requests_ok": 16,
+          "requests_total": 16,
+          "aggregate_tps": 475.59,
+          "per_stream_decode_tps": 77.97,
+          "tpot_ms": 12.825,
+          "ttft_p50_ms": 516.12,
+          "ttft_p95_ms": 939.43,
+          "itl_p50_ms": 13.01,
+          "itl_p95_ms": 14.15,
+          "scaling_vs_c1": 3.512,
+          "j_per_tok": 0.4686,
+          "avg_power_w": 222.86,
+          "peak_vram_mib": 42919.2,
+          "vm_swap_kb": 0
+        }
+      },
+      "api_bench_summary": null,
+      "roofline_verdict": null,
+      "telemetry_summary": {
+        "sample_count": 94,
+        "interval_ms": 100.0,
+        "avg_power_w": 222.86,
+        "avg_sm_mhz": 2760.0,
+        "max_temp_c": 40.0,
+        "peak_vram_mib": 42919.2,
+        "vm_swap_kb": 0
+      },
+      "parity_outputs": [
+        {
+          "id": "math_mod",
+          "text": "To compute $17 \\times 23$ step by step, we can use the distributive property of multiplication.\n\n**Method 1: Breaking down one of the numbers**\nWe can break $23$ into $(20 + 3)$:\n1. Multiply $17$ by $2",
+          "content": "To compute $17 \\times 23$ step by step, we can use the distributive property of multiplication.\n\n**Method 1: Breaking down one of the numbers**\nWe can break $23$ into $(20 + 3)$:\n1. Multiply $17$ by $2",
+          "reasoning_content": "",
+          "completion_tokens": 64,
+          "wall_ms": 2588.46
+        },
+        {
+          "id": "code_binsearch",
+          "text": "```python\ndef binary_search(arr, target):\n    low, high = 0, len(arr) - 1\n    \n    while low <= high:\n        mid = (low + high) // 2\n        if arr[mid] == target:\n            return mid",
+          "content": "```python\ndef binary_search(arr, target):\n    low, high = 0, len(arr) - 1\n    \n    while low <= high:\n        mid = (low + high) // 2\n        if arr[mid] == target:\n            return mid",
+          "reasoning_content": "",
+          "completion_tokens": 64,
+          "wall_ms": 482.75
+        },
+        {
+          "id": "bw_roofline",
+          "text": "The memory bandwidth roofline for single-stream LLM decoding is defined by the relationship where the arithmetic intensity is extremely low, making the process strictly memory-bandwidth bound. Consequently, the achievable performance is limited by the formula $\\text{FLOPS} \\approx \\text{Memory Bandwidth} \\times \\frac{\\",
+          "content": "The memory bandwidth roofline for single-stream LLM decoding is defined by the relationship where the arithmetic intensity is extremely low, making the process strictly memory-bandwidth bound. Consequently, the achievable performance is limited by the formula $\\text{FLOPS} \\approx \\text{Memory Bandwidth} \\times \\frac{\\",
+          "reasoning_content": "",
+          "completion_tokens": 64,
+          "wall_ms": 469.79
+        },
+        {
+          "id": "json_kv",
+          "text": "```json\n{\n  \"engine\": null,\n  \"lossless\": false,\n  \"status\": \"ok\"\n}\n```\n\n*(Note: Since you did not specify values for `engine` and `lossless`, I have provided placeholder values that satisfy the JSON schema requirements. If you",
+          "content": "```json\n{\n  \"engine\": null,\n  \"lossless\": false,\n  \"status\": \"ok\"\n}\n```\n\n*(Note: Since you did not specify values for `engine` and `lossless`, I have provided placeholder values that satisfy the JSON schema requirements. If you",
+          "reasoning_content": "",
+          "completion_tokens": 64,
+          "wall_ms": 466.88
+        }
+      ],
+      "cli_args": [
+        "vllm",
+        "serve",
+        "RedHatAI/gemma-4-26B-A4B-it-FP8-dynamic",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "18089",
+        "--max-model-len",
+        "4096",
+        "--max-num-seqs",
+        "16",
+        "--gpu-memory-utilization",
+        "0.90",
+        "--trust-remote-code",
+        "--disable-log-requests"
+      ]
+    },
+    "orion_llamacpp_spec_c1_bonus": {
+      "arm_key": "orion_llamacpp_spec_c1",
+      "engine": "orion_spec_c1",
+      "label": "Orion llama-server + MTP Spec (c=1)",
+      "status": "ok",
+      "model_id": "/workspace/models/gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf",
+      "quant_disclosure": "Orion W4+P13+P15 + stock MTP (mtp-gemma-4-26B-A4B-it.gguf) K=6 (conf_dynk=false default)",
+      "load_sec": 8.23,
+      "t_start_ms": 1344595366.592633,
+      "t_end_ms": 1344596440.13069,
+      "levels_by_c": {
+        "c1": {
+          "concurrency": 1,
+          "requests_ok": 2,
+          "requests_total": 2,
+          "aggregate_tps": 334.53,
+          "per_stream_decode_tps": 431.92,
+          "tpot_ms": 2.315,
+          "ttft_p50_ms": 87.26,
+          "ttft_p95_ms": 96.02,
+          "itl_p50_ms": 0.04,
+          "itl_p95_ms": 10.63,
+          "scaling_vs_c1": 1.0,
+          "j_per_tok": 0.5684,
+          "avg_power_w": 190.15,
+          "peak_vram_mib": 14905.2,
+          "vm_swap_kb": 0
+        }
+      },
+      "api_bench_summary": null,
+      "roofline_verdict": null,
+      "telemetry_summary": {
+        "sample_count": 8,
+        "interval_ms": 100.0,
+        "avg_power_w": 190.15,
+        "avg_sm_mhz": 2760.0,
+        "max_temp_c": 41.0,
+        "peak_vram_mib": 14905.2,
+        "vm_swap_kb": 0
+      },
+      "parity_outputs": [
+        {
+          "id": "math_mod",
+          "text": "The goal is to multiply 17 by 23 and show the step-by-step process, ending with the final integer.\n\n    *   Method 1: Long Multiplication (Standard Algorithm)\n    *   Method 2: Distributive Property (Breaking numbers down)\n    *",
+          "content": "",
+          "reasoning_content": "The goal is to multiply 17 by 23 and show the step-by-step process, ending with the final integer.\n\n    *   Method 1: Long Multiplication (Standard Algorithm)\n    *   Method 2: Distributive Property (Breaking numbers down)\n    *",
+          "completion_tokens": 64,
+          "wall_ms": 374.5
+        },
+        {
+          "id": "code_binsearch",
+          "text": "*   Goal: Write a Python function `binary_search(arr, target)`.\n    *   Functionality: Perform a binary search on a sorted array.\n    *   Return value: The index of the target if found, otherwise -1.\n    *   Constraint: \"Conc",
+          "content": "",
+          "reasoning_content": "*   Goal: Write a Python function `binary_search(arr, target)`.\n    *   Functionality: Perform a binary search on a sorted array.\n    *   Return value: The index of the target if found, otherwise -1.\n    *   Constraint: \"Conc",
+          "completion_tokens": 64,
+          "wall_ms": 266.78
+        },
+        {
+          "id": "bw_roofline",
+          "text": "*   Topic: Memory bandwidth roofline formula for single-stream LLM token decoding.\n*   Constraint 1: State the formula.\n*   Constraint 2: Exactly two sentences.\n\n    *   LLM token decoding (inference) is typically memory-bandwidth bound.\n    *",
+          "content": "",
+          "reasoning_content": "*   Topic: Memory bandwidth roofline formula for single-stream LLM token decoding.\n*   Constraint 1: State the formula.\n*   Constraint 2: Exactly two sentences.\n\n    *   LLM token decoding (inference) is typically memory-bandwidth bound.\n    *",
+          "completion_tokens": 64,
+          "wall_ms": 200.09
+        },
+        {
+          "id": "json_kv",
+          "text": "*   Goal: Output a minimal valid JSON object.\n    *   Keys required: `engine`, `lossless`, `status`.\n    *   Values required: `engine` (unspecified, but usually a string), `lossless` (unspecified, but usually a boolean), `",
+          "content": "",
+          "reasoning_content": "*   Goal: Output a minimal valid JSON object.\n    *   Keys required: `engine`, `lossless`, `status`.\n    *   Values required: `engine` (unspecified, but usually a string), `lossless` (unspecified, but usually a boolean), `",
+          "completion_tokens": 64,
+          "wall_ms": 231.22
+        }
+      ],
+      "cli_args": [
+        "llama-server",
+        "-m",
+        "/workspace/models/gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "18088",
+        "-ngl",
+        "999",
+        "-fa",
+        "on",
+        "-ctk",
+        "q8_0",
+        "-ctv",
+        "q8_0",
+        "-np",
+        "1",
+        "-c",
+        "8192",
+        "-b",
+        "2048",
+        "-ub",
+        "512",
+        "-bs",
+        "--spec-type",
+        "ngram-suffix,draft-mtp",
+        "--spec-draft-n-max",
+        "6",
+        "--spec-draft-p-min",
+        "0",
+        "--no-spec-draft-conf-dynk",
+        "-md",
+        "/workspace/models/mtp-gemma-4-26B-A4B-it.gguf",
+        "-ngld",
+        "999",
+        "-ctkd",
+        "q8_0",
+        "-ctvd",
+        "q8_0"
+      ]
+    }
+  },
+  "runpod_execution": {
+    "gpu_id": "NVIDIA RTX 6000 Ada Generation",
+    "data_center_id": "US-WA-1",
+    "hourly_rate_usd": 1.09,
+    "pod_wall_sec": 1272.2,
+    "est_pod_spend_usd": 0.3852,
+    "budget_cap_usd": 1.0,
+    "termination": {
+      "pod_id": "daegr7y05uv1in",
+      "delete_http_status": 204,
+      "get_after_delete_http_status": 404,
+      "verified_deleted": true
+    }
+  },
+  "scientific_disclosure_and_audit": {
+    "quant_and_footprint_disclosure": {
+      "orion_and_stock_llama_server": "unsloth/gemma-4-26B-A4B-it-qat-GGUF:gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf (4-bit QAT, 13.27 GiB file, 15.6-15.8 GiB VRAM with Q8_0 KV, -c 32768 -np 8)",
+      "vllm_native": "RedHatAI/gemma-4-26B-A4B-it-FP8-dynamic (8-bit dynamic FP8 safetensors, 26.67 GiB weights, 42.9 GiB VRAM with gpu-memory-utilization=0.90, max-model-len=4096)",
+      "weight_bytes_caveat": "UD-Q4_K_XL moves roughly half the weight bytes per token compared to FP8-dynamic, which contributes substantially to llama.cpp decode throughput and VRAM advantages alongside Orion kernel optimizations."
+    },
+    "where_vllm_wins": [
+      "TTFT p50 latency at c=1 (54.18 ms vs Orion 78.37 ms / Stock 80.34 ms), c=2 (78.87 ms vs Orion 228.27 ms / Stock 174.88 ms), and c=8 (516.12 ms vs Orion 609.00 ms; Stock 501.22 ms).",
+      "Concurrency scaling efficiency from c=1 to c=8: vLLM scales 3.512x (135.41 -> 475.59 t/s), outpacing Stock llama-server (2.648x) and Orion llama-server (2.533x).",
+      "At c=8, vLLM FP8 beats Stock llama-server Q4_K_XL by +17.75% aggregate throughput (475.59 vs 403.91 t/s), +24.6% per-stream decode (77.97 vs 62.58 t/s), and -16.6% energy per token (0.4686 vs 0.5622 J/tok) despite ~2x heavier FP8 weights."
+    ],
+    "where_orion_wins": [
+      "Same-weights apples-to-apples vs Stock llama-server (4/4 exact parity, CER=0.0): +62.44% at c=1 (247.82 vs 152.56 t/s), +35.94% at c=2 (307.08 vs 225.90 t/s), +42.11% at c=4 (426.75 vs 300.29 t/s), +55.44% at c=8 (627.82 vs 403.91 t/s), with -31.0% to -42.3% lower J/tok.",
+      "Aggregate and per-stream throughput vs vLLM FP8 at all tested concurrencies: c=1 1.83x (247.82 vs 135.41 t/s), c=2 1.44x (307.08 vs 212.82 t/s), c=4 1.63x (426.75 vs 262.15 t/s), c=8 1.32x (627.82 vs 475.59 t/s).",
+      "Energy efficiency (0.3393 vs 0.4686 J/tok at c=8, -27.6%; 0.8595 vs 1.6458 J/tok at c=1, -47.8%), VRAM footprint (15.76 GiB vs 42.92 GiB, -63.3%, fits 24 GB GPUs), and cold startup time (4.01s vs 239.16s).",
+      "Bonus c=1 with stock MTP (K=6, 4/4 bit-exact parity): 334.53 t/s aggregate / 431.92 t/s stream decode (2.315 ms TPOT, 0.5684 J/tok, 14.91 GiB VRAM), 2.47x vLLM c=1 aggregate and 3.03x vLLM c=1 stream decode."
+    ],
+    "rooflab_dogfood_bug_note": {
+      "observed": "rooflab_engine_compare_by_concurrency reports verdict=VOID_CONFOUND and clock_adjusted_gain_pct=0.0 across c=1..8 despite physically rock-solid SM clocks (Orion 2760.0 MHz, vLLM 2760.0 MHz, Stock 2750.2 MHz, delta=0.35%), cool temps (40-45 C), 0 throttling, and VmSwap=0 kB.",
+      "root_cause": "When aggregate_engine_reports receives scalar summary reports without per-iteration iter_tps (len(base_series)=1, len(cand_series)=1, n=2), rooflab.live_monitor._ols_fit_covariates sets within_arm=False and fits un-demeaned 1-predictor global OLS across n=2 points (0 residual DoF -> R^2=1.0000 always), absorbing 100% of the engine speedup into the 9.8 MHz (0.35%) clock delta.",
+      "recommended_fix": "Require within_arm=True (or n >= 4 single-arm points) before applying covariate OLS in _ols_fit_covariates, and pass per-request/per-round iter_tps from api_bench into aggregate_engine_reports."
+    },
+    "physical_telemetry_verified_clean": {
+      "orion_avg_sm_mhz": 2760.0,
+      "stock_avg_sm_mhz": 2750.2,
+      "vllm_avg_sm_mhz": 2760.0,
+      "max_temp_c_all_arms": 45.0,
+      "max_vm_swap_kb_all_arms": 0,
+      "requests_failed_all_arms": 0
+    }
+  }
+}

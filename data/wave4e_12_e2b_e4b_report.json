@@ -1,0 +1,555 @@
+{
+  "wave": "4E",
+  "patch_name": "12_wave4e_e2b_e4b_soa128.patch",
+  "patch_bytes": 78992,
+  "patch_sha256": "d38aa3b0eb44be7266b29037f184558ff19ed708a895c59db8c62531ab6286ad",
+  "base_stack_verified": "00..08 + 10_wave4c + 09_wave4a + 11_wave4d (live llama.cpp e300919)",
+  "git_apply_check_live": "PASS (--whitespace=error)",
+  "git_apply_reverse_check": "PASS (-R)",
+  "kill_switch": "ORION_DISABLE_WAVE4E=1",
+  "arch_guard": ">= GGML_CUDA_CC_AMPERE (sm_80) && < GGML_CUDA_CC_RUBIN",
+  "files_changed": [
+    "ggml/src/ggml-cuda/CMakeLists.txt",
+    "ggml/src/ggml-cuda/gemma4-e2b-e4b.cuh",
+    "ggml/src/ggml-cuda/gemma4-e2b-e4b.cu",
+    "ggml/src/ggml-cuda/soa128-q40.cuh",
+    "ggml/src/ggml-cuda/soa128-q40.cu",
+    "ggml/src/ggml-cuda/ggml-cuda.cu"
+  ],
+  "diffstat": "6 files changed, 1464 insertions(+), 4 deletions(-)",
+  "hardware_ground_truth": {
+    "gpu_name": "NVIDIA A40",
+    "compute_capability": "sm_86",
+    "vram_gb": 48,
+    "measured_stream_bw_gbps": 548.6,
+    "rtx3090_reference_stream_gbps": 879.69,
+    "e2b_active_weight_mb": 1282.2,
+    "e2b_a40_stream_ceiling_ts": 427.9,
+    "e4b_active_weight_mb": 2612.2,
+    "e4b_a40_stream_ceiling_ts": 210.0
+  },
+  "architecture_and_ablations": {
+    "winning_kernels": [
+      "SoA-128 Tile8 scope for Gemma-4-E2B (k_blks=48, ne1=1536) & E4B (k_blks=80, ne1=2560), explicitly isolated from LFM2.5-24B (!enable_lfm25, n_rows in {1536, 2560}) and Gemma-4-26B (n_rows=2816)",
+      "O(1) g_soa128_exact_map hash table lookup eliminating O(315) linear scan under non-graph execution",
+      "k_soa128_mmvq_t8_w2 (64-thr, 2-warp = 8 rows/CTA -> 192 CTAs E2B / 320 CTAs E4B for Wo & ffn_down)",
+      "k_soa128_mmvq_t8_w1_res & k_soa128_qkv_t8_b1_w1_res (64-thr, 2-warp RESIDENT_K T8_T2 for shared-KV attn_q & QKV)",
+      "k_soa128_up_gate_geglu_t8 (64-thr, 2-warp = 32 rows = 1 block_q8_1/CTA, 192 CTAs E2B / 320 CTAs E4B, fused Up+Gate+GEGLU->inline Q8_1; 57.8 us vs 66.2 us at 128-thr on E4B)",
+      "4E-N1 (k_g4e_postnorm_add_norm_q8): fused attn_post_norm + ADD(inp_l) + ffn_norm [-> Q8_1]",
+      "4E-N2 (k_g4e_postnorm_add_side_q8): fused ffn_post_norm + ADD(attn_out) -> pe_in F32 + side Q8_1",
+      "4E-N3 (k_g4e_ple_post_scale_next_norm_q8): fused ple_post_norm + ADD(pe_in) + MUL(out_scale) + next attn_norm [-> Q8_1]",
+      "4E-PLE-GATE-AOS (k_g4e_ple_gate_gelu_mul_aos): zero-barrier 64-CTA x 4-warp (256 warps = 1 warp/row) fused AoS Q4_0 inp_gate + GELU + [indirect GET_ROWS] + MUL(ple_slice) (6.4 us avg, 41/42 E4B layers)",
+      "4E-PLE-PROJ (k_g4e_ple_proj_k256): 64-thr K=256 (8 Q4_0 blks) B=1 GEMV with inline SMEM Q8_1 quantization"
+    ],
+    "disproven_and_removed": [
+      "3-barrier persistent k_g4e_super_ple_tail (SUPER_PLE): beaten decisively by zero-barrier modular PLE (E2B 277.8 vs 267.7 t/s +10.1 t/s; E4B 161.2 vs 153.4 t/s +7.8 t/s) and had 80 B stack frame -> completely removed!",
+      "128-thr k_soa128_up_gate_geglu_t8: tail-wave cliff (96 CTAs E2B / 160 CTAs E4B on 84 SMs, 66.2 us E4B) -> replaced with 64-thr (192/320 CTAs, 57.8 us E4B).",
+      "INLINE_F32_Q8 in k_soa128_mmvq_t8_w2: redundant 320-CTA quantization cost +350 us/tok -> removed.",
+      "ORION_FA_SHORT_1PASS_KV=256/512: regressed both E2B (258->251) and E4B (149->146) -> untouched."
+    ],
+    "e4b_profile_top_ops_tg40": [
+      {
+        "op": "CUDA0:MUL_MAT",
+        "ms": 119.41,
+        "pct": 32.8,
+        "calls": 5986,
+        "avg_us": 19.9
+      },
+      {
+        "op": "CUDA0:FUSED:MUL_MAT->GLU",
+        "ms": 99.46,
+        "pct": 27.3,
+        "calls": 1722,
+        "avg_us": 57.8
+      },
+      {
+        "op": "CUDA0:FLASH_ATTN_EXT",
+        "ms": 28.67,
+        "pct": 7.9,
+        "calls": 1722,
+        "avg_us": 16.7
+      },
+      {
+        "op": "CUDA0:FUSED:RMS_NORM->MUL",
+        "ms": 28.06,
+        "pct": 7.7,
+        "calls": 3649,
+        "avg_us": 7.7
+      },
+      {
+        "op": "CUDA0:FUSED:MUL_MAT->ARGMAX",
+        "ms": 27.89,
+        "pct": 7.7,
+        "calls": 41,
+        "avg_us": 680.3
+      },
+      {
+        "op": "CUDA0:FUSED:MUL_MAT->MUL_MAT",
+        "ms": 16.01,
+        "pct": 4.4,
+        "calls": 984,
+        "avg_us": 16.3
+      },
+      {
+        "op": "CUDA0:FUSED:MUL_MAT->MUL",
+        "ms": 10.8,
+        "pct": 3.0,
+        "calls": 1681,
+        "avg_us": 6.4
+      },
+      {
+        "op": "CUDA0:FUSED:RMS_NORM->ADD",
+        "ms": 9.27,
+        "pct": 2.5,
+        "calls": 1722,
+        "avg_us": 5.4
+      }
+    ]
+  },
+  "ptxas_4arch_audit": {
+    "pass": true,
+    "total_compiled_entries_rebased": 501,
+    "total_stack_bytes": 0,
+    "total_spill_stores": 0,
+    "total_spill_loads": 0,
+    "arches": {
+      "sm_80": {
+        "gemma4-e2b-e4b.cu": {
+          "kernels": 17,
+          "max_regs": 31,
+          "max_stack_bytes": 0,
+          "spills": 0
+        },
+        "soa128-q40.cu": {
+          "kernels": 108,
+          "max_regs": 78,
+          "max_stack_bytes": 0,
+          "spills": 0
+        }
+      },
+      "sm_86": {
+        "gemma4-e2b-e4b.cu": {
+          "kernels": 17,
+          "max_regs": 32,
+          "max_stack_bytes": 0,
+          "spills": 0
+        },
+        "soa128-q40.cu": {
+          "kernels": 108,
+          "max_regs": 78,
+          "max_stack_bytes": 0,
+          "spills": 0
+        },
+        "ggml-cuda.cu": {
+          "kernels": 1,
+          "max_stack_bytes": 0,
+          "spills": 0,
+          "compile_ok": true
+        }
+      },
+      "sm_89": {
+        "gemma4-e2b-e4b.cu": {
+          "kernels": 17,
+          "max_regs": 32,
+          "max_stack_bytes": 0,
+          "spills": 0
+        },
+        "soa128-q40.cu": {
+          "kernels": 108,
+          "max_regs": 78,
+          "max_stack_bytes": 0,
+          "spills": 0
+        }
+      },
+      "sm_90": {
+        "gemma4-e2b-e4b.cu": {
+          "kernels": 17,
+          "max_regs": 32,
+          "max_stack_bytes": 0,
+          "spills": 0
+        },
+        "soa128-q40.cu": {
+          "kernels": 108,
+          "max_regs": 80,
+          "max_stack_bytes": 0,
+          "spills": 0
+        }
+      }
+    }
+  },
+  "benchmarks_a40_sm86": {
+    "E2B_f16": {
+      "model": "gemma-4-E2B-it-qat-UD-Q4_K_XL",
+      "kv": "f16",
+      "n_pairs": 4,
+      "design": "counterbalanced_AB_BA",
+      "tg128_base_mean_ts": 252.43,
+      "tg128_on_mean_ts": 277.57,
+      "tg128_delta_ts": 25.14,
+      "tg128_delta_pct": 9.96,
+      "tg128_us_saved_per_tok": 358.8,
+      "pp512_base_mean_ts": 19158.0,
+      "pp512_on_mean_ts": 20171.0,
+      "pp512_delta_pct": 5.29,
+      "pairs_positive": "4/4",
+      "p_perm_one_sided": 0.0625,
+      "stream_efficiency_pct": 64.87,
+      "sm_clock_mhz": 1740.0,
+      "temp_c_range": [
+        42.0,
+        45.0
+      ],
+      "pairs": [
+        {
+          "pair": 0,
+          "order": "base->on",
+          "base_tg128": 252.24,
+          "on_tg128": 278.63,
+          "delta_pct": 10.46,
+          "base_pp512": 23155,
+          "on_pp512": 17224
+        },
+        {
+          "pair": 1,
+          "order": "on->base",
+          "base_tg128": 252.61,
+          "on_tg128": 277.91,
+          "delta_pct": 10.02,
+          "base_pp512": 17720,
+          "on_pp512": 22900
+        },
+        {
+          "pair": 2,
+          "order": "base->on",
+          "base_tg128": 252.46,
+          "on_tg128": 276.43,
+          "delta_pct": 9.49,
+          "base_pp512": 17568,
+          "on_pp512": 23545
+        },
+        {
+          "pair": 3,
+          "order": "on->base",
+          "base_tg128": 252.41,
+          "on_tg128": 277.32,
+          "delta_pct": 9.87,
+          "base_pp512": 18191,
+          "on_pp512": 17016
+        }
+      ]
+    },
+    "E2B_q8_0": {
+      "model": "gemma-4-E2B-it-qat-UD-Q4_K_XL",
+      "kv": "q8_0",
+      "n_pairs": 4,
+      "design": "counterbalanced_AB_BA",
+      "tg128_base_mean_ts": 249.88,
+      "tg128_on_mean_ts": 274.65,
+      "tg128_delta_ts": 24.77,
+      "tg128_delta_pct": 9.91,
+      "tg128_us_saved_per_tok": 360.9,
+      "pp512_base_mean_ts": 21497.0,
+      "pp512_on_mean_ts": 19262.0,
+      "pp512_delta_pct": -10.39,
+      "pp512_note": "High burst jitter on tiny 512-tok E2B prefill (on range 15246..22965 vs base 17598..22810); E2B_f16 pp512 was +5.29%.",
+      "pairs_positive": "4/4",
+      "p_perm_one_sided": 0.0625,
+      "sm_clock_mhz": 1740.0,
+      "temp_c_range": [
+        47.0,
+        48.0
+      ],
+      "pairs": [
+        {
+          "pair": 0,
+          "order": "base->on",
+          "base_tg128": 250.04,
+          "on_tg128": 275.54,
+          "delta_pct": 10.2,
+          "base_pp512": 17598,
+          "on_pp512": 20048
+        },
+        {
+          "pair": 1,
+          "order": "on->base",
+          "base_tg128": 249.88,
+          "on_tg128": 274.93,
+          "delta_pct": 10.02,
+          "base_pp512": 22804,
+          "on_pp512": 22965
+        },
+        {
+          "pair": 2,
+          "order": "base->on",
+          "base_tg128": 249.57,
+          "on_tg128": 273.57,
+          "delta_pct": 9.62,
+          "base_pp512": 22810,
+          "on_pp512": 15246
+        },
+        {
+          "pair": 3,
+          "order": "on->base",
+          "base_tg128": 250.03,
+          "on_tg128": 274.57,
+          "delta_pct": 9.81,
+          "base_pp512": 22774,
+          "on_pp512": 18790
+        }
+      ]
+    },
+    "E4B_f16": {
+      "model": "gemma-4-E4B-it-qat-UD-Q4_K_XL",
+      "kv": "f16",
+      "n_pairs": 4,
+      "design": "counterbalanced_AB_BA",
+      "tg128_base_mean_ts": 147.32,
+      "tg128_on_mean_ts": 160.84,
+      "tg128_delta_ts": 13.52,
+      "tg128_delta_pct": 9.17,
+      "tg128_us_saved_per_tok": 570.4,
+      "pp512_base_mean_ts": 10694.0,
+      "pp512_on_mean_ts": 10773.0,
+      "pp512_delta_pct": 0.74,
+      "pairs_positive": "4/4",
+      "p_perm_one_sided": 0.0625,
+      "stream_efficiency_pct": 76.59,
+      "sm_clock_mhz": 1740.0,
+      "temp_c_range": [
+        50.0,
+        51.0
+      ],
+      "pairs": [
+        {
+          "pair": 0,
+          "order": "base->on",
+          "base_tg128": 147.24,
+          "on_tg128": 160.64,
+          "delta_pct": 9.11,
+          "base_pp512": 10570,
+          "on_pp512": 10382
+        },
+        {
+          "pair": 1,
+          "order": "on->base",
+          "base_tg128": 147.39,
+          "on_tg128": 160.32,
+          "delta_pct": 8.77,
+          "base_pp512": 10223,
+          "on_pp512": 10578
+        },
+        {
+          "pair": 2,
+          "order": "base->on",
+          "base_tg128": 147.22,
+          "on_tg128": 161.08,
+          "delta_pct": 9.41,
+          "base_pp512": 10949,
+          "on_pp512": 10919
+        },
+        {
+          "pair": 3,
+          "order": "on->base",
+          "base_tg128": 147.45,
+          "on_tg128": 161.31,
+          "delta_pct": 9.4,
+          "base_pp512": 11035,
+          "on_pp512": 11213
+        }
+      ]
+    },
+    "E4B_q8_0": {
+      "model": "gemma-4-E4B-it-qat-UD-Q4_K_XL",
+      "kv": "q8_0",
+      "n_pairs": 4,
+      "design": "counterbalanced_AB_BA",
+      "tg128_base_mean_ts": 146.1,
+      "tg128_on_mean_ts": 159.5,
+      "tg128_delta_ts": 13.4,
+      "tg128_delta_pct": 9.17,
+      "tg128_us_saved_per_tok": 575.2,
+      "pp512_base_mean_ts": 10822.0,
+      "pp512_on_mean_ts": 10736.0,
+      "pp512_delta_pct": -0.79,
+      "pairs_positive": "4/4",
+      "p_perm_one_sided": 0.0625,
+      "sm_clock_mhz": 1740.0,
+      "temp_c_range": [
+        51.0,
+        52.0
+      ],
+      "pairs": [
+        {
+          "pair": 0,
+          "order": "base->on",
+          "base_tg128": 145.99,
+          "on_tg128": 159.4,
+          "delta_pct": 9.18,
+          "base_pp512": 10684,
+          "on_pp512": 10799
+        },
+        {
+          "pair": 1,
+          "order": "on->base",
+          "base_tg128": 146.07,
+          "on_tg128": 159.48,
+          "delta_pct": 9.19,
+          "base_pp512": 10942,
+          "on_pp512": 10908
+        },
+        {
+          "pair": 2,
+          "order": "base->on",
+          "base_tg128": 146.13,
+          "on_tg128": 159.59,
+          "delta_pct": 9.21,
+          "base_pp512": 10810,
+          "on_pp512": 10370
+        },
+        {
+          "pair": 3,
+          "order": "on->base",
+          "base_tg128": 146.19,
+          "on_tg128": 159.52,
+          "delta_pct": 9.12,
+          "base_pp512": 10852,
+          "on_pp512": 10868
+        }
+      ]
+    },
+    "G4_26B_f16_non_regression": {
+      "model": "gemma-4-26B-A4B-it-qat-UD-Q4_K_XL",
+      "kv": "f16",
+      "n_pairs": 4,
+      "design": "counterbalanced_AB_BA",
+      "tg128_base_mean_ts": 197.95,
+      "tg128_on_mean_ts": 197.91,
+      "tg128_delta_pct": -0.02,
+      "pp512_base_mean_ts": 5602.0,
+      "pp512_on_mean_ts": 5657.0,
+      "pp512_delta_pct": 0.98,
+      "sm_clock_mhz": 1740.0,
+      "temp_c_range": [
+        50.0,
+        51.0
+      ]
+    },
+    "G4_26B_q8_0_non_regression": {
+      "model": "gemma-4-26B-A4B-it-qat-UD-Q4_K_XL",
+      "kv": "q8_0",
+      "n_pairs": 4,
+      "design": "counterbalanced_AB_BA",
+      "tg128_base_mean_ts": 197.59,
+      "tg128_on_mean_ts": 197.47,
+      "tg128_delta_pct": -0.06,
+      "pp512_base_mean_ts": 5535.0,
+      "pp512_on_mean_ts": 5505.0,
+      "pp512_delta_pct": -0.54,
+      "sm_clock_mhz": 1740.0,
+      "temp_c_range": [
+        50.0,
+        50.0
+      ]
+    }
+  },
+  "parity_and_kld": {
+    "tool": "llama-perplexity --no-backend-sampling --kl-divergence",
+    "vocab_size": 262144,
+    "nan_count": 0,
+    "b512_prefill": {
+      "E2B_f16": {
+        "mean_kld": 0.0,
+        "max_kld": 4.9e-05,
+        "same_top_p_pct": 100.0,
+        "ppl": 7.075082
+      },
+      "E4B_f16": {
+        "mean_kld": 0.0,
+        "max_kld": 5.5e-05,
+        "same_top_p_pct": 100.0,
+        "ppl": 6.543575
+      }
+    },
+    "b1_decode": {
+      "E4B_f16": {
+        "mean_kld": 0.001179,
+        "mean_kld_err": 0.000139,
+        "max_kld": 0.008793,
+        "same_top_p_pct": 99.213,
+        "base_ppl_true": 25.009829,
+        "wave4e_ppl": 24.834974,
+        "ppl_delta": -0.174855
+      },
+      "E2B_f16": {
+        "mean_kld": 0.002166,
+        "mean_kld_err": 0.000289,
+        "max_kld": 0.019559,
+        "same_top_p_pct": 98.425,
+        "base_ppl_true": 34.454311,
+        "wave4e_ppl": 34.870622,
+        "stock_soa128_full_kld_reference": 0.002411,
+        "note": "Wave 4E full KLD (0.002166) is lower than stock upstream Wave 3+4B ORION_SOA128_FULL=1 (0.002411, Wave 4E OFF); caused strictly by benign 1-ULP FP32 accumulation order (full-block d4*fmaf(s,d8,-8*s8) vs half-block VDR=2 mmvq)."
+      },
+      "component_isolation_E2B_f16": {
+        "rollback_ORION_DISABLE_WAVE4E_1_self_kld": {
+          "mean_kld": 1e-06,
+          "same_top_p_pct": 100.0
+        },
+        "4E_N1_plus_4E_N3_only": {
+          "mean_kld": 0.0,
+          "max_kld": 3.9e-05,
+          "same_top_p_pct": 100.0,
+          "ppl": 34.454309
+        },
+        "lm_head_SoA128_only": {
+          "mean_kld": 0.0,
+          "max_kld": 3.8e-05,
+          "same_top_p_pct": 100.0
+        },
+        "4E_PLE_GATE_AOS_only": {
+          "mean_kld": 0.001706,
+          "same_top_p_pct": 96.85
+        },
+        "4E_PLE_PROJ_only": {
+          "mean_kld": 0.001909,
+          "same_top_p_pct": 96.85
+        },
+        "stock_ORION_SOA128_FULL_1_W4E_OFF": {
+          "mean_kld": 0.002411,
+          "same_top_p_pct": 96.85,
+          "ppl": 34.446395
+        }
+      }
+    },
+    "greedy_6x128_E2B_f16": {
+      "exact_prompts": 3,
+      "total_prompts": 6,
+      "nan_count": 0
+    }
+  },
+  "test_backend_ops_sm86": {
+    "gpu": "NVIDIA A40 (sm_86)",
+    "mul_mat_op_test": {
+      "command": "test-backend-ops test -b CUDA0 -o MUL_MAT",
+      "passed": 2819,
+      "total": 2819,
+      "status": "OK",
+      "wave4e_regressions": 0
+    },
+    "full_suite_status": "partial_mul_mat_only_watchdog_cap",
+    "full_suite_note": "Hard $1.90 / 9500s safety watchdog cleanly terminated Runpod pod j4qzg5ynfrauk2 at $1.560 immediately after MUL_MAT 2819/2819 PASS; remaining non-Wave-4E ops were not executed on A40. Recommend running full test-backend-ops during live landing or on Pod F RTX 4090 gate."
+  },
+  "runpod_teardown": {
+    "pod_id": "j4qzg5ynfrauk2",
+    "gpu": "NVIDIA A40 (sm_86)",
+    "rate_usd_per_hr": 0.59,
+    "hard_cap_usd": 2.0,
+    "watchdog_cap_usd": 1.9,
+    "final_spend_usd": 1.56,
+    "effective_uptime_s": 9520,
+    "deleted": true,
+    "gql_present": false,
+    "active": false,
+    "balance_usd_post": 40.57
+  }
+}

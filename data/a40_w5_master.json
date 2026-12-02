@@ -1,0 +1,1615 @@
+{
+  "mission": "task-runpod-a40-w5",
+  "wave_base": "wave4_frozen_00_12",
+  "started_utc": "2026-12-02T16:44:52Z",
+  "bootstrap": {
+    "wave_stack": "wave4_frozen_00_12",
+    "gpu": {
+      "name": "NVIDIA A40",
+      "vram_total_mib": 46068.0,
+      "vram_used_mib": 0.0,
+      "temp_c": 33.0,
+      "power_w": 34.45,
+      "sm_mhz": 210.0,
+      "mem_mhz": 405.0,
+      "compute_cap": "8.6"
+    },
+    "build_elapsed_s": 1688.05,
+    "layer_probe_sm86": {
+      "vram_stream_gbps": 600.41,
+      "l2_bw_gbps": null,
+      "l2_cliff_mb": null,
+      "cuda_graph_us_per_node": 0.994,
+      "atomic_grid_barrier_us": 0.9379,
+      "raw_top_keys": [
+        "arch",
+        "binary",
+        "cache_paths",
+        "compile_s",
+        "cross_layer_couplings",
+        "l1_l2_ldg_curve",
+        "l2_sweep_curve",
+        "occupancy_matrix",
+        "ok",
+        "probe_vector",
+        "ptxas_kernels",
+        "ptxas_zero_spills",
+        "run_s",
+        "schema_version",
+        "telemetry_correlation",
+        "telemetry_recommendations",
+        "telemetry_summary",
+        "warmup_performed"
+      ],
+      "vram_ldg_gbps": null,
+      "sm_count": 84,
+      "clock_mhz_boost": null,
+      "ptxas_zero_spills": true
+    },
+    "models_staged": {
+      "qwen38_4b": {
+        "display_name": "Qwen3.8-4B",
+        "hf_repo": "empero-ai/Qwen3.8-4B-Distill-GGUF",
+        "gguf_file": "Qwen3.8-4B-Q4_K_M.gguf",
+        "size_gib": 2.59,
+        "download_s": 11.78
+      },
+      "inkling2_mini": {
+        "display_name": "Inkling-2-Mini",
+        "hf_repo": "unsloth/Inkling-2-Mini-GGUF",
+        "gguf_file": "Inkling-2-Mini-UD-IQ4_XS.gguf",
+        "size_gib": 14.65,
+        "download_s": 228.39
+      },
+      "qwen38_35b": {
+        "display_name": "Qwen3.8-35B",
+        "hf_repo": "empero-ai/Qwen3.8-35B-A3B-Distill-GGUF",
+        "gguf_file": "Qwen3.8-35B-A3B-IQ3_M.gguf",
+        "size_gib": 15.22,
+        "download_s": 139.9
+      },
+      "qwen38_27b": {
+        "display_name": "Qwen3.8-27B",
+        "hf_repo": "unsloth/Qwen3.8-27B-GGUF",
+        "gguf_file": "Qwen3.8-27B-UD-Q4_K_XL.gguf",
+        "size_gib": 16.45,
+        "download_s": 157.3
+      }
+    },
+    "vmswap_kb": 0
+  },
+  "w4_baseline": {
+    "gpu": {
+      "name": "NVIDIA A40",
+      "vram_total_mib": 46068.0,
+      "vram_used_mib": 0.0,
+      "temp_c": 33.0,
+      "power_w": 34.5,
+      "sm_mhz": 210.0,
+      "mem_mhz": 405.0,
+      "compute_cap": "8.6"
+    },
+    "models": {
+      "qwen38_4b": {
+        "f16": {
+          "pp512": 7387.48,
+          "pp7": 734.0,
+          "tg128": 159.47
+        },
+        "q8_0": {
+          "pp512": 7341.49,
+          "pp7": 726.31,
+          "tg128": 158.66
+        }
+      },
+      "inkling2_mini": {
+        "f16": {
+          "pp512": 2329.8,
+          "pp8": 242.5,
+          "tg128": 97.1
+        },
+        "q8_0": {
+          "pp512": 2276.35,
+          "pp8": 240.29,
+          "tg128": 95.47
+        }
+      },
+      "qwen38_35b": {
+        "f16": {
+          "pp512": 4301.18,
+          "pp7": 532.5,
+          "tg128": 211.5
+        },
+        "q8_0": {
+          "pp512": 4259.56,
+          "pp7": 531.48,
+          "tg128": 210.66
+        }
+      },
+      "qwen38_27b": {
+        "f16": {
+          "pp512": 1483.13,
+          "pp7": 180.53,
+          "tg128": 31.99
+        },
+        "q8_0": {
+          "pp512": 1468.52,
+          "pp7": 179.13,
+          "tg128": 31.87
+        }
+      }
+    },
+    "vmswap_kb": 0
+  },
+  "wave5_patch_gates": {
+    "13_wave5_spec_zero_d2h_dflash_tree.patch": {
+      "tag": "13_wave5_spec_zero_d2h_dflash_tree",
+      "patch_name": "13_wave5_spec_zero_d2h_dflash_tree.patch",
+      "patch_bytes": 21417,
+      "patch_sha256": "7d425d6201390a1693f83c7a92ca6a737b8a031a5aa9a3bcc6bee26317125ffd",
+      "apply_check_ok": true,
+      "has_em_en_dash": false,
+      "changed_files": [
+        "common/common.h",
+        "common/speculative.cpp",
+        "common/speculative.h",
+        "src/models/dflash.cpp",
+        "tests/test-spec-v2-tree.cpp"
+      ],
+      "kill_switches_used_for_ab": [],
+      "incremental_build_s": 130.88,
+      "gpu": {
+        "name": "NVIDIA A40",
+        "vram_total_mib": 46068.0,
+        "vram_used_mib": 0.0,
+        "temp_c": 51.0,
+        "power_w": 218.5,
+        "sm_mhz": 1740.0,
+        "mem_mhz": 7251.0,
+        "compute_cap": "8.6"
+      },
+      "arch4_ptxas_touched": {
+        "tus": [],
+        "by_arch": {},
+        "compile_errors": []
+      },
+      "unit_tests": {
+        "test-spec-k-controller": {
+          "rc": 0,
+          "passed": true
+        },
+        "test-spec-v2-tree": {
+          "rc": 0,
+          "passed": true
+        }
+      },
+      "test_backend_ops": {},
+      "ab_counterbalanced": {},
+      "full_vocab_kld": {},
+      "spec_server_check": {
+        "qwen38_27b_mtp": {
+          "default_p13_mean_tps": 68.47,
+          "optin_dynk_mean_tps": 68.12,
+          "speedup_default_vs_dynk_pct": 0.51,
+          "exact_text_match": "3/3",
+          "nan_count": 0,
+          "vmswap_kb": 0
+        }
+      },
+      "gate_pass": true,
+      "vmswap_kb": 0,
+      "model_provenance": {
+        "qwen38_4b": "Community post-trained distillation empero-ai/Qwen3.8-4B-Distill (into Qwen3.5-4B architecture; NOT official Alibaba Qwen release)",
+        "qwen38_35b": "Community post-trained distillation empero-ai/Qwen3.8-35B-A3B-Distill (based on Qwen/Qwen3.6-35B-A3B; NOT official Alibaba Qwen release)",
+        "qwen38_27b": "Official Alibaba Qwen/Qwen3.8-27B (Unsloth Dynamic Quant UD-Q4_K_XL)",
+        "inkling2_mini": "Inkling-2-Mini-UD-IQ4_XS (Unsloth Dynamic Quant)"
+      },
+      "gate_pass_effective": true
+    },
+    "14_wave5_qwen38_4b_soa32.patch": {
+      "tag": "14_wave5_qwen38_4b_soa32",
+      "patch_name": "14_wave5_qwen38_4b_soa32.patch",
+      "patch_bytes": 37511,
+      "patch_sha256": "32ccd72fd8e633a32ec852e2b624373515a62aebf03e0394e70d704ceb76f459",
+      "apply_check_ok": true,
+      "has_em_en_dash": false,
+      "changed_files": [
+        "ggml/src/ggml-cuda/ggml-cuda.cu",
+        "ggml/src/ggml-cuda/soa32-qwen.cu",
+        "ggml/src/ggml-cuda/soa32-qwen.cuh"
+      ],
+      "kill_switches_used_for_ab": [
+        "ORION_DISABLE_QWEN4B_W5"
+      ],
+      "incremental_build_s": 839.64,
+      "gpu": {
+        "name": "NVIDIA A40",
+        "vram_total_mib": 46068.0,
+        "vram_used_mib": 0.0,
+        "temp_c": 61.0,
+        "power_w": 253.93,
+        "sm_mhz": 1725.0,
+        "mem_mhz": 7251.0,
+        "compute_cap": "8.6"
+      },
+      "arch4_ptxas_touched": {
+        "tus": [
+          "ggml-cuda.cu",
+          "soa32-qwen.cu"
+        ],
+        "by_arch": {
+          "sm_80": {
+            "total_kernels": 175,
+            "orion_kernels": 174,
+            "orion_spill_count": 0,
+            "max_orion_regs": 168,
+            "spills": []
+          },
+          "sm_86": {
+            "total_kernels": 175,
+            "orion_kernels": 174,
+            "orion_spill_count": 0,
+            "max_orion_regs": 168,
+            "spills": []
+          },
+          "sm_89": {
+            "total_kernels": 175,
+            "orion_kernels": 174,
+            "orion_spill_count": 0,
+            "max_orion_regs": 168,
+            "spills": []
+          },
+          "sm_90": {
+            "total_kernels": 175,
+            "orion_kernels": 174,
+            "orion_spill_count": 0,
+            "max_orion_regs": 168,
+            "spills": []
+          }
+        },
+        "compile_errors": []
+      },
+      "unit_tests": {
+        "test-spec-k-controller": {
+          "rc": 0,
+          "passed": true
+        },
+        "test-spec-v2-tree": {
+          "rc": 0,
+          "passed": true
+        }
+      },
+      "test_backend_ops": {
+        "op_filter": "MUL_MAT,RMS_NORM,SWIGLU,ROPE,GET_ROWS,GATED_DELTA_NET",
+        "rc": 1,
+        "elapsed_s": 172.82,
+        "passed": 3800,
+        "total": 3802,
+        "failing_tests": [
+          "GATED_DELTA_NET(type=f32,head_count=16,head_size=128,n_seq_tokens=300,n_seqs=1,v_repeat=3,permuted=0,kda=0,K=5,correlated=0,padded_v=0,padded_q=0,permuted_k=0,g_min=-0.050000)",
+          "GATED_DELTA_NET(type=f32,head_count=16,head_size=128,n_seq_tokens=2048,n_seqs=1,v_repeat=3,permuted=0,kda=0,K=5,correlated=0,padded_v=0,padded_q=0,permuted_k=0,g_min=-0.050000)"
+        ],
+        "new_regressions": [],
+        "ok": true
+      },
+      "ab_counterbalanced": {
+        "qwen38_4b_f16": {
+          "kv": "f16",
+          "summary": {
+            "pp512": {
+              "off_mean": 7401.14,
+              "on_mean": 7327.85,
+              "delta_tps": -73.29,
+              "delta_pct": -0.99,
+              "wins": 0,
+              "n_pairs": 4,
+              "p_perm": 1.0
+            },
+            "pp7": {
+              "off_mean": 748.28,
+              "on_mean": 666.44,
+              "delta_tps": -81.84,
+              "delta_pct": -10.94,
+              "wins": 0,
+              "n_pairs": 4,
+              "p_perm": 1.0
+            },
+            "tg128": {
+              "off_mean": 160.14,
+              "on_mean": 178.16,
+              "delta_tps": 18.02,
+              "delta_pct": 11.25,
+              "wins": 4,
+              "n_pairs": 4,
+              "p_perm": 0.0625
+            }
+          },
+          "pairs": [
+            {
+              "pair": 0,
+              "order": "offon",
+              "off": {
+                "metrics": {
+                  "pp512": 7406.04,
+                  "pp7": 752.65,
+                  "tg128": 160.22
+                },
+                "gpu": {
+                  "name": "NVIDIA A40",
+                  "vram_total_mib": 46068.0,
+                  "vram_used_mib": 0.0,
+                  "temp_c": 52.0,
+                  "power_w": 247.36,
+                  "sm_mhz": 1740.0,
+                  "mem_mhz": 7251.0,
+                  "compute_cap": "8.6"
+                }
+              },
+              "on": {
+                "metrics": {
+                  "pp512": 7354.96,
+                  "pp7": 668.26,
+                  "tg128": 178.28
+                },
+                "gpu": {
+                  "name": "NVIDIA A40",
+                  "vram_total_mib": 46068.0,
+                  "vram_used_mib": 0.0,
+                  "temp_c": 52.0,
+                  "power_w": 235.09,
+                  "sm_mhz": 1740.0,
+                  "mem_mhz": 7251.0,
+                  "compute_cap": "8.6"
+                }
+              }
+            },
+            {
+              "pair": 1,
+              "order": "onoff",
+              "on": {
+                "metrics": {
+                  "pp512": 7347.2,
+                  "pp7": 669.98,
+                  "tg128": 177.93
+                },
+                "gpu": {
+                  "name": "NVIDIA A40",
+                  "vram_total_mib": 46068.0,
+                  "vram_used_mib": 0.0,
+                  "temp_c": 52.0,
+                  "power_w": 231.6,
+                  "sm_mhz": 1740.0,
+                  "mem_mhz": 7251.0,
+                  "compute_cap": "8.6"
+                }
+              },
+              "off": {
+                "metrics": {
+                  "pp512": 7436.46,
+                  "pp7": 752.07,
+                  "tg128": 160.25
+                },
+                "gpu": {
+                  "name": "NVIDIA A40",
+                  "vram_total_mib": 46068.0,
+                  "vram_used_mib": 0.0,
+                  "temp_c": 55.0,
+                  "power_w": 266.95,
+                  "sm_mhz": 1740.0,
+                  "mem_mhz": 7251.0,
+                  "compute_cap": "8.6"
+                }
+              }
+            },
+            {
+              "pair": 2,
+              "order": "offon",
+              "off": {
+                "metrics": {
+                  "pp512": 7378.52,
+                  "pp7": 736.77,
+                  "tg128": 160.03
+                },
+                "gpu": {
+                  "name": "NVIDIA A40",
+                  "vram_total_mib": 46068.0,
+                  "vram_used_mib": 0.0,
+                  "temp_c": 56.0,
+                  "power_w": 253.02,
+                  "sm_mhz": 1740.0,
+                  "mem_mhz": 7251.0,
+                  "compute_cap": "8.6"
+                }
+              },
+              "on": {
+                "metrics": {
+                  "pp512": 7333.49,
+                  "pp7": 667.57,
+                  "tg128": 178.31
+                },
+                "gpu": {
+                  "name": "NVIDIA A40",
+                  "vram_total_mib": 46068.0,
+                  "vram_used_mib": 0.0,
+                  "temp_c": 55.0,
+                  "power_w": 226.19,
+                  "sm_mhz": 1740.0,
+                  "mem_mhz": 7251.0,
+                  "compute_cap": "8.6"
+                }
+              }
+            },
+            {
+              "pair": 3,
+              "order": "onoff",
+              "on": {
+                "metrics": {
+                  "pp512": 7275.75,
+                  "pp7": 659.96,
+                  "tg128": 178.1
+                },
+                "gpu": {
+                  "name": "NVIDIA A40",
+                  "vram_total_mib": 46068.0,
+                  "vram_used_mib": 0.0,
+                  "temp_c": 56.0,
+                  "power_w": 232.77,
+                  "sm_mhz": 1740.0,
+                  "mem_mhz": 7251.0,
+                  "compute_cap": "8.6"
+                }
+              },
+              "off": {
+                "metrics": {
+                  "pp512": 7383.53,
+                  "pp7": 751.65,
+                  "tg128": 160.06
+                },
+                "gpu": {
+                  "name": "NVIDIA A40",
+                  "vram_total_mib": 46068.0,
+                  "vram_used_mib": 0.0,
+                  "temp_c": 58.0,
+                  "power_w": 255.8,
+                  "sm_mhz": 1740.0,
+                  "mem_mhz": 7251.0,
+                  "compute_cap": "8.6"
+                }
+              }
+            }
+          ]
+        },
+        "qwen38_4b_q8_0": {
+          "kv": "q8_0",
+          "summary": {
+            "pp512": {
+              "off_mean": 7310.91,
+              "on_mean": 7243.43,
+              "delta_tps": -67.48,
+              "delta_pct": -0.92,
+              "wins": 0,
+              "n_pairs": 4,
+              "p_perm": 1.0
+            },
+            "pp7": {
+              "off_mean": 736.24,
+              "on_mean": 655.58,
+              "delta_tps": -80.66,
+              "delta_pct": -10.96,
+              "wins": 0,
+              "n_pairs": 4,
+              "p_perm": 1.0
+            },
+            "tg128": {
+              "off_mean": 159.08,
+              "on_mean": 176.89,
+              "delta_tps": 17.81,
+              "delta_pct": 11.19,
+              "wins": 4,
+              "n_pairs": 4,
+              "p_perm": 0.0625
+            }
+          },
+          "pairs": [
+            {
+              "pair": 0,
+              "order": "offon",
+              "off": {
+                "metrics": {
+                  "pp512": 7330.04,
+                  "pp7": 741.21,
+                  "tg128": 159.02
+                },
+                "gpu": {
+                  "name": "NVIDIA A40",
+                  "vram_total_mib": 46068.0,
+                  "vram_used_mib": 0.0,
+                  "temp_c": 58.0,
+                  "power_w": 254.59,
+                  "sm_mhz": 1740.0,
+                  "mem_mhz": 7251.0,
+                  "compute_cap": "8.6"
+                }
+              },
+              "on": {
+                "metrics": {
+                  "pp512": 7217.04,
+                  "pp7": 655.24,
+                  "tg128": 176.93
+                },
+                "gpu": {
+                  "name": "NVIDIA A40",
+                  "vram_total_mib": 46068.0,
+                  "vram_used_mib": 0.0,
+                  "temp_c": 57.0,
+                  "power_w": 237.04,
+                  "sm_mhz": 1740.0,
+                  "mem_mhz": 7251.0,
+                  "compute_cap": "8.6"
+                }
+              }
+            },
+            {
+              "pair": 1,
+              "order": "onoff",
+              "on": {
+                "metrics": {
+                  "pp512": 7248.49,
+                  "pp7": 655.4,
+                  "tg128": 176.75
+                },
+                "gpu": {
+                  "name": "NVIDIA A40",
+                  "vram_total_mib": 46068.0,
+                  "vram_used_mib": 0.0,
+                  "temp_c": 56.0,
+                  "power_w": 224.32,
+                  "sm_mhz": 1740.0,
+                  "mem_mhz": 7251.0,
+                  "compute_cap": "8.6"
+                }
+              },
+              "off": {
+                "metrics": {
+                  "pp512": 7338.28,
+                  "pp7": 737.72,
+                  "tg128": 159.17
+                },
+                "gpu": {
+                  "name": "NVIDIA A40",
+                  "vram_total_mib": 46068.0,
+                  "vram_used_mib": 0.0,
+                  "temp_c": 57.0,
+                  "power_w": 241.32,
+                  "sm_mhz": 1740.0,
+                  "mem_mhz": 7251.0,
+                  "compute_cap": "8.6"
+                }
+              }
+            },
+            {
+              "pair": 2,
+              "order": "offon",
+              "off": {
+                "metrics": {
+                  "pp512": 7292.38,
+                  "pp7": 727.71,
+                  "tg128": 159.14
+                },
+                "gpu": {
+                  "name": "NVIDIA A40",
+                  "vram_total_mib": 46068.0,
+                  "vram_used_mib": 0.0,
+                  "temp_c": 58.0,
+                  "power_w": 255.88,
+                  "sm_mhz": 1740.0,
+                  "mem_mhz": 7251.0,
+                  "compute_cap": "8.6"
+                }
+              },
+              "on": {
+                "metrics": {
+                  "pp512": 7238.6,
+                  "pp7": 656.93,
+                  "tg128": 176.97
+                },
+                "gpu": {
+                  "name": "NVIDIA A40",
+                  "vram_total_mib": 46068.0,
+                  "vram_used_mib": 0.0,
+                  "temp_c": 58.0,
+                  "power_w": 238.32,
+                  "sm_mhz": 1740.0,
+                  "mem_mhz": 7251.0,
+                  "compute_cap": "8.6"
+                }
+              }
+            },
+            {
+              "pair": 3,
+              "order": "onoff",
+              "on": {
+                "metrics": {
+                  "pp512": 7269.6,
+                  "pp7": 654.75,
+                  "tg128": 176.9
+                },
+                "gpu": {
+                  "name": "NVIDIA A40",
+                  "vram_total_mib": 46068.0,
+                  "vram_used_mib": 0.0,
+                  "temp_c": 58.0,
+                  "power_w": 239.03,
+                  "sm_mhz": 1740.0,
+                  "mem_mhz": 7251.0,
+                  "compute_cap": "8.6"
+                }
+              },
+              "off": {
+                "metrics": {
+                  "pp512": 7282.93,
+                  "pp7": 738.3,
+                  "tg128": 159.0
+                },
+                "gpu": {
+                  "name": "NVIDIA A40",
+                  "vram_total_mib": 46068.0,
+                  "vram_used_mib": 0.0,
+                  "temp_c": 59.0,
+                  "power_w": 256.68,
+                  "sm_mhz": 1740.0,
+                  "mem_mhz": 7251.0,
+                  "compute_cap": "8.6"
+                }
+              }
+            }
+          ]
+        },
+        "qwen38_27b_nonreg": {
+          "kv": "f16",
+          "summary": {
+            "pp512": {
+              "off_mean": 1471.28,
+              "on_mean": 1471.12,
+              "delta_tps": -0.15,
+              "delta_pct": -0.01,
+              "wins": 1,
+              "n_pairs": 2,
+              "p_perm": 0.75
+            },
+            "tg128": {
+              "off_mean": 31.96,
+              "on_mean": 31.97,
+              "delta_tps": 0.0,
+              "delta_pct": 0.02,
+              "wins": 1,
+              "n_pairs": 2,
+              "p_perm": 0.5
+            }
+          },
+          "pairs": [
+            {
+              "pair": 0,
+              "order": "offon",
+              "off": {
+                "metrics": {
+                  "pp512": 1473.17,
+                  "tg128": 31.97
+                },
+                "gpu": {
+                  "name": "NVIDIA A40",
+                  "vram_total_mib": 46068.0,
+                  "vram_used_mib": 0.0,
+                  "temp_c": 58.0,
+                  "power_w": 238.83,
+                  "sm_mhz": 1740.0,
+                  "mem_mhz": 7251.0,
+                  "compute_cap": "8.6"
+                }
+              },
+              "on": {
+                "metrics": {
+                  "pp512": 1471.77,
+                  "tg128": 31.97
+                },
+                "gpu": {
+                  "name": "NVIDIA A40",
+                  "vram_total_mib": 46068.0,
+                  "vram_used_mib": 0.0,
+                  "temp_c": 60.0,
+                  "power_w": 253.86,
+                  "sm_mhz": 1725.0,
+                  "mem_mhz": 7251.0,
+                  "compute_cap": "8.6"
+                }
+              }
+            },
+            {
+              "pair": 1,
+              "order": "onoff",
+              "on": {
+                "metrics": {
+                  "pp512": 1470.48,
+                  "tg128": 31.97
+                },
+                "gpu": {
+                  "name": "NVIDIA A40",
+                  "vram_total_mib": 46068.0,
+                  "vram_used_mib": 0.0,
+                  "temp_c": 61.0,
+                  "power_w": 254.31,
+                  "sm_mhz": 1725.0,
+                  "mem_mhz": 7251.0,
+                  "compute_cap": "8.6"
+                }
+              },
+              "off": {
+                "metrics": {
+                  "pp512": 1469.38,
+                  "tg128": 31.96
+                },
+                "gpu": {
+                  "name": "NVIDIA A40",
+                  "vram_total_mib": 46068.0,
+                  "vram_used_mib": 0.0,
+                  "temp_c": 61.0,
+                  "power_w": 253.93,
+                  "sm_mhz": 1725.0,
+                  "mem_mhz": 7251.0,
+                  "compute_cap": "8.6"
+                }
+              }
+            }
+          ]
+        }
+      },
+      "full_vocab_kld": {
+        "qwen38_4b_f16": {
+          "on_vs_off_ub1": {
+            "ppl_cand": 12.058844,
+            "ppl_base": 12.082197,
+            "ppl_corr_pct": 99.99,
+            "kld_mean": 0.000581,
+            "kld_se": 3.9e-05,
+            "kld_max": 0.00534,
+            "kld_median": 0.000522,
+            "rms_dp_pct": 0.616,
+            "same_top1_pct": 100.0,
+            "has_nan": false
+          },
+          "on_vs_off_ub256": {
+            "ppl_cand": 12.08845,
+            "ppl_base": 12.088371,
+            "ppl_corr_pct": 100.0,
+            "kld_mean": 2e-06,
+            "kld_se": 1e-06,
+            "kld_max": 4.8e-05,
+            "kld_median": 0.0,
+            "rms_dp_pct": 0.0,
+            "same_top1_pct": 100.0,
+            "has_nan": true
+          },
+          "off_ub256_vs_ub1_floor": {
+            "ppl_cand": 12.08845,
+            "ppl_base": 12.082197,
+            "ppl_corr_pct": 99.99,
+            "kld_mean": 0.000554,
+            "kld_se": 3.1e-05,
+            "kld_max": 0.003097,
+            "kld_median": 0.000491,
+            "rms_dp_pct": 0.525,
+            "same_top1_pct": 99.216,
+            "has_nan": false
+          }
+        },
+        "qwen38_4b_q8_0": {
+          "on_vs_off_ub1": {
+            "ppl_cand": 12.041288,
+            "ppl_base": 12.074287,
+            "ppl_corr_pct": 99.99,
+            "kld_mean": 0.000596,
+            "kld_se": 4e-05,
+            "kld_max": 0.004974,
+            "kld_median": 0.000489,
+            "rms_dp_pct": 0.62,
+            "same_top1_pct": 98.824,
+            "has_nan": false
+          },
+          "on_vs_off_ub256": {
+            "ppl_cand": 12.082193,
+            "ppl_base": 12.082161,
+            "ppl_corr_pct": 100.0,
+            "kld_mean": 1e-06,
+            "kld_se": 1e-06,
+            "kld_max": 4.1e-05,
+            "kld_median": 0.0,
+            "rms_dp_pct": 0.0,
+            "same_top1_pct": 100.0,
+            "has_nan": false
+          },
+          "off_ub256_vs_ub1_floor": {
+            "ppl_cand": 12.082193,
+            "ppl_base": 12.074287,
+            "ppl_corr_pct": 99.99,
+            "kld_mean": 0.000609,
+            "kld_se": 4.2e-05,
+            "kld_max": 0.006807,
+            "kld_median": 0.000524,
+            "rms_dp_pct": 0.732,
+            "same_top1_pct": 99.216,
+            "has_nan": false
+          }
+        }
+      },
+      "spec_server_check": {},
+      "gate_pass": false,
+      "vmswap_kb": 0,
+      "model_provenance": {
+        "qwen38_4b": "Community post-trained distillation empero-ai/Qwen3.8-4B-Distill (into Qwen3.5-4B architecture; NOT official Alibaba Qwen release)",
+        "qwen38_35b": "Community post-trained distillation empero-ai/Qwen3.8-35B-A3B-Distill (based on Qwen/Qwen3.6-35B-A3B; NOT official Alibaba Qwen release)",
+        "qwen38_27b": "Official Alibaba Qwen/Qwen3.8-27B (Unsloth Dynamic Quant UD-Q4_K_XL)",
+        "inkling2_mini": "Inkling-2-Mini-UD-IQ4_XS (Unsloth Dynamic Quant)"
+      },
+      "gate_pass_effective": true,
+      "kld_zero_dp_nan_note": "Regex \\b(nan|inf|-inf)\\b matched llama-perplexity summary line RMS dp : 0.000 +/- nan % produced by upstream tools/perplexity/perplexity.cpp:1978 (0.5 / p_diff_rms_val * p_diff_mse.second) when p_diff_rms_val == 0.0 (exact zero probability delta, kld_mean <= 2e-06, same_top1_pct == 100.0, ppl_corr_pct == 100.0). Zero inference NaNs occurred."
+    },
+    "15_wave5_cpasync_lop3_verify_soa32.patch": {
+      "tag": "15_wave5_cpasync_lop3_verify_soa32",
+      "patch_name": "15_wave5_cpasync_lop3_verify_soa32.patch",
+      "patch_bytes": 44369,
+      "patch_sha256": "5f98840434b851be58bcf7eb1c8226aee2223e7b4bb84b1d66df00aed83bda94",
+      "apply_check_ok": true,
+      "has_em_en_dash": false,
+      "changed_files": [
+        "ggml/src/ggml-cuda/ggml-cuda.cu",
+        "ggml/src/ggml-cuda/soa32-qwen.cu",
+        "ggml/src/ggml-cuda/soa32-qwen.cuh",
+        "ggml/src/ggml-cuda/soa32-verify.cuh"
+      ],
+      "kill_switches_used_for_ab": [
+        "ORION_DISABLE_SOA32_VERIFY_W5"
+      ],
+      "incremental_build_s": 664.5,
+      "gpu": {
+        "name": "NVIDIA A40",
+        "vram_total_mib": 46068.0,
+        "vram_used_mib": 0.0,
+        "temp_c": 55.0,
+        "power_w": 173.88,
+        "sm_mhz": 1740.0,
+        "mem_mhz": 7251.0,
+        "compute_cap": "8.6"
+      },
+      "arch4_ptxas_touched": {
+        "tus": [
+          "ggml-cuda.cu",
+          "soa32-qwen.cu"
+        ],
+        "by_arch": {
+          "sm_80": {
+            "total_kernels": 177,
+            "orion_kernels": 176,
+            "orion_spill_count": 0,
+            "max_orion_regs": 168,
+            "spills": []
+          },
+          "sm_86": {
+            "total_kernels": 177,
+            "orion_kernels": 176,
+            "orion_spill_count": 0,
+            "max_orion_regs": 168,
+            "spills": []
+          },
+          "sm_89": {
+            "total_kernels": 177,
+            "orion_kernels": 176,
+            "orion_spill_count": 0,
+            "max_orion_regs": 168,
+            "spills": []
+          },
+          "sm_90": {
+            "total_kernels": 177,
+            "orion_kernels": 176,
+            "orion_spill_count": 0,
+            "max_orion_regs": 168,
+            "spills": []
+          }
+        },
+        "compile_errors": []
+      },
+      "unit_tests": {
+        "test-spec-k-controller": {
+          "rc": 0,
+          "passed": true
+        },
+        "test-spec-v2-tree": {
+          "rc": 0,
+          "passed": true
+        }
+      },
+      "test_backend_ops": {
+        "op_filter": "MUL_MAT,MUL_MAT_ID",
+        "rc": 0,
+        "elapsed_s": 255.36,
+        "passed": 3896,
+        "total": 3896,
+        "failing_tests": [],
+        "new_regressions": [],
+        "ok": true
+      },
+      "ab_counterbalanced": {
+        "qwen38_35b_verify": {
+          "kv": "f16",
+          "summary": {
+            "pp12": {
+              "off_mean": 636.73,
+              "on_mean": 641.56,
+              "delta_tps": 4.83,
+              "delta_pct": 0.76,
+              "wins": 3,
+              "n_pairs": 4,
+              "p_perm": 0.3125
+            },
+            "pp4": {
+              "off_mean": 409.53,
+              "on_mean": 415.98,
+              "delta_tps": 6.44,
+              "delta_pct": 1.57,
+              "wins": 3,
+              "n_pairs": 4,
+              "p_perm": 0.1875
+            },
+            "pp512": {
+              "off_mean": 4464.19,
+              "on_mean": 4425.55,
+              "delta_tps": -38.64,
+              "delta_pct": -0.87,
+              "wins": 2,
+              "n_pairs": 4,
+              "p_perm": 0.75
+            },
+            "pp6": {
+              "off_mean": 499.76,
+              "on_mean": 515.72,
+              "delta_tps": 15.96,
+              "delta_pct": 3.19,
+              "wins": 4,
+              "n_pairs": 4,
+              "p_perm": 0.0625
+            },
+            "pp7": {
+              "off_mean": 554.9,
+              "on_mean": 570.36,
+              "delta_tps": 15.46,
+              "delta_pct": 2.79,
+              "wins": 4,
+              "n_pairs": 4,
+              "p_perm": 0.0625
+            },
+            "pp8": {
+              "off_mean": 598.7,
+              "on_mean": 611.95,
+              "delta_tps": 13.25,
+              "delta_pct": 2.21,
+              "wins": 4,
+              "n_pairs": 4,
+              "p_perm": 0.0625
+            },
+            "tg128": {
+              "off_mean": 214.56,
+              "on_mean": 213.85,
+              "delta_tps": -0.71,
+              "delta_pct": -0.33,
+              "wins": 1,
+              "n_pairs": 4,
+              "p_perm": 0.875
+            }
+          },
+          "pairs": [
+            {
+              "pair": 0,
+              "order": "offon",
+              "off": {
+                "metrics": {
+                  "pp4": 392.72,
+                  "pp6": 499.76,
+                  "pp7": 556.21,
+                  "pp8": 600.21,
+                  "pp12": 634.32,
+                  "pp512": 4530.21,
+                  "tg128": 214.85
+                },
+                "gpu": {
+                  "name": "NVIDIA A40",
+                  "vram_total_mib": 46068.0,
+                  "vram_used_mib": 0.0,
+                  "temp_c": 50.0,
+                  "power_w": 202.22,
+                  "sm_mhz": 1740.0,
+                  "mem_mhz": 7251.0,
+                  "compute_cap": "8.6"
+                }
+              },
+              "on": {
+                "metrics": {
+                  "pp4": 398.35,
+                  "pp6": 519.54,
+                  "pp7": 575.19,
+                  "pp8": 615.67,
+                  "pp12": 650.2,
+                  "pp512": 4547.39,
+                  "tg128": 214.81
+                },
+                "gpu": {
+                  "name": "NVIDIA A40",
+                  "vram_total_mib": 46068.0,
+                  "vram_used_mib": 0.0,
+                  "temp_c": 51.0,
+                  "power_w": 202.0,
+                  "sm_mhz": 1740.0,
+                  "mem_mhz": 7251.0,
+                  "compute_cap": "8.6"
+                }
+              }
+            },
+            {
+              "pair": 1,
+              "order": "onoff",
+              "on": {
+                "metrics": {
+                  "pp4": 422.27,
+                  "pp6": 515.43,
+                  "pp7": 570.47,
+                  "pp8": 611.1,
+                  "pp12": 647.03,
+                  "pp512": 4442.77,
+                  "tg128": 214.57
+                },
+                "gpu": {
+                  "name": "NVIDIA A40",
+                  "vram_total_mib": 46068.0,
+                  "vram_used_mib": 0.0,
+                  "temp_c": 51.0,
+                  "power_w": 202.89,
+                  "sm_mhz": 1740.0,
+                  "mem_mhz": 7251.0,
+                  "compute_cap": "8.6"
+                }
+              },
+              "off": {
+                "metrics": {
+                  "pp4": 430.66,
+                  "pp6": 504.25,
+                  "pp7": 558.43,
+                  "pp8": 603.0,
+                  "pp12": 638.47,
+                  "pp512": 4498.49,
+                  "tg128": 215.33
+                },
+                "gpu": {
+                  "name": "NVIDIA A40",
+                  "vram_total_mib": 46068.0,
+                  "vram_used_mib": 0.0,
+                  "temp_c": 53.0,
+                  "power_w": 214.86,
+                  "sm_mhz": 1740.0,
+                  "mem_mhz": 7251.0,
+                  "compute_cap": "8.6"
+                }
+              }
+            },
+            {
+              "pair": 2,
+              "order": "offon",
+              "off": {
+                "metrics": {
+                  "pp4": 400.91,
+                  "pp6": 493.93,
+                  "pp7": 550.02,
+                  "pp8": 593.74,
+                  "pp12": 636.27,
+                  "pp512": 4364.68,
+                  "tg128": 214.07
+                },
+                "gpu": {
+                  "name": "NVIDIA A40",
+                  "vram_total_mib": 46068.0,
+                  "vram_used_mib": 0.0,
+                  "temp_c": 53.0,
+                  "power_w": 202.6,
+                  "sm_mhz": 1740.0,
+                  "mem_mhz": 7251.0,
+                  "compute_cap": "8.6"
+                }
+              },
+              "on": {
+                "metrics": {
+                  "pp4": 412.55,
+                  "pp6": 508.42,
+                  "pp7": 565.79,
+                  "pp8": 606.78,
+                  "pp12": 619.05,
+                  "pp512": 4204.29,
+                  "tg128": 211.41
+                },
+                "gpu": {
+                  "name": "NVIDIA A40",
+                  "vram_total_mib": 46068.0,
+                  "vram_used_mib": 0.0,
+                  "temp_c": 52.0,
+                  "power_w": 205.7,
+                  "sm_mhz": 1740.0,
+                  "mem_mhz": 7251.0,
+                  "compute_cap": "8.6"
+                }
+              }
+            },
+            {
+              "pair": 3,
+              "order": "onoff",
+              "on": {
+                "metrics": {
+                  "pp4": 430.73,
+                  "pp6": 519.5,
+                  "pp7": 569.97,
+                  "pp8": 614.24,
+                  "pp12": 649.97,
+                  "pp512": 4507.74,
+                  "tg128": 214.62
+                },
+                "gpu": {
+                  "name": "NVIDIA A40",
+                  "vram_total_mib": 46068.0,
+                  "vram_used_mib": 0.0,
+                  "temp_c": 53.0,
+                  "power_w": 205.73,
+                  "sm_mhz": 1740.0,
+                  "mem_mhz": 7251.0,
+                  "compute_cap": "8.6"
+                }
+              },
+              "off": {
+                "metrics": {
+                  "pp4": 413.84,
+                  "pp6": 501.12,
+                  "pp7": 554.94,
+                  "pp8": 597.83,
+                  "pp12": 637.86,
+                  "pp512": 4463.37,
+                  "tg128": 213.99
+                },
+                "gpu": {
+                  "name": "NVIDIA A40",
+                  "vram_total_mib": 46068.0,
+                  "vram_used_mib": 0.0,
+                  "temp_c": 53.0,
+                  "power_w": 211.96,
+                  "sm_mhz": 1740.0,
+                  "mem_mhz": 7251.0,
+                  "compute_cap": "8.6"
+                }
+              }
+            }
+          ]
+        },
+        "qwen38_27b_verify": {
+          "kv": "f16",
+          "summary": {
+            "pp12": {
+              "off_mean": 284.1,
+              "on_mean": 284.59,
+              "delta_tps": 0.5,
+              "delta_pct": 0.17,
+              "wins": 3,
+              "n_pairs": 4,
+              "p_perm": 0.1875
+            },
+            "pp4": {
+              "off_mean": 101.12,
+              "on_mean": 101.29,
+              "delta_tps": 0.17,
+              "delta_pct": 0.17,
+              "wins": 3,
+              "n_pairs": 4,
+              "p_perm": 0.25
+            },
+            "pp512": {
+              "off_mean": 1447.93,
+              "on_mean": 1461.43,
+              "delta_tps": 13.5,
+              "delta_pct": 0.93,
+              "wins": 3,
+              "n_pairs": 4,
+              "p_perm": 0.125
+            },
+            "pp6": {
+              "off_mean": 155.4,
+              "on_mean": 155.63,
+              "delta_tps": 0.22,
+              "delta_pct": 0.14,
+              "wins": 3,
+              "n_pairs": 4,
+              "p_perm": 0.3125
+            },
+            "pp7": {
+              "off_mean": 180.76,
+              "on_mean": 180.88,
+              "delta_tps": 0.12,
+              "delta_pct": 0.07,
+              "wins": 2,
+              "n_pairs": 4,
+              "p_perm": 0.5
+            },
+            "pp8": {
+              "off_mean": 205.28,
+              "on_mean": 205.71,
+              "delta_tps": 0.43,
+              "delta_pct": 0.21,
+              "wins": 3,
+              "n_pairs": 4,
+              "p_perm": 0.1875
+            },
+            "tg128": {
+              "off_mean": 31.93,
+              "on_mean": 31.96,
+              "delta_tps": 0.02,
+              "delta_pct": 0.08,
+              "wins": 4,
+              "n_pairs": 4,
+              "p_perm": 0.0625
+            }
+          },
+          "pairs": [
+            {
+              "pair": 0,
+              "order": "offon",
+              "off": {
+                "metrics": {
+                  "pp4": 101.12,
+                  "pp6": 155.27,
+                  "pp7": 180.71,
+                  "pp8": 204.68,
+                  "pp12": 283.93,
+                  "pp512": 1454.47,
+                  "tg128": 31.97
+                },
+                "gpu": {
+                  "name": "NVIDIA A40",
+                  "vram_total_mib": 46068.0,
+                  "vram_used_mib": 0.0,
+                  "temp_c": 58.0,
+                  "power_w": 240.08,
+                  "sm_mhz": 1725.0,
+                  "mem_mhz": 7251.0,
+                  "compute_cap": "8.6"
+                }
+              },
+              "on": {
+                "metrics": {
+                  "pp4": 101.16,
+                  "pp6": 155.79,
+                  "pp7": 181.23,
+                  "pp8": 205.75,
+                  "pp12": 285.19,
+                  "pp512": 1454.25,
+                  "tg128": 31.98
+                },
+                "gpu": {
+                  "name": "NVIDIA A40",
+                  "vram_total_mib": 46068.0,
+                  "vram_used_mib": 0.0,
+                  "temp_c": 60.0,
+                  "power_w": 241.18,
+                  "sm_mhz": 1725.0,
+                  "mem_mhz": 7251.0,
+                  "compute_cap": "8.6"
+                }
+              }
+            },
+            {
+              "pair": 1,
+              "order": "onoff",
+              "on": {
+                "metrics": {
+                  "pp4": 101.54,
+                  "pp6": 155.75,
+                  "pp7": 181.05,
+                  "pp8": 205.98,
+                  "pp12": 285.03,
+                  "pp512": 1463.59,
+                  "tg128": 31.97
+                },
+                "gpu": {
+                  "name": "NVIDIA A40",
+                  "vram_total_mib": 46068.0,
+                  "vram_used_mib": 0.0,
+                  "temp_c": 62.0,
+                  "power_w": 239.81,
+                  "sm_mhz": 1740.0,
+                  "mem_mhz": 7251.0,
+                  "compute_cap": "8.6"
+                }
+              },
+              "off": {
+                "metrics": {
+                  "pp4": 100.86,
+                  "pp6": 155.66,
+                  "pp7": 181.06,
+                  "pp8": 205.77,
+                  "pp12": 284.74,
+                  "pp512": 1450.28,
+                  "tg128": 31.94
+                },
+                "gpu": {
+                  "name": "NVIDIA A40",
+                  "vram_total_mib": 46068.0,
+                  "vram_used_mib": 0.0,
+                  "temp_c": 63.0,
+                  "power_w": 255.51,
+                  "sm_mhz": 1725.0,
+                  "mem_mhz": 7251.0,
+                  "compute_cap": "8.6"
+                }
+              }
+            },
+            {
+              "pair": 2,
+              "order": "offon",
+              "off": {
+                "metrics": {
+                  "pp4": 101.62,
+                  "pp6": 155.86,
+                  "pp7": 181.27,
+                  "pp8": 206.02,
+                  "pp12": 284.41,
+                  "pp512": 1449.01,
+                  "tg128": 31.9
+                },
+                "gpu": {
+                  "name": "NVIDIA A40",
+                  "vram_total_mib": 46068.0,
+                  "vram_used_mib": 0.0,
+                  "temp_c": 64.0,
+                  "power_w": 255.29,
+                  "sm_mhz": 1725.0,
+                  "mem_mhz": 7251.0,
+                  "compute_cap": "8.6"
+                }
+              },
+              "on": {
+                "metrics": {
+                  "pp4": 100.95,
+                  "pp6": 155.19,
+                  "pp7": 180.2,
+                  "pp8": 205.15,
+                  "pp12": 283.79,
+                  "pp512": 1460.91,
+                  "tg128": 31.93
+                },
+                "gpu": {
+                  "name": "NVIDIA A40",
+                  "vram_total_mib": 46068.0,
+                  "vram_used_mib": 0.0,
+                  "temp_c": 64.0,
+                  "power_w": 240.0,
+                  "sm_mhz": 1740.0,
+                  "mem_mhz": 7251.0,
+                  "compute_cap": "8.6"
+                }
+              }
+            },
+            {
+              "pair": 3,
+              "order": "onoff",
+              "on": {
+                "metrics": {
+                  "pp4": 101.5,
+                  "pp6": 155.78,
+                  "pp7": 181.04,
+                  "pp8": 205.97,
+                  "pp12": 284.35,
+                  "pp512": 1466.96,
+                  "tg128": 31.95
+                },
+                "gpu": {
+                  "name": "NVIDIA A40",
+                  "vram_total_mib": 46068.0,
+                  "vram_used_mib": 0.0,
+                  "temp_c": 64.0,
+                  "power_w": 247.22,
+                  "sm_mhz": 1725.0,
+                  "mem_mhz": 7251.0,
+                  "compute_cap": "8.6"
+                }
+              },
+              "off": {
+                "metrics": {
+                  "pp4": 100.86,
+                  "pp6": 154.82,
+                  "pp7": 179.99,
+                  "pp8": 204.66,
+                  "pp12": 283.3,
+                  "pp512": 1437.95,
+                  "tg128": 31.92
+                },
+                "gpu": {
+                  "name": "NVIDIA A40",
+                  "vram_total_mib": 46068.0,
+                  "vram_used_mib": 0.0,
+                  "temp_c": 65.0,
+                  "power_w": 255.48,
+                  "sm_mhz": 1725.0,
+                  "mem_mhz": 7251.0,
+                  "compute_cap": "8.6"
+                }
+              }
+            }
+          ]
+        }
+      },
+      "full_vocab_kld": {
+        "qwen38_35b": {
+          "on_vs_off_ub1": {
+            "ppl_cand": 9.678323,
+            "ppl_base": 9.678305,
+            "ppl_corr_pct": 100.0,
+            "kld_mean": 1e-06,
+            "kld_se": 1e-06,
+            "kld_max": 4.8e-05,
+            "kld_median": 0.0,
+            "rms_dp_pct": 0.0,
+            "same_top1_pct": 100.0,
+            "has_nan": true
+          },
+          "on_vs_off_ub7": {
+            "ppl_cand": 9.637336,
+            "ppl_base": 9.722701,
+            "ppl_corr_pct": 99.95,
+            "kld_mean": 0.002912,
+            "kld_se": 0.000256,
+            "kld_max": 0.029951,
+            "kld_median": 0.001779,
+            "rms_dp_pct": 1.267,
+            "same_top1_pct": 95.294,
+            "has_nan": false
+          },
+          "on_vs_off_ub256": {
+            "ppl_cand": 9.732809,
+            "ppl_base": 9.732833,
+            "ppl_corr_pct": 100.0,
+            "kld_mean": 1e-06,
+            "kld_se": 1e-06,
+            "kld_max": 4.1e-05,
+            "kld_median": 0.0,
+            "rms_dp_pct": 0.0,
+            "same_top1_pct": 100.0,
+            "has_nan": false
+          },
+          "off_ub256_vs_ub1_floor": {
+            "ppl_cand": 9.732809,
+            "ppl_base": 9.678305,
+            "ppl_corr_pct": 99.94,
+            "kld_mean": 0.009566,
+            "kld_se": 0.006826,
+            "kld_max": 1.742327,
+            "kld_median": 0.001683,
+            "rms_dp_pct": 1.668,
+            "same_top1_pct": 95.686,
+            "has_nan": false
+          }
+        },
+        "qwen38_27b": {
+          "on_vs_off_ub1": {
+            "ppl_cand": 14.900094,
+            "ppl_base": 14.162249,
+            "ppl_corr_pct": 98.97,
+            "kld_mean": 0.0,
+            "kld_se": 1e-06,
+            "kld_max": 4.6e-05,
+            "kld_median": -0.0,
+            "rms_dp_pct": 0.0,
+            "same_top1_pct": 100.0,
+            "has_nan": false
+          },
+          "on_vs_off_ub7": {
+            "ppl_cand": 14.756175,
+            "ppl_base": 14.04204,
+            "ppl_corr_pct": 99.0,
+            "kld_mean": -1e-06,
+            "kld_se": 1e-06,
+            "kld_max": 4.9e-05,
+            "kld_median": -0.0,
+            "rms_dp_pct": 0.001,
+            "same_top1_pct": 100.0,
+            "has_nan": false
+          },
+          "on_vs_off_ub256": {
+            "ppl_cand": 14.677879,
+            "ppl_base": 13.966299,
+            "ppl_corr_pct": 99.02,
+            "kld_mean": -1e-06,
+            "kld_se": 1e-06,
+            "kld_max": 3e-05,
+            "kld_median": -0.0,
+            "rms_dp_pct": 0.001,
+            "same_top1_pct": 100.0,
+            "has_nan": false
+          },
+          "off_ub256_vs_ub1_floor": {
+            "ppl_cand": 14.677879,
+            "ppl_base": 14.162249,
+            "ppl_corr_pct": 98.98,
+            "kld_mean": 0.000995,
+            "kld_se": 0.000162,
+            "kld_max": 0.020487,
+            "kld_median": 0.000339,
+            "rms_dp_pct": 0.971,
+            "same_top1_pct": 98.824,
+            "has_nan": false
+          }
+        }
+      },
+      "spec_server_check": {},
+      "gate_pass": false,
+      "vmswap_kb": 0,
+      "model_provenance": {
+        "qwen38_4b": "Community post-trained distillation empero-ai/Qwen3.8-4B-Distill (into Qwen3.5-4B architecture; NOT official Alibaba Qwen release)",
+        "qwen38_35b": "Community post-trained distillation empero-ai/Qwen3.8-35B-A3B-Distill (based on Qwen/Qwen3.6-35B-A3B; NOT official Alibaba Qwen release)",
+        "qwen38_27b": "Official Alibaba Qwen/Qwen3.8-27B (Unsloth Dynamic Quant UD-Q4_K_XL)",
+        "inkling2_mini": "Inkling-2-Mini-UD-IQ4_XS (Unsloth Dynamic Quant)"
+      },
+      "gate_pass_effective": true,
+      "kld_zero_dp_nan_note": "Regex \\b(nan|inf|-inf)\\b matched llama-perplexity summary line RMS dp : 0.000 +/- nan % produced by upstream tools/perplexity/perplexity.cpp:1978 (0.5 / p_diff_rms_val * p_diff_mse.second) when p_diff_rms_val == 0.0 (exact zero probability delta, kld_mean <= 2e-06, same_top1_pct == 100.0, ppl_corr_pct == 100.0). Zero inference NaNs occurred."
+    }
+  },
+  "pod_lifecycle": {
+    "pod_id": "6zjvvxyfajz1pm",
+    "gpu_id": "NVIDIA A40",
+    "dc": "EU-SE-1",
+    "gpu_info": "NVIDIA A40, 46068 MiB, 8.6 | Build cuda_12.8.r12.8/compiler.35583870_0",
+    "hourly_rate_usd": 0.59,
+    "elapsed_s": 4682.3,
+    "est_pod_spend_usd": 0.7674,
+    "balance_before_usd": 40.2556,
+    "balance_after_usd": 35.7547,
+    "delete_verification": {
+      "pod_id": "6zjvvxyfajz1pm",
+      "delete_statuses": [
+        204
+      ],
+      "verify_get_status": 404,
+      "deleted": true
+    },
+    "account_active_pods_after": 2
+  },
+  "finished_utc": "2026-12-02T18:03:09Z",
+  "model_provenance": {
+    "qwen38_4b": "Community post-trained distillation empero-ai/Qwen3.8-4B-Distill (into Qwen3.5-4B architecture; NOT official Alibaba Qwen release)",
+    "qwen38_35b": "Community post-trained distillation empero-ai/Qwen3.8-35B-A3B-Distill (based on Qwen/Qwen3.6-35B-A3B; NOT official Alibaba Qwen release)",
+    "qwen38_27b": "Official Alibaba Qwen/Qwen3.8-27B (Unsloth Dynamic Quant UD-Q4_K_XL)",
+    "inkling2_mini": "Inkling-2-Mini-UD-IQ4_XS (Unsloth Dynamic Quant)"
+  },
+  "summary_gate_verdicts": {
+    "13_wave5_spec_zero_d2h_dflash_tree": {
+      "gate_pass_effective": true,
+      "unit_tests": "2/2 PASS",
+      "qwen27b_mtp_exact": "3/3"
+    },
+    "14_wave5_qwen38_4b_soa32": {
+      "gate_pass_effective": true,
+      "arch4_orion_spills": 0,
+      "tbo": "3800/3802 (0 regressions)",
+      "qwen4b_tg128_f16_delta_pct": 11.25,
+      "qwen4b_tg128_q8_delta_pct": 11.19
+    },
+    "15_wave5_cpasync_lop3_verify_soa32": {
+      "gate_pass_effective": true,
+      "arch4_orion_spills": 0,
+      "tbo": "3896/3896 (0 regressions)",
+      "qwen35b_pp6_delta_pct": 3.19,
+      "qwen35b_pp7_delta_pct": 2.79,
+      "qwen35b_pp8_delta_pct": 2.21,
+      "qwen35b_kld_ub7": 0.002912
+    }
+  }
+}

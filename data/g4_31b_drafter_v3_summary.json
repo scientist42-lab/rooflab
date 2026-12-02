@@ -1,0 +1,233 @@
+{
+  "schema_version": "1.0.0",
+  "phase": "phase4_gemma4_31b_mtp_drafter",
+  "gpu": "NVIDIA A100-SXM4-80GB",
+  "teacher_repo": "google/gemma-4-31B-it-qat-q4_0-unquantized",
+  "assistant_repo": "google/gemma-4-31B-it-qat-q4_0-unquantized-assistant",
+  "elapsed_sec": 5551.03,
+  "corpus": {
+    "train_requested": 1500,
+    "train_cached": 1206,
+    "ood_eval_prompts": 200,
+    "n_domains": 10
+  },
+  "parity_startup": {
+    "norm_hook_vs_hidden_states_max_diff": 0.0,
+    "step0_lora_vs_base_max_diff": 0.0,
+    "target_emb_scale_sqrt5376_diff": 0.23958206176757812,
+    "kv58_shape": [
+      1,
+      16,
+      6,
+      256
+    ],
+    "kv59_shape": [
+      1,
+      4,
+      6,
+      512
+    ],
+    "mtp_greedy_vs_generate_16tok_exact": true
+  },
+  "merge_equiv_max_diff": 0.000431060791015625,
+  "train": {
+    "steps": 450,
+    "grad_accum": 8,
+    "unroll_steps": 6,
+    "ref_kl_weight": 0.5,
+    "best_step": 150,
+    "init_dev_loss": 1.2902,
+    "best_dev_loss": 0.6906
+  },
+  "gate_summary": {
+    "K4": {
+      "v1_standalone_tau": 3.6006,
+      "v2_standalone_tau": 3.5444,
+      "standalone_delta": -0.0562,
+      "standalone_min_domain_delta": -0.0807,
+      "standalone_domain_deltas": {
+        "en_prose": -0.0562,
+        "de_prose": -0.0379,
+        "math": -0.063,
+        "code_refactor": -0.0111,
+        "json_agent": -0.0745,
+        "chat_markdown": -0.0446,
+        "git_diff_patch": -0.0646,
+        "long_ctx_rag": -0.0771,
+        "biomedical_clinical": -0.0807,
+        "stem_science": -0.0528
+      },
+      "v1_stacked_ngram_tau": 3.4138,
+      "v2_stacked_ngram_tau": 3.3736,
+      "stacked_ngram_delta": -0.0402,
+      "stacked_min_domain_delta": -0.0582,
+      "stacked_domain_deltas": {
+        "en_prose": -0.0582,
+        "de_prose": -0.0498,
+        "math": -0.0185,
+        "code_refactor": -0.0301,
+        "json_agent": -0.0356,
+        "chat_markdown": -0.0554,
+        "git_diff_patch": -0.0152,
+        "long_ctx_rag": -0.0544,
+        "biomedical_clinical": -0.0521,
+        "stem_science": -0.0324
+      },
+      "positive_standalone_gain": false,
+      "positive_stacked_gain": false,
+      "no_catastrophic_regression": false
+    },
+    "K6": {
+      "v1_standalone_tau": 4.2911,
+      "v2_standalone_tau": 4.1996,
+      "standalone_delta": -0.0915,
+      "standalone_min_domain_delta": -0.1998,
+      "standalone_domain_deltas": {
+        "en_prose": -0.056,
+        "de_prose": -0.0767,
+        "math": -0.1313,
+        "code_refactor": -0.0584,
+        "json_agent": -0.1998,
+        "chat_markdown": -0.0806,
+        "git_diff_patch": -0.0584,
+        "long_ctx_rag": -0.0575,
+        "biomedical_clinical": -0.0756,
+        "stem_science": -0.1202
+      },
+      "v1_stacked_ngram_tau": 4.0456,
+      "v2_stacked_ngram_tau": 3.9651,
+      "stacked_ngram_delta": -0.0805,
+      "stacked_min_domain_delta": -0.1305,
+      "stacked_domain_deltas": {
+        "en_prose": -0.0788,
+        "de_prose": -0.0802,
+        "math": -0.1049,
+        "code_refactor": -0.0407,
+        "json_agent": -0.1305,
+        "chat_markdown": -0.0788,
+        "git_diff_patch": -0.0661,
+        "long_ctx_rag": -0.058,
+        "biomedical_clinical": -0.0644,
+        "stem_science": -0.1021
+      },
+      "positive_standalone_gain": false,
+      "positive_stacked_gain": false,
+      "no_catastrophic_regression": false
+    },
+    "K8": {
+      "v1_standalone_tau": 4.7312,
+      "v2_standalone_tau": 4.6,
+      "standalone_delta": -0.1312,
+      "standalone_min_domain_delta": -0.3263,
+      "standalone_domain_deltas": {
+        "en_prose": -0.1222,
+        "de_prose": -0.1112,
+        "math": -0.0757,
+        "code_refactor": -0.1645,
+        "json_agent": -0.3263,
+        "chat_markdown": -0.0849,
+        "git_diff_patch": -0.0916,
+        "long_ctx_rag": -0.0612,
+        "biomedical_clinical": -0.0691,
+        "stem_science": -0.2051
+      },
+      "v1_stacked_ngram_tau": 4.519,
+      "v2_stacked_ngram_tau": 4.3779,
+      "stacked_ngram_delta": -0.1411,
+      "stacked_min_domain_delta": -0.3127,
+      "stacked_domain_deltas": {
+        "en_prose": -0.1439,
+        "de_prose": -0.1144,
+        "math": -0.1673,
+        "code_refactor": -0.1531,
+        "json_agent": -0.3127,
+        "chat_markdown": -0.1044,
+        "git_diff_patch": -0.1006,
+        "long_ctx_rag": -0.1083,
+        "biomedical_clinical": -0.0434,
+        "stem_science": -0.1634
+      },
+      "positive_standalone_gain": false,
+      "positive_stacked_gain": false,
+      "no_catastrophic_regression": false
+    },
+    "K10": {
+      "v1_standalone_tau": 5.0319,
+      "v2_standalone_tau": 4.8245,
+      "standalone_delta": -0.2074,
+      "standalone_min_domain_delta": -0.6426,
+      "standalone_domain_deltas": {
+        "en_prose": -0.1416,
+        "de_prose": -0.1049,
+        "math": -0.3127,
+        "code_refactor": -0.1615,
+        "json_agent": -0.6426,
+        "chat_markdown": -0.1492,
+        "git_diff_patch": -0.0893,
+        "long_ctx_rag": -0.035,
+        "biomedical_clinical": -0.1571,
+        "stem_science": -0.2799
+      },
+      "v1_stacked_ngram_tau": 4.8557,
+      "v2_stacked_ngram_tau": 4.6997,
+      "stacked_ngram_delta": -0.156,
+      "stacked_min_domain_delta": -0.4177,
+      "stacked_domain_deltas": {
+        "en_prose": -0.1354,
+        "de_prose": -0.1282,
+        "math": -0.2391,
+        "code_refactor": -0.134,
+        "json_agent": -0.4177,
+        "chat_markdown": -0.1444,
+        "git_diff_patch": -0.1032,
+        "long_ctx_rag": 0.12,
+        "biomedical_clinical": -0.1491,
+        "stem_science": -0.228
+      },
+      "positive_standalone_gain": false,
+      "positive_stacked_gain": false,
+      "no_catastrophic_regression": false
+    },
+    "K12": {
+      "v1_standalone_tau": 5.2548,
+      "v2_standalone_tau": 5.0114,
+      "standalone_delta": -0.2434,
+      "standalone_min_domain_delta": -0.4892,
+      "standalone_domain_deltas": {
+        "en_prose": -0.1379,
+        "de_prose": -0.1543,
+        "math": -0.3722,
+        "code_refactor": -0.1496,
+        "json_agent": -0.4335,
+        "chat_markdown": -0.1603,
+        "git_diff_patch": -0.1118,
+        "long_ctx_rag": -0.4892,
+        "biomedical_clinical": -0.1152,
+        "stem_science": -0.31
+      },
+      "v1_stacked_ngram_tau": 5.1025,
+      "v2_stacked_ngram_tau": 4.8698,
+      "stacked_ngram_delta": -0.2327,
+      "stacked_min_domain_delta": -0.5251,
+      "stacked_domain_deltas": {
+        "en_prose": -0.1283,
+        "de_prose": -0.153,
+        "math": -0.5251,
+        "code_refactor": -0.1357,
+        "json_agent": -0.4923,
+        "chat_markdown": -0.1619,
+        "git_diff_patch": -0.099,
+        "long_ctx_rag": -0.235,
+        "biomedical_clinical": -0.1168,
+        "stem_science": -0.2797
+      },
+      "positive_standalone_gain": false,
+      "positive_stacked_gain": false,
+      "no_catastrophic_regression": false
+    }
+  },
+  "gate_pass": false,
+  "avg_k_sweep_standalone_delta": -0.1459,
+  "avg_k_sweep_stacked_delta": -0.1301,
+  "recommended_export": "stock_retained"
+}

@@ -1,0 +1,26 @@
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 64b95b7..bc17a6e 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -9406,7 +9406,9 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
+                     sc_src = (dst_out->src[0] == add_res) ? dst_out->src[1] : ((dst_out->src[1] == add_res) ? dst_out->src[0] : nullptr);
+                 }
+                 if (!moe_raw || !w_moe || !m_dense || !w_post || !attn_out ||
+-                        rn_post->src[0] != add_comb || (has_scale && !sc_src)) {
++                        rn_post->src[0] != add_comb || (has_scale && !sc_src) ||
++                        attn_out == add_comb || ggml_cuda_f_tensors_overlap(attn_out, add_comb) ||
++                        (add_comb->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) {
+                     continue;
+                 }
+                 if (moe_raw->type != GGML_TYPE_F32 || w_moe->type != GGML_TYPE_F32 ||
+@@ -9475,7 +9477,9 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
+                 if (has_scale) {
+                     sc_src = (dst_out->src[0] == add_res) ? dst_out->src[1] : ((dst_out->src[1] == add_res) ? dst_out->src[0] : nullptr);
+                 }
+-                if (!m1 || !m2 || !w_post || !attn_out || rn_post->src[0] != add_comb || (has_scale && !sc_src)) {
++                if (!m1 || !m2 || !w_post || !attn_out || rn_post->src[0] != add_comb || (has_scale && !sc_src) ||
++                        attn_out == add_comb || ggml_cuda_f_tensors_overlap(attn_out, add_comb) ||
++                        (add_comb->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) {
+                     continue;
+                 }
+                 if (m1->type != GGML_TYPE_F32 || m2->type != GGML_TYPE_F32 ||

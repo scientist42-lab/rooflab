@@ -1,0 +1,477 @@
+diff --git a/ggml/src/ggml-cuda/soa32-qwen.cu b/ggml/src/ggml-cuda/soa32-qwen.cu
+index 9276fcb..15f4937 100644
+--- a/ggml/src/ggml-cuda/soa32-qwen.cu
++++ b/ggml/src/ggml-cuda/soa32-qwen.cu
+@@ -1881,8 +1881,8 @@ static bool ggml_cuda_soa32_verify_w5_disabled() {
+ 
+ static bool soa32_verify_w5_entry_eligible(const Soa32Entry & e) {
+     return (e.type == GGML_TYPE_Q4_K || e.type == GGML_TYPE_Q5_K || e.type == GGML_TYPE_Q6_K) &&
+-           e.s_blks == 4 && e.n_experts == 1 && e.n_ktiles >= 1 &&
+-           e.nrows >= 8 && (e.nrows % 8) == 0;
++           (e.s_blks == 4 || e.s_blks == 2) && e.n_experts == 1 && e.n_ktiles >= 1 &&
++           e.nrows >= e.t_rows && (e.nrows % e.t_rows) == 0;
+ }
+ 
+ bool ggml_cuda_soa32_should_use_verify_w5(const ggml_tensor * src0, const ggml_tensor * src1, int cc) {
+@@ -2377,10 +2377,10 @@ bool ggml_cuda_soa32_try_mul_mat_vec_q(
+         }
+     }
+ 
+-    // Wave 5 Patch 15: cp.async.cg + lop3.b32 + int8 Tensor Core MMA verify path (B = 4..12, Q4_K/Q5_K/Q6_K).
++    // Wave 5 Patch 15 + 15B: cp.async.cg + lop3.b32 + int8 Tensor Core MMA verify path (B = 4..12, s_blks in {2, 4}).
+     if (verify_w5_ok) {
+         if (orion_soa32_w5::launch_verify_w5(
+-                e.type, up_d, y8_ptr, x_bias_d, dst_d,
++                e.type, e.s_blks, up_d, y8_ptr, x_bias_d, dst_d,
+                 (int) e.nrows, e.n_ktiles, (int) b_tokens,
+                 y8_stride_blks, x_bias_s1, dst_s1, stream)) {
+             CUDA_CHECK(cudaGetLastError());
+diff --git a/ggml/src/ggml-cuda/soa32-verify.cuh b/ggml/src/ggml-cuda/soa32-verify.cuh
+index fcd9a9f..e5387b2 100644
+--- a/ggml/src/ggml-cuda/soa32-verify.cuh
++++ b/ggml/src/ggml-cuda/soa32-verify.cuh
+@@ -1,8 +1,8 @@
+ #pragma once
+ 
+-// Wave 5 Patch 15 (Fix #6A): cp.async.cg Double-Buffered Global->SMEM DMA + lop3.b32 Unpack
++// Wave 5 Patch 15 + 15B: cp.async.cg Double-Buffered Global->SMEM DMA + lop3.b32 Unpack
+ // + int8 Tensor Core mma.sync Speculative-Verify Kernels for SoA-32 Q4_K / Q5_K / Q6_K (B = 4..12).
+-// - Operates directly on existing S_BLKS=4 SoA-32 tiles (0 extra weight repacking, 0 extra VRAM).
++// - Operates directly on existing S_BLKS in {2, 4} SoA-32 tiles (0 extra weight repacking, 0 extra VRAM).
+ // - B = 1..3 remains untouched on Baseline SoA-32; B = 4..12 uses empirically optimal RTX 3090 dispatch:
+ //     * CandB (cp.async.cg + lop3.b32 + int8 mma.sync): Q4_K/Q6_K B=4..7, Q5_K B=5..7 (when nrows % 16 == 0)
+ //     * CandA (cp.async.cg + lop3.b32 + SMEM y8 DP4A):  Q5_K B=4, all Q4_K/Q5_K/Q6_K B=8..12 & nrows%16!=0 fallback
+@@ -167,10 +167,10 @@ static __device__ __forceinline__ void cp_async_load_tile(TileT * smem_dst, cons
+ 
+ // ============================================================================
+ // CandA: 2-Stage cp.async.cg DMA + SMEM-Staged y8 + lop3.b32 Unpack (DP4A)
+-// 4 warps/CTA cooperate on 1 row-group (8 rows) by splitting j = wid (0..3).
++// 4 warps/CTA cooperate on 1 row-group (T_ROWS = 32/S_BLKS rows) by splitting j = wid (0..3).
+ // ============================================================================
+ 
+-template <VerifyKind KIND, int B_CAP>
++template <VerifyKind KIND, int B_CAP, int S_BLKS = 4>
+ __launch_bounds__(128, 2)
+ __global__ void k_soa32_w5_cpasync_dp4a(
+         const void * __restrict__ tiles_base,
+@@ -185,32 +185,33 @@ __global__ void k_soa32_w5_cpasync_dp4a(
+         int64_t dst_s1) {
+ #if ORION_SOA32_W5_DEV
+     using TileT = typename TileTrait<KIND>::TileT;
+-    constexpr int S_BLKS = 4;
+-    constexpr int T_ROWS = 8;
++    static_assert(S_BLKS == 4 || S_BLKS == 2, "unsupported S_BLKS");
++    constexpr int T_ROWS    = 32 / S_BLKS; // 8 (S_BLKS=4) or 16 (S_BLKS=2)
++    constexpr int SB_PER_KT = S_BLKS * 8;  // 32 (S_BLKS=4) or 16 (S_BLKS=2)
+ 
+     union SmemBuf {
+         TileT tiles[2];
+         float red[4][T_ROWS][B_CAP];
+     };
+     __shared__ SmemBuf s_buf;
+-    __shared__ int     s_y_qs[B_CAP][32][8];
+-    __shared__ float2  s_y_ds[B_CAP][32];
++    __shared__ int     s_y_qs[B_CAP][SB_PER_KT][8];
++    __shared__ float2  s_y_ds[B_CAP][SB_PER_KT];
+ 
+     const int tid      = threadIdx.x;
+     const int wid      = tid >> 5;
+     const int lane     = tid & 31;
+     const int rg       = blockIdx.x;
+-    const int r_loc    = lane & 7;
+-    const int b_in_row = lane >> 3;
++    const int r_loc    = lane & (T_ROWS - 1);
++    const int b_in_row = lane / T_ROWS;
+ 
+     const TileT * g_tiles = reinterpret_cast<const TileT *>(tiles_base) + (size_t) rg * n_ktiles;
+ 
+     auto stage_y_smem = [&](int kt) {
+-        const int y_base_sb = kt * S_BLKS * 8;
+-        constexpr int total_sb = B_CAP * 32;
++        const int y_base_sb    = kt * SB_PER_KT;
++        constexpr int total_sb = B_CAP * SB_PER_KT;
+         for (int idx = tid; idx < total_sb; idx += 128) {
+-            const int bi     = idx >> 5;
+-            const int sb     = idx & 31;
++            const int bi     = idx / SB_PER_KT;
++            const int sb     = idx - bi * SB_PER_KT;
+             const int bi_src = (bi < b_active) ? bi : 0;
+             const block_q8_1 & yb = y8_base[(int64_t) bi_src * y8_col_stride + y_base_sb + sb];
+             s_y_ds[bi][sb] = __half22float2(yb.ds);
+@@ -457,7 +458,9 @@ __global__ void k_soa32_w5_cpasync_dp4a(
+     for (int bi = 0; bi < B_CAP; ++bi) {
+         float v = acc[bi];
+         v += __shfl_xor_sync(0xFFFFFFFFu, v, 16);
+-        v += __shfl_xor_sync(0xFFFFFFFFu, v, 8);
++        if constexpr (S_BLKS == 4) {
++            v += __shfl_xor_sync(0xFFFFFFFFu, v, 8);
++        }
+         if (b_in_row == 0 && bi < b_active) {
+             s_buf.red[wid][r_loc][bi] = v;
+         }
+@@ -484,11 +487,12 @@ __global__ void k_soa32_w5_cpasync_dp4a(
+ 
+ // ============================================================================
+ // CandB: 2-Stage cp.async.cg DMA + lop3.b32 Unpack + int8 Tensor Core MMA
+-// 4 warps/CTA split b_in_row = wid (0..3) across 2 row-groups (16 rows/CTA).
++// S_BLKS=4: 4 warps/CTA split b_in_row = wid (0..3) across 2 row-groups (16 rows/CTA).
++// S_BLKS=2: 4 warps/CTA split b_in_row = wid>>1 (0..1) and sub_half = wid&1 (0..1) across 1 row-group (16 rows/CTA).
+ // Zero-bank-conflict XOR-swizzled y8 SMEM + m16n8k32 (Q4_K/Q5_K) & m16n8k16 (Q6_K).
+ // ============================================================================
+ 
+-template <VerifyKind KIND, int B_CAP>
++template <VerifyKind KIND, int B_CAP, int S_BLKS = 4>
+ __launch_bounds__(128, 2)
+ __global__ void k_soa32_w5_cpasync_mma(
+         const void * __restrict__ tiles_base,
+@@ -503,16 +507,18 @@ __global__ void k_soa32_w5_cpasync_mma(
+         int64_t dst_s1) {
+ #if ORION_SOA32_W5_DEV
+     using TileT = typename TileTrait<KIND>::TileT;
+-    constexpr int S_BLKS = 4;
+-    constexpr int NCG    = (B_CAP + 7) / 8;
++    static_assert(S_BLKS == 4 || S_BLKS == 2, "unsupported S_BLKS");
++    constexpr int SB_PER_KT       = S_BLKS * 8; // 32 (S_BLKS=4) or 16 (S_BLKS=2)
++    constexpr int TILES_PER_STAGE = (S_BLKS == 4) ? 2 : 1;
++    constexpr int NCG             = (B_CAP + 7) / 8;
+ 
+     union SmemBuf {
+-        TileT tiles[2][2]; // [stage][row_half: 0=rows 0..7, 1=rows 8..15]
++        TileT tiles[2][TILES_PER_STAGE];
+         float red[4][16][B_CAP];
+     };
+     __shared__ SmemBuf s_buf;
+-    __shared__ int     s_y_qs[32][B_CAP][8]; // XOR-swizzled by (col & 4) for 0 bank conflicts
+-    __shared__ float2  s_y_ds[32][B_CAP];
++    __shared__ int     s_y_qs[SB_PER_KT][B_CAP][8]; // XOR-swizzled by (col & 4) for 0 bank conflicts
++    __shared__ float2  s_y_ds[SB_PER_KT][B_CAP];
+ 
+     const int tid  = threadIdx.x;
+     const int wid  = tid >> 5;
+@@ -520,17 +526,17 @@ __global__ void k_soa32_w5_cpasync_mma(
+     const int g    = lane >> 2;
+     const int t    = lane & 3;
+ 
+-    const int rg0  = blockIdx.x * 2;
+-    const int rg1  = rg0 + 1;
++    const int rg0  = (S_BLKS == 4) ? (blockIdx.x * 2) : blockIdx.x;
++    [[maybe_unused]] const int rg1  = rg0 + 1;
+     const TileT * g_tiles0 = reinterpret_cast<const TileT *>(tiles_base) + (size_t) rg0 * n_ktiles;
+-    const TileT * g_tiles1 = reinterpret_cast<const TileT *>(tiles_base) + (size_t) rg1 * n_ktiles;
++    [[maybe_unused]] const TileT * g_tiles1 = reinterpret_cast<const TileT *>(tiles_base) + (size_t) rg1 * n_ktiles;
+ 
+     auto stage_y_smem = [&](int kt) {
+-        const int y_base_sb = kt * S_BLKS * 8;
+-        const int total_sb  = b_active * 32;
++        const int y_base_sb = kt * SB_PER_KT;
++        const int total_sb  = b_active * SB_PER_KT;
+         for (int idx = tid; idx < total_sb; idx += 128) {
+-            const int bi = idx >> 5;
+-            const int sb = idx & 31;
++            const int bi = idx / SB_PER_KT;
++            const int sb = idx - bi * SB_PER_KT;
+             const block_q8_1 & yb = y8_base[(int64_t) bi * y8_col_stride + y_base_sb + sb];
+             s_y_ds[sb][bi] = __half22float2(yb.ds);
+             const int * yq = reinterpret_cast<const int *>(yb.qs);
+@@ -551,20 +557,27 @@ __global__ void k_soa32_w5_cpasync_mma(
+         }
+     }
+ 
+-    // Prologue: DMA kt=0 (both 8-row halves) + overlap y8 SMEM staging
++    // Prologue: DMA kt=0 + overlap y8 SMEM staging
+     cp_async_load_tile(&s_buf.tiles[0][0], &g_tiles0[0]);
+-    cp_async_load_tile(&s_buf.tiles[0][1], &g_tiles1[0]);
++    if constexpr (S_BLKS == 4) {
++        cp_async_load_tile(&s_buf.tiles[0][1], &g_tiles1[0]);
++    }
+     cp_async_commit();
+     stage_y_smem(0);
+ 
+-    const int sb_idx = wid * 8 + g;
++    const int b_in_row = (S_BLKS == 4) ? wid : (wid >> 1);
++    [[maybe_unused]] const int sub_half = (S_BLKS == 4) ? 0   : (wid & 1);
++    const int sb_idx0  = (S_BLKS == 4) ? (b_in_row * 8 + g) : (b_in_row * 16 + g);
++    const int sb_idx1  = (S_BLKS == 4) ? (b_in_row * 8 + g) : (b_in_row * 16 + g + 8);
+ 
+     for (int kt = 0; kt < n_ktiles; ++kt) {
+         const int cur = kt & 1;
+         const int nxt = cur ^ 1;
+         if (kt + 1 < n_ktiles) {
+             cp_async_load_tile(&s_buf.tiles[nxt][0], &g_tiles0[kt + 1]);
+-            cp_async_load_tile(&s_buf.tiles[nxt][1], &g_tiles1[kt + 1]);
++            if constexpr (S_BLKS == 4) {
++                cp_async_load_tile(&s_buf.tiles[nxt][1], &g_tiles1[kt + 1]);
++            }
+             cp_async_commit();
+             cp_async_wait<1>();
+         } else {
+@@ -574,9 +587,9 @@ __global__ void k_soa32_w5_cpasync_mma(
+ 
+         if constexpr (KIND == VerifyKind::Q4_K || KIND == VerifyKind::Q5_K) {
+             const TileT & t0 = s_buf.tiles[cur][0];
+-            const TileT & t1 = s_buf.tiles[cur][1];
+-            const uint4 hdr0 = t0.hdr[sb_idx];
+-            const uint4 hdr1 = t1.hdr[sb_idx];
++            const TileT & t1 = s_buf.tiles[cur][(S_BLKS == 4) ? 1 : 0];
++            const uint4 hdr0 = t0.hdr[sb_idx0];
++            const uint4 hdr1 = t1.hdr[sb_idx1];
+             const float2 dm0 = __half22float2(*reinterpret_cast<const half2 *>(&hdr0.x));
+             const float2 dm1 = __half22float2(*reinterpret_cast<const half2 *>(&hdr1.x));
+             uint32_t s0_lo, s0_hi, m0_lo, m0_hi;
+@@ -586,10 +599,10 @@ __global__ void k_soa32_w5_cpasync_mma(
+ 
+             uint32_t h0_lo = 0, h0_hi = 0, h1_lo = 0, h1_hi = 0;
+             if constexpr (KIND == VerifyKind::Q5_K) {
+-                h0_lo = reinterpret_cast<const uint32_t *>(&t0.qh[0][sb_idx])[t];
+-                h0_hi = reinterpret_cast<const uint32_t *>(&t0.qh[1][sb_idx])[t];
+-                h1_lo = reinterpret_cast<const uint32_t *>(&t1.qh[0][sb_idx])[t];
+-                h1_hi = reinterpret_cast<const uint32_t *>(&t1.qh[1][sb_idx])[t];
++                h0_lo = reinterpret_cast<const uint32_t *>(&t0.qh[0][sb_idx0])[t];
++                h0_hi = reinterpret_cast<const uint32_t *>(&t0.qh[1][sb_idx0])[t];
++                h1_lo = reinterpret_cast<const uint32_t *>(&t1.qh[0][sb_idx1])[t];
++                h1_hi = reinterpret_cast<const uint32_t *>(&t1.qh[1][sb_idx1])[t];
+             }
+ 
+             float sum_d[NCG][4];
+@@ -603,13 +616,13 @@ __global__ void k_soa32_w5_cpasync_mma(
+                 }
+             }
+ 
+-            static_for<0, 8>([&](auto S_IC) {
++            auto run_subblock = [&](auto S_IC) {
+                 constexpr int s = S_IC.value;
+                 constexpr int j = s >> 1;
+-                const uint32_t qa0 = reinterpret_cast<const uint32_t *>(&t0.qs[2 * j + 0][sb_idx])[t];
+-                const uint32_t qb0 = reinterpret_cast<const uint32_t *>(&t0.qs[2 * j + 1][sb_idx])[t];
+-                const uint32_t qa1 = reinterpret_cast<const uint32_t *>(&t1.qs[2 * j + 0][sb_idx])[t];
+-                const uint32_t qb1 = reinterpret_cast<const uint32_t *>(&t1.qs[2 * j + 1][sb_idx])[t];
++                const uint32_t qa0 = reinterpret_cast<const uint32_t *>(&t0.qs[2 * j + 0][sb_idx0])[t];
++                const uint32_t qb0 = reinterpret_cast<const uint32_t *>(&t0.qs[2 * j + 1][sb_idx0])[t];
++                const uint32_t qa1 = reinterpret_cast<const uint32_t *>(&t1.qs[2 * j + 0][sb_idx1])[t];
++                const uint32_t qb1 = reinterpret_cast<const uint32_t *>(&t1.qs[2 * j + 1][sb_idx1])[t];
+ 
+                 int a0, a1, a2, a3;
+                 if constexpr (KIND == VerifyKind::Q4_K) {
+@@ -637,7 +650,7 @@ __global__ void k_soa32_w5_cpasync_mma(
+                 const float mn0 = float((mn_w0 >> sh) & 0xFFu);
+                 const float mn1 = float((mn_w1 >> sh) & 0xFFu);
+ 
+-                const int sb = wid * 8 + s;
++                const int sb = b_in_row * 8 + s;
+ #pragma unroll
+                 for (int c = 0; c < NCG; ++c) {
+                     const int col_b  = c * 8 + g;
+@@ -664,7 +677,17 @@ __global__ void k_soa32_w5_cpasync_mma(
+                     sum_m[c][2] += mn1 * ds0.y;
+                     sum_m[c][3] += mn1 * ds1.y;
+                 }
+-            });
++            };
++
++            if constexpr (S_BLKS == 4) {
++                static_for<0, 8>(run_subblock);
++            } else {
++                if (sub_half == 0) {
++                    static_for<0, 4>(run_subblock);
++                } else {
++                    static_for<4, 8>(run_subblock);
++                }
++            }
+ #pragma unroll
+             for (int c = 0; c < NCG; ++c) {
+                 sum[c][0] += dm0.x * sum_d[c][0] - dm0.y * sum_m[c][0];
+@@ -675,11 +698,11 @@ __global__ void k_soa32_w5_cpasync_mma(
+         } else {
+             // Q6_K: m16n8k16 per 16-element half with signed lop3.b32 unpack
+             const Q6KSoaTile32 & t0 = s_buf.tiles[cur][0];
+-            const Q6KSoaTile32 & t1 = s_buf.tiles[cur][1];
+-            const float d0 = __half2float(*reinterpret_cast<const half *>(&t0.d[sb_idx]));
+-            const float d1 = __half2float(*reinterpret_cast<const half *>(&t1.d[sb_idx]));
+-            const uint4 sc0_v = t0.scales[sb_idx];
+-            const uint4 sc1_v = t1.scales[sb_idx];
++            const Q6KSoaTile32 & t1 = s_buf.tiles[cur][(S_BLKS == 4) ? 1 : 0];
++            const float d0 = __half2float(*reinterpret_cast<const half *>(&t0.d[sb_idx0]));
++            const float d1 = __half2float(*reinterpret_cast<const half *>(&t1.d[sb_idx1]));
++            const uint4 sc0_v = t0.scales[sb_idx0];
++            const uint4 sc1_v = t1.scales[sb_idx1];
+ 
+             float sum_d[NCG][4];
+ #pragma unroll
+@@ -690,21 +713,21 @@ __global__ void k_soa32_w5_cpasync_mma(
+                 }
+             }
+ 
+-            static_for<0, 2>([&](auto N_IC) {
++            auto run_q6_half = [&](auto N_IC) {
+                 constexpr int n = N_IC.value;
+-                const uint32_t qh0_lo = reinterpret_cast<const uint32_t *>(&t0.qh[2 * n + 0][sb_idx])[t];
+-                const uint32_t qh0_hi = reinterpret_cast<const uint32_t *>(&t0.qh[2 * n + 1][sb_idx])[t];
+-                const uint32_t qh1_lo = reinterpret_cast<const uint32_t *>(&t1.qh[2 * n + 0][sb_idx])[t];
+-                const uint32_t qh1_hi = reinterpret_cast<const uint32_t *>(&t1.qh[2 * n + 1][sb_idx])[t];
++                const uint32_t qh0_lo = reinterpret_cast<const uint32_t *>(&t0.qh[2 * n + 0][sb_idx0])[t];
++                const uint32_t qh0_hi = reinterpret_cast<const uint32_t *>(&t0.qh[2 * n + 1][sb_idx0])[t];
++                const uint32_t qh1_lo = reinterpret_cast<const uint32_t *>(&t1.qh[2 * n + 0][sb_idx1])[t];
++                const uint32_t qh1_hi = reinterpret_cast<const uint32_t *>(&t1.qh[2 * n + 1][sb_idx1])[t];
+ 
+                 static_for<0, 4>([&](auto L_IC) {
+                     constexpr int l        = L_IC.value;
+                     constexpr int half_idx = l & 1;
+                     constexpr int hi       = l >> 1;
+-                    const uint32_t ql0_lo = reinterpret_cast<const uint32_t *>(&t0.ql[4 * n + 2 * half_idx + 0][sb_idx])[t];
+-                    const uint32_t ql0_hi = reinterpret_cast<const uint32_t *>(&t0.ql[4 * n + 2 * half_idx + 1][sb_idx])[t];
+-                    const uint32_t ql1_lo = reinterpret_cast<const uint32_t *>(&t1.ql[4 * n + 2 * half_idx + 0][sb_idx])[t];
+-                    const uint32_t ql1_hi = reinterpret_cast<const uint32_t *>(&t1.ql[4 * n + 2 * half_idx + 1][sb_idx])[t];
++                    const uint32_t ql0_lo = reinterpret_cast<const uint32_t *>(&t0.ql[4 * n + 2 * half_idx + 0][sb_idx0])[t];
++                    const uint32_t ql0_hi = reinterpret_cast<const uint32_t *>(&t0.ql[4 * n + 2 * half_idx + 1][sb_idx0])[t];
++                    const uint32_t ql1_lo = reinterpret_cast<const uint32_t *>(&t1.ql[4 * n + 2 * half_idx + 0][sb_idx1])[t];
++                    const uint32_t ql1_hi = reinterpret_cast<const uint32_t *>(&t1.ql[4 * n + 2 * half_idx + 1][sb_idx1])[t];
+ 
+                     const int a_lo0 = unpack_q6_signed_lop3<hi * 4, l * 2>(ql0_lo, qh0_lo);
+                     const int a_lo1 = unpack_q6_signed_lop3<hi * 4, l * 2>(ql1_lo, qh1_lo);
+@@ -719,7 +742,7 @@ __global__ void k_soa32_w5_cpasync_mma(
+                     const int sc1_lo = (int) (int8_t) (uint8_t) (sw1 >> sh_sc);
+                     const int sc1_hi = (int) (int8_t) (uint8_t) (sw1 >> (sh_sc + 8));
+ 
+-                    const int sb = wid * 8 + 4 * n + l;
++                    const int sb = b_in_row * 8 + 4 * n + l;
+ #pragma unroll
+                     for (int c = 0; c < NCG; ++c) {
+                         const int col_b  = c * 8 + g;
+@@ -744,7 +767,17 @@ __global__ void k_soa32_w5_cpasync_mma(
+                         sum_d[c][3] += d8_1 * float(D_lo[3] * sc1_lo + D_hi[3] * sc1_hi);
+                     }
+                 });
+-            });
++            };
++
++            if constexpr (S_BLKS == 4) {
++                static_for<0, 2>(run_q6_half);
++            } else {
++                if (sub_half == 0) {
++                    run_q6_half(std::integral_constant<int, 0>{});
++                } else {
++                    run_q6_half(std::integral_constant<int, 1>{});
++                }
++            }
+ #pragma unroll
+             for (int c = 0; c < NCG; ++c) {
+                 sum[c][0] += d0 * sum_d[c][0];
+@@ -780,7 +813,7 @@ __global__ void k_soa32_w5_cpasync_mma(
+     for (int idx = tid; idx < total_out; idx += 128) {
+         const int r   = idx & 15;
+         const int bi  = idx >> 4;
+-        const int row = rg0 * 8 + r;
++        const int row = blockIdx.x * 16 + r;
+         if (row < nrows) {
+             float val = s_buf.red[0][r][bi] + s_buf.red[1][r][bi] + s_buf.red[2][r][bi] + s_buf.red[3][r][bi];
+             if (x_bias != nullptr) {
+@@ -794,7 +827,7 @@ __global__ void k_soa32_w5_cpasync_mma(
+ #endif
+ }
+ 
+-template <VerifyKind KIND>
++template <VerifyKind KIND, int S_BLKS>
+ static inline void dispatch_verify_kind(
+         const void * tiles_base,
+         const block_q8_1 * y8_base,
+@@ -807,39 +840,41 @@ static inline void dispatch_verify_kind(
+         int64_t x_bias_s1,
+         int64_t dst_s1,
+         cudaStream_t stream) {
++    constexpr int T_ROWS = 32 / S_BLKS;
+     const bool can_mma_rows = (nrows % 16) == 0;
+     if (b_active == 4) {
+         if constexpr (KIND == VerifyKind::Q5_K) {
+             // RTX 3090 microbench: CandA beats CandB on Q5_K B=4
+-            k_soa32_w5_cpasync_dp4a<KIND, 4><<<nrows / 8, 128, 0, stream>>>(
++            k_soa32_w5_cpasync_dp4a<KIND, 4, S_BLKS><<<nrows / T_ROWS, 128, 0, stream>>>(
+                 tiles_base, y8_base, x_bias, dst, nrows, n_ktiles, b_active, y8_col_stride, x_bias_s1, dst_s1);
+         } else if (can_mma_rows) {
+-            k_soa32_w5_cpasync_mma<KIND, 4><<<nrows / 16, 128, 0, stream>>>(
++            k_soa32_w5_cpasync_mma<KIND, 4, S_BLKS><<<nrows / 16, 128, 0, stream>>>(
+                 tiles_base, y8_base, x_bias, dst, nrows, n_ktiles, b_active, y8_col_stride, x_bias_s1, dst_s1);
+         } else {
+-            k_soa32_w5_cpasync_dp4a<KIND, 4><<<nrows / 8, 128, 0, stream>>>(
++            k_soa32_w5_cpasync_dp4a<KIND, 4, S_BLKS><<<nrows / T_ROWS, 128, 0, stream>>>(
+                 tiles_base, y8_base, x_bias, dst, nrows, n_ktiles, b_active, y8_col_stride, x_bias_s1, dst_s1);
+         }
+     } else if (b_active <= 7) {
+         if (can_mma_rows) {
+             // RTX 3090 microbench: CandB MMA hits +26% Q4_K, +16% Q5_K, +32% Q6_K at B=7
+-            k_soa32_w5_cpasync_mma<KIND, 7><<<nrows / 16, 128, 0, stream>>>(
++            k_soa32_w5_cpasync_mma<KIND, 7, S_BLKS><<<nrows / 16, 128, 0, stream>>>(
+                 tiles_base, y8_base, x_bias, dst, nrows, n_ktiles, b_active, y8_col_stride, x_bias_s1, dst_s1);
+         } else {
+-            k_soa32_w5_cpasync_dp4a<KIND, 8><<<nrows / 8, 128, 0, stream>>>(
++            k_soa32_w5_cpasync_dp4a<KIND, 8, S_BLKS><<<nrows / T_ROWS, 128, 0, stream>>>(
+                 tiles_base, y8_base, x_bias, dst, nrows, n_ktiles, b_active, y8_col_stride, x_bias_s1, dst_s1);
+         }
+     } else if (b_active == 8) {
+-        k_soa32_w5_cpasync_dp4a<KIND, 8><<<nrows / 8, 128, 0, stream>>>(
++        k_soa32_w5_cpasync_dp4a<KIND, 8, S_BLKS><<<nrows / T_ROWS, 128, 0, stream>>>(
+             tiles_base, y8_base, x_bias, dst, nrows, n_ktiles, b_active, y8_col_stride, x_bias_s1, dst_s1);
+     } else {
+         // B = 9..12 (Tree-12 speculative verify)
+-        k_soa32_w5_cpasync_dp4a<KIND, 12><<<nrows / 8, 128, 0, stream>>>(
++        k_soa32_w5_cpasync_dp4a<KIND, 12, S_BLKS><<<nrows / T_ROWS, 128, 0, stream>>>(
+             tiles_base, y8_base, x_bias, dst, nrows, n_ktiles, b_active, y8_col_stride, x_bias_s1, dst_s1);
+     }
+ }
+ 
+-static inline bool launch_verify_w5(
++template <int S_BLKS>
++static inline bool launch_verify_w5_sblks(
+         ggml_type type,
+         const void * tiles_base,
+         const block_q8_1 * y8_base,
+@@ -854,15 +889,15 @@ static inline bool launch_verify_w5(
+         cudaStream_t stream) {
+     switch (type) {
+         case GGML_TYPE_Q4_K:
+-            dispatch_verify_kind<VerifyKind::Q4_K>(
++            dispatch_verify_kind<VerifyKind::Q4_K, S_BLKS>(
+                 tiles_base, y8_base, x_bias, dst, nrows, n_ktiles, b_active, y8_col_stride, x_bias_s1, dst_s1, stream);
+             return true;
+         case GGML_TYPE_Q5_K:
+-            dispatch_verify_kind<VerifyKind::Q5_K>(
++            dispatch_verify_kind<VerifyKind::Q5_K, S_BLKS>(
+                 tiles_base, y8_base, x_bias, dst, nrows, n_ktiles, b_active, y8_col_stride, x_bias_s1, dst_s1, stream);
+             return true;
+         case GGML_TYPE_Q6_K:
+-            dispatch_verify_kind<VerifyKind::Q6_K>(
++            dispatch_verify_kind<VerifyKind::Q6_K, S_BLKS>(
+                 tiles_base, y8_base, x_bias, dst, nrows, n_ktiles, b_active, y8_col_stride, x_bias_s1, dst_s1, stream);
+             return true;
+         default:
+@@ -870,6 +905,31 @@ static inline bool launch_verify_w5(
+     }
+ }
+ 
++static inline bool launch_verify_w5(
++        ggml_type type,
++        int s_blks,
++        const void * tiles_base,
++        const block_q8_1 * y8_base,
++        const float * x_bias,
++        float * dst,
++        int nrows,
++        int n_ktiles,
++        int b_active,
++        int64_t y8_col_stride,
++        int64_t x_bias_s1,
++        int64_t dst_s1,
++        cudaStream_t stream) {
++    if (s_blks == 4) {
++        return launch_verify_w5_sblks<4>(
++            type, tiles_base, y8_base, x_bias, dst, nrows, n_ktiles, b_active, y8_col_stride, x_bias_s1, dst_s1, stream);
++    }
++    if (s_blks == 2) {
++        return launch_verify_w5_sblks<2>(
++            type, tiles_base, y8_base, x_bias, dst, nrows, n_ktiles, b_active, y8_col_stride, x_bias_s1, dst_s1, stream);
++    }
++    return false;
++}
++
+ } // namespace orion_soa32_w5
+ 
+ #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)

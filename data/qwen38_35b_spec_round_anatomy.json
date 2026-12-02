@@ -1,0 +1,291 @@
+{
+  "label": "qwen38_35b_distill_mtp_k6_w5",
+  "anatomy_mode": "log_only_wall_split",
+  "rounds": {
+    "n_rounds": 111,
+    "source": "ORION_W4_HOST_GAP.evals",
+    "n_requests": 4,
+    "total_n_gen_tokens": 400,
+    "total_draft_generated": 640,
+    "total_draft_accepted": 285,
+    "draft_acceptance_ratio": 0.44531,
+    "mean_drafted_k": 5.766,
+    "mean_accepted_tokens_per_round": 3.604,
+    "n_checkpoint_restores": 0,
+    "acc_rate_per_pos": [
+      0.825,
+      0.629,
+      0.433,
+      0.268,
+      0.196,
+      0.144
+    ],
+    "sam_tree_injections": 0,
+    "w3_dk_adjustments": 0
+  },
+  "throughput": {
+    "total_eval_ms": 1721.53,
+    "t_round_wall_us": 15509.28,
+    "effective_tpot_ms": 4.3038,
+    "effective_tps": 232.35
+  },
+  "four_bar_us": {
+    "t_draft_gpu_us": 4220.73,
+    "t_host_sync_d2h_us": 29.4,
+    "t_verify_gpu_us": 11256.55,
+    "t_rollback_kv_gdn_us": 2.6,
+    "sum_4bar_us": 15509.28,
+    "conservation_err_us": 0.0
+  },
+  "four_bar_pct": {
+    "t_draft_gpu_pct": 27.21,
+    "t_host_sync_d2h_pct": 0.19,
+    "t_verify_gpu_pct": 72.58,
+    "t_rollback_kv_gdn_pct": 0.02
+  },
+  "sub_bars_us": {
+    "draft_wall_us": 4220.73,
+    "draft_wall_source": "common_speculative_print_stats.dur_draft_ms",
+    "draft_host_sync_us": 0.0,
+    "smpl_clone_us": 0.1,
+    "verify_host_sample_us": 10.4,
+    "accept_us": 18.9,
+    "prompt_cpy_us": 0.0,
+    "verify_host_sync_us": 0.0,
+    "meta_sync_us": 0.0,
+    "seq_rm_us": 2.6,
+    "ckpt_rb_us": 0.0
+  },
+  "spec_impls": {
+    "ngram-suffix": {
+      "impl": "ngram-suffix",
+      "calls_begin": 4,
+      "calls_draft": 111,
+      "calls_accept": 14,
+      "gen_drafts": 14,
+      "acc_drafts": 14,
+      "gen_tokens": 84,
+      "acc_tokens": 43,
+      "mean_acc_len": 4.07,
+      "acc_rate_per_pos": [
+        1.0,
+        0.714,
+        0.429,
+        0.357,
+        0.286,
+        0.286
+      ],
+      "dur_begin_ms": 0.92,
+      "dur_draft_ms": 1.988,
+      "dur_accept_ms": 0.001
+    },
+    "draft-mtp": {
+      "impl": "draft-mtp",
+      "calls_begin": 4,
+      "calls_draft": 97,
+      "calls_accept": 97,
+      "gen_drafts": 97,
+      "acc_drafts": 80,
+      "gen_tokens": 556,
+      "acc_tokens": 242,
+      "mean_acc_len": 3.49,
+      "acc_rate_per_pos": [
+        0.825,
+        0.629,
+        0.433,
+        0.268,
+        0.196,
+        0.144
+      ],
+      "dur_begin_ms": 0.022,
+      "dur_draft_ms": 466.513,
+      "dur_accept_ms": 1.838
+    }
+  },
+  "slo_v3_summary": null,
+  "cuda_prof2_summary": null,
+  "law5_spec_control": {
+    "solver_backend": "rooflab.spec_control",
+    "inputs": {
+      "t_verify_base_ms": 3.4285,
+      "t_draft_step_ms": 0.732,
+      "k_max": 8,
+      "alpha_effective": 0.7651,
+      "overlap_frac": 0.0,
+      "rollback_ms": 0.0026,
+      "experts": 0,
+      "active_experts": 0,
+      "expert_share": 0.0,
+      "gamma": 0.31
+    },
+    "geometric_model": {
+      "optimal_k": 3,
+      "tpot_plain_ms": 3.4285,
+      "tpot_optimal_ms": 2.0841,
+      "expected_speedup": 1.6451,
+      "expected_accepted_tokens": 2.7983,
+      "beats_plain_decode": true,
+      "alpha_effective": 0.7651,
+      "calibrated": true,
+      "curve": [
+        {
+          "k": 0.0,
+          "step_ms": 3.4285,
+          "expected_tokens": 1.0,
+          "tpot_ms": 3.4285,
+          "speedup": 1.0
+        },
+        {
+          "k": 1.0,
+          "step_ms": 4.2297,
+          "expected_tokens": 1.7651,
+          "tpot_ms": 2.3963,
+          "speedup": 1.4307
+        },
+        {
+          "k": 2.0,
+          "step_ms": 5.0308,
+          "expected_tokens": 2.3504,
+          "tpot_ms": 2.1404,
+          "speedup": 1.6018
+        },
+        {
+          "k": 3.0,
+          "step_ms": 5.8318,
+          "expected_tokens": 2.7983,
+          "tpot_ms": 2.0841,
+          "speedup": 1.6451
+        },
+        {
+          "k": 4.0,
+          "step_ms": 6.6327,
+          "expected_tokens": 3.1409,
+          "tpot_ms": 2.1117,
+          "speedup": 1.6236
+        },
+        {
+          "k": 5.0,
+          "step_ms": 7.4335,
+          "expected_tokens": 3.403,
+          "tpot_ms": 2.1844,
+          "speedup": 1.5696
+        },
+        {
+          "k": 6.0,
+          "step_ms": 8.2342,
+          "expected_tokens": 3.6036,
+          "tpot_ms": 2.285,
+          "speedup": 1.5005
+        },
+        {
+          "k": 7.0,
+          "step_ms": 9.035,
+          "expected_tokens": 3.757,
+          "tpot_ms": 2.4048,
+          "speedup": 1.4257
+        },
+        {
+          "k": 8.0,
+          "step_ms": 9.8357,
+          "expected_tokens": 3.8744,
+          "tpot_ms": 2.5386,
+          "speedup": 1.3506
+        }
+      ]
+    },
+    "empirical_survival_model": {
+      "optimal_k": 3,
+      "tpot_plain_ms": 3.4285,
+      "tpot_optimal_ms": 2.02,
+      "expected_speedup": 1.6973,
+      "expected_accepted_tokens": 2.887,
+      "beats_plain_decode": true,
+      "alpha_effective": 0.7651,
+      "calibrated": true,
+      "curve": [
+        {
+          "k": 0.0,
+          "step_ms": 3.4285,
+          "expected_tokens": 1.0,
+          "tpot_ms": 3.4285,
+          "speedup": 1.0
+        },
+        {
+          "k": 1.0,
+          "step_ms": 4.2296,
+          "expected_tokens": 1.825,
+          "tpot_ms": 2.3176,
+          "speedup": 1.4794
+        },
+        {
+          "k": 2.0,
+          "step_ms": 5.0307,
+          "expected_tokens": 2.454,
+          "tpot_ms": 2.05,
+          "speedup": 1.6725
+        },
+        {
+          "k": 3.0,
+          "step_ms": 5.8318,
+          "expected_tokens": 2.887,
+          "tpot_ms": 2.02,
+          "speedup": 1.6973
+        },
+        {
+          "k": 4.0,
+          "step_ms": 6.6328,
+          "expected_tokens": 3.155,
+          "tpot_ms": 2.1023,
+          "speedup": 1.6308
+        },
+        {
+          "k": 5.0,
+          "step_ms": 7.4336,
+          "expected_tokens": 3.351,
+          "tpot_ms": 2.2183,
+          "speedup": 1.5455
+        },
+        {
+          "k": 6.0,
+          "step_ms": 8.2344,
+          "expected_tokens": 3.495,
+          "tpot_ms": 2.356,
+          "speedup": 1.4552
+        },
+        {
+          "k": 7.0,
+          "step_ms": 9.0351,
+          "expected_tokens": 3.6052,
+          "tpot_ms": 2.5061,
+          "speedup": 1.3681
+        },
+        {
+          "k": 8.0,
+          "step_ms": 9.8357,
+          "expected_tokens": 3.6895,
+          "tpot_ms": 2.6659,
+          "speedup": 1.2861
+        }
+      ]
+    },
+    "parameter_sources": {
+      "t_verify_base_ms": "cli_plain_tps",
+      "t_draft_step_ms": "measured_draft_wall_div_mean_k",
+      "alpha_effective": "inverted_from_mean_acc_len"
+    },
+    "comparison": {
+      "observed_mean_k": 5.766,
+      "law5_optimal_k": 3,
+      "k_delta_obs_minus_opt": 2.766,
+      "observed_tpot_ms": 4.3038,
+      "law5_pred_tpot_at_obs_k_ms": 2.356,
+      "law5_pred_tpot_at_opt_k_ms": 2.02,
+      "tpot_excess_over_law5_ms": 1.9478,
+      "law5_expected_speedup_vs_plain": 1.6973,
+      "observed_speedup_vs_plain": 0.7966
+    }
+  },
+  "caveats": [
+    "Log-only mode (zero CUDA profiler tax): t_draft_gpu_us equals wall draft_us (includes intra-draft K-step host sync) and t_verify_gpu_us equals residual llama_decode+sync wall time. Pass --trace <ORION_CUDA_PROFILE=2 jsonl> for exact CUDA-event GPU vs Host/D2H separation."
+  ]
+}

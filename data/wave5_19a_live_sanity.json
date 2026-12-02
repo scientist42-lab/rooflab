@@ -1,0 +1,82 @@
+{
+  "schema_version": "orion.wave5.19a.live_sanity.v1",
+  "patch": "19a_wave5_spec_gpu_mtp_loop.patch",
+  "disposition": "REVERTED_CLEAN_ON_LIVE",
+  "reason": "Live RTX 3090 verification caught step>=1 draft acceptance collapse on both Qwen3.8-27B Stock-MTP and Gemma-4-26B MTP when the 1-launch GPU MTP loop is enabled. Reverted byte-identically to pre_wave5_19a_state.diff before the 20:53 CET timebox so atomic landing of patches 18, 20, 16, and 17 proceeds unblocked with zero regressions.",
+  "hardware": {
+    "gpu": "RTX 3090",
+    "arch": "sm_86",
+    "vram_cap_policy": "VmSwap = 0 kB, 0 NaNs, CUDA0-only (-dev CUDA0 -sm none -devd CUDA0), ORION_DISABLE_R2_SM86=1"
+  },
+  "unit_tests_with_19a_applied": {
+    "test_spec_v2_tree_cpu": "PASS (synthetic CPU parity for qwen35moe, qwen35, gemma4-assistant, and Hybrid SAM+Tree8)",
+    "test_spec_k_controller": "PASS"
+  },
+  "live_rtx3090_probes": {
+    "qwen38_27b_official_stock_mtp_k6_q8_kv": {
+      "model_provenance": "official Qwen/Qwen3.8-27B",
+      "off_ab_mean_tps": 119.73,
+      "off_runs_tps": [118.30, 121.16],
+      "off_mean_acc_len": 4.70,
+      "off_acc_rate_per_pos": [0.932, 0.773, 0.659, 0.523, 0.455, 0.364],
+      "off_draft_ms_per_round": 11.97,
+      "on_ab_mean_tps": 56.58,
+      "on_runs_tps": [56.61, 56.55],
+      "on_mean_acc_len": 2.17,
+      "on_acc_rate_per_pos": [0.932, 0.200, 0.042],
+      "on_draft_ms_per_round": 10.85,
+      "draft_ms_per_round_delta_pct": -9.36,
+      "vmswap_kb": 0,
+      "nans": 0,
+      "greedy_prefix_match": true,
+      "finding": "Step 0 acceptance matched OFF identically (0.932 vs 0.932) and per-round draft latency dropped 9.4% (11.97 -> 10.85 ms/round), but step >= 1 acceptance collapsed (0.773 -> 0.200)."
+    },
+    "qwen38_27b_isolation_matrix": {
+      "f16_kv_on_tps": 58.79,
+      "no_cuda_graphs_q8_on_tps": 54.43,
+      "fa_off_f16_on_tps": 53.47,
+      "k2_q8_on_tps": 58.09,
+      "no_w4d_no_soa32_q8_on_tps": 57.58,
+      "k3_off_vs_on_acc_per_pos": {
+        "off": [0.643, 0.357, 0.214],
+        "on": [0.706, 0.059, 0.000]
+      },
+      "eliminated_causes": [
+        "Q8_0 KV cache and fattn-short-q8.cuh",
+        "CUDA Graph capture",
+        "FlashAttention kernels (-fa off still reproduced)",
+        "Qwen3.5 W4D and SoA32 CUDA fusions"
+      ]
+    },
+    "gemma4_26b_mtp_k6_q8_kv": {
+      "off_tps": 256.06,
+      "off_draft_accepted": 37,
+      "off_draft_generated": 54,
+      "off_mean_acc_len": 2.48,
+      "on_tps": 229.77,
+      "on_draft_accepted": 26,
+      "on_draft_generated": 41,
+      "on_mean_acc_len": 1.72,
+      "finding": "Even Gemma-4-26B MTP (shared read-only target KV, no build_mtp_step_pos or build_mtp_attn_step) regressed mean_acc_len 2.48 -> 1.72, narrowing the root cause to the shared in-graph step>=1 argmax/state handoff or sampler/batch state interaction under live server CUDA execution."
+    },
+    "gemma4_26b_hybrid_sam_tree12_warm_single_shot": {
+      "off_tps": 267.97,
+      "off_draft_accepted": 51,
+      "off_draft_generated": 65,
+      "on_tps": 238.37,
+      "on_draft_accepted": 50,
+      "on_draft_generated": 65,
+      "finding": "Single-shot cold-start check showed no immediate warm gain without further tuning; deferred cleanly with 19A revert rather than landing unverified code."
+    }
+  },
+  "restore_verification": {
+    "exact_pre_19a_diff_match": true,
+    "live_build_sm86_rebuilt": true,
+    "downstream_apply_check": {
+      "18_wave5_qwen_router_qkv_fusion.patch": "PASS",
+      "20_wave5_lfm25_q8_e2b_e4b_occupancy.patch": "PASS",
+      "16_wave5_g4_26b_sm120_fix.patch": "PASS",
+      "17_wave5_inkling_w5_superfusion.patch": "PASS"
+    }
+  }
+}

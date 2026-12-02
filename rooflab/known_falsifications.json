@@ -1,0 +1,251 @@
+{
+  "schema_version": "1.0.0",
+  "entries": [
+    {
+      "id": "FALS-ENTROPY-GGUF-Q4Q5",
+      "category": "weight_compression",
+      "status": "DISPROVEN",
+      "title": "Lossless GPU entropy compression of Q4/Q5 GGUF weights",
+      "match_keywords": [
+        "weight_entropy",
+        "huffman_q4",
+        "ans_q4",
+        "zstd_weights",
+        "lossless_weight_compression"
+      ],
+      "trigger_rules": {
+        "max_realistic_saving_pct": 20.0
+      },
+      "measured_evidence": "Empirical Shannon entropy audit across UD-Q4_K_XL/Q4_0 weights yields <4% realistic GPU saving (Qwen3.8-27B UD-Q4_K_XL: 3.98% ideal, 0.03% realistic; Gemma-4-26B Q4_0: 11.00% ideal, 3.50% realistic), far below the 20% minimum needed to amortize GPU entropy decode overhead.",
+      "recommended_alternative": "Use Speculative Decoding (MTP, DFlash, suffix N-gram) or register-level Megakernel fusion."
+    },
+    {
+      "id": "FALS-DENSE-LAYERSKIP-SPEC",
+      "category": "speculative_decoding",
+      "status": "DISPROVEN",
+      "title": "Training-free Dense layer-skip or LoopSpec self-speculation",
+      "match_keywords": [
+        "layer_skip",
+        "early_exit_spec",
+        "loopspec",
+        "w7_loopspec",
+        "self_speculation_untrained"
+      ],
+      "trigger_rules": {
+        "speedup_lt": 1.0
+      },
+      "measured_evidence": "Pretrained Dense layer-skipping without LayerSkip fine-tuning and training-free LoopSpec yield <1.0x end-to-end throughput due to low draft acceptance and verify overhead.",
+      "recommended_alternative": "Use trained external/MTP/DFlash drafters, zero-overhead N-gram/suffix draft, or offline-merged domain LoRA drafters."
+    },
+    {
+      "id": "FALS-RUNTIME-LORA-DRAFT",
+      "category": "speculative_decoding",
+      "status": "DISPROVEN",
+      "title": "Runtime --lora-draft evaluation on latency-sensitive decode",
+      "match_flags": [
+        "--lora-draft"
+      ],
+      "match_keywords": [
+        "lora_draft",
+        "runtime_lora_draft"
+      ],
+      "measured_evidence": "Runtime --lora-draft adds -14% to -18% per-step dispatch and LoRA multiply latency compared to offline adapter merging.",
+      "recommended_alternative": "Merge domain LoRA into the drafter GGUF weights offline with llama-export-lora for 0.000 ms runtime tax."
+    },
+    {
+      "id": "FALS-KV-Q4_0-QUALITY",
+      "category": "kv_cache",
+      "status": "DISPROVEN",
+      "title": "Unqualified q4_0 KV cache quantization for zero-loss serving",
+      "match_kv_dtypes": [
+        "q4_0",
+        "q4_1"
+      ],
+      "match_keywords": [
+        "kv_q4_0",
+        "cache_type_q4_0"
+      ],
+      "measured_evidence": "q4_0 KV cache degrades long-context NoLiMa accuracy by -4.2 percentage points relative to f16 baseline.",
+      "recommended_alternative": "Use f16 KV for strict bit-exact baselines or benchmarked q8_0 KV where VRAM capacity requires compression."
+    },
+    {
+      "id": "FALS-L2-PROBE-LDG-POISON",
+      "category": "cuda_microbench",
+      "status": "DISPROVEN",
+      "title": "Measuring L2 cache bandwidth using __ldg() read-only loads",
+      "match_keywords": [
+        "l2_probe_ldg",
+        "__ldg"
+      ],
+      "measured_evidence": "__ldg() compiles to ld.global.nc and hits L1 data/texture cache, inflating apparent L2 bandwidth to ~7.7 TB/s instead of true L2 bandwidth (~2.2 TB/s via __ldcg).",
+      "recommended_alternative": "Use separate 3-path probes: __ldg (L1+L2), __ldcg (L2-only), and __ldcs (streaming VRAM evict-first)."
+    },
+    {
+      "id": "FALS-MOE-1ULP-PARITY-FAIL",
+      "category": "verification",
+      "status": "DISPROVEN",
+      "title": "Strict token-only parity rejection on benign 1-ULP MoE near-tie router flips",
+      "match_keywords": [
+        "strict_token_only_moe_parity",
+        "ignore_neartie_router_flip"
+      ],
+      "measured_evidence": "Reordering associative FP reductions inside fused MoE kernels can flip expert choice when |logit_k - logit_{k+1}| < 1e-5 (e.g. Layer 8) with |Delta PPL| <= 0.005 zero quality loss.",
+      "recommended_alternative": "Run 3-stage MoE-aware parity-gate (op NMSE + Step-0 KL + near-tie router-flip detection routing to |Delta PPL| <= 0.005)."
+    },
+    {
+      "id": "FALS-SPEC-CONF-DYNK-FULLGPU",
+      "category": "speculative_decoding",
+      "status": "DISPROVEN",
+      "title": "ORION_SPEC_CONF_DYNK=1 dynamic-K on Full-GPU Dense/MoE models",
+      "match_flags": [
+        "ORION_SPEC_CONF_DYNK=1",
+        "--spec-conf-dynk=1",
+        "--spec-conf-dynk"
+      ],
+      "match_keywords": [
+        "orion_spec_conf_dynk=1",
+        "conf_dynk=1",
+        "conf_dynk=on",
+        "conf_dynk=true",
+        "conf_dynk_on",
+        "conf_dynk_enabled"
+      ],
+      "measured_evidence": "Pod G RTX 4090 live speculative sweep across 3 Full-GPU models proved ORION_SPEC_CONF_DYNK=1 degrades throughput by -10% on Gemma-4-26B, -35% on Qwen3.8-35B, and -43% on Qwen3.8-27B via full-vocab top_k_softmax(8) + uncoalesced D2H + 11-shape CUDA Graph thrashing vs 4-byte GPU argmax.",
+      "recommended_alternative": "Set ORION_SPEC_CONF_DYNK=0 on Full-GPU Dense/MoE models to preserve 4-byte GPU argmax and steady-state CUDA Graph capture."
+    },
+    {
+      "id": "FALS-SM86-LDCG-SOA128",
+      "category": "cuda_kernel",
+      "status": "DISPROVEN",
+      "title": "Uncoalesced ld.global.cg (__ldcg) cache-bypass on sm_86 Q4_0 SoA-128",
+      "match_keywords": [
+        "ld.global.cg",
+        "ldcg_soa128",
+        "soa128_ldcg",
+        "ldcg_q4_0",
+        "cache_bypass_soa128",
+        "sm86_ldcg_q4_0"
+      ],
+      "match_all_keywords": [
+        ["__ldcg", "soa128"],
+        ["__ldcg", "soa-128"],
+        ["__ldcg", "q4_0"],
+        ["__ldcg", "sm_86"]
+      ],
+      "measured_evidence": "Wave 4A RTX 3090 (sm_86) A/B profiling measured a -45 t/s self-regression on LFM2.5-24B when applying uncoalesced stride-36B asm volatile(ld.global.cg.u32) L1-bypass on Q4_0 SoA-128 weights (9x L2 transactions + serialization + L2 hit loss); warp-coalesced linear loads restored 398.2 t/s.",
+      "recommended_alternative": "Use warp-coalesced vectorized loads (uint4 cached loads for weights; warp-coalesced linear __ldcg only when L2 coherence across grid.sync() is required) and reserve isolated __ldcg probes for L2 bandwidth audits."
+    },
+    {
+      "id": "FALS-LFM25-DSPARK-LORA",
+      "category": "drafter_training",
+      "status": "DISPROVEN",
+      "title": "LFM2.5-24B DSpark LoRA fine-tune over stock LiquidAI drafter",
+      "match_keywords": [
+        "lfm25_dspark_lora",
+        "lfm2.5_dspark_lora",
+        "lfm25_dspark_finetune",
+        "lfm2.5_dspark_finetune",
+        "lfm25-24b_dspark_lora"
+      ],
+      "match_all_keywords": [
+        ["lfm2.5", "dspark", "lora"],
+        ["lfm25", "dspark", "lora"]
+      ],
+      "measured_evidence": "Runpod H100 DSpark LoRA fine-tune on LFM2.5-24B (1,499 shards, step0=0.0, 0.00000 HF-to-GGUF NeoX parity) scored K9=4.6471 vs Stock LiquidAI DSpark 4.7267 (-0.0796, only 1/10 OOD domains improved) -> stock_retained.",
+      "recommended_alternative": "Retain stock LiquidAI LFM2.5-24B DSpark drafter (K9=4.7267, 78.75% slot-0 top-1, 0.8737 AUROC) with 0% quality loss."
+    },
+    {
+      "id": "FALS-ENTROPY-ZIPSERV-3BIT4BIT",
+      "category": "weight_compression",
+      "status": "DISPROVEN",
+      "title": "ZipServ/DFloat11 lossless entropy compression on 4-bit/3-bit GGUFs",
+      "match_keywords": [
+        "zipserv",
+        "dfloat11",
+        "zipnn",
+        "entropy_nvfp4",
+        "entropy_iq3",
+        "entropy_q4_0",
+        "lossless_3bit_4bit"
+      ],
+      "trigger_rules": {
+        "max_realistic_saving_pct": 15.0
+      },
+      "measured_evidence": "Byte-weighted quantized-tensor Shannon entropy audit across 4-bit/3-bit GGUFs proves only 0.0%..3.5% realistic GPU saving (Inkling-2-Mini NVFP4 0.87% ideal / 0.00% realistic; Qwen3.8-35B IQ3_S 0.78% ideal / 0.00% realistic; Gemma-4-26B Q4_0 11.00% ideal / 3.50% realistic) vs >=15% threshold; viable only on unquantized BF16/F16.",
+      "recommended_alternative": "Restrict ZipServ/DFloat11 to unquantized BF16/F16 checkpoints; accelerate 3-bit/4-bit GGUFs with SoA-128/SoA-32 megakernels and speculative decoding."
+    },
+    {
+      "id": "FALS-LMHEAD-CAUCHY-SCHWARZ-EXACT",
+      "category": "lm_head_pruning",
+      "status": "DISPROVEN",
+      "title": "Exact Cauchy-Schwarz / SVD upper-bound lm_head greedy row pruning",
+      "match_keywords": [
+        "lm_head_cauchy_schwarz",
+        "lmhead_cauchy_schwarz",
+        "lm_head_cs_pruning",
+        "lmhead_cs_pruning",
+        "exact_lm_head_pruning",
+        "cauchy_schwarz_lm_head"
+      ],
+      "match_all_keywords": [
+        ["lm_head", "cauchy-schwarz"],
+        ["lm_head", "cauchy_schwarz"],
+        ["lmhead", "cauchy-schwarz"],
+        ["lm_head", "upper-bound", "pruning"],
+        ["lm_head", "svd", "pruning"]
+      ],
+      "measured_evidence": "Real-hidden exact T=0 Cauchy-Schwarz and SVD upper-bound audits across empero-ai/Qwen3.8-35B-A3B-Distill (0.00%..0.30% raw skip, -8.1% net DRAM) and google/gemma-4-26B-A4B-it (64/64 real post-output_norm decode vectors, 0.00%..1.56% max raw skip, -0.13% best net DRAM vs >=35% gate) prove NO-GO: output_norm 901x gamma acts as a trained inverse equalizer (corr(log|h_norm|, log|gamma|)=-0.5940), with top-4 outlier channels carrying 64.4% energy on the 4 smallest gamma weights.",
+      "recommended_alternative": "Keep exact full lm_head GEMV with SoA-128/SoA-32 coalesced loads and single-kernel GPU argmax (-bs) instead of upper-bound row pruning."
+    },
+    {
+      "id": "FALS-RMSNORM-PER-CTA-PROLOGUE",
+      "category": "cuda_kernel",
+      "status": "DISPROVEN",
+      "title": "Per-CTA RMSNorm->Q8_1 prologue replication inside GEMV kernels",
+      "match_keywords": [
+        "rmsnorm_per_cta",
+        "per_cta_rmsnorm",
+        "rmsnorm_prologue",
+        "inline_rmsnorm_gemv",
+        "rmsnorm_q8_prologue",
+        "redundant_rmsnorm_cta"
+      ],
+      "match_all_keywords": [
+        ["rmsnorm", "per-cta", "prologue"],
+        ["rms_norm", "per-cta", "prologue"],
+        ["rmsnorm", "per_cta", "gemv"],
+        ["rms_norm", "per_cta", "gemv"],
+        ["rmsnorm", "prologue", "gemv"],
+        ["rms_norm", "prologue", "gemv"],
+        ["rmsnorm", "q8_1", "replicate"],
+        ["rms_norm", "q8_1", "replicate"]
+      ],
+      "measured_evidence": "Standalone CUDA-Graph L2-cold microbench on RTX 3090 (sm_86, 0 spills) measured 26.37 -> 35.26 us (+8.9 us / +33.7% slower) when replicating RMS_NORM->Q8_1 inside every GEMV CTA prologue instead of reading a single shared pre-quantized side_q8 vector.",
+      "recommended_alternative": "Run a single shared RMSNorm->Q8_1 kernel (or fuse once into an upstream residual/router epilogue writing side_q8) instead of per-CTA GEMV prologues."
+    },
+    {
+      "id": "FALS-IQ3S-SWIGLU-SMEM-LUT",
+      "category": "cuda_kernel",
+      "status": "DISPROVEN",
+      "title": "SMEM-LUT staging for IQ3_S SwiGLU MoE GEMV on sm_86",
+      "match_keywords": [
+        "iq3s_swiglu_smem",
+        "iq3_s_swiglu_smem",
+        "iq3s_smem_lut",
+        "iq3_s_smem_lut",
+        "swiglu_smem_lut",
+        "iq3s_grid_smem"
+      ],
+      "match_all_keywords": [
+        ["iq3_s", "swiglu", "smem"],
+        ["iq3s", "swiglu", "smem"],
+        ["iq3_s", "swiglu", "lut"],
+        ["iq3s", "swiglu", "lut"],
+        ["iq3_s", "smem", "lut"],
+        ["iq3s", "smem", "lut"]
+      ],
+      "measured_evidence": "Standalone CUDA-Graph L2-cold microbench on RTX 3090 (sm_86, 0 spills) measured 12.77 -> 13.54..17.38 us (+6.0%..+36.1% slower) for SMEM-LUT / joint / L1 / 4-warp IQ3_S SwiGLU variants because baseline IQ3_S SwiGLU already saturates 635 GB/s; SMEM staging adds barrier/instruction latency without reducing DRAM traffic.",
+      "recommended_alternative": "Keep baseline SoA-32 IQ3_S SwiGLU and target wave-imbalanced tail kernels (e.g. strided IQ3_S MoE Down) or launch-count super-fusion."
+    }
+  ]
+}

@@ -1,0 +1,456 @@
+diff --git a/common/common.h b/common/common.h
+index bed3b96..8e50740 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -358,7 +358,7 @@ struct common_params_speculative_draft {
+     int32_t n_tree_nodes      = 0; // Sequoia/EAGLE-2 tree verification budget (0 = linear, 1..63 = tree)
+     int32_t tree_max_depth    = 4; // max depth of drafted speculative tree
+     int32_t tree_branch_width = 3; // max branching factor per expanded tree parent
+-    bool    conf_dynk         = true; // confidence-gated dynamic K and MoE early-exit (ORION_SPEC_CONF_DYNK=0 to disable)
++    bool    conf_dynk         = false; // opt-in confidence-gated dynamic K and MoE early-exit (--spec-draft-conf-dynk / ORION_SPEC_CONF_DYNK=1)
+ 
+     common_params_model mparams;
+ 
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index f75e16d..56b898a 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -2422,10 +2422,10 @@ int32_t orion_spec_conf_dynk_cap(const common_params_speculative * params) {
+ }
+ 
+ struct orion_spec_conf_dynk_ctrl {
+-    bool    enabled     = true;
++    bool    enabled     = false;
+     bool    is_moe      = false;
+     int32_t base_k      = 6;
+-    int32_t expand_k    = 10;
++    int32_t expand_k    = 6;
+     float   p_exit_moe  = 0.45f;
+     float   p_expand    = 0.90f;
+     float   ema_thresh  = 0.55f;
+@@ -2434,9 +2434,14 @@ struct orion_spec_conf_dynk_ctrl {
+         float   acc_rate_ema = 0.75f;
+         int32_t high_streak  = 0;
+         int32_t cur_limit    = 6;
++        bool    pending_exit = false;
+     };
+     std::vector<seq_conf_state> seq;
+ 
++    static bool is_bucket_0246(int32_t k) {
++        return k == 0 || k == 2 || k == 4 || k == 6;
++    }
++
+     void init(const llama_context * ctx_tgt, uint32_t n_seq, const common_params_speculative_draft & dparams, int32_t hard_cap) {
+         enabled = orion_spec_adapt_ctrl::orion_env_flag("ORION_SPEC_CONF_DYNK", dparams.conf_dynk);
+         int32_t n_exp = 0, n_used = 0;
+@@ -2445,20 +2450,34 @@ struct orion_spec_conf_dynk_ctrl {
+         is_moe = (n_exp > 1);
+ 
+         base_k = std::max(0, dparams.n_max);
+-        const int32_t def_exp = std::clamp(std::max(base_k, base_k >= 8 ? base_k + 4 : 10), base_k, 12);
+-        expand_k = orion_spec_adapt_ctrl::orion_env_int("ORION_SPEC_CONF_K_EXPAND", base_k, 16, def_exp);
++        if (!is_moe) {
++            // Dense targets never early-exit and must not expand K past base_k
++            expand_k = base_k;
++        } else {
++            // Default to {0, 2, 4, 6} bucket ceiling (<= 4 shapes, never evicting w3_max_single=8)
++            const int32_t def_exp = (base_k <= 6) ? std::max(base_k, 6) : base_k;
++            const char * env_exp_s = std::getenv("ORION_SPEC_CONF_K_EXPAND");
++            if (env_exp_s && env_exp_s[0]) {
++                expand_k = orion_spec_adapt_ctrl::orion_env_int("ORION_SPEC_CONF_K_EXPAND", base_k, 16, def_exp);
++                if (expand_k > base_k && (expand_k & 1) != 0) {
++                    expand_k = std::max(base_k, expand_k - 1);
++                }
++            } else {
++                expand_k = def_exp;
++            }
++        }
+         if (hard_cap > 0) {
+             base_k   = std::min(base_k,   hard_cap);
+             expand_k = std::min(expand_k, hard_cap);
+         }
+         p_exit_moe = std::clamp(orion_spec_adapt_ctrl::parse_env_float_c(std::getenv("ORION_SPEC_CONF_EXIT_MOE"), 0.45f), 0.0f, 0.95f);
+         p_expand   = std::clamp(orion_spec_adapt_ctrl::parse_env_float_c(std::getenv("ORION_SPEC_CONF_EXPAND_P"), 0.90f), 0.50f, 0.999f);
+-        seq.assign(n_seq, { 0.75f, 0, base_k });
++        seq.assign(n_seq, { 0.75f, 0, base_k, false });
+     }
+ 
+     void begin(llama_seq_id seq_id) {
+         if (seq_id >= 0 && seq_id < (llama_seq_id) seq.size()) {
+-            seq[seq_id] = { 0.75f, 0, base_k };
++            seq[seq_id] = { 0.75f, 0, base_k, false };
+         }
+     }
+ 
+@@ -2469,34 +2488,58 @@ struct orion_spec_conf_dynk_ctrl {
+             return;
+         }
+         auto & st = seq[seq_id];
+-        st.high_streak = 0;
+-        if (ctx_cap > 0) {
+-            const int32_t ceiling = std::min(expand_k, ctx_cap);
+-            out_max_expand = std::max(start_k, ceiling);
+-            if (st.acc_rate_ema >= ema_thresh && ceiling > start_k) {
+-                st.cur_limit = start_k;
++        st.high_streak  = 0;
++        st.pending_exit = false;
++        if (!is_moe) {
++            st.cur_limit = out_limit;
++            return;
++        }
++        if (start_k > 0 && start_k <= 6 && (start_k & 1) != 0) {
++            out_limit = std::max(2, start_k - 1);
++            if (ctx_cap > 0) {
++                out_limit = std::min(out_limit, ctx_cap);
+             }
+         }
++        const int32_t ceiling = (ctx_cap > 0) ? std::min(expand_k, ctx_cap) : expand_k;
++        if (st.acc_rate_ema >= ema_thresh && ceiling > out_limit) {
++            out_max_expand = ceiling;
++        } else {
++            out_max_expand = out_limit;
++        }
+         st.cur_limit = out_limit;
+     }
+ 
+-    // Returns true if this draft step should early-exit BEFORE emitting the uncertain token.
+-    bool should_early_exit(llama_seq_id seq_id, float p_top1, int32_t emitted_so_far, int32_t n_min) const {
+-        if (!enabled || emitted_so_far < n_min || seq_id < 0 || seq_id >= (llama_seq_id) seq.size()) {
++    // Returns true if this draft step should early-exit BEFORE emitting the uncertain token,
++    // snapping exits strictly to {0, 2, 4, 6} bucket boundaries (<= 4 shapes).
++    bool should_early_exit(llama_seq_id seq_id, float p_top1, int32_t emitted_so_far, int32_t n_min) {
++        if (!enabled || !is_moe || seq_id < 0 || seq_id >= (llama_seq_id) seq.size()) {
+             return false;
+         }
+-        return is_moe && p_top1 < p_exit_moe;
++        auto & st = seq[seq_id];
++        const bool on_bucket = is_bucket_0246(emitted_so_far);
++        if (st.pending_exit && on_bucket && emitted_so_far >= n_min) {
++            return true;
++        }
++        if (p_top1 < p_exit_moe) {
++            if (on_bucket && emitted_so_far >= n_min) {
++                return true;
++            }
++            if (emitted_so_far < 6) {
++                st.pending_exit = true;
++            }
++        }
++        return false;
+     }
+ 
+     void on_token_kept(llama_seq_id seq_id, float p_top1, int32_t & cur_limit, int32_t max_expand) {
+-        if (!enabled || seq_id < 0 || seq_id >= (llama_seq_id) seq.size()) {
++        if (!enabled || !is_moe || seq_id < 0 || seq_id >= (llama_seq_id) seq.size()) {
+             return;
+         }
+         auto & st = seq[seq_id];
+-        if (p_top1 >= p_expand) {
++        if (!st.pending_exit && p_top1 >= p_expand) {
+             st.high_streak++;
+-            if (cur_limit < max_expand && (st.acc_rate_ema >= ema_thresh || st.high_streak >= 2)) {
+-                cur_limit++;
++            if (cur_limit < max_expand && st.acc_rate_ema >= ema_thresh) {
++                cur_limit = std::min(max_expand, cur_limit + 2);
+             }
+         } else {
+             st.high_streak = 0;
+@@ -3708,6 +3751,60 @@ static std::vector<std::pair<llama_token, float>> orion_tree_sample_children_wo_
+     return out;
+ }
+ 
++void orion_tree_canonicalize_bfs(common_speculative_tree & tree) {
++    const size_t n = tree.nodes.size();
++    if (n <= 1) {
++        return;
++    }
++
++    // Sort nodes in BFS (non-decreasing depth, then descending cum_prob) order keeping root 0 first.
++    // Guarantees non-decreasing batch positions pos = pos0 + depth for llama_batch_allocr::init().
++    std::vector<int32_t> order(n);
++    for (size_t i = 0; i < n; ++i) {
++        order[i] = (int32_t) i;
++    }
++    std::stable_sort(order.begin(), order.end(), [&](int32_t a, int32_t b) {
++        if (a == b) return false;
++        if (a == 0) return true;
++        if (b == 0) return false;
++        const auto & na = tree.nodes[a];
++        const auto & nb = tree.nodes[b];
++        if (na.depth != nb.depth) {
++            return na.depth < nb.depth;
++        }
++        return na.cum_prob > nb.cum_prob;
++    });
++
++    std::vector<int32_t> old_to_new(n, -1);
++    for (size_t new_idx = 0; new_idx < n; ++new_idx) {
++        old_to_new[order[new_idx]] = (int32_t) new_idx;
++    }
++
++    std::vector<common_speculative_tree_node> sorted_nodes(n);
++    for (size_t new_idx = 0; new_idx < n; ++new_idx) {
++        const int32_t old_idx = order[new_idx];
++        auto nd = std::move(tree.nodes[old_idx]);
++        nd.children.clear();
++        if (new_idx == 0) {
++            nd.parent        = -1;
++            nd.depth         = 0;
++            nd.ancestor_mask = 1ULL;
++        } else {
++            const int32_t new_parent = (nd.parent >= 0 && (size_t) nd.parent < n)
++                ? old_to_new[nd.parent]
++                : 0;
++            GGML_ASSERT(new_parent >= 0 && new_parent < (int32_t) new_idx);
++            nd.parent        = new_parent;
++            nd.depth         = sorted_nodes[new_parent].depth + 1;
++            nd.ancestor_mask = sorted_nodes[new_parent].ancestor_mask | (1ULL << new_idx);
++            sorted_nodes[new_parent].children.push_back((int32_t) new_idx);
++        }
++        sorted_nodes[new_idx] = std::move(nd);
++    }
++
++    tree.nodes = std::move(sorted_nodes);
++}
++
+ static void orion_tree_build_dflash_single_pass(
+         const std::vector<std::vector<llama_token_data>> & pos_cands,
+         llama_token                                        id_last,
+@@ -3776,6 +3873,11 @@ static void orion_tree_build_dflash_single_pass(
+             }
+             frontier = std::move(next_frontier);
+         }
++        if (out_tree.nodes.size() < 2) {
++            out_tree.clear();
++            return;
++        }
++        orion_tree_canonicalize_bfs(out_tree);
+         return;
+     }
+ 
+@@ -3814,6 +3916,12 @@ static void orion_tree_build_dflash_single_pass(
+             push_parent(cid);
+         }
+     }
++
++    if (out_tree.nodes.size() < 2) {
++        out_tree.clear();
++        return;
++    }
++    orion_tree_canonicalize_bfs(out_tree);
+ }
+ 
+ // DFlash: block-diffusion drafting with a draft-side KV cache injection
+@@ -4614,10 +4722,13 @@ public:
+             const int32_t n = (int32_t) dp.pos0;
+ 
+             const int32_t n_block_tokens = n_draft + 1;
++            const bool trim_tree_outputs = want_tree[seq_id] && (type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH);
++            const int32_t tree_eff_depth = std::min(n_block_tokens - 1, std::max(1, params.tree_max_depth));
+             i_block_beg[seq_id] = batch.size();
+             n_block    [seq_id] = n_block_tokens;
+             for (int32_t i = 0; i < n_block_tokens; ++i) {
+-                batch.add(i == 0 ? dp.id_last : mask_token_id, n + i, seq_id, true);
++                const bool want_out = trim_tree_outputs ? (i >= 1 && i <= tree_eff_depth) : true;
++                batch.add(i == 0 ? dp.id_last : mask_token_id, n + i, seq_id, want_out);
+             }
+         }
+ 
+@@ -4645,10 +4756,13 @@ public:
+             auto & result = *dp.result;
+ 
+             if (want_tree[seq_id]) {
++                const int32_t sample_end = (type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH)
++                    ? std::min(n_block_tokens - 1, std::max(1, params.tree_max_depth))
++                    : (n_block_tokens - 1);
+                 std::vector<std::vector<llama_token_data>> pos_cands;
+-                pos_cands.reserve(n_block_tokens - 1);
++                pos_cands.reserve(sample_end);
+                 const float eff_temp = (params.probabilistic && dp.temp > 0.0f) ? dp.temp : 1.0f;
+-                for (int32_t i = 1; i < n_block_tokens; ++i) {
++                for (int32_t i = 1; i <= sample_end; ++i) {
+                     common_sampler_sample(smpl, ctx_dft, beg + i, true);
+                     const auto * cur_p = common_sampler_get_candidates(smpl, true);
+                     pos_cands.push_back(orion_tree_extract_normalized_q(cur_p, eff_temp));
+@@ -4663,6 +4777,9 @@ public:
+                 orion_tree_build_dflash_single_pass(
+                         pos_cands, dp.id_last, tree_budget, params.tree_max_depth, params.tree_branch_width,
+                         use_prob, tree_rngs[seq_id], *dp.result_tree);
++                if (dp.result_tree->n_draft_nodes() < (size_t) std::max(1, params.n_min)) {
++                    dp.result_tree->clear();
++                }
+                 last_drafted_k[seq_id] = (int32_t) dp.result_tree->n_draft_nodes();
+                 dyn_k.on_draft_issued(seq_id, std::min(params.n_max, (int32_t) pos_cands.size()));
+                 continue;
+diff --git a/common/speculative.h b/common/speculative.h
+index 6b98160..46351b8 100644
+--- a/common/speculative.h
++++ b/common/speculative.h
+@@ -141,6 +141,9 @@ struct common_speculative_tree {
+     size_t n_draft_nodes() const { return nodes.size() > 1 ? nodes.size() - 1 : 0; }
+ };
+ 
++// Canonicalize a speculative tree into BFS (non-decreasing depth) order and remap parent/children/ancestor_mask
++void orion_tree_canonicalize_bfs(common_speculative_tree & tree);
++
+ common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);
+ 
+ // optionally call once at the beginning of a new generation
+diff --git a/src/models/dflash.cpp b/src/models/dflash.cpp
+index 95ac643..5f60383 100644
+--- a/src/models/dflash.cpp
++++ b/src/models/dflash.cpp
+@@ -740,6 +740,11 @@ llama_model_dflash::graph_dflash::graph_dflash(const llm_graph_params & params)
+     ggml_tensor * inp_tokens = build_inp_tokens();
+     ggml_tensor * cur        = build_layers(inp_tokens);
+ 
++    if (n_outputs > 0 && n_outputs < n_tokens) {
++        ggml_tensor * inp_out_ids = build_inp_out_ids();
++        cur = ggml_get_rows(ctx0, cur, inp_out_ids);
++    }
++
+     build_logits(cur);
+ }
+ 
+diff --git a/tests/test-spec-v2-tree.cpp b/tests/test-spec-v2-tree.cpp
+index 49748bf..a48558f 100644
+--- a/tests/test-spec-v2-tree.cpp
++++ b/tests/test-spec-v2-tree.cpp
+@@ -538,7 +538,18 @@ static void test_pld_multi_turn_suffix_automaton() {
+ // Test 2: Confidence-Gated Dynamic-K Cap + Top-K Full-Vocab Softmax Sampler
+ // ---------------------------------------------------------------------------
+ static void test_conf_dynk_and_top_k_softmax(llama_context * tgt_ctx, llama_model * tgt_model) {
+-    // Verify orion_spec_conf_dynk_cap sizing and env toggle
++    // Verify default conf_dynk is false (opt-in) so full-GPU drafters keep 4-byte GPU argmax
++    {
++        common_params_speculative sp_def;
++        sp_def.types       = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
++        sp_def.draft.n_max = 6;
++        set_env_var("ORION_SPEC_CONF_DYNK", nullptr);
++        CHECK(!sp_def.draft.conf_dynk, "common_params_speculative_draft::conf_dynk defaults to false");
++        CHECK(orion_spec_conf_dynk_cap(&sp_def) == 6,
++              "default conf_dynk=false keeps orion_spec_conf_dynk_cap at n_max=6");
++    }
++
++    // Verify orion_spec_conf_dynk_cap sizing and env toggle when explicitly opted in
+     common_params_speculative sp;
+     sp.types       = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
+     sp.draft.n_max = 6;
+@@ -1164,6 +1175,109 @@ static void test_inline_mtp_lora_draft_and_hybrid_tree_gate(
+     llama_model_free(model);
+ }
+ 
++// ---------------------------------------------------------------------------
++// Test 6: DFlash Sequoia Tree BFS Canonicalization (fixes HTTP 500 decreasing pos)
++// ---------------------------------------------------------------------------
++static void test_dflash_tree_bfs_canonicalization(llama_model * gemma_m) {
++    // Build a deliberately non-monotonic Sequoia max-heap tree (depths: 0,1,2,3,4,1,2,1,3)
++    common_speculative_tree tree;
++    tree.nodes.resize(9);
++    // idx, token, parent, depth, anc_mask, prob, cum_prob, children
++    tree.nodes[0] = {  7, -1, 0, (1ULL << 0), 1.00f, 1.00f, { 1, 5, 7 }, {} };
++    tree.nodes[1] = {  8,  0, 1, (1ULL << 0) | (1ULL << 1), 0.70f, 0.70f, { 2 }, {} };
++    tree.nodes[2] = {  9,  1, 2, (1ULL << 0) | (1ULL << 1) | (1ULL << 2), 0.80f, 0.56f, { 3 }, {} };
++    tree.nodes[3] = { 10,  2, 3, (1ULL << 0) | (1ULL << 1) | (1ULL << 2) | (1ULL << 3), 0.75f, 0.42f, { 4 }, {} };
++    tree.nodes[4] = { 11,  3, 4, (1ULL << 0) | (1ULL << 1) | (1ULL << 2) | (1ULL << 3) | (1ULL << 4), 0.80f, 0.336f, {}, {} };
++    tree.nodes[5] = { 12,  0, 1, (1ULL << 0) | (1ULL << 5), 0.20f, 0.20f, { 6 }, {} };
++    tree.nodes[6] = { 13,  5, 2, (1ULL << 0) | (1ULL << 5) | (1ULL << 6), 0.60f, 0.12f, { 8 }, {} };
++    tree.nodes[7] = { 14,  0, 1, (1ULL << 0) | (1ULL << 7), 0.10f, 0.10f, {}, {} };
++    tree.nodes[8] = { 15,  6, 3, (1ULL << 0) | (1ULL << 5) | (1ULL << 6) | (1ULL << 8), 0.50f, 0.06f, {}, {} };
++
++    auto collect_paths = [](const common_speculative_tree & t) {
++        std::vector<std::vector<llama_token>> paths;
++        for (size_t u = 0; u < t.nodes.size(); ++u) {
++            std::vector<llama_token> p;
++            int32_t cur = (int32_t) u;
++            while (cur >= 0) {
++                p.push_back(t.nodes[cur].token);
++                cur = t.nodes[cur].parent;
++            }
++            std::reverse(p.begin(), p.end());
++            paths.push_back(std::move(p));
++        }
++        std::sort(paths.begin(), paths.end());
++        return paths;
++    };
++    const auto paths_before = collect_paths(tree);
++
++    orion_tree_canonicalize_bfs(tree);
++
++    CHECK(tree.nodes.size() == 9, "BFS canonicalization preserves node count");
++    CHECK(tree.nodes[0].parent == -1 && tree.nodes[0].depth == 0 && tree.nodes[0].ancestor_mask == 1ULL && tree.nodes[0].token == 7,
++          "BFS canonicalization keeps root at index 0");
++
++    size_t total_children = 0;
++    for (size_t u = 0; u < tree.nodes.size(); ++u) {
++        total_children += tree.nodes[u].children.size();
++        for (size_t ci = 0; ci < tree.nodes[u].children.size(); ++ci) {
++            const int32_t c = tree.nodes[u].children[ci];
++            CHECK(c > (int32_t) u && (size_t) c < tree.nodes.size() && tree.nodes[c].parent == (int32_t) u,
++                  "BFS canonicalization remaps children cleanly");
++            if (ci > 0) {
++                const int32_t prev_c = tree.nodes[u].children[ci - 1];
++                CHECK(tree.nodes[prev_c].cum_prob >= tree.nodes[c].cum_prob,
++                      "BFS canonicalization preserves descending cum_prob sibling order");
++            }
++        }
++        if (u > 0) {
++            CHECK(tree.nodes[u].depth >= tree.nodes[u - 1].depth,
++                  "BFS canonicalization guarantees non-decreasing depths");
++            const int32_t p = tree.nodes[u].parent;
++            CHECK(p >= 0 && p < (int32_t) u, "BFS canonicalization guarantees parent < u");
++            CHECK(tree.nodes[u].depth == tree.nodes[p].depth + 1,
++                  "BFS canonicalization preserves depth == parent.depth + 1");
++            // Recompute exact ancestor bitmask by walking parents
++            uint64_t expected_mask = 0ULL;
++            int32_t cur = (int32_t) u;
++            while (cur >= 0) {
++                expected_mask |= (1ULL << cur);
++                cur = tree.nodes[cur].parent;
++            }
++            CHECK(tree.nodes[u].ancestor_mask == expected_mask,
++                  "BFS canonicalization produces exact ancestor_mask for every node");
++        }
++    }
++    CHECK(total_children == tree.nodes.size() - 1, "BFS canonicalization preserves tree edge count");
++    CHECK(collect_paths(tree) == paths_before, "BFS canonicalization preserves exact root-to-node token paths");
++
++    // Feed canonicalized tree into real Gemma-4 ISWA context decode + prune to verify zero batch rejection
++    if (gemma_m != nullptr) {
++        auto cp = llama_context_default_params();
++        cp.n_ctx = 64; cp.n_batch = 64; cp.n_ubatch = 64;
++        cp.n_threads = 2; cp.n_threads_batch = 2; cp.no_perf = true;
++        llama_context * ctx = llama_init_from_model(gemma_m, cp);
++        CHECK(ctx != nullptr, "init gemma4 ISWA ctx for BFS tree decode");
++        if (ctx) {
++            common_batch pb(ctx);
++            pb.add(1, 0, 0, false);
++            pb.add(4, 1, 0, false);
++            CHECK(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, pb.get()) == 0, "gemma4 prefix decode");
++
++            common_batch tb(ctx);
++            const llama_pos pos0 = 2;
++            for (size_t u = 0; u < tree.nodes.size(); ++u) {
++                const int32_t idx = tb.add(tree.nodes[u].token, pos0 + tree.nodes[u].depth, 0, true);
++                tb.set_tree_mask(idx, (int32_t) u, tree.nodes[u].ancestor_mask);
++            }
++            CHECK(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, tb.get()) == 0,
++                  "canonicalized DFlash Sequoia tree decodes cleanly without decreasing-pos error");
++            CHECK(llama_memory_seq_rm_tree_unaccepted(llama_get_memory(ctx), 0, pos0, tree.nodes[3].ancestor_mask),
++                  "canonicalized DFlash tree prunes unaccepted branches cleanly");
++            llama_free(ctx);
++        }
++    }
++}
++
+ int main() {
+     llama_backend_init();
+ 
+@@ -1206,6 +1320,7 @@ int main() {
+ 
+     if (llama_model * gemma_m = llama_model_load_from_file(gemma4_path.c_str(), mp)) {
+         verify_model_tree_mask_and_prune(gemma_m, "gemma4 ISWA KV tree mask & prune");
++        test_dflash_tree_bfs_canonicalization(gemma_m);
+         llama_model_free(gemma_m);
+     } else {
+         CHECK(false, "load synthetic gemma4 ISWA GGUF");

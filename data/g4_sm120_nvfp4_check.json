@@ -1,0 +1,32 @@
+{
+  "arch": "sm_120",
+  "repo": "nvidia/Qwen3.8-27B-NVFP4",
+  "torch_version": "2.14.1+cu130",
+  "cuda_version": "13.0",
+  "has_torch_float8_e4m3fn": true,
+  "has_torch_float4_e2m1fn_x2": true,
+  "bf16_gemm_4096x17408x5120_tflops": 406.31,
+  "fp8_e4m3_gemm_4096x17408x5120_tflops": 732.7,
+  "quant_producer": {
+    "name": "modelopt",
+    "version": "0.47.0.dev80+g913f5e224"
+  },
+  "layer_algo_counts": {
+    "FP8": 208,
+    "NVFP4": 193
+  },
+  "total_size_bytes": 21921428072,
+  "total_size_gb": 21.921,
+  "disk_free_gb": 131.5,
+  "vllm_pip_rc": 0,
+  "vllm_rc": 0,
+  "vllm_live": {
+    "status": "ok",
+    "vllm_version": "0.34.0",
+    "load_s": 478.09,
+    "gen_tokens": 512,
+    "elapsed_s": 2.146,
+    "tok_per_s": 238.53,
+    "max_vram_gib": 0.0
+  }
+}

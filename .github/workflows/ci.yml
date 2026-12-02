@@ -1,0 +1,117 @@
+name: rooflab CI - Zero-NumPy 3-OS & Full Forensics Gate
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  stdlib-zero-numpy:
+    name: Zero-NumPy Stdlib Gate (${{ matrix.os }}, Py ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python-version: ["3.10", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install Zero-Dependency Core Package
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install --no-deps .
+
+      - name: Verify Stdlib CLI Commands Without numpy (From Temp Working Dir)
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP"
+          python -B -c "import importlib.util; assert importlib.util.find_spec('numpy') is None, 'numpy must not be installed in stdlib job'"
+          rooflab --help
+          rooflab --version
+          rooflab doctor --json
+          rooflab fit --profile strix-halo --json
+          rooflab discover --arch sm_86 --json | python -B -c "import json, sys; d = json.load(sys.stdin); assert d['target']['probe_available'] is True, d['target']"
+          rooflab report --profile auto --json > /dev/null
+          rooflab probe --list-engines --json
+          rooflab stats ab --off 10,10.1,10.2 --on 11,11.1,11.2
+          rooflab autopilot --workload qwen36-35b-a3b --profile rtx3090 --plan-only --out-dir "$RUNNER_TEMP/rooflab_ci_out"
+          rooflab live --demo --once
+          rooflab explain --demo
+          rooflab xray --demo --measured-tps 28.8 --json
+          rooflab ocr-bench --demo
+          rooflab ocr-bench --demo --json
+
+      - name: Run Full Stdlib Unit Test Suite (Zero numpy)
+        shell: bash
+        run: |
+          python -B -m unittest discover -s tests -v
+
+  full-forensics:
+    name: Full Forensics, Integrity, Privacy & Dynamic Ledger (Py ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install Editable With Forensics Extras
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[forensics]"
+
+      - name: Check Repository Integrity (AST, Links, Figures, JSON, Manifest)
+        run: python -B scripts/repo_integrity_check.py .
+
+      - name: Run Privacy, Secret, Local-Path, PNG-Metadata & Dash Audit
+        run: python -B scripts/privacy_audit.py .
+
+      - name: Run Full Unit, Roofline & Security Prove-It Suite
+        run: python -B -m unittest discover -s tests -v
+
+      - name: Verify SHA-256 Hash-Chained Experiment Ledger (Dynamic HEAD)
+        run: |
+          EXPECT_HEAD="$(tr -d ' \t\r\n' < ledger/HEAD)"
+          python -B -m rooflab ledger verify ledger/orion_runs.chained.jsonl --min-entries 92 --expect-head "$EXPECT_HEAD"
+
+      - name: Smoke-Test Silicon Profiles & Hardware Atlases
+        run: |
+          rooflab probe --detect-only
+          python -B -c "
+          import json, pathlib
+          from rooflab.dag_solver import SiliconModel
+          for p in sorted(pathlib.Path('profiles').glob('*.json')):
+              raw = json.loads(p.read_text(encoding='utf-8'))
+              if str(raw.get('atlas_type') or '').startswith('cuda_layer_probe_v3_'):
+                  profs = raw.get('profiles') or {}
+                  assert isinstance(profs, dict) and len(profs) > 0, f'Empty atlas {p}'
+                  measured = [k for k, v in profs.items() if isinstance(v, dict) and float((v.get('probe_vector') or {}).get('vram_stream_gbps') or 0) > 0]
+                  assert len(measured) > 0, f'No measured entries in atlas {p}'
+                  print(f'OK ATLAS {p.name}: {len(measured)} measured entries ({sorted(measured)})')
+              else:
+                  sm = SiliconModel.from_silicon_json(str(p))
+                  assert sm.bw_gpu_gbps > 0 and sm.bw_cpu_gbps > 0, f'Invalid silicon profile {p}'
+                  print(f'OK SILICON {p.name}: bw_gpu={sm.bw_gpu_gbps:.2f} GB/s, bw_cpu={sm.bw_cpu_gbps:.2f} GB/s')
+          "

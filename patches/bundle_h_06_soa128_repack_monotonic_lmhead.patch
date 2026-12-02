@@ -1,0 +1,3328 @@
+diff --git a/ggml/src/ggml-cuda/CMakeLists.txt b/ggml/src/ggml-cuda/CMakeLists.txt
+index 24f7620..3e8b864 100644
+--- a/ggml/src/ggml-cuda/CMakeLists.txt
++++ b/ggml/src/ggml-cuda/CMakeLists.txt
+@@ -114,11 +114,13 @@ if (CUDAToolkit_FOUND)
+ 
+     file(GLOB   GGML_HEADERS_CUDA "*.cuh")
+     list(APPEND GGML_HEADERS_CUDA "${CMAKE_CURRENT_SOURCE_DIR}/gemma4-mega.cuh")
++    list(APPEND GGML_HEADERS_CUDA "${CMAKE_CURRENT_SOURCE_DIR}/soa128-q40.cuh")
+     list(REMOVE_DUPLICATES GGML_HEADERS_CUDA)
+     list(APPEND GGML_HEADERS_CUDA "../../include/ggml-cuda.h")
+ 
+     file(GLOB   GGML_SOURCES_CUDA "*.cu")
+     list(APPEND GGML_SOURCES_CUDA "${CMAKE_CURRENT_SOURCE_DIR}/gemma4-mega.cu")
++    list(APPEND GGML_SOURCES_CUDA "${CMAKE_CURRENT_SOURCE_DIR}/soa128-q40.cu")
+     list(REMOVE_DUPLICATES GGML_SOURCES_CUDA)
+     file(GLOB   SRCS "template-instances/fattn-tile*.cu")
+     list(APPEND GGML_SOURCES_CUDA ${SRCS})
+diff --git a/ggml/src/ggml-cuda/gemma4-mega.cu b/ggml/src/ggml-cuda/gemma4-mega.cu
+index 6bb14c0..5f4dea1 100644
+--- a/ggml/src/ggml-cuda/gemma4-mega.cu
++++ b/ggml/src/ggml-cuda/gemma4-mega.cu
+@@ -1,6 +1,7 @@
+ #include "gemma4-mega.cuh"
+ #include "common.cuh"
+ #include "mmvq.cuh"
++#include "soa128-q40.cuh"
+ 
+ #include <algorithm>
+ #include <array>
+@@ -238,6 +239,7 @@ struct G4Stage1Scratch {
+     float          * exp_scales;     // [8]
+     float          * dense_glu;      // [2112]
+     float          * dense_down;     // [2816]
++    float          * dd_part;        // [3 * 2816] (reuses wo_part -> 0 B extra scratch!)
+     float          * moe_glu;        // [8 * 704]
+     float          * moe_part;       // [8 * 2816] (90 KB L2-resident)
+     float          * moe_out;        // [2816]
+@@ -3095,6 +3097,348 @@ static __global__ void k_g4_s1v10_persist_wq(
+ #endif
+ }
+ 
++// ============================================================================
++// Bundle H (Stage 1 V11): SoA-128 Warp-Swizzled Q4_0 FFN+MoE Super-Kernels
++//   - P0: reuses k_g4_s1v10_p0_post_trinorm / k_g4_s1v9_p0_trinorm (26 CTAs)
++//   - P1: 128 Router CTAs (ALL 82 SMs) + 132 DGU SoA-128 CTAs = 260 CTAs
++//   - P2: 176 MGU SMEM-q8 CTAs + 66 split-K=3 Dense Down CTAs = 242 CTAs (805 GB/s!)
++//   - P3: 176 MoE Down SoA-128 CTAs (728 GB/s!)
++//   - P4: 11-CTA Coop Epilogue summing 3 dd_part + 8 moe_part + NextAttnNorm->Q8_1
++// All kernels <= 40 regs, 0 B stack / 0 spills across sm_80/86/89/90!
++// ============================================================================
++#if ORION_G4_MEGA_DEVICE_ENABLED
++struct __align__(16) G4V11Q8Smem88 {
++    int4   qs[88][2];
++    float2 ds[88];
++};
++
++static __device__ __forceinline__ uint4 g4_v11_ld_cs_u4(const uint4 * p) {
++    uint4 v;
++    asm volatile("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];"
++                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
++    return v;
++}
++static __device__ __forceinline__ uint32_t g4_v11_ld_cs_u32(const uint32_t * p) {
++    uint32_t v; asm volatile("ld.global.cs.u32 %0, [%1];" : "=r"(v) : "l"(p)); return v;
++}
++static __device__ __forceinline__ uint16_t g4_v11_ld_cs_u16(const uint16_t * p) {
++    uint16_t v; asm volatile("ld.global.cs.u16 %0, [%1];" : "=h"(v) : "l"(p)); return v;
++}
++static __device__ __forceinline__ float4 g4_v11_ld_cs_f4(const float4 * p) {
++    float4 v;
++    asm volatile("ld.global.cs.v4.f32 {%0, %1, %2, %3}, [%4];"
++                 : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w) : "l"(p));
++    return v;
++}
++
++static __device__ __forceinline__ void g4_v11_load_q8_ldg(
++        const g4_block_q8_1 * __restrict__ src, G4V11Q8Smem88 & dst, int n_blks) {
++    if (threadIdx.x < n_blks) {
++        const int b = threadIdx.x;
++        const uint32_t * sp = reinterpret_cast<const uint32_t *>(src + b);
++        const uint32_t raw = __ldg(sp + 0);
++        half2 hds; memcpy(&hds, &raw, 4);
++        const float2 fds = __half22float2(hds);
++        dst.ds[b] = make_float2(fds.x, -8.0f * fds.y);
++        dst.qs[b][0] = make_int4((int)__ldg(sp+1),(int)__ldg(sp+2),(int)__ldg(sp+3),(int)__ldg(sp+4));
++        dst.qs[b][1] = make_int4((int)__ldg(sp+5),(int)__ldg(sp+6),(int)__ldg(sp+7),(int)__ldg(sp+8));
++    }
++}
++
++static __device__ __forceinline__ void g4_v11_quant_f32_smem_ldg(
++        const float * __restrict__ src, G4V11Q8Smem88 & dst, int n_blks, int wid, int lane) {
++    int32_t * qptr = reinterpret_cast<int32_t *>(dst.qs);
++    for (int b = wid; b < n_blks; b += 8) {
++        const float v = __ldg(src + b * 32 + lane);
++        const float amax = g4_warp_reduce_max(fabsf(v));
++        const float d = amax * (1.0f / 127.0f);
++        const int q = (amax == 0.0f) ? 0 : __float2int_rn(v / d);
++        const int qsum = g4_warp_reduce_sum(q);
++        const uint32_t b0 = (uint32_t)(q & 0xFF);
++        const uint32_t b1 = (uint32_t)(__shfl_xor_sync(0xFFFFFFFFu, q, 1) & 0xFF);
++        const uint32_t b2 = (uint32_t)(__shfl_xor_sync(0xFFFFFFFFu, q, 2) & 0xFF);
++        const uint32_t b3 = (uint32_t)(__shfl_xor_sync(0xFFFFFFFFu, q, 3) & 0xFF);
++        if ((lane & 3) == 0) {
++            qptr[b * 8 + (lane >> 2)] = (int32_t)(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
++        }
++        if (lane == 0) {
++            const float dh = __half2float(__float2half(fminf(d, 65504.0f)));
++            const float sh = __half2float(__float2half(fmaxf(-65504.0f, fminf(d * (float)qsum, 65504.0f))));
++            dst.ds[b] = make_float2(dh, -8.0f * sh);
++        }
++    }
++}
++
++static __device__ __forceinline__ float g4_v11_dp4a(
++        const uint4 q, const float d4, const G4V11Q8Smem88 & smem, const int b) {
++    const int4 yl = smem.qs[b][0];
++    int s = __dp4a((int)(q.x & 0x0F0F0F0Fu), yl.x, 0);
++    s = __dp4a((int)(q.y & 0x0F0F0F0Fu), yl.y, s);
++    s = __dp4a((int)(q.z & 0x0F0F0F0Fu), yl.z, s);
++    s = __dp4a((int)(q.w & 0x0F0F0F0Fu), yl.w, s);
++    const int4 yh = smem.qs[b][1];
++    s = __dp4a((int)((q.x >> 4) & 0x0F0F0F0Fu), yh.x, s);
++    s = __dp4a((int)((q.y >> 4) & 0x0F0F0F0Fu), yh.y, s);
++    s = __dp4a((int)((q.z >> 4) & 0x0F0F0F0Fu), yh.z, s);
++    s = __dp4a((int)((q.w >> 4) & 0x0F0F0F0Fu), yh.w, s);
++    const float2 ds = smem.ds[b];
++    return d4 * fmaf((float)s, ds.x, ds.y);
++}
++
++template <int T_LANES>
++static __device__ __forceinline__ float g4_v11_dot11(
++        const G4Soa128Tile11 * __restrict__ tile, const G4V11Q8Smem88 & smem, const int lane) {
++    const int lc = lane & (T_LANES - 1);
++    float acc = 0.0f;
++    uint4    q_cur = g4_v11_ld_cs_u4(&tile->qs[0][lane]);
++    uint32_t dp    = g4_v11_ld_cs_u32(&tile->d_pair[0][lane]);
++#pragma unroll 1
++    for (int pair = 0; pair < 5; ++pair) {
++        const uint4 q_nxt = g4_v11_ld_cs_u4(&tile->qs[pair * 2 + 1][lane]);
++        half2 hd; memcpy(&hd, &dp, 4);
++        const float2 fd = __half22float2(hd);
++        const int b0 = (pair * 2) * T_LANES + lc;
++        acc += g4_v11_dp4a(q_cur, fd.x, smem, b0);
++        q_cur = g4_v11_ld_cs_u4(&tile->qs[pair * 2 + 2][lane]);
++        if (pair < 4) dp = g4_v11_ld_cs_u32(&tile->d_pair[pair + 1][lane]);
++        acc += g4_v11_dp4a(q_nxt, fd.y, smem, b0 + T_LANES);
++    }
++    acc += g4_v11_dp4a(q_cur, __half2float(__ushort_as_half(g4_v11_ld_cs_u16(&tile->d_10[lane]))), smem, 10 * T_LANES + lc);
++    return acc;
++}
++
++template <int T_LANES>
++static __device__ __forceinline__ float g4_v11_subwarp_sum(float v) {
++#pragma unroll
++    for (int o = T_LANES >> 1; o > 0; o >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, o, T_LANES);
++    return v;
++}
++#endif
++
++__launch_bounds__(256, ORION_G4_S1V9_MIN_BLKS)
++static __global__ void k_g4_s1v11_p1_router_dgu(
++        __grid_constant__ const G4Stage1LayerParams L,
++        __grid_constant__ const G4Stage1Scratch m) {
++#if ORION_G4_MEGA_DEVICE_ENABLED
++    const int tid = threadIdx.x, bx = blockIdx.x, lane = tid & 31, wid = tid >> 5;
++    __shared__ G4V11Q8Smem88 smem;
++    __shared__ float s_glu[16];
++    if (bx < 128) {
++        const float4 * x4 = reinterpret_cast<const float4 *>(m.router_inp);
++        const float4 * wr = reinterpret_cast<const float4 *>(L.ffn_gate_inp) + (size_t)bx * G4_N_EMBD_4;
++        float sum = 0.0f;
++#pragma unroll 1
++        for (int i = tid; i < G4_N_EMBD_4; i += 256) {
++            const float4 a = g4_v11_ld_cs_f4(wr + i);
++            const float4 b = __ldg(x4 + i);
++            sum += a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
++        }
++        sum = g4_warp_reduce_sum(sum);
++        if (lane == 0) s_glu[wid] = sum;
++        __syncthreads();
++        if (wid == 0) {
++            float t = g4_warp_reduce_sum((lane < 8) ? s_glu[lane] : 0.0f);
++            if (lane == 0) {
++                m.router_logits[bx] = t;
++                s_glu[0] = (g4_atom_add_acq_rel_gpu_u32(m.router_done, 1u) == 127u) ? 1.0f : 0.0f;
++                if (s_glu[0] > 0.5f) *m.router_done = 0u;
++            }
++        }
++        __syncthreads();
++        if (s_glu[0] > 0.5f && wid == 0) {
++            g4_router_128_topk8_softmax_warp(
++                g4_ld_cg_f32(m.router_logits + lane),
++                g4_ld_cg_f32(m.router_logits + lane + 32),
++                g4_ld_cg_f32(m.router_logits + lane + 64),
++                g4_ld_cg_f32(m.router_logits + lane + 96),
++                L.down_exps_s, m.ids, m.weights, m.exp_scales, L.moe_norm_min);
++        }
++    } else {
++        const int dgu_idx = bx - 128;
++        g4_v11_load_q8_ldg(m.cur_mlp_q8, smem, G4_NB_EMBD);
++        __syncthreads();
++        const int is_up = (wid >= 4) ? 1 : 0, w4 = wid & 3;
++        const int rt = dgu_idx * 4 + w4;
++        const G4Soa128Tile11 * wp = reinterpret_cast<const G4Soa128Tile11 *>(is_up ? L.ffn_up : L.ffn_gate);
++        const float val = g4_v11_subwarp_sum<8>(g4_v11_dot11<8>(wp + rt, smem, lane));
++        if (!is_up && (lane & 7) == 0) s_glu[w4 * 4 + (lane >> 3)] = val;
++        __syncthreads();
++        if (is_up && (lane & 7) == 0) {
++            const int r16 = w4 * 4 + (lane >> 3);
++            m.dense_glu[dgu_idx * 16 + r16] = val * g4_gelu_single(s_glu[r16]);
++        }
++    }
++#else
++    GGML_UNUSED(L); GGML_UNUSED(m);
++#endif
++}
++
++__launch_bounds__(256, ORION_G4_S1V9_MIN_BLKS)
++static __global__ void k_g4_s1v11_p2_mgu_dd(
++        __grid_constant__ const G4Stage1LayerParams L,
++        __grid_constant__ const G4Stage1Scratch m) {
++#if ORION_G4_MEGA_DEVICE_ENABLED
++    const int tid = threadIdx.x, bx = blockIdx.x, lane = tid & 31, wid = tid >> 5;
++    __shared__ G4V11Q8Smem88 smem;
++    __shared__ float s_glu[32];
++    if (bx < 176) {
++        g4_v11_load_q8_ldg(m.cur_moe_q8, smem, G4_NB_EMBD);
++        __syncthreads();
++        const int k = bx / 22, rb = bx - k * 22;
++        const int eid = __ldg(m.ids + k);
++        const G4Soa128Tile11 * base = reinterpret_cast<const G4Soa128Tile11 *>(L.gate_up_exps) + (size_t)eid * 352;
++        const int rt = rb * 8 + wid;
++        const float g = g4_v11_subwarp_sum<8>(g4_v11_dot11<8>(base + rt,       smem, lane));
++        const float u = g4_v11_subwarp_sum<8>(g4_v11_dot11<8>(base + 176 + rt, smem, lane));
++        if ((lane & 7) == 0) s_glu[wid * 4 + (lane >> 3)] = u * g4_gelu_single(g);
++        __syncthreads();
++        if (wid == 0) g4_warp_quantize_q8_1_one(s_glu[lane], m.moe_glu_q8 + k * 22 + rb, lane);
++    } else {
++        const int d = bx - 176, kt = d / 22, cb = d - kt * 22;
++        g4_v11_quant_f32_smem_ldg(m.dense_glu + kt * G4_N_FF_EXP, smem, G4_NB_FF_EXP, wid, lane);
++        __syncthreads();
++        const int rt = cb * 8 + wid, lr = lane >> 1, lc = lane & 1;
++        const G4Soa128Tile11 * dd_soa = reinterpret_cast<const G4Soa128Tile11 *>(L.ffn_down);
++        const float acc = g4_v11_subwarp_sum<2>(g4_v11_dot11<2>(dd_soa + (size_t)rt * 3 + kt, smem, lane));
++        if (lc == 0) m.dd_part[(size_t)kt * G4_N_EMBD + rt * 16 + lr] = acc;
++    }
++#else
++    GGML_UNUSED(L); GGML_UNUSED(m);
++#endif
++}
++
++__launch_bounds__(256, ORION_G4_S1V9_MIN_BLKS)
++static __global__ void k_g4_s1v11_p3_moe_down(
++        __grid_constant__ const G4Stage1LayerParams L,
++        __grid_constant__ const G4Stage1Scratch m) {
++#if ORION_G4_MEGA_DEVICE_ENABLED
++    const int tid = threadIdx.x, bx = blockIdx.x, lane = tid & 31, wid = tid >> 5;
++    __shared__ G4V11Q8Smem88 smem;
++    __shared__ int32_t s_eid;
++    __shared__ float   s_esw;
++    const int k = bx / 22, cb = bx - k * 22;
++    g4_v11_load_q8_ldg(m.moe_glu_q8 + k * G4_NB_FF_EXP, smem, G4_NB_FF_EXP);
++    if (tid == 0) {
++        s_eid = __ldg(m.ids + k);
++        s_esw = __ldg(m.exp_scales + k) * __ldg(m.weights + k);
++    }
++    __syncthreads();
++    const int rt = cb * 8 + wid, lr = lane >> 1, lc = lane & 1;
++    const G4Soa128Tile11 * de_soa = reinterpret_cast<const G4Soa128Tile11 *>(L.down_exps);
++    const float acc = g4_v11_subwarp_sum<2>(g4_v11_dot11<2>(de_soa + (size_t)s_eid * 176 + rt, smem, lane));
++    if (lc == 0) m.moe_part[(size_t)k * G4_N_EMBD + rt * 16 + lr] = acc * s_esw;
++#else
++    GGML_UNUSED(L); GGML_UNUSED(m);
++#endif
++}
++
++__launch_bounds__(256, ORION_G4_S1V9_MIN_BLKS)
++static __global__ void k_g4_s1v11_p4_epil_coop(
++        __grid_constant__ const G4Stage1LayerParams L,
++        __grid_constant__ const G4Stage1Scratch m) {
++#if ORION_G4_MEGA_DEVICE_ENABLED
++    const int tid = threadIdx.x, bx = blockIdx.x, lane = tid & 31, wid = tid >> 5, elem = bx * 256 + tid;
++    __shared__ float s_w0[8], s_w1[8];
++    __shared__ unsigned int s_sense;
++    if (tid == 0) s_sense = g4_ld_acquire_gpu_u32(m.bar_sense);
++    __syncthreads();
++    const float dv = __ldg(m.dd_part + elem) + __ldg(m.dd_part + G4_N_EMBD + elem) + __ldg(m.dd_part + 2 * G4_N_EMBD + elem);
++    float mo = 0.0f;
++#pragma unroll
++    for (int k = 0; k < G4_N_EXPERT_USED; ++k) mo += __ldg(m.moe_part + (size_t)k * G4_N_EMBD + elem);
++    const float p1 = __ldg(L.post_ffw_norm_1 + elem), p2 = __ldg(L.post_ffw_norm_2 + elem), pv = __ldg(L.post_ffw_norm + elem);
++    const float av = __ldg(L.d_attn_in + elem);
++    float sd = g4_warp_reduce_sum(dv * dv), sm = g4_warp_reduce_sum(mo * mo);
++    if (lane == 0) { s_w0[wid] = sd; s_w1[wid] = sm; }
++    __syncthreads();
++    if (wid == 0) {
++        float td = g4_warp_reduce_sum((lane < 8) ? s_w0[lane] : 0.0f);
++        float tm = g4_warp_reduce_sum((lane < 8) ? s_w1[lane] : 0.0f);
++        if (lane == 0) { m.ss_dd_part[bx] = td; m.ss_mo_part[bx] = tm; }
++    }
++    g4_persistent_grid_barrier(m.bar_cnt, m.bar_sense, s_sense);
++    if (wid == 0) {
++        float dsum = g4_warp_reduce_sum((lane < 11) ? g4_ld_cg_f32(m.ss_dd_part + lane) : 0.0f);
++        float msum = g4_warp_reduce_sum((lane < 11) ? g4_ld_cg_f32(m.ss_mo_part + lane) : 0.0f);
++        if (lane == 0) {
++            s_w0[0] = rsqrtf(dsum * (1.0f / float(G4_N_EMBD)) + L.rms_eps);
++            s_w1[0] = rsqrtf(msum * (1.0f / float(G4_N_EMBD)) + L.rms_eps);
++        }
++    }
++    __syncthreads();
++    const float cv = s_w0[0] * dv * p1 + s_w1[0] * mo * p2;
++    float sc = g4_warp_reduce_sum(cv * cv);
++    if (lane == 0) s_w0[wid] = sc;
++    __syncthreads();
++    if (wid == 0) {
++        float t = g4_warp_reduce_sum((lane < 8) ? s_w0[lane] : 0.0f);
++        if (lane == 0) m.ss_comb_part[bx] = t;
++    }
++    g4_persistent_grid_barrier(m.bar_cnt, m.bar_sense, s_sense);
++    if (wid == 0) {
++        float csum = g4_warp_reduce_sum((lane < 11) ? g4_ld_cg_f32(m.ss_comb_part + lane) : 0.0f);
++        if (lane == 0) s_w0[0] = rsqrtf(csum * (1.0f / float(G4_N_EMBD)) + L.rms_eps);
++    }
++    __syncthreads();
++    const float os    = L.out_scale ? __ldg(L.out_scale) : 1.0f;
++    const float out_v = (s_w0[0] * cv * pv + av) * os;
++    L.d_l_out[elem]   = out_v;
++    if (L.d_next_attn_q8 != nullptr) {
++        float sn = g4_warp_reduce_sum(out_v * out_v);
++        if (lane == 0) s_w0[wid] = sn;
++        __syncthreads();
++        if (wid == 0) {
++            float t = g4_warp_reduce_sum((lane < 8) ? s_w0[lane] : 0.0f);
++            if (lane == 0) m.ss_next_part[bx] = t;
++        }
++        g4_persistent_grid_barrier(m.bar_cnt, m.bar_sense, s_sense);
++        if (wid == 0) {
++            float nsum = g4_warp_reduce_sum((lane < 11) ? g4_ld_cg_f32(m.ss_next_part + lane) : 0.0f);
++            if (lane == 0) s_w0[0] = rsqrtf(nsum * (1.0f / float(G4_N_EMBD)) + L.next_rms_eps);
++        }
++        __syncthreads();
++        const float xi = (s_w0[0] * out_v) * __ldg(L.next_attn_norm + elem);
++        g4_warp_quantize_q8_1_one(xi, L.d_next_attn_q8 + bx * 8 + wid, lane);
++        if (bx == 10 && tid < 72) {
++            ((uint32_t *)(L.d_next_attn_q8 + G4_NB_EMBD))[tid] = 0u;
++        }
++    }
++#else
++    GGML_UNUSED(L); GGML_UNUSED(m);
++#endif
++}
++
++__launch_bounds__(256, ORION_G4_S1V9_MIN_BLKS)
++static __global__ void k_g4_s1v11_p4_epil_a(
++        __grid_constant__ const G4Stage1LayerParams L,
++        __grid_constant__ const G4Stage1Scratch m) {
++#if ORION_G4_MEGA_DEVICE_ENABLED
++    GGML_UNUSED(L);
++    const int tid = threadIdx.x, bx = blockIdx.x, lane = tid & 31, wid = tid >> 5, elem = bx * 256 + tid;
++    __shared__ float s_w[8];
++    const float dv = __ldg(m.dd_part + elem) + __ldg(m.dd_part + G4_N_EMBD + elem) + __ldg(m.dd_part + 2 * G4_N_EMBD + elem);
++    m.dense_down[elem] = dv;
++    float sd = g4_warp_reduce_sum(dv * dv);
++    if (lane == 0) {
++        m.ss_dd_part[bx * 8 + wid] = sd;
++        m.ss_dd_part[88 + bx * 8 + wid] = 0.0f;
++    }
++    float mo = 0.0f;
++#pragma unroll
++    for (int k = 0; k < G4_N_EXPERT_USED; ++k) mo += __ldg(m.moe_part + (size_t)k * G4_N_EMBD + elem);
++    m.moe_out[elem] = mo;
++    float sm = g4_warp_reduce_sum(mo * mo);
++    if (lane == 0) s_w[wid] = sm;
++    __syncthreads();
++    if (wid == 0) {
++        float t = g4_warp_reduce_sum((lane < 8) ? s_w[lane] : 0.0f);
++        if (lane == 0) m.ss_mo_part[bx] = t;
++    }
++#else
++    GGML_UNUSED(L); GGML_UNUSED(m);
++#endif
++}
++
+ // ============================================================================
+ // Host Environment Switches & Architecture / Occupancy Eligibility
+ // ============================================================================
+@@ -3745,6 +4089,7 @@ struct G4PreparedFull {
+ 
+ struct G4Stage1Entry {
+     int                 nodes_to_skip = 0;
++    bool                use_soa128    = false;
+     const ggml_tensor * next_attn_mul = nullptr;
+     G4Stage1LayerParams params        = {};
+ };
+@@ -3854,12 +4199,15 @@ static bool g4_mega_ensure_allocated(G4MegaState & st, const int device, cudaStr
+         st.epil_coop_ok  = false;
+         st.s1_wq_grid    = 0;
+         if (coop_ok != 0) {
+-            int epil_occ = 0;
++            int epil_occ = 0, epil_occ_v11 = 0;
+             cudaError_t epil_err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                 &epil_occ, (const void *)k_g4_s1v9_p4_epil_coop, 256, 0);
+-            if (epil_err == cudaSuccess && epil_occ > 0 && epil_occ * nsm >= 11) {
++            cudaError_t epil_err_v11 = cudaOccupancyMaxActiveBlocksPerMultiprocessor(
++                &epil_occ_v11, (const void *)k_g4_s1v11_p4_epil_coop, 256, 0);
++            if (epil_err == cudaSuccess && epil_err_v11 == cudaSuccess &&
++                epil_occ > 0 && epil_occ_v11 > 0 && epil_occ * nsm >= 11 && epil_occ_v11 * nsm >= 11) {
+                 st.epil_coop_ok = true;
+-            } else if (epil_err != cudaSuccess) {
++            } else {
+                 (void)cudaGetLastError();
+             }
+             int wq_occ = 0;
+@@ -4014,6 +4362,7 @@ static bool g4_mega_ensure_allocated(G4MegaState & st, const int device, cudaStr
+     s1s.exp_scales    = s.exp_scales;
+     s1s.dense_glu     = s.dense_glu;
+     s1s.dense_down    = s.dense_down;
++    s1s.dd_part       = s.wo_part; // 3 * 2816 floats (reuses 90 KB wo_part -> 0 B extra VRAM!)
+     s1s.moe_glu       = s.moe_glu;
+     s1s.moe_part      = (float *)at(o_moe_part);
+     s1s.moe_out       = s.moe_out;
+@@ -4849,6 +5198,18 @@ static bool g4_scan_stage1_cgraph(
+             }
+         }
+ 
++        const bool r_fg = ggml_cuda_soa128_is_repacked(fm.ffn_gate->data);
++        const bool r_fu = ggml_cuda_soa128_is_repacked(fm.ffn_up->data);
++        const bool r_fd = ggml_cuda_soa128_is_repacked(fm.ffn_down->data);
++        const bool r_gu = ggml_cuda_soa128_is_repacked(fm.gate_up_exps->data);
++        const bool r_de = ggml_cuda_soa128_is_repacked(fm.down_exps->data);
++        const bool any_soa = r_fg || r_fu || r_fd || r_gu || r_de;
++        const bool all_soa = r_fg && r_fu && r_fd && r_gu && r_de;
++        if (any_soa && !all_soa) {
++            continue; // Never mix AoS and SoA-128 within one Stage-1 layer.
++        }
++        entry.use_soa128 = all_soa;
++
+         entry.nodes_to_skip = hi - lo;
+         s1.entries[lo]      = entry;
+     }
+@@ -4926,7 +5287,11 @@ void ggml_cuda_g4_mega_prepare(ggml_backend_cuda_context * cuda_ctx, const ggml_
+     if (req_stage >= 2) {
+         G4PreparedFull cand = {};
+         if (g4_match_full_cgraph(cgraph, cuda_ctx->device, cand)) {
+-            const bool skip_s2_f16_graph = (use_cuda_graph && cand.kv_is_f16 && !g4_mega_force());
++            const bool skip_s2_f16_graph =
++                (use_cuda_graph && cand.kv_is_f16 && !g4_mega_force()) ||
++                ggml_cuda_soa128_is_repacked(cand.h_layers[0].wq) ||
++                ggml_cuda_soa128_is_repacked(cand.h_layers[0].ffn_gate) ||
++                ggml_cuda_soa128_is_repacked(cand.tail.lm_head);
+             if (!skip_s2_f16_graph) {
+             cudaStream_t stream = cuda_ctx->stream();
+             if (g4_mega_ensure_allocated(*st, cuda_ctx->device, stream)) {
+@@ -5125,7 +5490,26 @@ int ggml_cuda_g4_mega_try_run_stage1(
+     G4Stage1LayerParams params_arg  = it->second.params;
+     G4Stage1Scratch     scratch_arg = st->stage1_scratch;
+     const int           s1_mode     = g4_mega_stage1_mode();
+-    if (s1_mode == 0 && st->s1_wq_grid >= 11) {
++    if (it->second.use_soa128) {
++        if (params_arg.attn_post_norm != nullptr) {
++            k_g4_s1v10_p0_post_trinorm<<<26, 256, 0, stream>>>(params_arg, scratch_arg);
++        } else {
++            k_g4_s1v9_p0_trinorm<<<26, 256, 0, stream>>>(params_arg, scratch_arg);
++        }
++        k_g4_s1v11_p1_router_dgu<<<260, 256, 0, stream>>>(params_arg, scratch_arg);
++        k_g4_s1v11_p2_mgu_dd<<<242, 256, 0, stream>>>(params_arg, scratch_arg);
++        k_g4_s1v11_p3_moe_down<<<176, 256, 0, stream>>>(params_arg, scratch_arg);
++        if (st->epil_coop_ok) {
++            void * args[] = { (void *)&params_arg, (void *)&scratch_arg };
++            CUDA_CHECK(cudaLaunchCooperativeKernel(
++                (const void *)k_g4_s1v11_p4_epil_coop, dim3(11u), dim3(256u),
++                args, 0, stream));
++        } else {
++            k_g4_s1v11_p4_epil_a<<<11, 256, 0, stream>>>(params_arg, scratch_arg);
++            k_g4_s1v9_p4_epil_b<<<11, 256, 0, stream>>>(params_arg, scratch_arg);
++            k_g4_s1v9_p4_epil_c<<<11, 256, 0, stream>>>(params_arg, scratch_arg);
++        }
++    } else if (s1_mode == 0 && st->s1_wq_grid >= 11) {
+         void * args[] = { (void *)&params_arg, (void *)&scratch_arg };
+         CUDA_CHECK(cudaLaunchCooperativeKernel(
+             (const void *)k_g4_s1v10_persist_wq, dim3((unsigned int)st->s1_wq_grid), dim3(256u),
+diff --git a/ggml/src/ggml-cuda/getrows.cu b/ggml/src/ggml-cuda/getrows.cu
+index 09b7f02..ac62da2 100644
+--- a/ggml/src/ggml-cuda/getrows.cu
++++ b/ggml/src/ggml-cuda/getrows.cu
+@@ -1,6 +1,7 @@
+ #include "getrows.cuh"
+ #include "dequantize.cuh"
+ #include "convert.cuh"
++#include "soa128-q40.cuh"
+ 
+ template<int qk, int qr, dequantize_kernel_t dequantize_kernel, typename dst_t>
+ static __global__ void k_get_rows(
+@@ -456,6 +457,10 @@ void ggml_cuda_op_get_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     GGML_ASSERT(src1->nb[0] == ggml_type_size(src1->type));
+     GGML_ASSERT(dst->nb[0]  == ggml_type_size(dst->type));
+ 
++    if (src0->type == GGML_TYPE_Q4_0 && ggml_cuda_soa128_try_get_rows(ctx, dst)) {
++        return;
++    }
++
+     get_rows_cuda(src0->data, src0->type, (const int32_t *) src1->data, dst->data, dst->type,
+         ne00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);
+ }
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index bc17a6e..838c304 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -76,6 +76,7 @@
+ #include "ggml-cuda/lightning-indexer.cuh"
+ #include "ggml-cuda/top-k-mask.cuh"
+ #include "ggml-cuda/gemma4-mega.cuh"
++#include "ggml-cuda/soa128-q40.cuh"
+ #include "ggml.h"
+ 
+ #include <algorithm>
+@@ -2865,6 +2866,7 @@ struct ggml_backend_cuda_buffer_context {
+ 
+ static void ggml_backend_cuda_buffer_free_buffer(ggml_backend_buffer_t buffer) {
+     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
++    ggml_cuda_soa128_unregister_range(ctx->dev_ptr, buffer->size);
+     delete ctx;
+ }
+ 
+@@ -4181,6 +4183,10 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
+     ggml_tensor *       src1 = tensor->src[1];
+     const ggml_tensor * dst  = tensor;
+ 
++    if (src0 && src0->type == GGML_TYPE_Q4_0 && ggml_cuda_soa128_is_repacked(src0->data)) {
++        return false;
++    }
++
+     const bool bad_padding_clear = ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
+                                    ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(src0->buffer, src0) &&
+                                    src0->view_src;
+@@ -4338,6 +4344,10 @@ static bool ggml_cuda_mul_mat_q_fusion_matches(const ggml_tensor * up, const ggm
+ 
+ static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu,
+         const ggml_tensor * up_scale = nullptr, const ggml_tensor * gate_scale = nullptr) {
++    if ((up && up->src[0] && up->src[0]->type == GGML_TYPE_Q4_0 && ggml_cuda_soa128_is_repacked(up->src[0]->data)) ||
++        (gate && gate->src[0] && gate->src[0]->type == GGML_TYPE_Q4_0 && ggml_cuda_soa128_is_repacked(gate->src[0]->data))) {
++        return false;
++    }
+     // A hinted matmul can be fused, but its unfused path may be faster (e.g. FWHT for GGML_HINT_SRC0_IS_HADAMARD).
+     if (ggml_get_op_params_i32(up, 1) != GGML_HINT_NONE || ggml_get_op_params_i32(gate, 1) != GGML_HINT_NONE) {
+         return false;
+@@ -4382,6 +4392,49 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
+         return;
+     }
+ 
++    if (src0->type == GGML_TYPE_Q4_0 && ggml_cuda_soa128_is_repacked(src0->data)) {
++        if (ggml_cuda_soa128_try_mul_mat(ctx, src0, src1, dst)) {
++            return;
++        }
++        const int cc_s = ggml_cuda_info().devices[ctx.device].cc;
++        const size_t q4_bytes = ggml_nbytes(src0);
++        if (src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
++                q4_bytes <= (320ull * 1024 * 1024) &&
++                ggml_cuda_should_use_mmq(src0->type, cc_s, src1->ne[1], /*n_experts=*/0)) {
++            const size_t pad_bytes = (src0->ne[0] % MATRIX_ROW_PADDING != 0)
++                ? ggml_row_size(src0->type, MATRIX_ROW_PADDING - src0->ne[0] % MATRIX_ROW_PADDING)
++                : 0;
++            ggml_cuda_pool_alloc<char> aos_buf(ctx.pool(), q4_bytes + pad_bytes);
++            if (ggml_cuda_soa128_unpack_to_aos(src0, aos_buf.ptr, ctx.stream())) {
++                if (pad_bytes > 0) {
++                    CUDA_CHECK(cudaMemsetAsync(aos_buf.ptr + q4_bytes, 0, pad_bytes, ctx.stream()));
++                }
++                ggml_tensor src0_aos = *src0;
++                src0_aos.op        = GGML_OP_NONE;
++                src0_aos.view_src  = nullptr;
++                src0_aos.view_offs = 0;
++                src0_aos.data      = aos_buf.ptr;
++                ggml_cuda_mul_mat_q(ctx, &src0_aos, src1, nullptr, dst);
++                return;
++            }
++        }
++        // Generic prefill / batched fallback: bit-exact SoA-128 -> FP16 -> cuBLAS Hgemm.
++        ggml_cuda_pool_alloc<half> src0_fp16(ctx.pool(), ggml_nelements(src0));
++        ggml_cuda_soa128_dequant_to_fp16(src0, src0_fp16.ptr, ctx.stream());
++        ggml_tensor src0_f16 = *src0;
++        src0_f16.op        = GGML_OP_NONE;
++        src0_f16.view_src  = nullptr;
++        src0_f16.view_offs = 0;
++        src0_f16.type      = GGML_TYPE_F16;
++        src0_f16.data      = src0_fp16.ptr;
++        src0_f16.nb[0]     = sizeof(half);
++        src0_f16.nb[1]     = src0_f16.ne[0] * sizeof(half);
++        src0_f16.nb[2]     = src0_f16.ne[1] * src0_f16.nb[1];
++        src0_f16.nb[3]     = src0_f16.ne[2] * src0_f16.nb[2];
++        ggml_cuda_mul_mat_cublas(ctx, &src0_f16, src1, dst);
++        return;
++    }
++
+     // If src0 is a temporary compute buffer it may have some padding that needs to be cleared for mul_mat_vec_q or mul_mat_q.
+     // But if src0 is also a view of another tensor then this cannot be done safely because it may overwrite valid tensor data.
+     // Therefore, in such cases use cuBLAS.
+@@ -4455,6 +4508,17 @@ static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int c
+         return true;
+     }
+ 
++    if (src0->type == GGML_TYPE_Q4_0 && ggml_cuda_soa128_is_repacked(src0->data)) {
++        if (dst->ne[2] <= 12 || (dst->ne[2] <= 24 && src0->ne[2] <= 512 && dst->src[2]->ne[0] * dst->ne[2] <= 256)) {
++            return false;
++        }
++        if (ggml_nbytes(src0) <= (320ull * 1024 * 1024) &&
++                ggml_cuda_should_use_mmq(src0->type, cc, src1->ne[2], /*n_experts=*/src0->ne[2])) {
++            return false; // Zero-sync SoA-128 -> AoS Q4_0 unpack + MMQ prefill!
++        }
++        return true;
++    }
++
+     if (dst->ne[2] <= MMVQ_MAX_BATCH_SIZE) {
+         if (ggml_is_quantized(src0->type)) {
+             if (dst->ne[2] <= get_mmvq_mmid_max_batch(src0->type, cc)) {
+@@ -4496,8 +4560,33 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
+     const int cc        = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+     const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
+ 
+-    // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
+-    if (src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
++    if (src0->type == GGML_TYPE_Q4_0 && ggml_cuda_soa128_is_repacked(src0->data)) {
++        if (ggml_cuda_soa128_try_mul_mat_id(ctx, src0, src1, ids, dst)) {
++            return;
++        }
++        const size_t q4_bytes = ggml_nbytes(src0);
++        if (src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
++                q4_bytes <= (320ull * 1024 * 1024) &&
++                ggml_cuda_should_use_mmq(src0->type, cc, ne12, /*n_experts=*/ne02)) {
++            const size_t pad_bytes = (src0->ne[0] % MATRIX_ROW_PADDING != 0)
++                ? ggml_row_size(src0->type, MATRIX_ROW_PADDING - src0->ne[0] % MATRIX_ROW_PADDING)
++                : 0;
++            ggml_cuda_pool_alloc<char> aos_buf(ctx.pool(), q4_bytes + pad_bytes);
++            if (ggml_cuda_soa128_unpack_to_aos(src0, aos_buf.ptr, ctx.stream())) {
++                if (pad_bytes > 0) {
++                    CUDA_CHECK(cudaMemsetAsync(aos_buf.ptr + q4_bytes, 0, pad_bytes, ctx.stream()));
++                }
++                ggml_tensor src0_aos = *src0;
++                src0_aos.op        = GGML_OP_NONE;
++                src0_aos.view_src  = nullptr;
++                src0_aos.view_offs = 0;
++                src0_aos.data      = aos_buf.ptr;
++                ggml_cuda_mul_mat_q(ctx, &src0_aos, src1, ids, dst);
++                return;
++            }
++        }
++        // Fallback if MMQ declined or tensor > 320 MB: per-expert slice loop below -> dequant_to_fp16 -> cuBLAS.
++    } else if (src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
+         // up to 24 tokens few-row MMQ is faster than MMQ, on DGX Spark also faster than MMVQ
+         const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, ids, cc);
+ 
+@@ -8094,9 +8183,19 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
+ 
+     ggml_tensor * node = cgraph->nodes[i];
+ 
++    if (node->op == GGML_OP_MUL_MAT) {
++        const int lm_skip = ggml_cuda_soa128_try_fuse_lm_head(cuda_ctx, cgraph, i);
++        if (lm_skip > 0) {
++            return lm_skip;
++        }
++    }
++
+     if (node->op == GGML_OP_MUL_MAT_ID && cuda_ctx->stream_context().concurrent_events.empty() &&
+             ggml_cuda_match_shared_expert(cgraph, i, i + 3) &&
+-            ggml_cuda_should_fuse_mul_mat_vec_q(cgraph->nodes[i + 2]->src[1])) {
++            ggml_cuda_should_fuse_mul_mat_vec_q(cgraph->nodes[i + 2]->src[1]) &&
++            !ggml_cuda_soa128_is_repacked(cgraph->nodes[i + 2]->src[0]->src[0]->data) &&
++            !ggml_cuda_soa128_is_repacked(cgraph->nodes[i + 5]->src[1]->src[0]->data) &&
++            !ggml_cuda_soa128_is_repacked(cgraph->nodes[i + 5]->src[0]->src[0]->data)) {
+         const int outputs[] = { i + 2, i + 5 };
+         if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, 6, outputs, 2)) {
+             ggml_tensor * routed = cgraph->nodes[i + 2];
+@@ -8734,8 +8833,11 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
+                 break;
+             }
+ 
+-            if (ggml_cuda_should_fuse_mul_mat_vec_q(up) ||
+-                    ggml_cuda_should_fuse_dense_glu_r2_sm86(up, gate, glu, ggml_cuda_info().devices[cuda_ctx->device].cc)) {
++            const bool any_soa128 =
++                (src0 && src0->type == GGML_TYPE_Q4_0 && ggml_cuda_soa128_is_repacked(src0->data)) ||
++                (gate && gate->src[0] && gate->src[0]->type == GGML_TYPE_Q4_0 && ggml_cuda_soa128_is_repacked(gate->src[0]->data));
++            if (!any_soa128 && (ggml_cuda_should_fuse_mul_mat_vec_q(up) ||
++                    ggml_cuda_should_fuse_dense_glu_r2_sm86(up, gate, glu, ggml_cuda_info().devices[cuda_ctx->device].cc))) {
+                 ggml_cuda_mm_fusion_args_host fusion_data{};
+                 fusion_data.gate      = gate->src[0];
+                 fusion_data.glu_op    = ggml_get_glu_op(glu);
+@@ -9002,6 +9104,9 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
+                     if (w->buffer && ggml_backend_buffer_get_usage(w->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+                         return false;
+                     }
++                    if (ggml_cuda_soa128_is_repacked(w->data)) {
++                        return false;
++                    }
+                     return true;
+                 };
+                 if (!w_ok(w0, d0) || !w_ok(w1, d1) || (w2 && !w_ok(w2, d2))) {
+@@ -9025,7 +9130,9 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
+         ggml_cuda_moe_weighted_reduction_match red_match;
+         int red_total_nodes = 0;
+         bool scale_by_id = false;
+-        if (ggml_cuda_match_glu_moe_down_reduce8(cgraph, i, cc_r7, red_match, red_total_nodes, scale_by_id)) {
++        if (ggml_cuda_match_glu_moe_down_reduce8(cgraph, i, cc_r7, red_match, red_total_nodes, scale_by_id) &&
++                !(cgraph->nodes[i + 1]->src[0]->type == GGML_TYPE_Q4_0 &&
++                  ggml_cuda_soa128_is_repacked(cgraph->nodes[i + 1]->src[0]->data))) {
+             const int out_idx = i + red_total_nodes - 1;
+             if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, red_total_nodes, &out_idx, 1)) {
+                 ggml_tensor * glu  = cgraph->nodes[i];
+@@ -9055,6 +9162,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
+                         glu->ne[3] == 1 && (glu->ne[0] % QK8_1) == 0 &&
+                         mmid->src[1] == glu && src0 && ids && ids->type == GGML_TYPE_I32 &&
+                         ggml_is_quantized(src0->type) &&
++                        !(src0->type == GGML_TYPE_Q4_0 && ggml_cuda_soa128_is_repacked(src0->data)) &&
+                         !ggml_cuda_should_use_mmq_few(src0, glu, ids, cc_r7) &&
+                         mmid->ne[2] <= MMVQ_MAX_BATCH_SIZE &&
+                         mmid->ne[2] <= get_mmvq_mmid_max_batch(src0->type, cc_r7)) {
+@@ -9128,6 +9236,16 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
+                 if (!ggml_cuda_check_fusion_memory_ranges(cgraph, i, n_ops, out_nodes, n_ops)) {
+                     continue;
+                 }
++                const bool s0_rep = ggml_cuda_soa128_is_repacked(w0->data);
++                const bool s1_rep = ggml_cuda_soa128_is_repacked(w1->data);
++                const bool s2_rep = w2 ? ggml_cuda_soa128_is_repacked(w2->data) : s0_rep;
++                if (s0_rep || s1_rep || s2_rep) {
++                    if (s0_rep && s1_rep && s2_rep &&
++                        ggml_cuda_soa128_try_qkv_fused(*cuda_ctx, src1, w0, d0, w1, d1, w2, d2)) {
++                        return n_ops - 1;
++                    }
++                    continue;
++                }
+                 ggml_cuda_mul_mat_vec_q_qkv_r5_sm86(*cuda_ctx, src1, w0, d0, w1, d1, w2, d2);
+                 return n_ops - 1;
+             }
+@@ -10156,7 +10274,10 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+                 graph_key = ggml_cuda_graph_get_key(cgraph);
+                 graph     = cuda_ctx->cuda_graph(graph_key, time_now);
+                 if (ggml_cuda_graph_set_enabled_graph(cuda_ctx, graph)) {
+-                    const bool graph_reused     = cgraph->uid != 0 && cgraph->uid == graph->uid;
++                    const bool graph_reused = cgraph->uid != 0 && cgraph->uid == graph->uid;
++                    if (!graph_reused) {
++                        ggml_cuda_soa128_prepare_cgraph(cuda_ctx, cgraph);
++                    }
+                     const bool graph_compatible = graph_reused || ggml_cuda_graph_check_compability(cgraph);
+                     if (graph_compatible) {
+                         g4_mega_graphs_enabled = true;
+@@ -10262,7 +10383,10 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+         graph = cuda_ctx->cuda_graph(graph_key);
+         if (!ggml_cuda_orion_prof_disables_graphs() && !lp_probe && graph->is_enabled()) {
+             // graph->uid is set only for a compatible graph (see ggml_cuda_graph_update_required), so a reused graph needs no new check
+-            const bool graph_reused     = cgraph->uid != 0 && cgraph->uid == graph->uid;
++            const bool graph_reused = cgraph->uid != 0 && cgraph->uid == graph->uid;
++            if (!graph_reused) {
++                ggml_cuda_soa128_prepare_cgraph(cuda_ctx, cgraph);
++            }
+             const bool graph_compatible = graph_reused || ggml_cuda_graph_check_compability(cgraph);
+             if (graph_compatible) {
+                 g4_mega_graphs_enabled = true;
+@@ -10298,6 +10422,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+ #endif // USE_CUDA_GRAPH
+ 
+     if (!use_cuda_graph || cuda_graph_update_required) {
++        ggml_cuda_soa128_prepare_cgraph(cuda_ctx, cgraph);
+         ggml_cuda_g4_mega_prepare(cuda_ctx, cgraph, g4_mega_graphs_enabled);
+     }
+ 
+diff --git a/ggml/src/ggml-cuda/soa128-q40.cu b/ggml/src/ggml-cuda/soa128-q40.cu
+new file mode 100644
+index 0000000..0006149
+--- /dev/null
++++ b/ggml/src/ggml-cuda/soa128-q40.cu
+@@ -0,0 +1,2443 @@
++#include "soa128-q40.cuh"
++#include "mmvq.cuh"
++#include "quantize.cuh"
++
++#include <algorithm>
++#include <cfloat>
++#include <climits>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <mutex>
++#include <unordered_set>
++#include <vector>
++
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && \
++    __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE && __CUDA_ARCH__ < GGML_CUDA_CC_RUBIN
++#define ORION_SOA128_DEVICE_ENABLED 1
++#else
++#define ORION_SOA128_DEVICE_ENABLED 0
++#endif
++
++namespace {
++
++// ============================================================================
++// Device Helpers (L1-cached __ldg for activations, ld.global.cs.v4.u32 weights)
++// ============================================================================
++#if ORION_SOA128_DEVICE_ENABLED
++
++struct __align__(16) SoaQ8Smem88 {
++    int4   qs[88][2]; // 2,816 B
++    float2 ds[88];    //   704 B -> 3,520 B (6 blks/SM = 21 KB SMEM -> 107 KB L1!)
++};
++
++struct __align__(16) SoaQ8Smem64 {
++    int4   qs[64][2]; // 2,048 B
++    float2 ds[64];    //   512 B -> 2,560 B (6 blks/SM = 15 KB SMEM!)
++};
++
++template <int MAX_B, int MAX_BLKS>
++struct __align__(16) SoaQ8BatchSmem {
++    int4     qs[MAX_B][MAX_BLKS][2];
++    uint32_t ds[MAX_B][MAX_BLKS]; // packed half2 (36 B/blk -> B=7 fits 2 CTAs/SM <= 48 KB!)
++};
++
++static __device__ __forceinline__ uint4 soa_ld_cs_u4(const uint4 * p) {
++    uint4 v;
++    asm volatile("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];"
++                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
++    return v;
++}
++
++static __device__ __forceinline__ uint32_t soa_ld_cs_u32(const uint32_t * p) {
++    uint32_t v;
++    asm volatile("ld.global.cs.u32 %0, [%1];" : "=r"(v) : "l"(p));
++    return v;
++}
++
++static __device__ __forceinline__ uint16_t soa_ld_cs_u16(const uint16_t * p) {
++    uint16_t v;
++    asm volatile("ld.global.cs.u16 %0, [%1];" : "=h"(v) : "l"(p));
++    return v;
++}
++
++static __device__ __forceinline__ float soa_ld_cg_f32(const float * p) {
++    float v;
++    asm volatile("ld.global.cg.f32 %0, [%1];" : "=f"(v) : "l"(p) : "memory");
++    return v;
++}
++
++static __device__ __forceinline__ int32_t soa_ld_cg_s32(const int32_t * p) {
++    int32_t v;
++    asm volatile("ld.global.cg.s32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
++    return v;
++}
++
++static __device__ __forceinline__ unsigned int soa_atom_add_acq_rel_gpu(unsigned int * p, unsigned int v) {
++    unsigned int old;
++    asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], %2;" : "=r"(old) : "l"(p), "r"(v) : "memory");
++    return old;
++}
++
++template <typename SM>
++static __device__ __forceinline__ void soa_load_q8_ldg(
++        const block_q8_1 * __restrict__ src, SM & dst, int n_blks) {
++    if (threadIdx.x < n_blks) {
++        const int b = threadIdx.x;
++        const uint32_t * sp = reinterpret_cast<const uint32_t *>(src + b);
++        const uint32_t raw = __ldg(sp + 0);
++        half2 hds;
++        memcpy(&hds, &raw, 4);
++        const float2 fds = __half22float2(hds);
++        dst.ds[b] = make_float2(fds.x, -8.0f * fds.y);
++        dst.qs[b][0] = make_int4((int)__ldg(sp + 1), (int)__ldg(sp + 2), (int)__ldg(sp + 3), (int)__ldg(sp + 4));
++        dst.qs[b][1] = make_int4((int)__ldg(sp + 5), (int)__ldg(sp + 6), (int)__ldg(sp + 7), (int)__ldg(sp + 8));
++    }
++}
++
++template <typename SM>
++static __device__ __forceinline__ float soa_dp4a_smem(
++        const uint4 q, const float d4, const SM & smem, const int b) {
++    const int4 yl = smem.qs[b][0];
++    int s = __dp4a((int)(q.x & 0x0F0F0F0Fu), yl.x, 0);
++    s = __dp4a((int)(q.y & 0x0F0F0F0Fu), yl.y, s);
++    s = __dp4a((int)(q.z & 0x0F0F0F0Fu), yl.z, s);
++    s = __dp4a((int)(q.w & 0x0F0F0F0Fu), yl.w, s);
++    const int4 yh = smem.qs[b][1];
++    s = __dp4a((int)((q.x >> 4) & 0x0F0F0F0Fu), yh.x, s);
++    s = __dp4a((int)((q.y >> 4) & 0x0F0F0F0Fu), yh.y, s);
++    s = __dp4a((int)((q.z >> 4) & 0x0F0F0F0Fu), yh.z, s);
++    s = __dp4a((int)((q.w >> 4) & 0x0F0F0F0Fu), yh.w, s);
++    const float2 ds = smem.ds[b];
++    return d4 * fmaf((float)s, ds.x, ds.y);
++}
++
++template <int T_LANES>
++static __device__ __forceinline__ float soa_dot11(
++        const G4Soa128Tile11 * __restrict__ tile, const SoaQ8Smem88 & smem, const int lane) {
++    const int lc = lane & (T_LANES - 1);
++    float acc = 0.0f;
++    uint4    q_cur = soa_ld_cs_u4(&tile->qs[0][lane]);
++    uint32_t dp    = soa_ld_cs_u32(&tile->d_pair[0][lane]);
++#pragma unroll 1
++    for (int pair = 0; pair < 5; ++pair) {
++        const uint4 q_nxt = soa_ld_cs_u4(&tile->qs[pair * 2 + 1][lane]);
++        half2 hd;
++        memcpy(&hd, &dp, 4);
++        const float2 fd = __half22float2(hd);
++        const int b0 = (pair * 2) * T_LANES + lc;
++        acc += soa_dp4a_smem(q_cur, fd.x, smem, b0);
++        q_cur = soa_ld_cs_u4(&tile->qs[pair * 2 + 2][lane]);
++        if (pair < 4) {
++            dp = soa_ld_cs_u32(&tile->d_pair[pair + 1][lane]);
++        }
++        acc += soa_dp4a_smem(q_nxt, fd.y, smem, b0 + T_LANES);
++    }
++    const uint16_t h10 = soa_ld_cs_u16(&tile->d_10[lane]);
++    acc += soa_dp4a_smem(q_cur, __half2float(__ushort_as_half(h10)), smem, 10 * T_LANES + lc);
++    return acc;
++}
++
++template <int T_LANES, typename SM>
++static __device__ __forceinline__ float soa_dot8(
++        const G4Soa128Tile8 * __restrict__ tile, const SM & smem, const int lane, const int b_off = 0) {
++    const int lc = lane & (T_LANES - 1);
++    float acc = 0.0f;
++    uint4    q_cur = soa_ld_cs_u4(&tile->qs[0][lane]);
++    uint32_t dp    = soa_ld_cs_u32(&tile->d_pair[0][lane]);
++#pragma unroll 1
++    for (int pair = 0; pair < 4; ++pair) {
++        const uint4 q_nxt = soa_ld_cs_u4(&tile->qs[pair * 2 + 1][lane]);
++        half2 hd;
++        memcpy(&hd, &dp, 4);
++        const float2 fd = __half22float2(hd);
++        const int b0 = b_off + (pair * 2) * T_LANES + lc;
++        acc += soa_dp4a_smem(q_cur, fd.x, smem, b0);
++        if (pair < 3) {
++            q_cur = soa_ld_cs_u4(&tile->qs[pair * 2 + 2][lane]);
++            dp    = soa_ld_cs_u32(&tile->d_pair[pair + 1][lane]);
++        }
++        acc += soa_dp4a_smem(q_nxt, fd.y, smem, b0 + T_LANES);
++    }
++    return acc;
++}
++
++template <int T_LANES>
++static __device__ __forceinline__ float soa_subwarp_sum(float v) {
++#pragma unroll
++    for (int o = T_LANES >> 1; o > 0; o >>= 1) {
++        v += __shfl_xor_sync(0xFFFFFFFFu, v, o, T_LANES);
++    }
++    return v;
++}
++
++#endif // ORION_SOA128_DEVICE_ENABLED
++
++// ============================================================================
++// 1. In-Place 0-Extra-VRAM Repack Kernels (rt-major, 1 CTA per row-tile x slice)
++// ============================================================================
++template <int T_LANES, int N_K_TILES>
++__launch_bounds__(128, 2)
++static __global__ void k_soa128_repack_t11(uint8_t * __restrict__ buf, int n_r_tiles, size_t slice_bytes) {
++#if ORION_SOA128_DEVICE_ENABLED
++    constexpr int BLKS_PER_TILE = 11 * T_LANES;
++    constexpr int K_BLKS        = N_K_TILES * BLKS_PER_TILE;
++    constexpr int CHUNK_BYTES   = N_K_TILES * 6336;
++    __shared__ __align__(64) uint8_t s_raw[CHUNK_BYTES];
++
++    const int rt = blockIdx.x;
++    if (rt >= n_r_tiles) return;
++    const int tid = threadIdx.x;
++    uint8_t * base = buf + (size_t)blockIdx.y * slice_bytes + (size_t)rt * CHUNK_BYTES;
++
++    const uint4 * g_in = reinterpret_cast<const uint4 *>(base);
++    uint4       * s_u4 = reinterpret_cast<uint4 *>(s_raw);
++#pragma unroll 1
++    for (int i = tid; i < CHUNK_BYTES / 16; i += 128) {
++        s_u4[i] = g_in[i];
++    }
++    __syncthreads();
++
++    const block_q4_0 * aos = reinterpret_cast<const block_q4_0 *>(s_raw);
++    G4Soa128Tile11   * dst = reinterpret_cast<G4Soa128Tile11 *>(base);
++    const int wid = tid >> 5, lane = tid & 31;
++    for (int kt = wid; kt < N_K_TILES; kt += 4) {
++        const int r_loc = lane / T_LANES;
++        const int lc    = lane % T_LANES;
++        uint16_t d_arr[11];
++#pragma unroll
++        for (int s = 0; s < 11; ++s) {
++            const block_q4_0 * bp = aos + r_loc * K_BLKS + kt * BLKS_PER_TILE + s * T_LANES + lc;
++            uint4 qv;
++            memcpy(&qv, bp->qs, 16);
++            dst[kt].qs[s][lane] = qv;
++            memcpy(&d_arr[s], &bp->d, 2);
++        }
++#pragma unroll
++        for (int p = 0; p < 5; ++p) {
++            dst[kt].d_pair[p][lane] = (uint32_t)d_arr[p * 2] | ((uint32_t)d_arr[p * 2 + 1] << 16);
++        }
++        dst[kt].d_10[lane] = d_arr[10];
++    }
++#else
++    GGML_UNUSED(buf); GGML_UNUSED(n_r_tiles); GGML_UNUSED(slice_bytes);
++#endif
++}
++
++template <int T_LANES, int N_K_TILES>
++__launch_bounds__(128, 1)
++static __global__ void k_soa128_repack_t8(uint8_t * __restrict__ buf, int n_r_tiles, size_t slice_bytes) {
++#if ORION_SOA128_DEVICE_ENABLED
++    constexpr int BLKS_PER_TILE = 8 * T_LANES;
++    constexpr int K_BLKS        = N_K_TILES * BLKS_PER_TILE;
++    constexpr int CHUNK_BYTES   = N_K_TILES * 4608;
++    __shared__ __align__(64) uint8_t s_raw[CHUNK_BYTES];
++
++    const int rt = blockIdx.x;
++    if (rt >= n_r_tiles) return;
++    const int tid = threadIdx.x;
++    uint8_t * base = buf + (size_t)blockIdx.y * slice_bytes + (size_t)rt * CHUNK_BYTES;
++
++    const uint4 * g_in = reinterpret_cast<const uint4 *>(base);
++    uint4       * s_u4 = reinterpret_cast<uint4 *>(s_raw);
++#pragma unroll 1
++    for (int i = tid; i < CHUNK_BYTES / 16; i += 128) {
++        s_u4[i] = g_in[i];
++    }
++    __syncthreads();
++
++    const block_q4_0 * aos = reinterpret_cast<const block_q4_0 *>(s_raw);
++    G4Soa128Tile8    * dst = reinterpret_cast<G4Soa128Tile8 *>(base);
++    const int wid = tid >> 5, lane = tid & 31;
++    for (int kt = wid; kt < N_K_TILES; kt += 4) {
++        const int r_loc = lane / T_LANES;
++        const int lc    = lane % T_LANES;
++        uint16_t d_arr[8];
++#pragma unroll
++        for (int s = 0; s < 8; ++s) {
++            const block_q4_0 * bp = aos + r_loc * K_BLKS + kt * BLKS_PER_TILE + s * T_LANES + lc;
++            uint4 qv;
++            memcpy(&qv, bp->qs, 16);
++            dst[kt].qs[s][lane] = qv;
++            memcpy(&d_arr[s], &bp->d, 2);
++        }
++#pragma unroll
++        for (int p = 0; p < 4; ++p) {
++            dst[kt].d_pair[p][lane] = (uint32_t)d_arr[p * 2] | ((uint32_t)d_arr[p * 2 + 1] << 16);
++        }
++    }
++#else
++    GGML_UNUSED(buf); GGML_UNUSED(n_r_tiles); GGML_UNUSED(slice_bytes);
++#endif
++}
++
++template <int T_LANES, int N_K_TILES>
++__launch_bounds__(128, 2)
++static __global__ void k_soa128_unpack_t11(
++        const uint8_t * __restrict__ src_buf, uint8_t * __restrict__ dst_buf,
++        int n_r_tiles, size_t slice_bytes) {
++#if ORION_SOA128_DEVICE_ENABLED
++    constexpr int BLKS_PER_TILE = 11 * T_LANES;
++    constexpr int K_BLKS        = N_K_TILES * BLKS_PER_TILE;
++    constexpr int CHUNK_BYTES   = N_K_TILES * 6336;
++    __shared__ __align__(64) uint8_t s_raw[CHUNK_BYTES];
++
++    const int rt = blockIdx.x;
++    if (rt >= n_r_tiles) return;
++    const int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
++    const size_t off = (size_t)blockIdx.y * slice_bytes + (size_t)rt * CHUNK_BYTES;
++    const G4Soa128Tile11 * src = reinterpret_cast<const G4Soa128Tile11 *>(src_buf + off);
++    block_q4_0 * aos = reinterpret_cast<block_q4_0 *>(s_raw);
++
++    for (int kt = wid; kt < N_K_TILES; kt += 4) {
++        const int r_loc = lane / T_LANES;
++        const int lc    = lane % T_LANES;
++        uint32_t dp[5];
++#pragma unroll
++        for (int p = 0; p < 5; ++p) dp[p] = soa_ld_cs_u32(&src[kt].d_pair[p][lane]);
++        const uint16_t d10 = soa_ld_cs_u16(&src[kt].d_10[lane]);
++#pragma unroll
++        for (int s = 0; s < 11; ++s) {
++            const uint4 qv = soa_ld_cs_u4(&src[kt].qs[s][lane]);
++            const uint16_t dh = (s < 10) ? ((s & 1) ? (uint16_t)(dp[s >> 1] >> 16) : (uint16_t)(dp[s >> 1] & 0xFFFFu)) : d10;
++            block_q4_0 * bp = aos + r_loc * K_BLKS + kt * BLKS_PER_TILE + s * T_LANES + lc;
++            memcpy(&bp->d, &dh, 2);
++            memcpy(bp->qs, &qv, 16);
++        }
++    }
++    __syncthreads();
++    const uint4 * s_u4 = reinterpret_cast<const uint4 *>(s_raw);
++    uint4       * g_out = reinterpret_cast<uint4 *>(dst_buf + off);
++#pragma unroll 1
++    for (int i = tid; i < CHUNK_BYTES / 16; i += 128) {
++        g_out[i] = s_u4[i];
++    }
++#else
++    GGML_UNUSED(src_buf); GGML_UNUSED(dst_buf); GGML_UNUSED(n_r_tiles); GGML_UNUSED(slice_bytes);
++#endif
++}
++
++template <int T_LANES, int N_K_TILES>
++__launch_bounds__(128, 1)
++static __global__ void k_soa128_unpack_t8(
++        const uint8_t * __restrict__ src_buf, uint8_t * __restrict__ dst_buf,
++        int n_r_tiles, size_t slice_bytes) {
++#if ORION_SOA128_DEVICE_ENABLED
++    constexpr int BLKS_PER_TILE = 8 * T_LANES;
++    constexpr int K_BLKS        = N_K_TILES * BLKS_PER_TILE;
++    constexpr int CHUNK_BYTES   = N_K_TILES * 4608;
++    __shared__ __align__(64) uint8_t s_raw[CHUNK_BYTES];
++
++    const int rt = blockIdx.x;
++    if (rt >= n_r_tiles) return;
++    const int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
++    const size_t off = (size_t)blockIdx.y * slice_bytes + (size_t)rt * CHUNK_BYTES;
++    const G4Soa128Tile8 * src = reinterpret_cast<const G4Soa128Tile8 *>(src_buf + off);
++    block_q4_0 * aos = reinterpret_cast<block_q4_0 *>(s_raw);
++
++    for (int kt = wid; kt < N_K_TILES; kt += 4) {
++        const int r_loc = lane / T_LANES;
++        const int lc    = lane % T_LANES;
++        uint32_t dp[4];
++#pragma unroll
++        for (int p = 0; p < 4; ++p) dp[p] = soa_ld_cs_u32(&src[kt].d_pair[p][lane]);
++#pragma unroll
++        for (int s = 0; s < 8; ++s) {
++            const uint4 qv = soa_ld_cs_u4(&src[kt].qs[s][lane]);
++            const uint16_t dh = (s & 1) ? (uint16_t)(dp[s >> 1] >> 16) : (uint16_t)(dp[s >> 1] & 0xFFFFu);
++            block_q4_0 * bp = aos + r_loc * K_BLKS + kt * BLKS_PER_TILE + s * T_LANES + lc;
++            memcpy(&bp->d, &dh, 2);
++            memcpy(bp->qs, &qv, 16);
++        }
++    }
++    __syncthreads();
++    const uint4 * s_u4 = reinterpret_cast<const uint4 *>(s_raw);
++    uint4       * g_out = reinterpret_cast<uint4 *>(dst_buf + off);
++#pragma unroll 1
++    for (int i = tid; i < CHUNK_BYTES / 16; i += 128) {
++        g_out[i] = s_u4[i];
++    }
++#else
++    GGML_UNUSED(src_buf); GGML_UNUSED(dst_buf); GGML_UNUSED(n_r_tiles); GGML_UNUSED(slice_bytes);
++#endif
++}
++
++// ============================================================================
++// 2. Bit-Exact Dequantize SoA-128 -> FP16 (4x uint4 16B Vectorized Stores!)
++// ============================================================================
++static __device__ __forceinline__ uint32_t soa_pack_h2(float a, float b) {
++    const half2 h = __halves2half2(__float2half(a), __float2half(b));
++    uint32_t u;
++    memcpy(&u, &h, 4);
++    return u;
++}
++
++static __device__ __forceinline__ void soa_store_q40_fp16_v4(half * out, const uint4 qv, const float d) {
++    uint4 * out4 = reinterpret_cast<uint4 *>(out);
++    // Low nibbles -> out[0..15] (2x uint4 = 32 B), High nibbles -> out[16..31] (2x uint4 = 32 B)
++    uint4 lo0, lo1, hi0, hi1;
++    {
++        const uint32_t v0 = qv.x, v1 = qv.y;
++        lo0.x = soa_pack_h2(((int)((v0 >>  0) & 0xFu) - 8) * d, ((int)((v0 >>  8) & 0xFu) - 8) * d);
++        lo0.y = soa_pack_h2(((int)((v0 >> 16) & 0xFu) - 8) * d, ((int)((v0 >> 24) & 0xFu) - 8) * d);
++        lo0.z = soa_pack_h2(((int)((v1 >>  0) & 0xFu) - 8) * d, ((int)((v1 >>  8) & 0xFu) - 8) * d);
++        lo0.w = soa_pack_h2(((int)((v1 >> 16) & 0xFu) - 8) * d, ((int)((v1 >> 24) & 0xFu) - 8) * d);
++        hi0.x = soa_pack_h2(((int)((v0 >>  4) & 0xFu) - 8) * d, ((int)((v0 >> 12) & 0xFu) - 8) * d);
++        hi0.y = soa_pack_h2(((int)((v0 >> 20) & 0xFu) - 8) * d, ((int)((v0 >> 28) & 0xFu) - 8) * d);
++        hi0.z = soa_pack_h2(((int)((v1 >>  4) & 0xFu) - 8) * d, ((int)((v1 >> 12) & 0xFu) - 8) * d);
++        hi0.w = soa_pack_h2(((int)((v1 >> 20) & 0xFu) - 8) * d, ((int)((v1 >> 28) & 0xFu) - 8) * d);
++    }
++    {
++        const uint32_t v2 = qv.z, v3 = qv.w;
++        lo1.x = soa_pack_h2(((int)((v2 >>  0) & 0xFu) - 8) * d, ((int)((v2 >>  8) & 0xFu) - 8) * d);
++        lo1.y = soa_pack_h2(((int)((v2 >> 16) & 0xFu) - 8) * d, ((int)((v2 >> 24) & 0xFu) - 8) * d);
++        lo1.z = soa_pack_h2(((int)((v3 >>  0) & 0xFu) - 8) * d, ((int)((v3 >>  8) & 0xFu) - 8) * d);
++        lo1.w = soa_pack_h2(((int)((v3 >> 16) & 0xFu) - 8) * d, ((int)((v3 >> 24) & 0xFu) - 8) * d);
++        hi1.x = soa_pack_h2(((int)((v2 >>  4) & 0xFu) - 8) * d, ((int)((v2 >> 12) & 0xFu) - 8) * d);
++        hi1.y = soa_pack_h2(((int)((v2 >> 20) & 0xFu) - 8) * d, ((int)((v2 >> 28) & 0xFu) - 8) * d);
++        hi1.z = soa_pack_h2(((int)((v3 >>  4) & 0xFu) - 8) * d, ((int)((v3 >> 12) & 0xFu) - 8) * d);
++        hi1.w = soa_pack_h2(((int)((v3 >> 20) & 0xFu) - 8) * d, ((int)((v3 >> 28) & 0xFu) - 8) * d);
++    }
++    out4[0] = lo0;
++    out4[1] = lo1;
++    out4[2] = hi0;
++    out4[3] = hi1;
++}
++
++template <int T_LANES>
++__launch_bounds__(64, 8)
++static __global__ void k_soa128_dequant_t11_fp16(
++        const G4Soa128Tile11 * __restrict__ src, half * __restrict__ dst,
++        int n_r_tiles, int n_k_tiles) {
++#if ORION_SOA128_DEVICE_ENABLED
++    constexpr int BLKS_PER_TILE = 11 * T_LANES;
++    constexpr int R_PER_WARP    = 32 / T_LANES;
++    const int k_elems = n_k_tiles * BLKS_PER_TILE * 32;
++    const int gw = blockIdx.x * 2 + (threadIdx.x >> 5);
++    const int lane = threadIdx.x & 31;
++    if (gw >= n_r_tiles * n_k_tiles) return;
++    const int rt = gw / n_k_tiles, kt = gw - rt * n_k_tiles;
++    const G4Soa128Tile11 & tile = src[gw];
++    const int row = rt * R_PER_WARP + (lane / T_LANES);
++    const int lc  = lane % T_LANES;
++#pragma unroll 1
++    for (int s = 0; s < 11; ++s) {
++        const uint4 qv = soa_ld_cs_u4(&tile.qs[s][lane]);
++        uint16_t dh;
++        if (s < 10) {
++            const uint32_t dp = soa_ld_cs_u32(&tile.d_pair[s >> 1][lane]);
++            dh = (s & 1) ? (uint16_t)(dp >> 16) : (uint16_t)(dp & 0xFFFFu);
++        } else {
++            dh = soa_ld_cs_u16(&tile.d_10[lane]);
++        }
++        const float d = __half2float(__ushort_as_half(dh));
++        half * out = dst + (size_t)row * k_elems + (kt * BLKS_PER_TILE + s * T_LANES + lc) * 32;
++        soa_store_q40_fp16_v4(out, qv, d);
++    }
++#else
++    GGML_UNUSED(src); GGML_UNUSED(dst); GGML_UNUSED(n_r_tiles); GGML_UNUSED(n_k_tiles);
++#endif
++}
++
++template <int T_LANES>
++__launch_bounds__(64, 8)
++static __global__ void k_soa128_dequant_t8_fp16(
++        const G4Soa128Tile8 * __restrict__ src, half * __restrict__ dst,
++        int n_r_tiles, int n_k_tiles) {
++#if ORION_SOA128_DEVICE_ENABLED
++    constexpr int BLKS_PER_TILE = 8 * T_LANES;
++    constexpr int R_PER_WARP    = 32 / T_LANES;
++    const int k_elems = n_k_tiles * BLKS_PER_TILE * 32;
++    const int gw = blockIdx.x * 2 + (threadIdx.x >> 5);
++    const int lane = threadIdx.x & 31;
++    if (gw >= n_r_tiles * n_k_tiles) return;
++    const int rt = gw / n_k_tiles, kt = gw - rt * n_k_tiles;
++    const G4Soa128Tile8 & tile = src[gw];
++    const int row = rt * R_PER_WARP + (lane / T_LANES);
++    const int lc  = lane % T_LANES;
++#pragma unroll 1
++    for (int s = 0; s < 8; ++s) {
++        const uint4 qv = soa_ld_cs_u4(&tile.qs[s][lane]);
++        const uint32_t dp = soa_ld_cs_u32(&tile.d_pair[s >> 1][lane]);
++        const uint16_t dh = (s & 1) ? (uint16_t)(dp >> 16) : (uint16_t)(dp & 0xFFFFu);
++        const float d = __half2float(__ushort_as_half(dh));
++        half * out = dst + (size_t)row * k_elems + (kt * BLKS_PER_TILE + s * T_LANES + lc) * 32;
++        soa_store_q40_fp16_v4(out, qv, d);
++    }
++#else
++    GGML_UNUSED(src); GGML_UNUSED(dst); GGML_UNUSED(n_r_tiles); GGML_UNUSED(n_k_tiles);
++#endif
++}
++
++// ============================================================================
++// 3. Bit-Exact GET_ROWS from Repacked SoA-128 Tied token_embd.weight
++// ============================================================================
++template <int T_LANES, typename dst_t>
++__launch_bounds__(256, 4)
++static __global__ void k_soa128_get_rows_t11(
++        const G4Soa128Tile11 * __restrict__ src,
++        const int32_t * __restrict__ ids,
++        dst_t * __restrict__ dst,
++        int n_tok, int n_k_tiles, size_t dst_row_stride) {
++#if ORION_SOA128_DEVICE_ENABLED
++    constexpr int BLKS_PER_TILE = 11 * T_LANES;
++    constexpr int R_PER_WARP    = 32 / T_LANES;
++    const int tok = blockIdx.x;
++    if (tok >= n_tok) return;
++    const int row  = ids[tok];
++    const int rt   = row / R_PER_WARP;
++    const int rloc = row - rt * R_PER_WARP;
++    const int total_blks = n_k_tiles * BLKS_PER_TILE;
++    for (int b = threadIdx.x; b < total_blks; b += 256) {
++        const int kt   = b / BLKS_PER_TILE;
++        const int loc  = b - kt * BLKS_PER_TILE;
++        const int s    = loc / T_LANES;
++        const int lc   = loc - s * T_LANES;
++        const int lane = rloc * T_LANES + lc;
++        const G4Soa128Tile11 & tile = src[(size_t)rt * n_k_tiles + kt];
++        const uint4 qv = tile.qs[s][lane];
++        uint16_t dh;
++        if (s < 10) {
++            const uint32_t dp = tile.d_pair[s >> 1][lane];
++            dh = (s & 1) ? (uint16_t)(dp >> 16) : (uint16_t)(dp & 0xFFFFu);
++        } else {
++            dh = tile.d_10[lane];
++        }
++        const float d = __half2float(__ushort_as_half(dh));
++        dst_t * out = dst + (size_t)tok * dst_row_stride + b * 32;
++        const uint32_t w[4] = { qv.x, qv.y, qv.z, qv.w };
++#pragma unroll
++        for (int i = 0; i < 4; ++i) {
++            const uint32_t v = w[i];
++            const float f0 = ((int)((v >>  0) & 0xFu) - 8) * d;
++            const float f1 = ((int)((v >>  8) & 0xFu) - 8) * d;
++            const float f2 = ((int)((v >> 16) & 0xFu) - 8) * d;
++            const float f3 = ((int)((v >> 24) & 0xFu) - 8) * d;
++            const float g0 = ((int)((v >>  4) & 0xFu) - 8) * d;
++            const float g1 = ((int)((v >> 12) & 0xFu) - 8) * d;
++            const float g2 = ((int)((v >> 20) & 0xFu) - 8) * d;
++            const float g3 = ((int)((v >> 28) & 0xFu) - 8) * d;
++            if constexpr (sizeof(dst_t) == 2) {
++                out[i * 4 + 0]      = __float2half(f0);
++                out[i * 4 + 1]      = __float2half(f1);
++                out[i * 4 + 2]      = __float2half(f2);
++                out[i * 4 + 3]      = __float2half(f3);
++                out[16 + i * 4 + 0] = __float2half(g0);
++                out[16 + i * 4 + 1] = __float2half(g1);
++                out[16 + i * 4 + 2] = __float2half(g2);
++                out[16 + i * 4 + 3] = __float2half(g3);
++            } else {
++                out[i * 4 + 0]      = f0;
++                out[i * 4 + 1]      = f1;
++                out[i * 4 + 2]      = f2;
++                out[i * 4 + 3]      = f3;
++                out[16 + i * 4 + 0] = g0;
++                out[16 + i * 4 + 1] = g1;
++                out[16 + i * 4 + 2] = g2;
++                out[16 + i * 4 + 3] = g3;
++            }
++        }
++    }
++#else
++    GGML_UNUSED(src); GGML_UNUSED(ids); GGML_UNUSED(dst);
++    GGML_UNUSED(n_tok); GGML_UNUSED(n_k_tiles); GGML_UNUSED(dst_row_stride);
++#endif
++}
++
++template <int T_LANES, typename dst_t>
++__launch_bounds__(256, 4)
++static __global__ void k_soa128_get_rows_t8(
++        const G4Soa128Tile8 * __restrict__ src,
++        const int32_t * __restrict__ ids,
++        dst_t * __restrict__ dst,
++        int n_tok, int n_k_tiles, size_t dst_row_stride) {
++#if ORION_SOA128_DEVICE_ENABLED
++    constexpr int BLKS_PER_TILE = 8 * T_LANES;
++    constexpr int R_PER_WARP    = 32 / T_LANES;
++    const int tok = blockIdx.x;
++    if (tok >= n_tok) return;
++    const int row  = ids[tok];
++    const int rt   = row / R_PER_WARP;
++    const int rloc = row - rt * R_PER_WARP;
++    const int total_blks = n_k_tiles * BLKS_PER_TILE;
++    for (int b = threadIdx.x; b < total_blks; b += 256) {
++        const int kt   = b / BLKS_PER_TILE;
++        const int loc  = b - kt * BLKS_PER_TILE;
++        const int s    = loc / T_LANES;
++        const int lc   = loc - s * T_LANES;
++        const int lane = rloc * T_LANES + lc;
++        const G4Soa128Tile8 & tile = src[(size_t)rt * n_k_tiles + kt];
++        const uint4 qv = tile.qs[s][lane];
++        const uint32_t dp = tile.d_pair[s >> 1][lane];
++        const uint16_t dh = (s & 1) ? (uint16_t)(dp >> 16) : (uint16_t)(dp & 0xFFFFu);
++        const float d = __half2float(__ushort_as_half(dh));
++        dst_t * out = dst + (size_t)tok * dst_row_stride + b * 32;
++        const uint32_t w[4] = { qv.x, qv.y, qv.z, qv.w };
++#pragma unroll
++        for (int i = 0; i < 4; ++i) {
++            const uint32_t v = w[i];
++            const float f0 = ((int)((v >>  0) & 0xFu) - 8) * d;
++            const float f1 = ((int)((v >>  8) & 0xFu) - 8) * d;
++            const float f2 = ((int)((v >> 16) & 0xFu) - 8) * d;
++            const float f3 = ((int)((v >> 24) & 0xFu) - 8) * d;
++            const float g0 = ((int)((v >>  4) & 0xFu) - 8) * d;
++            const float g1 = ((int)((v >> 12) & 0xFu) - 8) * d;
++            const float g2 = ((int)((v >> 20) & 0xFu) - 8) * d;
++            const float g3 = ((int)((v >> 28) & 0xFu) - 8) * d;
++            if constexpr (sizeof(dst_t) == 2) {
++                out[i * 4 + 0]      = __float2half(f0);
++                out[i * 4 + 1]      = __float2half(f1);
++                out[i * 4 + 2]      = __float2half(f2);
++                out[i * 4 + 3]      = __float2half(f3);
++                out[16 + i * 4 + 0] = __float2half(g0);
++                out[16 + i * 4 + 1] = __float2half(g1);
++                out[16 + i * 4 + 2] = __float2half(g2);
++                out[16 + i * 4 + 3] = __float2half(g3);
++            } else {
++                out[i * 4 + 0]      = f0;
++                out[i * 4 + 1]      = f1;
++                out[i * 4 + 2]      = f2;
++                out[i * 4 + 3]      = f3;
++                out[16 + i * 4 + 0] = g0;
++                out[16 + i * 4 + 1] = g1;
++                out[16 + i * 4 + 2] = g2;
++                out[16 + i * 4 + 3] = g3;
++            }
++        }
++    }
++#else
++    GGML_UNUSED(src); GGML_UNUSED(ids); GGML_UNUSED(dst);
++    GGML_UNUSED(n_tok); GGML_UNUSED(n_k_tiles); GGML_UNUSED(dst_row_stride);
++#endif
++}
++
++// ============================================================================
++// 4. B=1 MMVQ + Monotonic In-Register lm_head Argmax (0 spills, <= 40 regs!)
++//    OUT_MODE: 0 = raw logits, 1 = softcap logits,
++//              2 = monotonic argmax ONLY (4 B write, NO inner tanhf!),
++//              3 = softcap logits + in-register argmax!
++// ============================================================================
++template <int T_LANES, int OUT_MODE, bool SINGLE_K>
++__launch_bounds__(256, SINGLE_K ? 6 : 4)
++static __global__ void k_soa128_mmvq_t11(
++        const G4Soa128Tile11 * __restrict__ W,
++        const block_q8_1 * __restrict__ X_q8,
++        float * __restrict__ Y,
++        int n_r_tiles, int n_k_tiles,
++        float softcap,
++        float * __restrict__ blk_max_v,
++        int32_t * __restrict__ blk_max_i,
++        unsigned int * __restrict__ done_cnt,
++        int32_t * __restrict__ d_top1_id) {
++#if ORION_SOA128_DEVICE_ENABLED
++    constexpr int BLKS_PER_TILE = 11 * T_LANES;
++    constexpr int R_PER_WARP    = 32 / T_LANES;
++    __shared__ SoaQ8Smem88 smem;
++    __shared__ float   sw[8];
++    __shared__ int32_t si[8];
++    __shared__ int     s_part[3]; // [0]=rt_start, [1]=p_end, [2]=rt_step
++    __shared__ float   s_inv_sc;
++
++    const int tid = threadIdx.x, bx = blockIdx.x, lane = tid & 31, wid = tid >> 5;
++    const int lr = lane / T_LANES, lc = lane & (T_LANES - 1);
++    if (tid == 0) {
++        const bool use_part12 = (OUT_MODE >= 2 && gridDim.x >= 12 && n_r_tiles >= 12);
++        const int  p          = use_part12 ? (bx % 12) : 0;
++        const int  b_in_p     = use_part12 ? (bx / 12) : bx;
++        const int  n_b_in_p   = use_part12 ? ((gridDim.x - 1 - p) / 12 + 1) : gridDim.x;
++        const int  p_start    = use_part12 ? ((n_r_tiles * p) / 12) : 0;
++        const int  p_end      = use_part12 ? ((n_r_tiles * (p + 1)) / 12) : n_r_tiles;
++        s_part[0] = p_start + b_in_p * 8;
++        s_part[1] = p_end;
++        s_part[2] = n_b_in_p * 8;
++        s_inv_sc  = (softcap > 0.0f) ? (1.0f / softcap) : 0.0f;
++    }
++
++    float best_v = -INFINITY;
++    int32_t best_i = INT32_MAX;
++
++    if constexpr (SINGLE_K) {
++        GGML_UNUSED(n_k_tiles);
++        soa_load_q8_ldg(X_q8, smem, BLKS_PER_TILE);
++        __syncthreads();
++        const int p_end = s_part[1], rt_step = s_part[2];
++        for (int rt = s_part[0] + wid; rt < p_end; rt += rt_step) {
++            float acc = soa_subwarp_sum<T_LANES>(soa_dot11<T_LANES>(W + rt, smem, lane));
++            if (lc == 0) {
++                const int row = rt * R_PER_WARP + lr;
++                if constexpr (OUT_MODE == 0) {
++                    Y[row] = acc;
++                } else if constexpr (OUT_MODE == 1) {
++                    Y[row] = softcap * tanhf(acc * s_inv_sc);
++                } else if constexpr (OUT_MODE == 2) {
++                    if (acc > best_v || (acc == best_v && row < best_i)) { best_v = acc; best_i = row; }
++                } else {
++                    const float sc = (softcap > 0.0f) ? (softcap * tanhf(acc * s_inv_sc)) : acc;
++                    Y[row] = sc;
++                    if (sc > best_v || (sc == best_v && row < best_i)) { best_v = sc; best_i = row; }
++                }
++            }
++        }
++    } else {
++        __syncthreads();
++        const int p_end = s_part[1], rt_step = s_part[2];
++        for (int rt_base = s_part[0]; rt_base < p_end; rt_base += rt_step) {
++            const int rt = rt_base + wid;
++            float acc = 0.0f;
++            for (int kt = 0; kt < n_k_tiles; ++kt) {
++                soa_load_q8_ldg(X_q8 + kt * BLKS_PER_TILE, smem, BLKS_PER_TILE);
++                __syncthreads();
++                if (rt < p_end) {
++                    acc += soa_dot11<T_LANES>(W + (size_t)rt * n_k_tiles + kt, smem, lane);
++                }
++                __syncthreads();
++            }
++            if (rt < p_end) {
++                acc = soa_subwarp_sum<T_LANES>(acc);
++                if (lc == 0) {
++                    const int row = rt * R_PER_WARP + lr;
++                    if constexpr (OUT_MODE == 0) {
++                        Y[row] = acc;
++                    } else if constexpr (OUT_MODE == 1) {
++                        Y[row] = softcap * tanhf(acc * s_inv_sc);
++                    } else if constexpr (OUT_MODE == 2) {
++                        if (acc > best_v || (acc == best_v && row < best_i)) { best_v = acc; best_i = row; }
++                    } else {
++                        const float sc = (softcap > 0.0f) ? (softcap * tanhf(acc * s_inv_sc)) : acc;
++                        Y[row] = sc;
++                        if (sc > best_v || (sc == best_v && row < best_i)) { best_v = sc; best_i = row; }
++                    }
++                }
++            }
++        }
++    }
++
++    if constexpr (OUT_MODE >= 2) {
++#pragma unroll
++        for (int o = 16; o > 0; o >>= 1) {
++            const float   ov = __shfl_xor_sync(0xFFFFFFFFu, best_v, o);
++            const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, best_i, o);
++            if (ov > best_v || (ov == best_v && oi < best_i)) { best_v = ov; best_i = oi; }
++        }
++        if (lane == 0) { sw[wid] = best_v; si[wid] = best_i; }
++        __syncthreads();
++        if (wid == 0) {
++            float   v   = (lane < 8) ? sw[lane] : -INFINITY;
++            int32_t idx = (lane < 8) ? si[lane] : INT32_MAX;
++#pragma unroll
++            for (int o = 4; o > 0; o >>= 1) {
++                const float   ov = __shfl_xor_sync(0xFFFFFFFFu, v, o);
++                const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, idx, o);
++                if (ov > v || (ov == v && oi < idx)) { v = ov; idx = oi; }
++            }
++            if (lane == 0) { blk_max_v[bx] = v; blk_max_i[bx] = idx; }
++        }
++        __syncthreads();
++        if (tid == 0) {
++            if (soa_atom_add_acq_rel_gpu(done_cnt, 1u) == (unsigned int)(gridDim.x - 1)) {
++                *done_cnt = 0u;
++                float tv = -INFINITY; int32_t ti = INT32_MAX;
++                for (int i = 0; i < gridDim.x; ++i) {
++                    const float   v  = soa_ld_cg_f32(blk_max_v + i);
++                    const int32_t id = soa_ld_cg_s32(blk_max_i + i);
++                    if (v > tv || (v == tv && id < ti)) { tv = v; ti = id; }
++                }
++                *d_top1_id = ti;
++            }
++        }
++    }
++#else
++    GGML_UNUSED(W); GGML_UNUSED(X_q8); GGML_UNUSED(Y); GGML_UNUSED(n_r_tiles); GGML_UNUSED(n_k_tiles);
++    GGML_UNUSED(softcap); GGML_UNUSED(blk_max_v); GGML_UNUSED(blk_max_i); GGML_UNUSED(done_cnt); GGML_UNUSED(d_top1_id);
++#endif
++}
++
++template <int T_LANES, int OUT_MODE, bool RESIDENT_K>
++__launch_bounds__(256, RESIDENT_K ? 6 : 4)
++static __global__ void k_soa128_mmvq_t8(
++        const G4Soa128Tile8 * __restrict__ W,
++        const block_q8_1 * __restrict__ X_q8,
++        float * __restrict__ Y,
++        int n_r_tiles, int n_k_tiles,
++        float softcap,
++        float * __restrict__ blk_max_v,
++        int32_t * __restrict__ blk_max_i,
++        unsigned int * __restrict__ done_cnt,
++        int32_t * __restrict__ d_top1_id) {
++#if ORION_SOA128_DEVICE_ENABLED
++    constexpr int BLKS_PER_TILE = 8 * T_LANES;
++    constexpr int R_PER_WARP    = 32 / T_LANES;
++    __shared__ SoaQ8Smem88 smem;
++    __shared__ float   sw[8];
++    __shared__ int32_t si[8];
++    __shared__ int     s_part[3];
++    __shared__ float   s_inv_sc;
++
++    const int tid = threadIdx.x, bx = blockIdx.x, lane = tid & 31, wid = tid >> 5;
++    const int lr = lane / T_LANES, lc = lane & (T_LANES - 1);
++    if (tid == 0) {
++        const bool use_part12 = (OUT_MODE >= 2 && gridDim.x >= 12 && n_r_tiles >= 12);
++        const int  p          = use_part12 ? (bx % 12) : 0;
++        const int  b_in_p     = use_part12 ? (bx / 12) : bx;
++        const int  n_b_in_p   = use_part12 ? ((gridDim.x - 1 - p) / 12 + 1) : gridDim.x;
++        const int  p_start    = use_part12 ? ((n_r_tiles * p) / 12) : 0;
++        const int  p_end      = use_part12 ? ((n_r_tiles * (p + 1)) / 12) : n_r_tiles;
++        s_part[0] = p_start + b_in_p * 8;
++        s_part[1] = p_end;
++        s_part[2] = n_b_in_p * 8;
++        s_inv_sc  = (softcap > 0.0f) ? (1.0f / softcap) : 0.0f;
++    }
++
++    float best_v = -INFINITY;
++    int32_t best_i = INT32_MAX;
++
++    if constexpr (RESIDENT_K) {
++        // Entire X_q8 (<= 88 blocks: E2B 48, LFM2.5 64, E4B 80!) loads ONCE into SMEM -> 0 inner syncs, 6 blks/SM!
++        soa_load_q8_ldg(X_q8, smem, n_k_tiles * BLKS_PER_TILE);
++        __syncthreads();
++        const int p_end = s_part[1], rt_step = s_part[2];
++        for (int rt = s_part[0] + wid; rt < p_end; rt += rt_step) {
++            float acc = 0.0f;
++            if (n_k_tiles == 1) {
++                acc = soa_dot8<T_LANES>(W + rt, smem, lane, 0);
++            } else {
++                const G4Soa128Tile8 * w_row = W + (size_t)rt * n_k_tiles;
++#pragma unroll 1
++                for (int kt = 0; kt < n_k_tiles; ++kt) {
++                    acc += soa_dot8<T_LANES>(w_row + kt, smem, lane, kt * BLKS_PER_TILE);
++                }
++            }
++            acc = soa_subwarp_sum<T_LANES>(acc);
++            if (lc == 0) {
++                const int row = rt * R_PER_WARP + lr;
++                if constexpr (OUT_MODE == 0) {
++                    Y[row] = acc;
++                } else if constexpr (OUT_MODE == 1) {
++                    Y[row] = softcap * tanhf(acc * s_inv_sc);
++                } else if constexpr (OUT_MODE == 2) {
++                    if (acc > best_v || (acc == best_v && row < best_i)) { best_v = acc; best_i = row; }
++                } else {
++                    const float sc = (softcap > 0.0f) ? (softcap * tanhf(acc * s_inv_sc)) : acc;
++                    Y[row] = sc;
++                    if (sc > best_v || (sc == best_v && row < best_i)) { best_v = sc; best_i = row; }
++                }
++            }
++        }
++    } else {
++        __syncthreads();
++        const int p_end = s_part[1], rt_step = s_part[2];
++        for (int rt_base = s_part[0]; rt_base < p_end; rt_base += rt_step) {
++            const int rt = rt_base + wid;
++            float acc = 0.0f;
++            for (int kt = 0; kt < n_k_tiles; ++kt) {
++                soa_load_q8_ldg(X_q8 + kt * BLKS_PER_TILE, smem, BLKS_PER_TILE);
++                __syncthreads();
++                if (rt < p_end) {
++                    acc += soa_dot8<T_LANES>(W + (size_t)rt * n_k_tiles + kt, smem, lane, 0);
++                }
++                __syncthreads();
++            }
++            if (rt < p_end) {
++                acc = soa_subwarp_sum<T_LANES>(acc);
++                if (lc == 0) {
++                    const int row = rt * R_PER_WARP + lr;
++                    if constexpr (OUT_MODE == 0) {
++                        Y[row] = acc;
++                    } else if constexpr (OUT_MODE == 1) {
++                        Y[row] = softcap * tanhf(acc * s_inv_sc);
++                    } else if constexpr (OUT_MODE == 2) {
++                        if (acc > best_v || (acc == best_v && row < best_i)) { best_v = acc; best_i = row; }
++                    } else {
++                        const float sc = (softcap > 0.0f) ? (softcap * tanhf(acc * s_inv_sc)) : acc;
++                        Y[row] = sc;
++                        if (sc > best_v || (sc == best_v && row < best_i)) { best_v = sc; best_i = row; }
++                    }
++                }
++            }
++        }
++    }
++
++    if constexpr (OUT_MODE >= 2) {
++#pragma unroll
++        for (int o = 16; o > 0; o >>= 1) {
++            const float   ov = __shfl_xor_sync(0xFFFFFFFFu, best_v, o);
++            const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, best_i, o);
++            if (ov > best_v || (ov == best_v && oi < best_i)) { best_v = ov; best_i = oi; }
++        }
++        if (lane == 0) { sw[wid] = best_v; si[wid] = best_i; }
++        __syncthreads();
++        if (wid == 0) {
++            float   v   = (lane < 8) ? sw[lane] : -INFINITY;
++            int32_t idx = (lane < 8) ? si[lane] : INT32_MAX;
++#pragma unroll
++            for (int o = 4; o > 0; o >>= 1) {
++                const float   ov = __shfl_xor_sync(0xFFFFFFFFu, v, o);
++                const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, idx, o);
++                if (ov > v || (ov == v && oi < idx)) { v = ov; idx = oi; }
++            }
++            if (lane == 0) { blk_max_v[bx] = v; blk_max_i[bx] = idx; }
++        }
++        __syncthreads();
++        if (tid == 0) {
++            if (soa_atom_add_acq_rel_gpu(done_cnt, 1u) == (unsigned int)(gridDim.x - 1)) {
++                *done_cnt = 0u;
++                float tv = -INFINITY; int32_t ti = INT32_MAX;
++                for (int i = 0; i < gridDim.x; ++i) {
++                    const float   v  = soa_ld_cg_f32(blk_max_v + i);
++                    const int32_t id = soa_ld_cg_s32(blk_max_i + i);
++                    if (v > tv || (v == tv && id < ti)) { tv = v; ti = id; }
++                }
++                *d_top1_id = ti;
++            }
++        }
++    }
++#else
++    GGML_UNUSED(W); GGML_UNUSED(X_q8); GGML_UNUSED(Y); GGML_UNUSED(n_r_tiles); GGML_UNUSED(n_k_tiles);
++    GGML_UNUSED(softcap); GGML_UNUSED(blk_max_v); GGML_UNUSED(blk_max_i); GGML_UNUSED(done_cnt); GGML_UNUSED(d_top1_id);
++#endif
++}
++
++// ============================================================================
++// 5. Multi-Token Speculative Verify GEMV (B = 2..7): 1 tile read, register acc!
++// ============================================================================
++#if ORION_SOA128_DEVICE_ENABLED
++template <typename SM>
++static __device__ __forceinline__ float soa_dp4a_batch_one(
++        const uint4 q, const float d4, const SM & smem, const int t, const int b) {
++    const int4 yl = smem.qs[t][b][0];
++    int s = __dp4a((int)(q.x & 0x0F0F0F0Fu), yl.x, 0);
++    s = __dp4a((int)(q.y & 0x0F0F0F0Fu), yl.y, s);
++    s = __dp4a((int)(q.z & 0x0F0F0F0Fu), yl.z, s);
++    s = __dp4a((int)(q.w & 0x0F0F0F0Fu), yl.w, s);
++    const int4 yh = smem.qs[t][b][1];
++    s = __dp4a((int)((q.x >> 4) & 0x0F0F0F0Fu), yh.x, s);
++    s = __dp4a((int)((q.y >> 4) & 0x0F0F0F0Fu), yh.y, s);
++    s = __dp4a((int)((q.z >> 4) & 0x0F0F0F0Fu), yh.z, s);
++    s = __dp4a((int)((q.w >> 4) & 0x0F0F0F0Fu), yh.w, s);
++    half2 hds;
++    const uint32_t raw = smem.ds[t][b];
++    memcpy(&hds, &raw, 4);
++    const float2 fds = __half22float2(hds);
++    return d4 * fmaf((float)s, fds.x, -8.0f * fds.y);
++}
++#endif
++
++template <int T_LANES, int B_CAP>
++__launch_bounds__(256, (B_CAP <= 4) ? 3 : 2)
++static __global__ void k_soa128_batch_t11(
++        const G4Soa128Tile11 * __restrict__ W,
++        const block_q8_1 * __restrict__ X_q8,
++        float * __restrict__ Y,
++        int n_r_tiles, int n_k_tiles,
++        int n_tok, int q8_row_stride_blks, int dst_row_stride_f) {
++#if ORION_SOA128_DEVICE_ENABLED
++    constexpr int BLKS_PER_TILE = 11 * T_LANES;
++    constexpr int R_PER_WARP    = 32 / T_LANES;
++    __shared__ SoaQ8BatchSmem<B_CAP, BLKS_PER_TILE> smem;
++
++    const int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
++    const int lr = lane / T_LANES, lc = lane & (T_LANES - 1);
++
++    if (n_k_tiles == 1) {
++        for (int idx = tid; idx < n_tok * BLKS_PER_TILE; idx += 256) {
++            const int t   = idx / BLKS_PER_TILE;
++            const int blk = idx - t * BLKS_PER_TILE;
++            const uint32_t * sp = reinterpret_cast<const uint32_t *>(
++                X_q8 + (size_t)t * q8_row_stride_blks + blk);
++            smem.ds[t][blk]    = __ldg(sp + 0);
++            smem.qs[t][blk][0] = make_int4((int)__ldg(sp+1),(int)__ldg(sp+2),(int)__ldg(sp+3),(int)__ldg(sp+4));
++            smem.qs[t][blk][1] = make_int4((int)__ldg(sp+5),(int)__ldg(sp+6),(int)__ldg(sp+7),(int)__ldg(sp+8));
++        }
++        __syncthreads();
++        for (int rt = blockIdx.x * 8 + wid; rt < n_r_tiles; rt += gridDim.x * 8) {
++            float acc[B_CAP];
++#pragma unroll
++            for (int t = 0; t < B_CAP; ++t) acc[t] = 0.0f;
++            const G4Soa128Tile11 * tile = W + rt;
++            uint4    q_cur = soa_ld_cs_u4(&tile->qs[0][lane]);
++            uint32_t dp    = soa_ld_cs_u32(&tile->d_pair[0][lane]);
++#pragma unroll 1
++            for (int pair = 0; pair < 5; ++pair) {
++                const uint4 q_nxt = soa_ld_cs_u4(&tile->qs[pair * 2 + 1][lane]);
++                half2 hd; memcpy(&hd, &dp, 4); const float2 fd = __half22float2(hd);
++                const int b0 = (pair * 2) * T_LANES + lc;
++#pragma unroll
++                for (int t = 0; t < B_CAP; ++t) {
++                    if (t < n_tok) acc[t] += soa_dp4a_batch_one(q_cur, fd.x, smem, t, b0);
++                }
++                q_cur = soa_ld_cs_u4(&tile->qs[pair * 2 + 2][lane]);
++                if (pair < 4) dp = soa_ld_cs_u32(&tile->d_pair[pair + 1][lane]);
++                const int b1 = b0 + T_LANES;
++#pragma unroll
++                for (int t = 0; t < B_CAP; ++t) {
++                    if (t < n_tok) acc[t] += soa_dp4a_batch_one(q_nxt, fd.y, smem, t, b1);
++                }
++            }
++            const float d10 = __half2float(__ushort_as_half(soa_ld_cs_u16(&tile->d_10[lane])));
++            const int b10 = 10 * T_LANES + lc;
++#pragma unroll
++            for (int t = 0; t < B_CAP; ++t) {
++                if (t < n_tok) acc[t] += soa_dp4a_batch_one(q_cur, d10, smem, t, b10);
++            }
++#pragma unroll
++            for (int t = 0; t < B_CAP; ++t) {
++                if (t < n_tok) {
++                    const float v = soa_subwarp_sum<T_LANES>(acc[t]);
++                    if (lc == 0) Y[(size_t)t * dst_row_stride_f + rt * R_PER_WARP + lr] = v;
++                }
++            }
++        }
++        return;
++    }
++
++    for (int rt_base = blockIdx.x * 8; rt_base < n_r_tiles; rt_base += gridDim.x * 8) {
++        const int rt = rt_base + wid;
++        float acc[B_CAP];
++#pragma unroll
++        for (int t = 0; t < B_CAP; ++t) acc[t] = 0.0f;
++
++        for (int kt = 0; kt < n_k_tiles; ++kt) {
++            for (int idx = tid; idx < n_tok * BLKS_PER_TILE; idx += 256) {
++                const int t   = idx / BLKS_PER_TILE;
++                const int blk = idx - t * BLKS_PER_TILE;
++                const uint32_t * sp = reinterpret_cast<const uint32_t *>(
++                    X_q8 + (size_t)t * q8_row_stride_blks + kt * BLKS_PER_TILE + blk);
++                smem.ds[t][blk]    = __ldg(sp + 0);
++                smem.qs[t][blk][0] = make_int4((int)__ldg(sp+1),(int)__ldg(sp+2),(int)__ldg(sp+3),(int)__ldg(sp+4));
++                smem.qs[t][blk][1] = make_int4((int)__ldg(sp+5),(int)__ldg(sp+6),(int)__ldg(sp+7),(int)__ldg(sp+8));
++            }
++            __syncthreads();
++
++            if (rt < n_r_tiles) {
++                const G4Soa128Tile11 * tile = W + (size_t)rt * n_k_tiles + kt;
++                uint4    q_cur = soa_ld_cs_u4(&tile->qs[0][lane]);
++                uint32_t dp    = soa_ld_cs_u32(&tile->d_pair[0][lane]);
++#pragma unroll 1
++                for (int pair = 0; pair < 5; ++pair) {
++                    const uint4 q_nxt = soa_ld_cs_u4(&tile->qs[pair * 2 + 1][lane]);
++                    half2 hd; memcpy(&hd, &dp, 4); const float2 fd = __half22float2(hd);
++                    const int b0 = (pair * 2) * T_LANES + lc;
++#pragma unroll
++                    for (int t = 0; t < B_CAP; ++t) {
++                        if (t < n_tok) acc[t] += soa_dp4a_batch_one(q_cur, fd.x, smem, t, b0);
++                    }
++                    q_cur = soa_ld_cs_u4(&tile->qs[pair * 2 + 2][lane]);
++                    if (pair < 4) dp = soa_ld_cs_u32(&tile->d_pair[pair + 1][lane]);
++                    const int b1 = b0 + T_LANES;
++#pragma unroll
++                    for (int t = 0; t < B_CAP; ++t) {
++                        if (t < n_tok) acc[t] += soa_dp4a_batch_one(q_nxt, fd.y, smem, t, b1);
++                    }
++                }
++                const float d10 = __half2float(__ushort_as_half(soa_ld_cs_u16(&tile->d_10[lane])));
++                const int b10 = 10 * T_LANES + lc;
++#pragma unroll
++                for (int t = 0; t < B_CAP; ++t) {
++                    if (t < n_tok) acc[t] += soa_dp4a_batch_one(q_cur, d10, smem, t, b10);
++                }
++            }
++            __syncthreads();
++        }
++        if (rt < n_r_tiles) {
++#pragma unroll
++            for (int t = 0; t < B_CAP; ++t) {
++                if (t < n_tok) {
++                    const float v = soa_subwarp_sum<T_LANES>(acc[t]);
++                    if (lc == 0) Y[(size_t)t * dst_row_stride_f + rt * R_PER_WARP + lr] = v;
++                }
++            }
++        }
++    }
++#else
++    GGML_UNUSED(W); GGML_UNUSED(X_q8); GGML_UNUSED(Y); GGML_UNUSED(n_r_tiles); GGML_UNUSED(n_k_tiles);
++    GGML_UNUSED(n_tok); GGML_UNUSED(q8_row_stride_blks); GGML_UNUSED(dst_row_stride_f);
++#endif
++}
++
++template <int T_LANES, int B_CAP>
++__launch_bounds__(256, (B_CAP <= 4) ? 3 : 2)
++static __global__ void k_soa128_batch_t8(
++        const G4Soa128Tile8 * __restrict__ W,
++        const block_q8_1 * __restrict__ X_q8,
++        float * __restrict__ Y,
++        int n_r_tiles, int n_k_tiles,
++        int n_tok, int q8_row_stride_blks, int dst_row_stride_f) {
++#if ORION_SOA128_DEVICE_ENABLED
++    constexpr int BLKS_PER_TILE = 8 * T_LANES;
++    constexpr int R_PER_WARP    = 32 / T_LANES;
++    __shared__ SoaQ8BatchSmem<B_CAP, BLKS_PER_TILE> smem;
++
++    const int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
++    const int lr = lane / T_LANES, lc = lane & (T_LANES - 1);
++
++    if (n_k_tiles == 1) {
++        for (int idx = tid; idx < n_tok * BLKS_PER_TILE; idx += 256) {
++            const int t   = idx / BLKS_PER_TILE;
++            const int blk = idx - t * BLKS_PER_TILE;
++            const uint32_t * sp = reinterpret_cast<const uint32_t *>(
++                X_q8 + (size_t)t * q8_row_stride_blks + blk);
++            smem.ds[t][blk]    = __ldg(sp + 0);
++            smem.qs[t][blk][0] = make_int4((int)__ldg(sp+1),(int)__ldg(sp+2),(int)__ldg(sp+3),(int)__ldg(sp+4));
++            smem.qs[t][blk][1] = make_int4((int)__ldg(sp+5),(int)__ldg(sp+6),(int)__ldg(sp+7),(int)__ldg(sp+8));
++        }
++        __syncthreads();
++        for (int rt = blockIdx.x * 8 + wid; rt < n_r_tiles; rt += gridDim.x * 8) {
++            float acc[B_CAP];
++#pragma unroll
++            for (int t = 0; t < B_CAP; ++t) acc[t] = 0.0f;
++            const G4Soa128Tile8 * tile = W + rt;
++            uint4    q_cur = soa_ld_cs_u4(&tile->qs[0][lane]);
++            uint32_t dp    = soa_ld_cs_u32(&tile->d_pair[0][lane]);
++#pragma unroll 1
++            for (int pair = 0; pair < 4; ++pair) {
++                const uint4 q_nxt = soa_ld_cs_u4(&tile->qs[pair * 2 + 1][lane]);
++                half2 hd; memcpy(&hd, &dp, 4); const float2 fd = __half22float2(hd);
++                const int b0 = (pair * 2) * T_LANES + lc;
++#pragma unroll
++                for (int t = 0; t < B_CAP; ++t) {
++                    if (t < n_tok) acc[t] += soa_dp4a_batch_one(q_cur, fd.x, smem, t, b0);
++                }
++                if (pair < 3) {
++                    q_cur = soa_ld_cs_u4(&tile->qs[pair * 2 + 2][lane]);
++                    dp    = soa_ld_cs_u32(&tile->d_pair[pair + 1][lane]);
++                }
++                const int b1 = b0 + T_LANES;
++#pragma unroll
++                for (int t = 0; t < B_CAP; ++t) {
++                    if (t < n_tok) acc[t] += soa_dp4a_batch_one(q_nxt, fd.y, smem, t, b1);
++                }
++            }
++#pragma unroll
++            for (int t = 0; t < B_CAP; ++t) {
++                if (t < n_tok) {
++                    const float v = soa_subwarp_sum<T_LANES>(acc[t]);
++                    if (lc == 0) Y[(size_t)t * dst_row_stride_f + rt * R_PER_WARP + lr] = v;
++                }
++            }
++        }
++        return;
++    }
++
++    for (int rt_base = blockIdx.x * 8; rt_base < n_r_tiles; rt_base += gridDim.x * 8) {
++        const int rt = rt_base + wid;
++        float acc[B_CAP];
++#pragma unroll
++        for (int t = 0; t < B_CAP; ++t) acc[t] = 0.0f;
++
++        for (int kt = 0; kt < n_k_tiles; ++kt) {
++            for (int idx = tid; idx < n_tok * BLKS_PER_TILE; idx += 256) {
++                const int t   = idx / BLKS_PER_TILE;
++                const int blk = idx - t * BLKS_PER_TILE;
++                const uint32_t * sp = reinterpret_cast<const uint32_t *>(
++                    X_q8 + (size_t)t * q8_row_stride_blks + kt * BLKS_PER_TILE + blk);
++                smem.ds[t][blk]    = __ldg(sp + 0);
++                smem.qs[t][blk][0] = make_int4((int)__ldg(sp+1),(int)__ldg(sp+2),(int)__ldg(sp+3),(int)__ldg(sp+4));
++                smem.qs[t][blk][1] = make_int4((int)__ldg(sp+5),(int)__ldg(sp+6),(int)__ldg(sp+7),(int)__ldg(sp+8));
++            }
++            __syncthreads();
++
++            if (rt < n_r_tiles) {
++                const G4Soa128Tile8 * tile = W + (size_t)rt * n_k_tiles + kt;
++                uint4    q_cur = soa_ld_cs_u4(&tile->qs[0][lane]);
++                uint32_t dp    = soa_ld_cs_u32(&tile->d_pair[0][lane]);
++#pragma unroll 1
++                for (int pair = 0; pair < 4; ++pair) {
++                    const uint4 q_nxt = soa_ld_cs_u4(&tile->qs[pair * 2 + 1][lane]);
++                    half2 hd; memcpy(&hd, &dp, 4); const float2 fd = __half22float2(hd);
++                    const int b0 = (pair * 2) * T_LANES + lc;
++#pragma unroll
++                    for (int t = 0; t < B_CAP; ++t) {
++                        if (t < n_tok) acc[t] += soa_dp4a_batch_one(q_cur, fd.x, smem, t, b0);
++                    }
++                    if (pair < 3) {
++                        q_cur = soa_ld_cs_u4(&tile->qs[pair * 2 + 2][lane]);
++                        dp    = soa_ld_cs_u32(&tile->d_pair[pair + 1][lane]);
++                    }
++                    const int b1 = b0 + T_LANES;
++#pragma unroll
++                    for (int t = 0; t < B_CAP; ++t) {
++                        if (t < n_tok) acc[t] += soa_dp4a_batch_one(q_nxt, fd.y, smem, t, b1);
++                    }
++                }
++            }
++            __syncthreads();
++        }
++        if (rt < n_r_tiles) {
++#pragma unroll
++            for (int t = 0; t < B_CAP; ++t) {
++                if (t < n_tok) {
++                    const float v = soa_subwarp_sum<T_LANES>(acc[t]);
++                    if (lc == 0) Y[(size_t)t * dst_row_stride_f + rt * R_PER_WARP + lr] = v;
++                }
++            }
++        }
++    }
++#else
++    GGML_UNUSED(W); GGML_UNUSED(X_q8); GGML_UNUSED(Y); GGML_UNUSED(n_r_tiles); GGML_UNUSED(n_k_tiles);
++    GGML_UNUSED(n_tok); GGML_UNUSED(q8_row_stride_blks); GGML_UNUSED(dst_row_stride_f);
++#endif
++}
++
++// ============================================================================
++// 6. Graph-Safe MoE MUL_MAT_ID (B = 1..12, arbitrary n_expert_used & strides!)
++//    Grid: (ceil(n_r_tiles / 8), n_expert_used, n_tok) -> 0 stream syncs!
++// ============================================================================
++template <int T_LANES>
++__launch_bounds__(256, 6)
++static __global__ void k_soa128_mmid_t11(
++        const G4Soa128Tile11 * __restrict__ W,
++        const block_q8_1 * __restrict__ X_q8,
++        const char * __restrict__ ids_ptr,
++        float * __restrict__ Y,
++        int n_r_tiles, int n_k_tiles,
++        size_t slice_tiles,
++        int ne11, int q8_s1_blks, int q8_s2_blks,
++        size_t ids_nb0, size_t ids_nb1,
++        size_t dst_s1_f, size_t dst_s2_f) {
++#if ORION_SOA128_DEVICE_ENABLED
++    constexpr int BLKS_PER_TILE = 11 * T_LANES;
++    constexpr int R_PER_WARP    = 32 / T_LANES;
++    __shared__ SoaQ8Smem88 smem;
++    __shared__ int32_t s_eid;
++
++    const int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
++    const int iex = blockIdx.y, itok = blockIdx.z;
++    const int rt  = blockIdx.x * 8 + wid;
++    const int lr  = lane / T_LANES, lc = lane & (T_LANES - 1);
++
++    if (tid == 0) {
++        s_eid = *reinterpret_cast<const int32_t *>(ids_ptr + (size_t)itok * ids_nb1 + (size_t)iex * ids_nb0);
++    }
++    const int i11 = iex % ne11;
++    const block_q8_1 * x_row = X_q8 + (size_t)itok * q8_s2_blks + (size_t)i11 * q8_s1_blks;
++
++    float acc = 0.0f;
++    for (int kt = 0; kt < n_k_tiles; ++kt) {
++        soa_load_q8_ldg(x_row + kt * BLKS_PER_TILE, smem, BLKS_PER_TILE);
++        __syncthreads();
++        if (rt < n_r_tiles) {
++            const G4Soa128Tile11 * base = W + (size_t)s_eid * slice_tiles;
++            acc += soa_dot11<T_LANES>(base + (size_t)rt * n_k_tiles + kt, smem, lane);
++        }
++        if (n_k_tiles > 1) __syncthreads();
++    }
++    if (rt < n_r_tiles) {
++        acc = soa_subwarp_sum<T_LANES>(acc);
++        if (lc == 0) {
++            Y[(size_t)itok * dst_s2_f + (size_t)iex * dst_s1_f + rt * R_PER_WARP + lr] = acc;
++        }
++    }
++#else
++    GGML_UNUSED(W); GGML_UNUSED(X_q8); GGML_UNUSED(ids_ptr); GGML_UNUSED(Y);
++    GGML_UNUSED(n_r_tiles); GGML_UNUSED(n_k_tiles); GGML_UNUSED(slice_tiles);
++    GGML_UNUSED(ne11); GGML_UNUSED(q8_s1_blks); GGML_UNUSED(q8_s2_blks);
++    GGML_UNUSED(ids_nb0); GGML_UNUSED(ids_nb1); GGML_UNUSED(dst_s1_f); GGML_UNUSED(dst_s2_f);
++#endif
++}
++
++template <int T_LANES>
++__launch_bounds__(256, 6)
++static __global__ void k_soa128_mmid_t8(
++        const G4Soa128Tile8 * __restrict__ W,
++        const block_q8_1 * __restrict__ X_q8,
++        const char * __restrict__ ids_ptr,
++        float * __restrict__ Y,
++        int n_r_tiles, int n_k_tiles,
++        size_t slice_tiles,
++        int ne11, int q8_s1_blks, int q8_s2_blks,
++        size_t ids_nb0, size_t ids_nb1,
++        size_t dst_s1_f, size_t dst_s2_f) {
++#if ORION_SOA128_DEVICE_ENABLED
++    constexpr int BLKS_PER_TILE = 8 * T_LANES;
++    constexpr int R_PER_WARP    = 32 / T_LANES;
++    __shared__ SoaQ8Smem64 smem;
++    __shared__ int32_t s_eid;
++
++    const int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
++    const int iex = blockIdx.y, itok = blockIdx.z;
++    const int rt  = blockIdx.x * 8 + wid;
++    const int lr  = lane / T_LANES, lc = lane & (T_LANES - 1);
++
++    if (tid == 0) {
++        s_eid = *reinterpret_cast<const int32_t *>(ids_ptr + (size_t)itok * ids_nb1 + (size_t)iex * ids_nb0);
++    }
++    const int i11 = iex % ne11;
++    const block_q8_1 * x_row = X_q8 + (size_t)itok * q8_s2_blks + (size_t)i11 * q8_s1_blks;
++
++    float acc = 0.0f;
++    for (int kt = 0; kt < n_k_tiles; ++kt) {
++        soa_load_q8_ldg(x_row + kt * BLKS_PER_TILE, smem, BLKS_PER_TILE);
++        __syncthreads();
++        if (rt < n_r_tiles) {
++            const G4Soa128Tile8 * base = W + (size_t)s_eid * slice_tiles;
++            acc += soa_dot8<T_LANES>(base + (size_t)rt * n_k_tiles + kt, smem, lane);
++        }
++        if (n_k_tiles > 1) __syncthreads();
++    }
++    if (rt < n_r_tiles) {
++        acc = soa_subwarp_sum<T_LANES>(acc);
++        if (lc == 0) {
++            Y[(size_t)itok * dst_s2_f + (size_t)iex * dst_s1_f + rt * R_PER_WARP + lr] = acc;
++        }
++    }
++#else
++    GGML_UNUSED(W); GGML_UNUSED(X_q8); GGML_UNUSED(ids_ptr); GGML_UNUSED(Y);
++    GGML_UNUSED(n_r_tiles); GGML_UNUSED(n_k_tiles); GGML_UNUSED(slice_tiles);
++    GGML_UNUSED(ne11); GGML_UNUSED(q8_s1_blks); GGML_UNUSED(q8_s2_blks);
++    GGML_UNUSED(ids_nb0); GGML_UNUSED(ids_nb1); GGML_UNUSED(dst_s1_f); GGML_UNUSED(dst_s2_f);
++#endif
++}
++
++// Expert-grouped graph-safe MoE MUL_MAT_ID (B = 2..24, n_pairs <= 256, n_experts <= 512):
++// Groups all (itok, iex) pairs sharing an expert so each active expert weight is read ONCE!
++static __global__ void k_soa128_mmid_group(
++        const char * __restrict__ ids_ptr,
++        int n_exp_used, int n_tok, int n_experts,
++        size_t ids_nb0, size_t ids_nb1,
++        int32_t * __restrict__ grp_eid,
++        int32_t * __restrict__ grp_cnt,
++        int16_t * __restrict__ grp_tok,
++        int16_t * __restrict__ grp_iex) {
++#if ORION_SOA128_DEVICE_ENABLED
++    __shared__ int16_t s_slot[512];
++    __shared__ int32_t s_eid[256];
++    const int tid = threadIdx.x;
++    const int n_pairs = n_exp_used * n_tok;
++    for (int i = tid; i < n_experts; i += 128) s_slot[i] = -1;
++    for (int p = tid; p < n_pairs; p += 128) {
++        const int itok = p / n_exp_used;
++        const int iex  = p - itok * n_exp_used;
++        s_eid[p] = *reinterpret_cast<const int32_t *>(ids_ptr + (size_t)itok * ids_nb1 + (size_t)iex * ids_nb0);
++    }
++    __syncthreads();
++    if (tid == 0) {
++        int n_grp = 0;
++        for (int p = 0; p < n_pairs; ++p) {
++            const int eid  = s_eid[p];
++            const int itok = p / n_exp_used;
++            const int iex  = p - itok * n_exp_used;
++            int g = (eid >= 0 && eid < n_experts) ? (int)s_slot[eid] : -1;
++            if (g < 0 || grp_cnt[g] >= 16) {
++                g = n_grp++;
++                grp_eid[g] = eid;
++                grp_cnt[g] = 0;
++                if (eid >= 0 && eid < n_experts) s_slot[eid] = (int16_t)g;
++            }
++            const int c = grp_cnt[g]++;
++            grp_tok[g * 16 + c] = (int16_t)itok;
++            grp_iex[g * 16 + c] = (int16_t)iex;
++        }
++        for (int g = n_grp; g < n_pairs; ++g) {
++            grp_eid[g] = -1;
++            grp_cnt[g] = 0;
++        }
++    }
++#else
++    GGML_UNUSED(ids_ptr); GGML_UNUSED(n_exp_used); GGML_UNUSED(n_tok); GGML_UNUSED(n_experts);
++    GGML_UNUSED(ids_nb0); GGML_UNUSED(ids_nb1);
++    GGML_UNUSED(grp_eid); GGML_UNUSED(grp_cnt); GGML_UNUSED(grp_tok); GGML_UNUSED(grp_iex);
++#endif
++}
++
++template <int T_LANES>
++__launch_bounds__(256, 3)
++static __global__ void k_soa128_mmid_grouped_t11(
++        const G4Soa128Tile11 * __restrict__ W,
++        const block_q8_1 * __restrict__ X_q8,
++        const int32_t * __restrict__ grp_eid,
++        const int32_t * __restrict__ grp_cnt,
++        const int16_t * __restrict__ grp_tok,
++        const int16_t * __restrict__ grp_iex,
++        float * __restrict__ Y,
++        int n_r_tiles, int n_k_tiles,
++        size_t slice_tiles,
++        int ne11, int q8_s1_blks, int q8_s2_blks,
++        size_t dst_s1_f, size_t dst_s2_f) {
++#if ORION_SOA128_DEVICE_ENABLED
++    constexpr int BLKS_PER_TILE = 11 * T_LANES;
++    constexpr int R_PER_WARP    = 32 / T_LANES;
++    __shared__ SoaQ8BatchSmem<4, BLKS_PER_TILE> smem;
++    __shared__ int32_t s_eid, s_cnt;
++    __shared__ int16_t s_tok[16], s_iex[16];
++
++    const int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
++    const int g = blockIdx.y;
++    if (tid == 0) {
++        s_eid = grp_eid[g];
++        s_cnt = grp_cnt[g];
++    }
++    __syncthreads();
++    const int eid = s_eid, cnt = s_cnt;
++    if (eid < 0 || cnt <= 0) return;
++    if (tid < cnt) {
++        s_tok[tid] = grp_tok[g * 16 + tid];
++        s_iex[tid] = grp_iex[g * 16 + tid];
++    }
++    __syncthreads();
++
++    const int rt = blockIdx.x * 8 + wid;
++    const int lr = lane / T_LANES, lc = lane & (T_LANES - 1);
++    const G4Soa128Tile11 * base = W + (size_t)eid * slice_tiles;
++
++    for (int c0 = 0; c0 < cnt; c0 += 4) {
++        const int nc = (cnt - c0 < 4) ? (cnt - c0) : 4;
++        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
++        for (int kt = 0; kt < n_k_tiles; ++kt) {
++            for (int idx = tid; idx < nc * BLKS_PER_TILE; idx += 256) {
++                const int c   = idx / BLKS_PER_TILE;
++                const int blk = idx - c * BLKS_PER_TILE;
++                const int itok = (int)s_tok[c0 + c];
++                const int i11  = (int)s_iex[c0 + c] % ne11;
++                const uint32_t * sp = reinterpret_cast<const uint32_t *>(
++                    X_q8 + (size_t)itok * q8_s2_blks + (size_t)i11 * q8_s1_blks + kt * BLKS_PER_TILE + blk);
++                smem.ds[c][blk]    = __ldg(sp + 0);
++                smem.qs[c][blk][0] = make_int4((int)__ldg(sp+1),(int)__ldg(sp+2),(int)__ldg(sp+3),(int)__ldg(sp+4));
++                smem.qs[c][blk][1] = make_int4((int)__ldg(sp+5),(int)__ldg(sp+6),(int)__ldg(sp+7),(int)__ldg(sp+8));
++            }
++            __syncthreads();
++            if (rt < n_r_tiles) {
++                const G4Soa128Tile11 * tile = base + (size_t)rt * n_k_tiles + kt;
++                uint4    q_cur = soa_ld_cs_u4(&tile->qs[0][lane]);
++                uint32_t dp    = soa_ld_cs_u32(&tile->d_pair[0][lane]);
++#pragma unroll 1
++                for (int pair = 0; pair < 5; ++pair) {
++                    const uint4 q_nxt = soa_ld_cs_u4(&tile->qs[pair * 2 + 1][lane]);
++                    half2 hd; memcpy(&hd, &dp, 4); const float2 fd = __half22float2(hd);
++                    const int b0 = (pair * 2) * T_LANES + lc;
++                    a0 += soa_dp4a_batch_one(q_cur, fd.x, smem, 0, b0);
++                    if (nc >= 2) a1 += soa_dp4a_batch_one(q_cur, fd.x, smem, 1, b0);
++                    if (nc >= 3) a2 += soa_dp4a_batch_one(q_cur, fd.x, smem, 2, b0);
++                    if (nc >= 4) a3 += soa_dp4a_batch_one(q_cur, fd.x, smem, 3, b0);
++                    q_cur = soa_ld_cs_u4(&tile->qs[pair * 2 + 2][lane]);
++                    if (pair < 4) dp = soa_ld_cs_u32(&tile->d_pair[pair + 1][lane]);
++                    const int b1 = b0 + T_LANES;
++                    a0 += soa_dp4a_batch_one(q_nxt, fd.y, smem, 0, b1);
++                    if (nc >= 2) a1 += soa_dp4a_batch_one(q_nxt, fd.y, smem, 1, b1);
++                    if (nc >= 3) a2 += soa_dp4a_batch_one(q_nxt, fd.y, smem, 2, b1);
++                    if (nc >= 4) a3 += soa_dp4a_batch_one(q_nxt, fd.y, smem, 3, b1);
++                }
++                const float d10 = __half2float(__ushort_as_half(soa_ld_cs_u16(&tile->d_10[lane])));
++                const int b10 = 10 * T_LANES + lc;
++                a0 += soa_dp4a_batch_one(q_cur, d10, smem, 0, b10);
++                if (nc >= 2) a1 += soa_dp4a_batch_one(q_cur, d10, smem, 1, b10);
++                if (nc >= 3) a2 += soa_dp4a_batch_one(q_cur, d10, smem, 2, b10);
++                if (nc >= 4) a3 += soa_dp4a_batch_one(q_cur, d10, smem, 3, b10);
++            }
++            __syncthreads();
++        }
++        if (rt < n_r_tiles) {
++            const int row = rt * R_PER_WARP + lr;
++            a0 = soa_subwarp_sum<T_LANES>(a0);
++            if (lc == 0) Y[(size_t)s_tok[c0 + 0] * dst_s2_f + (size_t)s_iex[c0 + 0] * dst_s1_f + row] = a0;
++            if (nc >= 2) {
++                a1 = soa_subwarp_sum<T_LANES>(a1);
++                if (lc == 0) Y[(size_t)s_tok[c0 + 1] * dst_s2_f + (size_t)s_iex[c0 + 1] * dst_s1_f + row] = a1;
++            }
++            if (nc >= 3) {
++                a2 = soa_subwarp_sum<T_LANES>(a2);
++                if (lc == 0) Y[(size_t)s_tok[c0 + 2] * dst_s2_f + (size_t)s_iex[c0 + 2] * dst_s1_f + row] = a2;
++            }
++            if (nc >= 4) {
++                a3 = soa_subwarp_sum<T_LANES>(a3);
++                if (lc == 0) Y[(size_t)s_tok[c0 + 3] * dst_s2_f + (size_t)s_iex[c0 + 3] * dst_s1_f + row] = a3;
++            }
++        }
++    }
++#else
++    GGML_UNUSED(W); GGML_UNUSED(X_q8); GGML_UNUSED(grp_eid); GGML_UNUSED(grp_cnt);
++    GGML_UNUSED(grp_tok); GGML_UNUSED(grp_iex); GGML_UNUSED(Y);
++    GGML_UNUSED(n_r_tiles); GGML_UNUSED(n_k_tiles); GGML_UNUSED(slice_tiles);
++    GGML_UNUSED(ne11); GGML_UNUSED(q8_s1_blks); GGML_UNUSED(q8_s2_blks);
++    GGML_UNUSED(dst_s1_f); GGML_UNUSED(dst_s2_f);
++#endif
++}
++
++template <int T_LANES>
++__launch_bounds__(256, 3)
++static __global__ void k_soa128_mmid_grouped_t8(
++        const G4Soa128Tile8 * __restrict__ W,
++        const block_q8_1 * __restrict__ X_q8,
++        const int32_t * __restrict__ grp_eid,
++        const int32_t * __restrict__ grp_cnt,
++        const int16_t * __restrict__ grp_tok,
++        const int16_t * __restrict__ grp_iex,
++        float * __restrict__ Y,
++        int n_r_tiles, int n_k_tiles,
++        size_t slice_tiles,
++        int ne11, int q8_s1_blks, int q8_s2_blks,
++        size_t dst_s1_f, size_t dst_s2_f) {
++#if ORION_SOA128_DEVICE_ENABLED
++    constexpr int BLKS_PER_TILE = 8 * T_LANES;
++    constexpr int R_PER_WARP    = 32 / T_LANES;
++    __shared__ SoaQ8BatchSmem<4, BLKS_PER_TILE> smem;
++    __shared__ int32_t s_eid, s_cnt;
++    __shared__ int16_t s_tok[16], s_iex[16];
++
++    const int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
++    const int g = blockIdx.y;
++    if (tid == 0) {
++        s_eid = grp_eid[g];
++        s_cnt = grp_cnt[g];
++    }
++    __syncthreads();
++    const int eid = s_eid, cnt = s_cnt;
++    if (eid < 0 || cnt <= 0) return;
++    if (tid < cnt) {
++        s_tok[tid] = grp_tok[g * 16 + tid];
++        s_iex[tid] = grp_iex[g * 16 + tid];
++    }
++    __syncthreads();
++
++    const int rt = blockIdx.x * 8 + wid;
++    const int lr = lane / T_LANES, lc = lane & (T_LANES - 1);
++    const G4Soa128Tile8 * base = W + (size_t)eid * slice_tiles;
++
++    for (int c0 = 0; c0 < cnt; c0 += 4) {
++        const int nc = (cnt - c0 < 4) ? (cnt - c0) : 4;
++        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
++        for (int kt = 0; kt < n_k_tiles; ++kt) {
++            for (int idx = tid; idx < nc * BLKS_PER_TILE; idx += 256) {
++                const int c   = idx / BLKS_PER_TILE;
++                const int blk = idx - c * BLKS_PER_TILE;
++                const int itok = (int)s_tok[c0 + c];
++                const int i11  = (int)s_iex[c0 + c] % ne11;
++                const uint32_t * sp = reinterpret_cast<const uint32_t *>(
++                    X_q8 + (size_t)itok * q8_s2_blks + (size_t)i11 * q8_s1_blks + kt * BLKS_PER_TILE + blk);
++                smem.ds[c][blk]    = __ldg(sp + 0);
++                smem.qs[c][blk][0] = make_int4((int)__ldg(sp+1),(int)__ldg(sp+2),(int)__ldg(sp+3),(int)__ldg(sp+4));
++                smem.qs[c][blk][1] = make_int4((int)__ldg(sp+5),(int)__ldg(sp+6),(int)__ldg(sp+7),(int)__ldg(sp+8));
++            }
++            __syncthreads();
++            if (rt < n_r_tiles) {
++                const G4Soa128Tile8 * tile = base + (size_t)rt * n_k_tiles + kt;
++                uint4    q_cur = soa_ld_cs_u4(&tile->qs[0][lane]);
++                uint32_t dp    = soa_ld_cs_u32(&tile->d_pair[0][lane]);
++#pragma unroll 1
++                for (int pair = 0; pair < 4; ++pair) {
++                    const uint4 q_nxt = soa_ld_cs_u4(&tile->qs[pair * 2 + 1][lane]);
++                    half2 hd; memcpy(&hd, &dp, 4); const float2 fd = __half22float2(hd);
++                    const int b0 = (pair * 2) * T_LANES + lc;
++                    a0 += soa_dp4a_batch_one(q_cur, fd.x, smem, 0, b0);
++                    if (nc >= 2) a1 += soa_dp4a_batch_one(q_cur, fd.x, smem, 1, b0);
++                    if (nc >= 3) a2 += soa_dp4a_batch_one(q_cur, fd.x, smem, 2, b0);
++                    if (nc >= 4) a3 += soa_dp4a_batch_one(q_cur, fd.x, smem, 3, b0);
++                    if (pair < 3) {
++                        q_cur = soa_ld_cs_u4(&tile->qs[pair * 2 + 2][lane]);
++                        dp    = soa_ld_cs_u32(&tile->d_pair[pair + 1][lane]);
++                    }
++                    const int b1 = b0 + T_LANES;
++                    a0 += soa_dp4a_batch_one(q_nxt, fd.y, smem, 0, b1);
++                    if (nc >= 2) a1 += soa_dp4a_batch_one(q_nxt, fd.y, smem, 1, b1);
++                    if (nc >= 3) a2 += soa_dp4a_batch_one(q_nxt, fd.y, smem, 2, b1);
++                    if (nc >= 4) a3 += soa_dp4a_batch_one(q_nxt, fd.y, smem, 3, b1);
++                }
++            }
++            __syncthreads();
++        }
++        if (rt < n_r_tiles) {
++            const int row = rt * R_PER_WARP + lr;
++            a0 = soa_subwarp_sum<T_LANES>(a0);
++            if (lc == 0) Y[(size_t)s_tok[c0 + 0] * dst_s2_f + (size_t)s_iex[c0 + 0] * dst_s1_f + row] = a0;
++            if (nc >= 2) {
++                a1 = soa_subwarp_sum<T_LANES>(a1);
++                if (lc == 0) Y[(size_t)s_tok[c0 + 1] * dst_s2_f + (size_t)s_iex[c0 + 1] * dst_s1_f + row] = a1;
++            }
++            if (nc >= 3) {
++                a2 = soa_subwarp_sum<T_LANES>(a2);
++                if (lc == 0) Y[(size_t)s_tok[c0 + 2] * dst_s2_f + (size_t)s_iex[c0 + 2] * dst_s1_f + row] = a2;
++            }
++            if (nc >= 4) {
++                a3 = soa_subwarp_sum<T_LANES>(a3);
++                if (lc == 0) Y[(size_t)s_tok[c0 + 3] * dst_s2_f + (size_t)s_iex[c0 + 3] * dst_s1_f + row] = a3;
++            }
++        }
++    }
++#else
++    GGML_UNUSED(W); GGML_UNUSED(X_q8); GGML_UNUSED(grp_eid); GGML_UNUSED(grp_cnt);
++    GGML_UNUSED(grp_tok); GGML_UNUSED(grp_iex); GGML_UNUSED(Y);
++    GGML_UNUSED(n_r_tiles); GGML_UNUSED(n_k_tiles); GGML_UNUSED(slice_tiles);
++    GGML_UNUSED(ne11); GGML_UNUSED(q8_s1_blks); GGML_UNUSED(q8_s2_blks);
++    GGML_UNUSED(dst_s1_f); GGML_UNUSED(dst_s2_f);
++#endif
++}
++
++// ============================================================================
++// 7. Fused Q+K+(V) Projection for B=1 (1 Q8_1 SMEM load shared across 2-3 mats!)
++// ============================================================================
++template <int T_LANES>
++__launch_bounds__(256, 6)
++static __global__ void k_soa128_qkv_t11_b1(
++        const block_q8_1 * __restrict__ X_q8,
++        const G4Soa128Tile11 * __restrict__ W0, float * __restrict__ D0, int rt0,
++        const G4Soa128Tile11 * __restrict__ W1, float * __restrict__ D1, int rt1,
++        const G4Soa128Tile11 * __restrict__ W2, float * __restrict__ D2, int rt2) {
++#if ORION_SOA128_DEVICE_ENABLED
++    constexpr int BLKS_PER_TILE = 11 * T_LANES;
++    constexpr int R_PER_WARP    = 32 / T_LANES;
++    __shared__ SoaQ8Smem88 smem;
++    soa_load_q8_ldg(X_q8, smem, BLKS_PER_TILE);
++    __syncthreads();
++    const int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
++    const int gw = blockIdx.x * 8 + wid;
++    const int lr = lane / T_LANES, lc = lane & (T_LANES - 1);
++    const G4Soa128Tile11 * wp = nullptr;
++    float * dp = nullptr;
++    int rt = 0;
++    if (gw < rt0) {
++        wp = W0; dp = D0; rt = gw;
++    } else if (gw < rt0 + rt1) {
++        wp = W1; dp = D1; rt = gw - rt0;
++    } else if (gw < rt0 + rt1 + rt2) {
++        wp = W2; dp = D2; rt = gw - rt0 - rt1;
++    } else {
++        return;
++    }
++    const float acc = soa_subwarp_sum<T_LANES>(soa_dot11<T_LANES>(wp + rt, smem, lane));
++    if (lc == 0) dp[rt * R_PER_WARP + lr] = acc;
++#else
++    GGML_UNUSED(X_q8); GGML_UNUSED(W0); GGML_UNUSED(D0); GGML_UNUSED(rt0);
++    GGML_UNUSED(W1); GGML_UNUSED(D1); GGML_UNUSED(rt1);
++    GGML_UNUSED(W2); GGML_UNUSED(D2); GGML_UNUSED(rt2);
++#endif
++}
++
++template <int T_LANES>
++__launch_bounds__(256, 6)
++static __global__ void k_soa128_qkv_t8_b1(
++        const block_q8_1 * __restrict__ X_q8,
++        const G4Soa128Tile8 * __restrict__ W0, float * __restrict__ D0, int rt0,
++        const G4Soa128Tile8 * __restrict__ W1, float * __restrict__ D1, int rt1,
++        const G4Soa128Tile8 * __restrict__ W2, float * __restrict__ D2, int rt2,
++        int n_k_tiles) {
++#if ORION_SOA128_DEVICE_ENABLED
++    constexpr int BLKS_PER_TILE = 8 * T_LANES;
++    constexpr int R_PER_WARP    = 32 / T_LANES;
++    __shared__ SoaQ8Smem64 smem;
++    const int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
++    const int gw = blockIdx.x * 8 + wid;
++    const int lr = lane / T_LANES, lc = lane & (T_LANES - 1);
++    const G4Soa128Tile8 * wp = nullptr;
++    float * dp = nullptr;
++    int rt = 0;
++    if (gw < rt0) {
++        wp = W0; dp = D0; rt = gw;
++    } else if (gw < rt0 + rt1) {
++        wp = W1; dp = D1; rt = gw - rt0;
++    } else if (gw < rt0 + rt1 + rt2) {
++        wp = W2; dp = D2; rt = gw - rt0 - rt1;
++    }
++    float acc = 0.0f;
++    for (int kt = 0; kt < n_k_tiles; ++kt) {
++        soa_load_q8_ldg(X_q8 + kt * BLKS_PER_TILE, smem, BLKS_PER_TILE);
++        __syncthreads();
++        if (wp != nullptr) {
++            acc += soa_dot8<T_LANES>(wp + (size_t)rt * n_k_tiles + kt, smem, lane);
++        }
++        if (n_k_tiles > 1) __syncthreads();
++    }
++    if (wp != nullptr) {
++        acc = soa_subwarp_sum<T_LANES>(acc);
++        if (lc == 0) dp[rt * R_PER_WARP + lr] = acc;
++    }
++#else
++    GGML_UNUSED(X_q8); GGML_UNUSED(W0); GGML_UNUSED(D0); GGML_UNUSED(rt0);
++    GGML_UNUSED(W1); GGML_UNUSED(D1); GGML_UNUSED(rt1);
++    GGML_UNUSED(W2); GGML_UNUSED(D2); GGML_UNUSED(rt2); GGML_UNUSED(n_k_tiles);
++#endif
++}
++
++// ============================================================================
++// Host Registry & Dispatch Logic
++// ============================================================================
++struct Soa128Entry {
++    const uint8_t * base;
++    size_t          nbytes;
++    size_t          slice_bytes;
++    G4Soa128Kind    kind;
++    int             t_lanes;
++    int             n_k_tiles;
++    int             n_r_tiles;
++    int             n_slices;
++    int             k_blks;
++    int             n_rows;
++};
++
++struct Soa128ArgmaxScratch {
++    float        * blk_max_v = nullptr;
++    int32_t      * blk_max_i = nullptr;
++    unsigned int * done_cnt  = nullptr;
++    int            max_grid  = 0;
++};
++
++static std::mutex g_soa128_mtx;
++static std::vector<Soa128Entry> g_soa128_entries;
++static Soa128ArgmaxScratch g_soa128_amx[GGML_CUDA_MAX_DEVICES];
++
++static bool soa128_env_disabled() {
++    static const bool dis = []() {
++        const char * e = std::getenv("ORION_DISABLE_SOA128");
++        return e != nullptr && e[0] != '\0' && e[0] != '0';
++    }();
++    return dis;
++}
++
++static bool soa128_full_scope_enabled() {
++    static const bool full = []() {
++        const char * e = std::getenv("ORION_SOA128_FULL");
++        return e != nullptr && e[0] != '\0' && e[0] != '0';
++    }();
++    return full;
++}
++
++static bool soa128_classify(int64_t ne0, int64_t ne1, int64_t ne2, G4Soa128Kind & kind, int & t_lanes, int & n_k_tiles) {
++    if (ne0 <= 0 || (ne0 % QK4_0) != 0 || ne1 < 256) {
++        return false;
++    }
++    const int k_blks = (int)(ne0 / QK4_0);
++    // Smart default scope:
++    //  1) All Gemma-4-26B Tile11 weights (k_blks in {88, 66, 22}) + Wo (k_blks in {64, 128}, ne1 == 2816)
++    //     -> activates Stage-1 V11 + SoA-128 QKV/Wo + Monotonic lm_head (+8 t/s on F16 & +5 t/s on Q8_0 KV!)
++    //  2) Giant lm_head / tied token_embd Q4_0 matrices (ne1 >= 32768, 2D) across all models
++    //     (Gemma-4-26B, E2B, E4B, LFM2.5-24B) without breaking E2B/E4B/LFM2.5 AoS FFN/MoE fusions!
++    // Set ORION_SOA128_FULL=1 to also repack all remaining Tile8 FFN/MoE weights.
++    const bool is_g4_26b_tile11 = (k_blks == 88 || k_blks == 66 || k_blks == 22);
++    const bool is_g4_26b_wo     = ((k_blks == 64 || k_blks == 128) && ne1 == 2816 && ne2 == 1);
++    const bool is_large_lmhead  = (ne1 >= 32768 && ne2 == 1);
++    if (!soa128_full_scope_enabled() && !is_g4_26b_tile11 && !is_g4_26b_wo && !is_large_lmhead) {
++        return false;
++    }
++    if (k_blks == 88 && (ne1 % 4) == 0) {
++        kind = G4_SOA128_T11_T8; t_lanes = 8; n_k_tiles = 1; return true;
++    }
++    if ((k_blks == 22 || k_blks == 66) && (ne1 % 16) == 0) {
++        kind = G4_SOA128_T11_T2; t_lanes = 2; n_k_tiles = k_blks / 22; return true;
++    }
++    if ((k_blks % 64) == 0 && k_blks <= 384 && (ne1 % 4) == 0) {
++        kind = G4_SOA128_T8_T8; t_lanes = 8; n_k_tiles = k_blks / 64; return true;
++    }
++    if ((k_blks % 16) == 0 && k_blks <= 96 && (ne1 % 16) == 0) {
++        kind = G4_SOA128_T8_T2; t_lanes = 2; n_k_tiles = k_blks / 16; return true;
++    }
++    return false;
++}
++
++static bool soa128_find_locked(const void * ptr, Soa128Entry & out) {
++    const uint8_t * p = reinterpret_cast<const uint8_t *>(ptr);
++    for (const auto & e : g_soa128_entries) {
++        if (p >= e.base && p < e.base + e.nbytes) {
++            out = e;
++            return true;
++        }
++    }
++    return false;
++}
++
++static bool soa128_lookup(const void * ptr, Soa128Entry & out) {
++    if (ptr == nullptr) return false;
++    std::lock_guard<std::mutex> lk(g_soa128_mtx);
++    if (g_soa128_entries.empty()) return false;
++    return soa128_find_locked(ptr, out);
++}
++
++static bool soa128_ensure_argmax_scratch(int device, cudaStream_t stream) {
++    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) return false;
++    auto & s = g_soa128_amx[device];
++    if (s.blk_max_v != nullptr) return true;
++    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
++    if (cudaStreamIsCapturing(stream, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) {
++        return false;
++    }
++    const int nsm = ggml_cuda_info().devices[device].nsm;
++    const int mg  = std::max(1, nsm * 6);
++    if (cudaMalloc(&s.blk_max_v, (size_t)mg * sizeof(float)) != cudaSuccess) return false;
++    if (cudaMalloc(&s.blk_max_i, (size_t)mg * sizeof(int32_t)) != cudaSuccess) return false;
++    if (cudaMalloc(&s.done_cnt,  sizeof(unsigned int)) != cudaSuccess) return false;
++    CUDA_CHECK(cudaMemsetAsync(s.done_cnt, 0, sizeof(unsigned int), stream));
++    s.max_grid = mg;
++    return true;
++}
++
++static const block_q8_1 * soa128_get_or_quant_q8(
++        ggml_backend_cuda_context & ctx,
++        const ggml_tensor * src1,
++        int64_t ne10, int64_t nrows,
++        ggml_cuda_pool_alloc<char> & tmp_q8,
++        int & out_row_stride_blks) {
++    const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
++    out_row_stride_blks = (int)(ne10_padded / QK8_1);
++    const size_t q8_bytes = (size_t)nrows * (size_t)out_row_stride_blks * sizeof(block_q8_1);
++
++    const char * preq_ptr = nullptr;
++    size_t preq_bytes = 0;
++    const ggml_tensor * preq_key = (src1->view_src && src1->view_offs == 0) ? src1->view_src : src1;
++    const bool use_preq = !ggml_cuda_f1_norm_q8_disabled() &&
++        ggml_is_contiguous(src1) && ggml_is_contiguous(preq_key) && !preq_key->view_src &&
++        preq_key->ne[0] == ne10 && ggml_nrows(preq_key) == nrows &&
++        ggml_cuda_is_prequantized_q8_1(&ctx, preq_key, &preq_ptr, &preq_bytes) &&
++        preq_bytes == q8_bytes;
++    if (use_preq && preq_ptr != nullptr) {
++        return reinterpret_cast<const block_q8_1 *>(preq_ptr);
++    }
++    tmp_q8.alloc(ctx.pool(), q8_bytes);
++    const int64_t s11 = src1->nb[1] / sizeof(float);
++    const int64_t s12 = src1->nb[2] / sizeof(float);
++    const int64_t s13 = src1->nb[3] / sizeof(float);
++    quantize_row_q8_1_cuda(
++        (const float *)src1->data, tmp_q8.ptr,
++        ne10, s11, s12, s13,
++        ne10_padded, src1->ne[1], src1->ne[2], src1->ne[3], ctx.stream());
++    return reinterpret_cast<const block_q8_1 *>(tmp_q8.ptr);
++}
++
++static void soa128_launch_mmvq_b1(
++        const Soa128Entry & e,
++        const void * w_ptr,
++        const block_q8_1 * x_q8,
++        float * y_ptr,
++        int out_mode,
++        float softcap,
++        const Soa128ArgmaxScratch * amx,
++        int32_t * d_top1_id,
++        int device,
++        cudaStream_t stream) {
++    const int nsm = ggml_cuda_info().devices[device].nsm;
++    const int grid_raw = (e.n_r_tiles + 7) / 8;
++    const int grid = (out_mode >= 2 && amx != nullptr)
++        ? std::min(grid_raw, amx->max_grid)
++        : std::min(grid_raw, std::max(1, nsm * 6));
++    float * mv = amx ? amx->blk_max_v : nullptr;
++    int32_t * mi = amx ? amx->blk_max_i : nullptr;
++    unsigned int * dc = amx ? amx->done_cnt : nullptr;
++
++#define DISPATCH_T11(TL, OM) do { \
++    if (e.n_k_tiles == 1) { \
++        k_soa128_mmvq_t11<TL, OM, true><<<grid, 256, 0, stream>>>( \
++            (const G4Soa128Tile11 *)w_ptr, x_q8, y_ptr, e.n_r_tiles, 1, softcap, mv, mi, dc, d_top1_id); \
++    } else { \
++        k_soa128_mmvq_t11<TL, OM, false><<<grid, 256, 0, stream>>>( \
++            (const G4Soa128Tile11 *)w_ptr, x_q8, y_ptr, e.n_r_tiles, e.n_k_tiles, softcap, mv, mi, dc, d_top1_id); \
++    } } while (0)
++#define DISPATCH_T8(TL, OM) do { \
++    if (e.k_blks <= 88) { \
++        k_soa128_mmvq_t8<TL, OM, true><<<grid, 256, 0, stream>>>( \
++            (const G4Soa128Tile8 *)w_ptr, x_q8, y_ptr, e.n_r_tiles, e.n_k_tiles, softcap, mv, mi, dc, d_top1_id); \
++    } else { \
++        k_soa128_mmvq_t8<TL, OM, false><<<grid, 256, 0, stream>>>( \
++            (const G4Soa128Tile8 *)w_ptr, x_q8, y_ptr, e.n_r_tiles, e.n_k_tiles, softcap, mv, mi, dc, d_top1_id); \
++    } } while (0)
++
++    if (e.kind == G4_SOA128_T11_T8) {
++        if      (out_mode == 0) DISPATCH_T11(8, 0);
++        else if (out_mode == 1) DISPATCH_T11(8, 1);
++        else if (out_mode == 2) DISPATCH_T11(8, 2);
++        else                    DISPATCH_T11(8, 3);
++    } else if (e.kind == G4_SOA128_T11_T2) {
++        if      (out_mode == 0) DISPATCH_T11(2, 0);
++        else if (out_mode == 1) DISPATCH_T11(2, 1);
++        else if (out_mode == 2) DISPATCH_T11(2, 2);
++        else                    DISPATCH_T11(2, 3);
++    } else if (e.kind == G4_SOA128_T8_T8) {
++        if      (out_mode == 0) DISPATCH_T8(8, 0);
++        else if (out_mode == 1) DISPATCH_T8(8, 1);
++        else if (out_mode == 2) DISPATCH_T8(8, 2);
++        else                    DISPATCH_T8(8, 3);
++    } else if (e.kind == G4_SOA128_T8_T2) {
++        if      (out_mode == 0) DISPATCH_T8(2, 0);
++        else if (out_mode == 1) DISPATCH_T8(2, 1);
++        else if (out_mode == 2) DISPATCH_T8(2, 2);
++        else                    DISPATCH_T8(2, 3);
++    }
++#undef DISPATCH_T11
++#undef DISPATCH_T8
++}
++
++static void soa128_launch_batch(
++        const Soa128Entry & e,
++        const void * w_ptr,
++        const block_q8_1 * x_q8,
++        float * y_ptr,
++        int n_tok,
++        int q8_row_stride_blks,
++        int dst_row_stride_f,
++        int device,
++        cudaStream_t stream) {
++    if (n_tok > 7) {
++        const int c0 = n_tok / 2;
++        soa128_launch_batch(e, w_ptr, x_q8, y_ptr, c0, q8_row_stride_blks, dst_row_stride_f, device, stream);
++        soa128_launch_batch(e, w_ptr, x_q8 + (size_t)c0 * q8_row_stride_blks, y_ptr + (size_t)c0 * dst_row_stride_f,
++            n_tok - c0, q8_row_stride_blks, dst_row_stride_f, device, stream);
++        return;
++    }
++    const int nsm = ggml_cuda_info().devices[device].nsm;
++    const int occ = (n_tok <= 4) ? 3 : 2;
++    const int grid = std::min((e.n_r_tiles + 7) / 8, std::max(1, nsm * occ));
++    if (e.kind == G4_SOA128_T11_T8) {
++        if (n_tok <= 4) k_soa128_batch_t11<8, 4><<<grid, 256, 0, stream>>>((const G4Soa128Tile11 *)w_ptr, x_q8, y_ptr, e.n_r_tiles, e.n_k_tiles, n_tok, q8_row_stride_blks, dst_row_stride_f);
++        else            k_soa128_batch_t11<8, 7><<<grid, 256, 0, stream>>>((const G4Soa128Tile11 *)w_ptr, x_q8, y_ptr, e.n_r_tiles, e.n_k_tiles, n_tok, q8_row_stride_blks, dst_row_stride_f);
++    } else if (e.kind == G4_SOA128_T11_T2) {
++        if (n_tok <= 4) k_soa128_batch_t11<2, 4><<<grid, 256, 0, stream>>>((const G4Soa128Tile11 *)w_ptr, x_q8, y_ptr, e.n_r_tiles, e.n_k_tiles, n_tok, q8_row_stride_blks, dst_row_stride_f);
++        else            k_soa128_batch_t11<2, 7><<<grid, 256, 0, stream>>>((const G4Soa128Tile11 *)w_ptr, x_q8, y_ptr, e.n_r_tiles, e.n_k_tiles, n_tok, q8_row_stride_blks, dst_row_stride_f);
++    } else if (e.kind == G4_SOA128_T8_T8) {
++        if (n_tok <= 4) k_soa128_batch_t8<8, 4><<<grid, 256, 0, stream>>>((const G4Soa128Tile8 *)w_ptr, x_q8, y_ptr, e.n_r_tiles, e.n_k_tiles, n_tok, q8_row_stride_blks, dst_row_stride_f);
++        else            k_soa128_batch_t8<8, 7><<<grid, 256, 0, stream>>>((const G4Soa128Tile8 *)w_ptr, x_q8, y_ptr, e.n_r_tiles, e.n_k_tiles, n_tok, q8_row_stride_blks, dst_row_stride_f);
++    } else if (e.kind == G4_SOA128_T8_T2) {
++        if (n_tok <= 4) k_soa128_batch_t8<2, 4><<<grid, 256, 0, stream>>>((const G4Soa128Tile8 *)w_ptr, x_q8, y_ptr, e.n_r_tiles, e.n_k_tiles, n_tok, q8_row_stride_blks, dst_row_stride_f);
++        else            k_soa128_batch_t8<2, 7><<<grid, 256, 0, stream>>>((const G4Soa128Tile8 *)w_ptr, x_q8, y_ptr, e.n_r_tiles, e.n_k_tiles, n_tok, q8_row_stride_blks, dst_row_stride_f);
++    }
++}
++
++} // anonymous namespace
++
++// ============================================================================
++// Public API Implementations
++// ============================================================================
++bool ggml_cuda_soa128_disabled() {
++    if (soa128_env_disabled()) return true;
++    const auto & info = ggml_cuda_info();
++    if (info.device_count != 1) return true;
++    const int dev = ggml_cuda_get_device();
++    if (dev < 0 || dev >= info.device_count) return true;
++    const int cc = info.devices[dev].cc;
++    return !GGML_CUDA_CC_IS_NVIDIA(cc) || cc < GGML_CUDA_CC_AMPERE || cc >= GGML_CUDA_CC_RUBIN;
++}
++
++void ggml_cuda_soa128_unregister_range(const void * dev_ptr, size_t nbytes) {
++    if (dev_ptr == nullptr || nbytes == 0) return;
++    const uint8_t * lo = reinterpret_cast<const uint8_t *>(dev_ptr);
++    const uint8_t * hi = lo + nbytes;
++    std::lock_guard<std::mutex> lk(g_soa128_mtx);
++    g_soa128_entries.erase(
++        std::remove_if(g_soa128_entries.begin(), g_soa128_entries.end(),
++            [lo, hi](const Soa128Entry & e) {
++                return e.base < hi && (e.base + e.nbytes) > lo;
++            }),
++        g_soa128_entries.end());
++}
++
++bool ggml_cuda_soa128_is_repacked(const void * ptr) {
++    Soa128Entry dummy{};
++    return soa128_lookup(ptr, dummy);
++}
++
++void ggml_cuda_soa128_prepare_cgraph(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph) {
++    if (cuda_ctx == nullptr || cgraph == nullptr || ggml_cuda_soa128_disabled()) {
++        return;
++    }
++    cudaStream_t stream = cuda_ctx->stream();
++    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
++    if (cudaStreamIsCapturing(stream, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone) {
++        return; // HARD SAFETY INVARIANT: never mutate weights inside CUDA Graph capture!
++    }
++    const int device = cuda_ctx->device;
++    const int cc = ggml_cuda_info().devices[device].cc;
++    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc < GGML_CUDA_CC_AMPERE || cc >= GGML_CUDA_CC_RUBIN) {
++        return;
++    }
++    soa128_ensure_argmax_scratch(device, stream);
++
++    // Pass 1: Blacklist any Q4_0 weight referenced by an unsupported op (CPY, CONT, etc.)
++    std::unordered_set<const void *> blacklisted;
++    for (int i = 0; i < cgraph->n_nodes; ++i) {
++        const ggml_tensor * nd = cgraph->nodes[i];
++        if (nd == nullptr) continue;
++        const bool ok_op = (nd->op == GGML_OP_MUL_MAT || nd->op == GGML_OP_MUL_MAT_ID ||
++                            nd->op == GGML_OP_GET_ROWS || nd->op == GGML_OP_VIEW ||
++                            nd->op == GGML_OP_RESHAPE || nd->op == GGML_OP_NONE);
++        if (!ok_op) {
++            for (int s = 0; s < GGML_MAX_SRC; ++s) {
++                if (nd->src[s] != nullptr && nd->src[s]->type == GGML_TYPE_Q4_0) {
++                    const ggml_tensor * root = nd->src[s]->view_src ? nd->src[s]->view_src : nd->src[s];
++                    blacklisted.insert(root->data);
++                }
++            }
++        }
++    }
++
++    // Pass 2: One-time in-place GPU repack of eligible Q4_0 USAGE_WEIGHTS tensors.
++    std::lock_guard<std::mutex> lk(g_soa128_mtx);
++    for (int i = 0; i < cgraph->n_nodes; ++i) {
++        const ggml_tensor * nd = cgraph->nodes[i];
++        if (nd == nullptr) continue;
++        if (nd->op != GGML_OP_MUL_MAT && nd->op != GGML_OP_MUL_MAT_ID && nd->op != GGML_OP_GET_ROWS) {
++            continue;
++        }
++        const ggml_tensor * w = nd->src[0];
++        if (w == nullptr || w->type != GGML_TYPE_Q4_0 || w->view_src != nullptr || w->data == nullptr) {
++            continue;
++        }
++        if (w->buffer == nullptr || ggml_backend_buffer_get_usage(w->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
++            continue;
++        }
++        if (!ggml_is_contiguous(w) || w->ne[3] != 1 || ((uintptr_t)w->data % 16) != 0) {
++            continue;
++        }
++        if (blacklisted.count(w->data) != 0) {
++            continue;
++        }
++        Soa128Entry existing{};
++        if (soa128_find_locked(w->data, existing)) {
++            continue;
++        }
++        G4Soa128Kind kind = G4_SOA128_NONE;
++        int t_lanes = 0, n_k_tiles = 0;
++        if (!soa128_classify(w->ne[0], w->ne[1], w->ne[2], kind, t_lanes, n_k_tiles)) {
++            continue;
++        }
++        const int r_per_warp  = 32 / t_lanes;
++        const int n_r_tiles   = (int)(w->ne[1] / r_per_warp);
++        const int n_slices    = (int)w->ne[2];
++        const size_t slice_b  = (size_t)w->nb[2];
++        const size_t total_b  = (size_t)ggml_nbytes(w);
++        if (n_slices > 65535 || (size_t)n_r_tiles * (size_t)n_k_tiles * ((kind <= G4_SOA128_T11_T2) ? 6336u : 4608u) != slice_b) {
++            continue;
++        }
++
++        uint8_t * ptr = reinterpret_cast<uint8_t *>(w->data);
++        dim3 grid((unsigned int)n_r_tiles, (unsigned int)n_slices, 1u);
++        bool launched = true;
++        if (kind == G4_SOA128_T11_T8 && n_k_tiles == 1) {
++            k_soa128_repack_t11<8, 1><<<grid, 128, 0, stream>>>(ptr, n_r_tiles, slice_b);
++        } else if (kind == G4_SOA128_T11_T2 && n_k_tiles == 1) {
++            k_soa128_repack_t11<2, 1><<<grid, 128, 0, stream>>>(ptr, n_r_tiles, slice_b);
++        } else if (kind == G4_SOA128_T11_T2 && n_k_tiles == 3) {
++            k_soa128_repack_t11<2, 3><<<grid, 128, 0, stream>>>(ptr, n_r_tiles, slice_b);
++        } else if (kind == G4_SOA128_T8_T8 && n_k_tiles == 1) {
++            k_soa128_repack_t8<8, 1><<<grid, 128, 0, stream>>>(ptr, n_r_tiles, slice_b);
++        } else if (kind == G4_SOA128_T8_T8 && n_k_tiles == 2) {
++            k_soa128_repack_t8<8, 2><<<grid, 128, 0, stream>>>(ptr, n_r_tiles, slice_b);
++        } else if (kind == G4_SOA128_T8_T8 && n_k_tiles == 3) {
++            k_soa128_repack_t8<8, 3><<<grid, 128, 0, stream>>>(ptr, n_r_tiles, slice_b);
++        } else if (kind == G4_SOA128_T8_T8 && n_k_tiles == 4) {
++            k_soa128_repack_t8<8, 4><<<grid, 128, 0, stream>>>(ptr, n_r_tiles, slice_b);
++        } else if (kind == G4_SOA128_T8_T8 && n_k_tiles == 5) {
++            k_soa128_repack_t8<8, 5><<<grid, 128, 0, stream>>>(ptr, n_r_tiles, slice_b);
++        } else if (kind == G4_SOA128_T8_T8 && n_k_tiles == 6) {
++            k_soa128_repack_t8<8, 6><<<grid, 128, 0, stream>>>(ptr, n_r_tiles, slice_b);
++        } else if (kind == G4_SOA128_T8_T2 && n_k_tiles == 1) {
++            k_soa128_repack_t8<2, 1><<<grid, 128, 0, stream>>>(ptr, n_r_tiles, slice_b);
++        } else if (kind == G4_SOA128_T8_T2 && n_k_tiles == 2) {
++            k_soa128_repack_t8<2, 2><<<grid, 128, 0, stream>>>(ptr, n_r_tiles, slice_b);
++        } else if (kind == G4_SOA128_T8_T2 && n_k_tiles == 3) {
++            k_soa128_repack_t8<2, 3><<<grid, 128, 0, stream>>>(ptr, n_r_tiles, slice_b);
++        } else if (kind == G4_SOA128_T8_T2 && n_k_tiles == 4) {
++            k_soa128_repack_t8<2, 4><<<grid, 128, 0, stream>>>(ptr, n_r_tiles, slice_b);
++        } else if (kind == G4_SOA128_T8_T2 && n_k_tiles == 5) {
++            k_soa128_repack_t8<2, 5><<<grid, 128, 0, stream>>>(ptr, n_r_tiles, slice_b);
++        } else if (kind == G4_SOA128_T8_T2 && n_k_tiles == 6) {
++            k_soa128_repack_t8<2, 6><<<grid, 128, 0, stream>>>(ptr, n_r_tiles, slice_b);
++        } else {
++            launched = false;
++        }
++        if (launched) {
++            g_soa128_entries.push_back(Soa128Entry{
++                ptr, total_b, slice_b, kind, t_lanes, n_k_tiles, n_r_tiles, n_slices,
++                (int)(w->ne[0] / QK4_0), (int)w->ne[1]
++            });
++        }
++    }
++}
++
++bool ggml_cuda_soa128_try_get_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    const ggml_tensor * src0 = dst->src[0];
++    const ggml_tensor * src1 = dst->src[1];
++    Soa128Entry e{};
++    if (!soa128_lookup(src0->data, e)) {
++        return false;
++    }
++    GGML_ASSERT((dst->type == GGML_TYPE_F32 || dst->type == GGML_TYPE_F16) && src1->type == GGML_TYPE_I32);
++    GGML_ASSERT(src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[3] == 1 && ggml_is_contiguous(src1));
++    const int n_tok = (int)(src1->ne[0] * src1->ne[1] * src1->ne[2]);
++    if (n_tok <= 0) return true;
++    cudaStream_t stream = ctx.stream();
++    if (dst->type == GGML_TYPE_F32) {
++        const size_t dst_stride = dst->nb[1] / sizeof(float);
++        if (e.kind == G4_SOA128_T11_T8) {
++            k_soa128_get_rows_t11<8, float><<<n_tok, 256, 0, stream>>>((const G4Soa128Tile11 *)src0->data, (const int32_t *)src1->data, (float *)dst->data, n_tok, e.n_k_tiles, dst_stride);
++        } else if (e.kind == G4_SOA128_T11_T2) {
++            k_soa128_get_rows_t11<2, float><<<n_tok, 256, 0, stream>>>((const G4Soa128Tile11 *)src0->data, (const int32_t *)src1->data, (float *)dst->data, n_tok, e.n_k_tiles, dst_stride);
++        } else if (e.kind == G4_SOA128_T8_T8) {
++            k_soa128_get_rows_t8<8, float><<<n_tok, 256, 0, stream>>>((const G4Soa128Tile8 *)src0->data, (const int32_t *)src1->data, (float *)dst->data, n_tok, e.n_k_tiles, dst_stride);
++        } else {
++            k_soa128_get_rows_t8<2, float><<<n_tok, 256, 0, stream>>>((const G4Soa128Tile8 *)src0->data, (const int32_t *)src1->data, (float *)dst->data, n_tok, e.n_k_tiles, dst_stride);
++        }
++    } else {
++        const size_t dst_stride = dst->nb[1] / sizeof(half);
++        if (e.kind == G4_SOA128_T11_T8) {
++            k_soa128_get_rows_t11<8, half><<<n_tok, 256, 0, stream>>>((const G4Soa128Tile11 *)src0->data, (const int32_t *)src1->data, (half *)dst->data, n_tok, e.n_k_tiles, dst_stride);
++        } else if (e.kind == G4_SOA128_T11_T2) {
++            k_soa128_get_rows_t11<2, half><<<n_tok, 256, 0, stream>>>((const G4Soa128Tile11 *)src0->data, (const int32_t *)src1->data, (half *)dst->data, n_tok, e.n_k_tiles, dst_stride);
++        } else if (e.kind == G4_SOA128_T8_T8) {
++            k_soa128_get_rows_t8<8, half><<<n_tok, 256, 0, stream>>>((const G4Soa128Tile8 *)src0->data, (const int32_t *)src1->data, (half *)dst->data, n_tok, e.n_k_tiles, dst_stride);
++        } else {
++            k_soa128_get_rows_t8<2, half><<<n_tok, 256, 0, stream>>>((const G4Soa128Tile8 *)src0->data, (const int32_t *)src1->data, (half *)dst->data, n_tok, e.n_k_tiles, dst_stride);
++        }
++    }
++    return true;
++}
++
++void ggml_cuda_soa128_dequant_to_fp16(const ggml_tensor * src0, half * dst_fp16, cudaStream_t stream) {
++    Soa128Entry e{};
++    const bool ok = soa128_lookup(src0->data, e);
++    GGML_ASSERT(ok);
++    const int n_r_tiles_total = e.n_r_tiles * (int)src0->ne[2];
++    const int total_tiles = n_r_tiles_total * e.n_k_tiles;
++    const int grid = (total_tiles + 1) / 2; // 2 warps/CTA = 64 threads -> saturates all 82 SMs!
++    if (e.kind == G4_SOA128_T11_T8) {
++        k_soa128_dequant_t11_fp16<8><<<grid, 64, 0, stream>>>((const G4Soa128Tile11 *)src0->data, dst_fp16, n_r_tiles_total, e.n_k_tiles);
++    } else if (e.kind == G4_SOA128_T11_T2) {
++        k_soa128_dequant_t11_fp16<2><<<grid, 64, 0, stream>>>((const G4Soa128Tile11 *)src0->data, dst_fp16, n_r_tiles_total, e.n_k_tiles);
++    } else if (e.kind == G4_SOA128_T8_T8) {
++        k_soa128_dequant_t8_fp16<8><<<grid, 64, 0, stream>>>((const G4Soa128Tile8 *)src0->data, dst_fp16, n_r_tiles_total, e.n_k_tiles);
++    } else {
++        k_soa128_dequant_t8_fp16<2><<<grid, 64, 0, stream>>>((const G4Soa128Tile8 *)src0->data, dst_fp16, n_r_tiles_total, e.n_k_tiles);
++    }
++}
++
++bool ggml_cuda_soa128_unpack_to_aos(const ggml_tensor * src0, void * dst_aos_q40, cudaStream_t stream) {
++    Soa128Entry e{};
++    if (!soa128_lookup(src0->data, e)) return false;
++    const int n_slices = (int)src0->ne[2];
++    if (n_slices <= 0 || n_slices > 65535) return false;
++    const uint8_t * sptr = reinterpret_cast<const uint8_t *>(src0->data);
++    uint8_t       * dptr = reinterpret_cast<uint8_t *>(dst_aos_q40);
++    dim3 grid((unsigned int)e.n_r_tiles, (unsigned int)n_slices, 1u);
++    if      (e.kind == G4_SOA128_T11_T8 && e.n_k_tiles == 1) k_soa128_unpack_t11<8, 1><<<grid, 128, 0, stream>>>(sptr, dptr, e.n_r_tiles, e.slice_bytes);
++    else if (e.kind == G4_SOA128_T11_T2 && e.n_k_tiles == 1) k_soa128_unpack_t11<2, 1><<<grid, 128, 0, stream>>>(sptr, dptr, e.n_r_tiles, e.slice_bytes);
++    else if (e.kind == G4_SOA128_T11_T2 && e.n_k_tiles == 3) k_soa128_unpack_t11<2, 3><<<grid, 128, 0, stream>>>(sptr, dptr, e.n_r_tiles, e.slice_bytes);
++    else if (e.kind == G4_SOA128_T8_T8  && e.n_k_tiles == 1) k_soa128_unpack_t8<8, 1><<<grid, 128, 0, stream>>>(sptr, dptr, e.n_r_tiles, e.slice_bytes);
++    else if (e.kind == G4_SOA128_T8_T8  && e.n_k_tiles == 2) k_soa128_unpack_t8<8, 2><<<grid, 128, 0, stream>>>(sptr, dptr, e.n_r_tiles, e.slice_bytes);
++    else if (e.kind == G4_SOA128_T8_T8  && e.n_k_tiles == 3) k_soa128_unpack_t8<8, 3><<<grid, 128, 0, stream>>>(sptr, dptr, e.n_r_tiles, e.slice_bytes);
++    else if (e.kind == G4_SOA128_T8_T8  && e.n_k_tiles == 4) k_soa128_unpack_t8<8, 4><<<grid, 128, 0, stream>>>(sptr, dptr, e.n_r_tiles, e.slice_bytes);
++    else if (e.kind == G4_SOA128_T8_T8  && e.n_k_tiles == 5) k_soa128_unpack_t8<8, 5><<<grid, 128, 0, stream>>>(sptr, dptr, e.n_r_tiles, e.slice_bytes);
++    else if (e.kind == G4_SOA128_T8_T8  && e.n_k_tiles == 6) k_soa128_unpack_t8<8, 6><<<grid, 128, 0, stream>>>(sptr, dptr, e.n_r_tiles, e.slice_bytes);
++    else if (e.kind == G4_SOA128_T8_T2  && e.n_k_tiles == 1) k_soa128_unpack_t8<2, 1><<<grid, 128, 0, stream>>>(sptr, dptr, e.n_r_tiles, e.slice_bytes);
++    else if (e.kind == G4_SOA128_T8_T2  && e.n_k_tiles == 2) k_soa128_unpack_t8<2, 2><<<grid, 128, 0, stream>>>(sptr, dptr, e.n_r_tiles, e.slice_bytes);
++    else if (e.kind == G4_SOA128_T8_T2  && e.n_k_tiles == 3) k_soa128_unpack_t8<2, 3><<<grid, 128, 0, stream>>>(sptr, dptr, e.n_r_tiles, e.slice_bytes);
++    else if (e.kind == G4_SOA128_T8_T2  && e.n_k_tiles == 4) k_soa128_unpack_t8<2, 4><<<grid, 128, 0, stream>>>(sptr, dptr, e.n_r_tiles, e.slice_bytes);
++    else if (e.kind == G4_SOA128_T8_T2  && e.n_k_tiles == 5) k_soa128_unpack_t8<2, 5><<<grid, 128, 0, stream>>>(sptr, dptr, e.n_r_tiles, e.slice_bytes);
++    else if (e.kind == G4_SOA128_T8_T2  && e.n_k_tiles == 6) k_soa128_unpack_t8<2, 6><<<grid, 128, 0, stream>>>(sptr, dptr, e.n_r_tiles, e.slice_bytes);
++    else return false;
++    return true;
++}
++
++bool ggml_cuda_soa128_try_mul_mat(
++        ggml_backend_cuda_context & ctx,
++        const ggml_tensor * src0,
++        const ggml_tensor * src1,
++        ggml_tensor * dst) {
++    Soa128Entry e{};
++    if (!soa128_lookup(src0->data, e)) {
++        return false;
++    }
++    if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
++        src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1) {
++        return false; // Caller falls back to dequant_to_fp16 -> cuBLAS!
++    }
++    const int n_tok = (int)src1->ne[1];
++    const size_t fp16_bytes = (size_t)src0->ne[0] * (size_t)src0->ne[1] * sizeof(half);
++    // Use direct SoA-128 GEMV for B=1..8, or for giant vocab (lm_head > 256 MB FP16) chunked in B<=8!
++    if (n_tok > 8 && fp16_bytes <= (256ull * 1024 * 1024)) {
++        return false; // Prefill B > 8 on normal matrices uses bit-exact dequant_to_fp16 -> cuBLAS Hgemm!
++    }
++
++    ggml_cuda_pool_alloc<char> tmp_q8;
++    int q8_stride_blks = 0;
++    const block_q8_1 * x_q8 = soa128_get_or_quant_q8(ctx, src1, src1->ne[0], n_tok, tmp_q8, q8_stride_blks);
++    const int dst_stride_f = (int)(dst->nb[1] / sizeof(float));
++    cudaStream_t stream = ctx.stream();
++
++    if (n_tok == 1) {
++        soa128_launch_mmvq_b1(e, src0->data, x_q8, (float *)dst->data, /*out_mode=*/0, 0.0f, nullptr, nullptr, ctx.device, stream);
++        return true;
++    }
++    for (int off = 0; off < n_tok; off += 8) {
++        const int chunk = std::min(8, n_tok - off);
++        if (chunk == 1) {
++            soa128_launch_mmvq_b1(e, src0->data, x_q8 + (size_t)off * q8_stride_blks,
++                (float *)dst->data + (size_t)off * dst_stride_f, 0, 0.0f, nullptr, nullptr, ctx.device, stream);
++        } else {
++            soa128_launch_batch(e, src0->data, x_q8 + (size_t)off * q8_stride_blks,
++                (float *)dst->data + (size_t)off * dst_stride_f, chunk, q8_stride_blks, dst_stride_f, ctx.device, stream);
++        }
++    }
++    return true;
++}
++
++bool ggml_cuda_soa128_try_mul_mat_id(
++        ggml_backend_cuda_context & ctx,
++        const ggml_tensor * src0,
++        const ggml_tensor * src1,
++        const ggml_tensor * ids,
++        ggml_tensor * dst) {
++    Soa128Entry e{};
++    if (!soa128_lookup(src0->data, e)) {
++        return false;
++    }
++    const int n_tok = (int)dst->ne[2];
++    const int n_exp_used = (int)ids->ne[0];
++    const int n_experts  = (int)src0->ne[2];
++    const int n_pairs    = n_exp_used * n_tok;
++    const bool use_grouped = (n_tok >= 2 && n_tok <= 24 && n_experts <= 512 && n_pairs <= 256);
++    if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32 ||
++        (!use_grouped && n_tok > 12) || src0->ne[3] != 1 || src1->ne[3] != 1 || dst->ne[3] != 1) {
++        return false; // Large prefill falls back to unpack_to_aos -> MMQ!
++    }
++    const int ne11 = (int)src1->ne[1];
++    const int64_t nrows_q8 = (int64_t)n_tok * ne11;
++    ggml_cuda_pool_alloc<char> tmp_q8;
++    int q8_s1_blks = 0;
++    const block_q8_1 * x_q8 = soa128_get_or_quant_q8(ctx, src1, src1->ne[0], nrows_q8, tmp_q8, q8_s1_blks);
++    const int q8_s2_blks = q8_s1_blks * ne11;
++    const size_t slice_tiles = (size_t)e.n_r_tiles * (size_t)e.n_k_tiles;
++    const size_t dst_s1_f = dst->nb[1] / sizeof(float);
++    const size_t dst_s2_f = dst->nb[2] / sizeof(float);
++    cudaStream_t stream = ctx.stream();
++
++    if (use_grouped) {
++        // Pack [grp_eid(n_pairs), grp_cnt(n_pairs), grp_tok(16*n_pairs i16), grp_iex(16*n_pairs i16)] in 18*n_pairs int32s (<= 18 KB)
++        ggml_cuda_pool_alloc<int32_t> grp_buf(ctx.pool(), (size_t)n_pairs * 18);
++        int32_t * grp_eid = grp_buf.ptr;
++        int32_t * grp_cnt = grp_eid + n_pairs;
++        int16_t * grp_tok = reinterpret_cast<int16_t *>(grp_cnt + n_pairs);
++        int16_t * grp_iex = grp_tok + n_pairs * 16;
++        k_soa128_mmid_group<<<1, 128, 0, stream>>>(
++            (const char *)ids->data, n_exp_used, n_tok, n_experts,
++            ids->nb[0], ids->nb[1], grp_eid, grp_cnt, grp_tok, grp_iex);
++        dim3 ggrid((unsigned int)((e.n_r_tiles + 7) / 8), (unsigned int)n_pairs, 1u);
++        if (e.kind == G4_SOA128_T11_T8) {
++            k_soa128_mmid_grouped_t11<8><<<ggrid, 256, 0, stream>>>((const G4Soa128Tile11 *)src0->data, x_q8,
++                grp_eid, grp_cnt, grp_tok, grp_iex, (float *)dst->data,
++                e.n_r_tiles, e.n_k_tiles, slice_tiles, ne11, q8_s1_blks, q8_s2_blks, dst_s1_f, dst_s2_f);
++        } else if (e.kind == G4_SOA128_T11_T2) {
++            k_soa128_mmid_grouped_t11<2><<<ggrid, 256, 0, stream>>>((const G4Soa128Tile11 *)src0->data, x_q8,
++                grp_eid, grp_cnt, grp_tok, grp_iex, (float *)dst->data,
++                e.n_r_tiles, e.n_k_tiles, slice_tiles, ne11, q8_s1_blks, q8_s2_blks, dst_s1_f, dst_s2_f);
++        } else if (e.kind == G4_SOA128_T8_T8) {
++            k_soa128_mmid_grouped_t8<8><<<ggrid, 256, 0, stream>>>((const G4Soa128Tile8 *)src0->data, x_q8,
++                grp_eid, grp_cnt, grp_tok, grp_iex, (float *)dst->data,
++                e.n_r_tiles, e.n_k_tiles, slice_tiles, ne11, q8_s1_blks, q8_s2_blks, dst_s1_f, dst_s2_f);
++        } else {
++            k_soa128_mmid_grouped_t8<2><<<ggrid, 256, 0, stream>>>((const G4Soa128Tile8 *)src0->data, x_q8,
++                grp_eid, grp_cnt, grp_tok, grp_iex, (float *)dst->data,
++                e.n_r_tiles, e.n_k_tiles, slice_tiles, ne11, q8_s1_blks, q8_s2_blks, dst_s1_f, dst_s2_f);
++        }
++        return true;
++    }
++
++    dim3 grid((unsigned int)((e.n_r_tiles + 7) / 8), (unsigned int)n_exp_used, (unsigned int)n_tok);
++
++    if (e.kind == G4_SOA128_T11_T8) {
++        k_soa128_mmid_t11<8><<<grid, 256, 0, stream>>>((const G4Soa128Tile11 *)src0->data, x_q8, (const char *)ids->data, (float *)dst->data,
++            e.n_r_tiles, e.n_k_tiles, slice_tiles, ne11, q8_s1_blks, q8_s2_blks, ids->nb[0], ids->nb[1], dst_s1_f, dst_s2_f);
++    } else if (e.kind == G4_SOA128_T11_T2) {
++        k_soa128_mmid_t11<2><<<grid, 256, 0, stream>>>((const G4Soa128Tile11 *)src0->data, x_q8, (const char *)ids->data, (float *)dst->data,
++            e.n_r_tiles, e.n_k_tiles, slice_tiles, ne11, q8_s1_blks, q8_s2_blks, ids->nb[0], ids->nb[1], dst_s1_f, dst_s2_f);
++    } else if (e.kind == G4_SOA128_T8_T8) {
++        k_soa128_mmid_t8<8><<<grid, 256, 0, stream>>>((const G4Soa128Tile8 *)src0->data, x_q8, (const char *)ids->data, (float *)dst->data,
++            e.n_r_tiles, e.n_k_tiles, slice_tiles, ne11, q8_s1_blks, q8_s2_blks, ids->nb[0], ids->nb[1], dst_s1_f, dst_s2_f);
++    } else {
++        k_soa128_mmid_t8<2><<<grid, 256, 0, stream>>>((const G4Soa128Tile8 *)src0->data, x_q8, (const char *)ids->data, (float *)dst->data,
++            e.n_r_tiles, e.n_k_tiles, slice_tiles, ne11, q8_s1_blks, q8_s2_blks, ids->nb[0], ids->nb[1], dst_s1_f, dst_s2_f);
++    }
++    return true;
++}
++
++bool ggml_cuda_soa128_try_qkv_fused(
++        ggml_backend_cuda_context & ctx,
++        const ggml_tensor * src1,
++        const ggml_tensor * w0, ggml_tensor * d0,
++        const ggml_tensor * w1, ggml_tensor * d1,
++        const ggml_tensor * w2, ggml_tensor * d2) {
++    Soa128Entry e0{}, e1{}, e2{};
++    if (!soa128_lookup(w0->data, e0) || !soa128_lookup(w1->data, e1)) return false;
++    if (e0.kind != e1.kind || e0.n_k_tiles != e1.n_k_tiles) return false;
++    if (w2 != nullptr) {
++        if (!soa128_lookup(w2->data, e2) || e2.kind != e0.kind || e2.n_k_tiles != e0.n_k_tiles) return false;
++    }
++    if (src1->ne[1] != 1) {
++        // For B=2..8, run each projection via batch SoA-128 (sharing single Q8_1 quant!)
++        ggml_cuda_pool_alloc<char> tmp_q8;
++        int q8_stride = 0;
++        const int n_tok = (int)src1->ne[1];
++        const block_q8_1 * x_q8 = soa128_get_or_quant_q8(ctx, src1, src1->ne[0], n_tok, tmp_q8, q8_stride);
++        soa128_launch_batch(e0, w0->data, x_q8, (float *)d0->data, n_tok, q8_stride, (int)(d0->nb[1]/4), ctx.device, ctx.stream());
++        soa128_launch_batch(e1, w1->data, x_q8, (float *)d1->data, n_tok, q8_stride, (int)(d1->nb[1]/4), ctx.device, ctx.stream());
++        if (w2 != nullptr) {
++            soa128_launch_batch(e2, w2->data, x_q8, (float *)d2->data, n_tok, q8_stride, (int)(d2->nb[1]/4), ctx.device, ctx.stream());
++        }
++        return true;
++    }
++    ggml_cuda_pool_alloc<char> tmp_q8;
++    int q8_stride = 0;
++    const block_q8_1 * x_q8 = soa128_get_or_quant_q8(ctx, src1, src1->ne[0], 1, tmp_q8, q8_stride);
++    const int rt0 = e0.n_r_tiles, rt1 = e1.n_r_tiles, rt2 = w2 ? e2.n_r_tiles : 0;
++    const int grid = (rt0 + rt1 + rt2 + 7) / 8;
++    cudaStream_t stream = ctx.stream();
++    if (e0.kind == G4_SOA128_T11_T8 && e0.n_k_tiles == 1) {
++        k_soa128_qkv_t11_b1<8><<<grid, 256, 0, stream>>>(
++            x_q8, (const G4Soa128Tile11 *)w0->data, (float *)d0->data, rt0,
++                  (const G4Soa128Tile11 *)w1->data, (float *)d1->data, rt1,
++                  w2 ? (const G4Soa128Tile11 *)w2->data : nullptr, d2 ? (float *)d2->data : nullptr, rt2);
++        return true;
++    }
++    if (e0.kind == G4_SOA128_T8_T8) {
++        k_soa128_qkv_t8_b1<8><<<grid, 256, 0, stream>>>(
++            x_q8, (const G4Soa128Tile8 *)w0->data, (float *)d0->data, rt0,
++                  (const G4Soa128Tile8 *)w1->data, (float *)d1->data, rt1,
++                  w2 ? (const G4Soa128Tile8 *)w2->data : nullptr, d2 ? (float *)d2->data : nullptr, rt2, e0.n_k_tiles);
++        return true;
++    }
++    if (e0.kind == G4_SOA128_T8_T2) {
++        k_soa128_qkv_t8_b1<2><<<grid, 256, 0, stream>>>(
++            x_q8, (const G4Soa128Tile8 *)w0->data, (float *)d0->data, rt0,
++                  (const G4Soa128Tile8 *)w1->data, (float *)d1->data, rt1,
++                  w2 ? (const G4Soa128Tile8 *)w2->data : nullptr, d2 ? (float *)d2->data : nullptr, rt2, e0.n_k_tiles);
++        return true;
++    }
++    return false;
++}
++
++int ggml_cuda_soa128_try_fuse_lm_head(
++        ggml_backend_cuda_context * cuda_ctx,
++        const ggml_cgraph * cgraph,
++        int node_idx) {
++    if (cuda_ctx == nullptr || cgraph == nullptr || node_idx < 0 || node_idx >= cgraph->n_nodes) {
++        return 0;
++    }
++    const ggml_tensor * mm = cgraph->nodes[node_idx];
++    if (mm == nullptr || mm->op != GGML_OP_MUL_MAT || mm->type != GGML_TYPE_F32) return 0;
++    const ggml_tensor * src0 = mm->src[0];
++    const ggml_tensor * src1 = mm->src[1];
++    if (src0 == nullptr || src1 == nullptr || src0->type != GGML_TYPE_Q4_0 || src1->type != GGML_TYPE_F32) return 0;
++    if (mm->ne[1] != 1 || mm->ne[2] != 1 || mm->ne[3] != 1 || mm->ne[0] < 32768 ||
++        !ggml_is_contiguous(src1) || mm->nb[0] != sizeof(float)) return 0;
++
++    Soa128Entry e{};
++    if (!soa128_lookup(src0->data, e)) return 0;
++
++    // Match optional Gemma-4 softcap: MUL_MAT -> SCALE(1/c) -> UNARY(TANH) -> SCALE(c)
++    int cur_idx = node_idx;
++    const ggml_tensor * logits_t = mm;
++    float softcap = 0.0f;
++    bool has_softcap = false;
++    if (node_idx + 3 < cgraph->n_nodes) {
++        const ggml_tensor * sc1 = cgraph->nodes[node_idx + 1];
++        const ggml_tensor * th  = cgraph->nodes[node_idx + 2];
++        const ggml_tensor * sc2 = cgraph->nodes[node_idx + 3];
++        if (sc1 && th && sc2 &&
++            sc1->op == GGML_OP_SCALE && th->op == GGML_OP_UNARY && ggml_get_unary_op(th) == GGML_UNARY_OP_TANH &&
++            sc2->op == GGML_OP_SCALE &&
++            sc1->src[0] == mm && th->src[0] == sc1 && sc2->src[0] == th &&
++            (mm->flags  & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
++            (sc1->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
++            (th->flags  & GGML_TENSOR_FLAG_OUTPUT) == 0) {
++            const float s1 = ggml_get_op_params_f32(sc1, 0), b1 = ggml_get_op_params_f32(sc1, 1);
++            const float s2 = ggml_get_op_params_f32(sc2, 0), b2 = ggml_get_op_params_f32(sc2, 1);
++            if (b1 == 0.0f && b2 == 0.0f && s2 > 0.0f && fabsf(s1 * s2 - 1.0f) < 1e-4f) {
++                // Verify mm, sc1, th have no external consumers after sc2
++                bool ok = true;
++                for (int k = node_idx + 1; k < cgraph->n_nodes && ok; ++k) {
++                    const ggml_tensor * nd = cgraph->nodes[k];
++                    if (!nd) continue;
++                    for (int s = 0; s < GGML_MAX_SRC; ++s) {
++                        if ((nd->src[s] == mm && nd != sc1) ||
++                            (nd->src[s] == sc1 && nd != th) ||
++                            (nd->src[s] == th && nd != sc2)) {
++                            ok = false; break;
++                        }
++                    }
++                }
++                if (ok) {
++                    has_softcap = true;
++                    softcap = s2;
++                    logits_t = sc2;
++                    cur_idx = node_idx + 3;
++                }
++            }
++        }
++    }
++
++    // Match optional trailing [VIEW/RESHAPE]{0..2} -> ARGMAX (covers BOTH llama-graph.cpp ggml_view_2d and llama-sampler.cpp ggml_reshape_1d!)
++    const ggml_tensor * view_chain[2] = { nullptr, nullptr };
++    int n_views = 0;
++    const ggml_tensor * amx_src = logits_t;
++    int next_idx = cur_idx + 1;
++    while (n_views < 2 && next_idx < cgraph->n_nodes && cgraph->nodes[next_idx] != nullptr) {
++        const ggml_tensor * vn = cgraph->nodes[next_idx];
++        const bool is_nop_view =
++            (vn->op == GGML_OP_RESHAPE && vn->src[0] == amx_src) ||
++            (vn->op == GGML_OP_VIEW && vn->src[0] == amx_src && vn->view_offs == 0 &&
++             vn->ne[0] == logits_t->ne[0] && vn->ne[1] == 1 && vn->ne[2] == 1 && vn->ne[3] == 1);
++        if (is_nop_view && (vn->flags & GGML_TENSOR_FLAG_OUTPUT) == 0) {
++            view_chain[n_views++] = vn;
++            amx_src = vn;
++            ++next_idx;
++        } else {
++            break;
++        }
++    }
++    const ggml_tensor * argmax_t = nullptr;
++    if (next_idx < cgraph->n_nodes && cgraph->nodes[next_idx] != nullptr &&
++        cgraph->nodes[next_idx]->op == GGML_OP_ARGMAX &&
++        cgraph->nodes[next_idx]->type == GGML_TYPE_I32 &&
++        cgraph->nodes[next_idx]->src[0] == amx_src) {
++        argmax_t = cgraph->nodes[next_idx];
++    }
++
++    if (!has_softcap && argmax_t == nullptr) {
++        return 0; // Plain lm_head without softcap or argmax is already handled by ggml_cuda_soa128_try_mul_mat!
++    }
++
++    // Check if logits_t (or any view_chain tensor) is read by anything OTHER than argmax_t, or marked OUTPUT.
++    auto is_alias_of_logits = [&](const ggml_tensor * t) {
++        if (t == nullptr) return false;
++        if (t == logits_t) return true;
++        for (int v = 0; v < n_views; ++v) {
++            if (t == view_chain[v]) return true;
++        }
++        return false;
++    };
++    bool logits_needed = ((logits_t->flags & GGML_TENSOR_FLAG_OUTPUT) != 0);
++    if (argmax_t != nullptr && !logits_needed) {
++        for (int k = cur_idx + 1; k < cgraph->n_nodes; ++k) {
++            const ggml_tensor * nd = cgraph->nodes[k];
++            if (!nd || is_alias_of_logits(nd) || nd == argmax_t) continue;
++            if (is_alias_of_logits(nd->view_src)) {
++                logits_needed = true; break;
++            }
++            for (int s = 0; s < GGML_MAX_SRC; ++s) {
++                if (is_alias_of_logits(nd->src[s])) {
++                    logits_needed = true; break;
++                }
++            }
++            if (logits_needed) break;
++        }
++    }
++
++    const int dev = cuda_ctx->device;
++    const auto & amx = g_soa128_amx[dev];
++    if (argmax_t != nullptr && amx.blk_max_v == nullptr) {
++        // Scratch not ready yet (e.g. first capture without prepare); downgrade safely if softcap matched.
++        argmax_t = nullptr;
++        if (!has_softcap) return 0;
++    }
++
++    int out_mode = 1; // default: fused softcap logits
++    int end_idx  = cur_idx;
++    if (argmax_t != nullptr) {
++        out_mode = logits_needed ? 3 : 2; // 2 = MONOTONIC 4-B ARGMAX (skip 262,144x tanhf!)
++        end_idx  = next_idx;
++    }
++
++    ggml_cuda_pool_alloc<char> tmp_q8;
++    int q8_stride = 0;
++    const block_q8_1 * x_q8 = soa128_get_or_quant_q8(*cuda_ctx, src1, src1->ne[0], 1, tmp_q8, q8_stride);
++    soa128_launch_mmvq_b1(
++        e, src0->data, x_q8, (float *)logits_t->data,
++        out_mode, softcap,
++        (out_mode >= 2) ? &amx : nullptr,
++        (argmax_t != nullptr) ? (int32_t *)argmax_t->data : nullptr,
++        dev, cuda_ctx->stream());
++    return end_idx - node_idx;
++}
+diff --git a/ggml/src/ggml-cuda/soa128-q40.cuh b/ggml/src/ggml-cuda/soa128-q40.cuh
+new file mode 100644
+index 0000000..063f1f4
+--- /dev/null
++++ b/ggml/src/ggml-cuda/soa128-q40.cuh
+@@ -0,0 +1,109 @@
++#pragma once
++
++#include "common.cuh"
++
++#include <cstddef>
++#include <cstdint>
++
++struct ggml_backend_cuda_context;
++struct ggml_cgraph;
++struct ggml_tensor;
++
++// ============================================================================
++// SoA-128 Warp-Swizzled Q4_0 Tile Layout (0 B extra VRAM, bit-exact, 0 spills)
++//
++// Two 0-byte-overhead tile formats cover 100.0% of Gemma-4-26B Q4_0 weights and
++// 99.5%+ of Gemma-4-E2B, Gemma-4-E4B, and LFM2.5-24B Q4_0 weights:
++//   1. G4Soa128Tile11 (6,336 B = 352 Q4_0 blocks, 11 steps x 32 lanes):
++//      - T=8 (88 blocks/tile, 4 rows/warp):  K_BLKS=88  (Gemma-4-26B QKV/FFN/lm_head)
++//      - T=2 (22 blocks/tile, 16 rows/warp): K_BLKS=22  (Gemma-4-26B MoE Down)
++//                                            K_BLKS=66  (Gemma-4-26B Dense Down, 3 K-tiles)
++//   2. G4Soa128Tile8  (4,608 B = 256 Q4_0 blocks, 8 steps x 32 lanes, 128B-aligned):
++//      - T=8 (64 blocks/tile, 4 rows/warp):  K_BLKS=64, 128, 192, 256, 320, 384
++//                                            (Gemma-4-26B Wo, LFM2.5-24B, E2B/E4B Wo/Down)
++//      - T=2 (16 blocks/tile, 16 rows/warp): K_BLKS=48, 80 (E2B/E4B QKV/FFN/lm_head, LFM2.5 Down)
++//
++// All tensors are repacked in-place in SMEM (0 B permanent and 0 B temporary VRAM)
++// outside CUDA Graph capture on first encounter. Kill-switch: ORION_DISABLE_SOA128=1.
++// ============================================================================
++struct __align__(64) G4Soa128Tile11 {
++    uint4    qs[11][32];
++    uint32_t d_pair[5][32];
++    uint16_t d_10[32];
++};
++static_assert(sizeof(G4Soa128Tile11) == 6336u, "G4Soa128Tile11 must be 6336 bytes exact");
++
++struct __align__(64) G4Soa128Tile8 {
++    uint4    qs[8][32];
++    uint32_t d_pair[4][32];
++};
++static_assert(sizeof(G4Soa128Tile8) == 4608u, "G4Soa128Tile8 must be 4608 bytes exact");
++
++enum G4Soa128Kind : int {
++    G4_SOA128_NONE    = 0,
++    G4_SOA128_T11_T8  = 1, // Tile11, T=8 (88 blks/tile, 4 rows/warp)
++    G4_SOA128_T11_T2  = 2, // Tile11, T=2 (22 blks/tile, 16 rows/warp)
++    G4_SOA128_T8_T8   = 3, // Tile8,  T=8 (64 blks/tile, 4 rows/warp)
++    G4_SOA128_T8_T2   = 4, // Tile8,  T=2 (16 blks/tile, 16 rows/warp)
++};
++
++// Runtime kill-switch (true when ORION_DISABLE_SOA128=1 or unsupported arch/multi-GPU).
++bool ggml_cuda_soa128_disabled();
++
++// One-time in-place GPU repack of eligible Q4_0 USAGE_WEIGHTS tensors in cgraph.
++// MUST be called outside CUDA Graph capture (no-op if stream is capturing or disabled).
++void ggml_cuda_soa128_prepare_cgraph(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph);
++
++// Removes all registered SoA-128 weight entries overlapping [dev_ptr, dev_ptr + nbytes).
++// Called from ggml_backend_cuda_buffer_free_buffer on model unload.
++void ggml_cuda_soa128_unregister_range(const void * dev_ptr, size_t nbytes);
++
++// Fast lock-guarded check whether ptr points inside a repacked SoA-128 weight tensor.
++bool ggml_cuda_soa128_is_repacked(const void * ptr);
++
++// Bit-exact GET_ROWS handler for repacked SoA-128 Q4_0 tied token_embd.weight.
++bool ggml_cuda_soa128_try_get_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
++
++// Direct SoA-128 MUL_MAT handler (B=1 mmvq + B=2..8 batch verify + large-vocab chunked fallback).
++// Returns false only when caller should dequantize to FP16 and invoke cuBLAS Hgemm.
++bool ggml_cuda_soa128_try_mul_mat(
++        ggml_backend_cuda_context & ctx,
++        const ggml_tensor * src0,
++        const ggml_tensor * src1,
++        ggml_tensor * dst);
++
++// Bit-exact SoA-128 -> FP16 row-major dequantizer (used for cuBLAS pp512 prefill fallback).
++void ggml_cuda_soa128_dequant_to_fp16(const ggml_tensor * src0, half * dst_fp16, cudaStream_t stream);
++
++// Direct graph-safe SoA-128 MUL_MAT_ID handler for B=1..12 (decode + speculative verify).
++// Returns false for B > 12 (prefill falls back to per-expert slice -> dequant_to_fp16 -> cuBLAS).
++// Bit-exact unpack of a repacked SoA-128 tensor into a temporary contiguous AoS Q4_0 buffer
++// for zero-sync MMQ prefill (B > 8 / B > 12).
++bool ggml_cuda_soa128_unpack_to_aos(
++        const ggml_tensor * src0,
++        void * dst_aos_q40,
++        cudaStream_t stream);
++
++bool ggml_cuda_soa128_try_mul_mat_id(
++        ggml_backend_cuda_context & ctx,
++        const ggml_tensor * src0,
++        const ggml_tensor * src1,
++        const ggml_tensor * ids,
++        ggml_tensor * dst);
++
++// Fused SoA-128 Q+K+(V) projection sharing 1 Q8_1 SMEM load across 2 or 3 weights (B=1..8).
++bool ggml_cuda_soa128_try_qkv_fused(
++        ggml_backend_cuda_context & ctx,
++        const ggml_tensor * src1,
++        const ggml_tensor * w0, ggml_tensor * d0,
++        const ggml_tensor * w1, ggml_tensor * d1,
++        const ggml_tensor * w2, ggml_tensor * d2);
++
++// Monotonic in-register lm_head + [optional softcap] + [optional greedy argmax] fusion.
++// When result_output is not FLAG_OUTPUT and consumed only by ARGMAX, skips inner tanhf()
++// and writes only 4 bytes (top-1 token id) at 95.6%+ STREAM.
++// Returns additional nodes skipped (> 0) if matched and launched, else 0.
++int ggml_cuda_soa128_try_fuse_lm_head(
++        ggml_backend_cuda_context * cuda_ctx,
++        const ggml_cgraph * cgraph,
++        int node_idx);

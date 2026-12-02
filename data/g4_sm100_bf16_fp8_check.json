@@ -1,0 +1,20 @@
+{
+  "schema_version": "1.0.0",
+  "arch": "sm_103",
+  "gpu_name": "NVIDIA B300 SXM6 PC",
+  "gpu_info": "NVIDIA B300 SXM6 PC, 10.3, 275040, 595.112.07",
+  "torch_version": "2.15.0+cu132",
+  "cuda_version": "13.2",
+  "device_capability": [
+    10,
+    3
+  ],
+  "total_vram_gb": 287.42,
+  "multi_processor_count": 148,
+  "has_float8_e4m3fn": true,
+  "has_float4_e2m1fn_x2": true,
+  "bf16_gemm_4096x17408x5120_tflops": 1807.24,
+  "bf16_gemm_8192x8192x8192_tflops": 1757.51,
+  "fp8_e4m3_gemm_4096x17408x5120_tflops": 3427.47,
+  "fp8_e4m3_gemm_8192x8192x8192_tflops": 3468.94
+}

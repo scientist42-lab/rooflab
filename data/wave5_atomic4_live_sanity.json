@@ -1,0 +1,198 @@
+{
+  "bundle": "wave5_atomic4_18_20_16_17",
+  "patches": [
+    "18_wave5_qwen_router_qkv_fusion.patch",
+    "20_wave5_lfm25_q8_e2b_e4b_occupancy.patch",
+    "16_wave5_g4_26b_sm120_fix.patch",
+    "17_wave5_inkling_w5_superfusion.patch"
+  ],
+  "gpu": "NVIDIA GeForce RTX 3090 (sm_86, CUDA0-only)",
+  "flags": {
+    "ORION_DISABLE_R2_SM86": "1",
+    "GGML_VK_VISIBLE_DEVICES": "",
+    "dev": "CUDA0",
+    "sm": "none",
+    "kv_dtype": "q8_0",
+    "fa": 1
+  },
+  "build_log_audit": {
+    "exists": true,
+    "total_lines": 287,
+    "own_warning_count": 0,
+    "own_warnings": []
+  },
+  "cuobjdump_sm86_audit": {
+    "tool": "nvcc -Xptxas=-v -cubin -arch=sm_86",
+    "arch": "sm_86",
+    "total_kernels": 884,
+    "total_spilling_kernels": 0,
+    "spills": [],
+    "objects": {
+      "soa32-qwen.cu": {
+        "ok": true,
+        "kernels": 209,
+        "max_reg": 168,
+        "spilling_kernels": 0,
+        "spills": []
+      },
+      "topk-moe.cu": {
+        "ok": true,
+        "kernels": 38,
+        "max_reg": 138,
+        "spilling_kernels": 0,
+        "spills": []
+      },
+      "lfm25-mega.cu": {
+        "ok": true,
+        "kernels": 11,
+        "max_reg": 64,
+        "spilling_kernels": 0,
+        "spills": []
+      },
+      "rope.cu": {
+        "ok": true,
+        "kernels": 94,
+        "max_reg": 40,
+        "spilling_kernels": 0,
+        "spills": []
+      },
+      "soa128-q40.cu": {
+        "ok": true,
+        "kernels": 148,
+        "max_reg": 113,
+        "spilling_kernels": 0,
+        "spills": []
+      },
+      "gemma4-mega.cu": {
+        "ok": true,
+        "kernels": 26,
+        "max_reg": 64,
+        "spilling_kernels": 0,
+        "spills": []
+      },
+      "inkling2-opt.cu": {
+        "ok": true,
+        "kernels": 136,
+        "max_reg": 166,
+        "spilling_kernels": 0,
+        "spills": []
+      },
+      "template-instances/mmq-instance-q4_0.cu": {
+        "ok": true,
+        "kernels": 222,
+        "max_reg": 255,
+        "spilling_kernels": 0,
+        "spills": []
+      }
+    }
+  },
+  "test_backend_ops": {
+    "rc": 0,
+    "passed": 4053,
+    "total": 4053,
+    "ok": true,
+    "wall_s": 141.34,
+    "tail": [
+      "  MUL_MAT_ID(type_a=mxfp4,type_b=f32,n_mats=8,n_used=4,b=1,m=512,n=129,k=256,m_v=0,ids_offset=0,skip=1): not supported [CUDA0] ",
+      "  MUL_MAT_ID(type_a=f16,type_b=f32,n_mats=4,n_used=4,b=0,m=512,n=64,k=256,m_v=0,ids_offset=0,skip=1): not supported [CUDA0] ",
+      "  MUL_MAT_ID(type_a=f16,type_b=f32,n_mats=1,n_used=1,b=0,m=8,n=16,k=1,m_v=0,ids_offset=0,skip=1): not supported [CUDA0] ",
+      "  4053/4053 tests passed",
+      "  Backend CUDA0: \u001b[1;32mOK\u001b[0m",
+      "Backend 2/2: CPU",
+      "  Skipping",
+      "2/2 backends passed",
+      "\u001b[1;32mOK\u001b[0m",
+      "",
+      "ggml_cuda_init: found 1 CUDA devices (Total VRAM: 24124 MiB):",
+      "  Device 0: NVIDIA GeForce RTX 3090, compute capability 8.6, VMM: yes, VRAM: 24124 MiB"
+    ]
+  },
+  "model_smokes_q8_kv": [
+    {
+      "label": "empero-ai/Qwen3.8-35B-A3B-Distill (IQ3_M)",
+      "gguf": "Qwen3.8-35B-A3B-IQ3_M.gguf",
+      "rc": 0,
+      "wall_s": 16.35,
+      "max_vmswap_kb": 0,
+      "metrics": {
+        "tg64": {
+          "avg_ts": 270.84,
+          "stddev_ts": 2.21,
+          "samples_ts": [
+            268.29,
+            272.19,
+            272.04
+          ]
+        }
+      },
+      "stderr_tail": []
+    },
+    {
+      "label": "LFM2.5-24B-A2B-QAD-Q4_0",
+      "gguf": "LFM2.5-24B-A2B-QAD-Q4_0.gguf",
+      "rc": 0,
+      "wall_s": 13.74,
+      "max_vmswap_kb": 0,
+      "metrics": {
+        "tg64": {
+          "avg_ts": 382.65,
+          "stddev_ts": 5.4,
+          "samples_ts": [
+            388.88,
+            379.68,
+            379.4
+          ]
+        }
+      },
+      "stderr_tail": []
+    },
+    {
+      "label": "Gemma-4-26B-A4B-it-qat-UD-Q4_K_XL",
+      "gguf": "gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf",
+      "rc": 0,
+      "wall_s": 15.35,
+      "max_vmswap_kb": 0,
+      "metrics": {
+        "pp512": {
+          "avg_ts": 6430.82,
+          "stddev_ts": 39.98,
+          "samples_ts": [
+            6440.57,
+            6386.87,
+            6465.01
+          ]
+        },
+        "tg64": {
+          "avg_ts": 276.31,
+          "stddev_ts": 2.51,
+          "samples_ts": [
+            273.5,
+            277.12,
+            278.31
+          ]
+        }
+      },
+      "stderr_tail": []
+    },
+    {
+      "label": "Inkling-2-Mini-48L-UD-IQ4_XS",
+      "gguf": "Inkling-2-Mini-UD-IQ4_XS.gguf",
+      "rc": 0,
+      "wall_s": 17.02,
+      "max_vmswap_kb": 0,
+      "metrics": {
+        "tg64": {
+          "avg_ts": 129.07,
+          "stddev_ts": 1.17,
+          "samples_ts": [
+            127.86,
+            129.18,
+            130.19
+          ]
+        }
+      },
+      "stderr_tail": []
+    }
+  ],
+  "all_ok": true
+}

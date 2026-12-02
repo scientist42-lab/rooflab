@@ -1,0 +1,114 @@
+{
+  "schema_version": "1.0.0",
+  "phase": "option1_job1c_inkling2_mini_broad_science_dspark",
+  "gpu": "NVIDIA A100-SXM4-80GB",
+  "target_model": "unsloth/Inkling-2-Mini-GGUF:Inkling-2-Mini-UD-Q8_K_XL.gguf",
+  "stock_bf16_drafter": "unsloth/Inkling-2-Mini-GGUF:dspark/dspark-Inkling-2-Mini-BF16.gguf",
+  "stock_q8_0_drafter": "unsloth/Inkling-2-Mini-GGUF:dspark-Inkling-2-Mini-Q8_0_Old.gguf",
+  "corpus": {
+    "source": "science_corpus_v1",
+    "total_extracted_shards": 1100,
+    "train_shards": 900,
+    "ood_domains": 10,
+    "ood_shards": 200,
+    "hard_mined_shards_alpha_lt_055": 556,
+    "extract_elapsed_sec": 1362.9
+  },
+  "train_config": {
+    "lora_rank": 32,
+    "lora_alpha": 64.0,
+    "trainable_params": 9121040,
+    "epochs": 2,
+    "grad_accum": 8,
+    "total_opt_steps": 728,
+    "lr": 0.0001,
+    "stock_kl_weight": 0.15,
+    "sched_p_schedule": "0.50->1.00",
+    "train_total_wall_sec": 645.57
+  },
+  "stock_ood_baseline": {
+    "overall_tau": 4.97,
+    "by_domain": {
+      "biomedical_clinical": 4.0,
+      "chat_markdown": 5.05,
+      "code_refactor": 6.15,
+      "de_prose": 2.45,
+      "en_prose": 6.55,
+      "git_diff_patch": 7.05,
+      "json_agent": 5.15,
+      "long_ctx_rag": 3.7,
+      "math": 4.65,
+      "stem_science": 4.95
+    }
+  },
+  "ood_eval_trajectory": [
+    {
+      "step": 0,
+      "overall_tau": 4.97,
+      "delta_tau": 0.0,
+      "gate_pass": false
+    },
+    {
+      "step": 121,
+      "overall_tau": 4.96,
+      "delta_tau": -0.01,
+      "gate_pass": false
+    },
+    {
+      "step": 242,
+      "overall_tau": 4.915,
+      "delta_tau": -0.055,
+      "gate_pass": false
+    },
+    {
+      "step": 363,
+      "overall_tau": 4.85,
+      "delta_tau": -0.12,
+      "gate_pass": false
+    },
+    {
+      "step": 484,
+      "overall_tau": 4.795,
+      "delta_tau": -0.175,
+      "gate_pass": false
+    },
+    {
+      "step": 605,
+      "overall_tau": 4.75,
+      "delta_tau": -0.22,
+      "gate_pass": false
+    },
+    {
+      "step": 726,
+      "overall_tau": 4.77,
+      "delta_tau": -0.2,
+      "gate_pass": false
+    },
+    {
+      "step": 728,
+      "overall_tau": 4.765,
+      "delta_tau": -0.205,
+      "gate_pass": false
+    }
+  ],
+  "gate": {
+    "passed": false,
+    "baseline_overall_tau": 4.97,
+    "trained_overall_tau": 4.765,
+    "delta_tau": -0.205,
+    "worst_domain_delta": -0.55,
+    "domain_drops_exceeding_cap": {
+      "code_refactor": -0.3,
+      "de_prose": -0.2,
+      "en_prose": -0.25,
+      "git_diff_patch": -0.3,
+      "json_agent": -0.3,
+      "long_ctx_rag": -0.3,
+      "math": -0.55,
+      "stem_science": -0.15
+    }
+  },
+  "gate_pass": false,
+  "recommended_export": "stock_retained",
+  "notes": "Training and 200-prompt 10-domain OOD gate completed cleanly (total_wall=645.57s). Stock Unsloth DSpark (tau=4.9700) beat every LoRA checkpoint (best step 121: 4.9600, final step 728: 4.7650, delta=-0.2050, 8/10 domains regressed). Stock dspark-Inkling-2-Mini-Q8_0.gguf is retained with 0% quality loss."
+}
