@@ -216,7 +216,8 @@ python3 -B -m rooflab ledger verify ledger/orion_runs.chained.jsonl --min-entrie
 ## Community, Hardware Testing, Security & License
 
 - Report bugs via [Bug Report](.github/ISSUE_TEMPLATE/bug_report.yml) or share measured hardware profiles via [Hardware Profile Request](.github/ISSUE_TEMPLATE/hardware_profile.yml).
-- **Testing new hardware:** Always curious to see what new GPUs, APUs, NPUs, or runtimes can actually do on real local workloads. If you'd like honest, reproducible roofline and energy measurements on your hardware (loaner unit or remote access), reach out via [X (`@scientist42lab`)](https://x.com/scientist42lab) or the contact listed on [github.com/scientist42-lab](https://github.com/scientist42-lab).
+- **What's next & collaboration:** Ongoing work on RTX 3090 and NVIDIA GPUs, lossless speculative drafters, and refining `rooflab` into a clean cross-hardware toolkit (an AMD Strix Halo `gfx1151` Day-1 X-Ray kit is also ready in [kits/strix_halo/](kits/strix_halo/)). New ideas, PRs, optimization wishes, and measured hardware profiles are always welcome.
+- **Testing new GPUs:** Always curious to see what other GPUs, APUs, NPUs, or runtimes can actually do on real local workloads. If you'd like honest, reproducible roofline, latency, and energy (`J/tok`) measurements on your hardware (loaner unit or remote access), reach out via [X (`@scientist42lab`)](https://x.com/scientist42lab) or the contact listed on [github.com/scientist42-lab](https://github.com/scientist42-lab).
 - Contribution guidelines live in [CONTRIBUTING.md](CONTRIBUTING.md); release notes in [CHANGELOG.md](CHANGELOG.md); responsible security disclosure & threat model in [SECURITY.md](SECURITY.md).
 - **Support Open Compute:** If `rooflab` or our lossless drafters save you GPU hours, you can support open-source research and compute on [Ko-fi (ko-fi.com/scientist42)](https://ko-fi.com/scientist42).
 - **License:** MIT License. See [LICENSE](LICENSE).
