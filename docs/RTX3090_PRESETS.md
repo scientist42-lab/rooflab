@@ -1,6 +1,6 @@
 # RTX 3090 (`sm_86`, 24 GiB GDDR6X) 1-Command `llama-server` Presets
 
-Copy-pasteable, hardware-verified `llama-server` profiles for single RTX 3090 FE (`24 GiB` GDDR6X, `82` SMs, `P0 = 9751 MHz` -> `885.62 GB/s` sustained `rooflab` STREAM re-anchor, `VmSwap = 0 kB`). Presets below reflect the complete **`rooflab v0.5.0` CUDA patchset (`00..20`, `35` patches total, `3,885/3,885` 5-arch `sm_80/86/89/90/120` `0` spills in [data/wave5_5arch_0spill_audit.json](../data/wave5_5arch_0spill_audit.json), `21,095/21,097` full TBO with `0 / 21,097` patchset regressions in [data/wave5_full_tbo_21097.json](../data/wave5_full_tbo_21097.json))** (`patches/`), verified with zero quality loss.
+Copy-pasteable, hardware-verified `llama-server` profiles for single RTX 3090 FE (`24 GiB` GDDR6X, `82` SMs, `P0 = 9751 MHz` -> `885.62 GB/s` sustained `rooflab` STREAM re-anchor, `VmSwap = 0 kB`). Presets below reflect the complete **`rooflab v0.6.0` CUDA, Speculative & GPU Sampler patchset (`00..26`, `43` patches total + `patches/build_d2t_sidecar.py`, `0` spills across all 5 arches `sm_80/86/89/90/120` in [data/wave5_5arch_0spill_audit.json](../data/wave5_5arch_0spill_audit.json) & [data/v060_final_rtx3090_cumulative_report.json](../data/v060_final_rtx3090_cumulative_report.json), `21,095/21,097` full TBO with `0 / 21,097` patchset regressions in [data/wave5_full_tbo_21097.json](../data/wave5_full_tbo_21097.json))** (`patches/`), verified with zero quality loss (`Patches 19A` and `21` honestly reverted and excluded).
 
 ---
 
@@ -176,27 +176,29 @@ ORION_DISABLE_R2_SM86=1 ./build-sm86/bin/llama-server \
 
 ---
 
-## 5. `rooflab v0.5.0` Checkpoint (`00..20`, Ongoing Optimization) RTX 3090 9-Model Audit & Live Serving Summary
+## 5. `rooflab v0.6.0` (`00..26`, `43` Patches) RTX 3090 15-Suite Counterbalanced `N=6 AB/BA` Audit & Live Serving Summary
 
-Verified end-to-end on RTX 3090 (`CUDA0`-only `GGML_VK_VISIBLE_DEVICES="" -dev CUDA0 -sm none -devd CUDA0`, `ORION_DISABLE_R2_SM86=1`, live `rooflab` `STREAM = 885.62 GB/s`, `3,885/3,885` 5-arch `0` spills, `0` NaNs). **Active Optimization Checkpoint Note:** Current utilization spans **`54.5%..88.2%` of measured STREAM**, leaving **`12%..45%` physical bandwidth headroom** across models for continued kernel and scheduling optimization:
+Verified end-to-end on RTX 3090 (`CUDA0`-only `GGML_VK_VISIBLE_DEVICES="" -dev CUDA0 -sm none -devd CUDA0`, `ORION_DISABLE_R2_SM86=1`, `TelemetrySampler` 100 ms NVML cadence, `0` spills across all 5 arches `sm_80/86/89/90/120`, `15/15` `p_perm <= 0.0312`, `15/15` `VmSwap = 0 kB`, `0` NaNs; Plain `B=1` Geo **`1.5974x` / `-38.24% J/tok`**, Spec Geo **`1.8504x` / `-46.54% J/tok`**, Overall 13-Model Geo **`1.6713x` / `-40.80% J/tok`**). **Open Headroom Note:** Current plain utilization spans **`55.0%..88.2%` of measured STREAM**, leaving **`12%..45%` physical bandwidth headroom** across models for continued optimization:
 
-| Model (RTX 3090 `sm_86`, `rooflab v0.5.0`) | Active (`GB/tok`) | `Q8_0` `tg128` (`t/s`) | `F16` `tg128` (`t/s`) | `pp512` (`t/s`) | `% STREAM` | GPU Ops | Live Spec / Concurrency / Long-Ctx Peak |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
-| **`LFM2.5-24B-A2B`** (`Q4_0`) | `1.467` | **`396.04`** | **`397.52`** | `8,747` | `65.6%` | `104` | Stock `DSpark Q4_0 K=6`: `317.58` cold / **`406.06` hot** |
-| **`Gemma-4-E2B`** (`UD-Q4_K_XL`) | `1.283` | **`380.78`** | **`370.58`** | `17,832` | `55.2%` | `403` | Patch `19b` `pp7/pp8/pp12 +16.2%/+16.7%/+33.6%` |
-| **`empero-ai/Qwen3.8-35B-A3B-Distill`** *(community)* | `1.700` | **`283.95`** | `-- (Q8_0)` | `4,856` | `54.5%` | `337` | `+78.9%` vs Stock; `128K = 82.00`; `c=8 = 386.24` agg |
-| **`Gemma-4-26B-A4B`** (`UD-Q4_K_XL`) | `2.190` | **`277.24`** | **`277.71`** | `6,629` | `68.5%` | `130` | **`MTP K=6 394.63c / 450.20h`**; **`c=8 = 630.83`**; **`128K = 120.37`** |
-| **`empero-ai/Qwen3.8-4B-Distill`** *(community)* | `2.772` | **`241.60`** | **`248.21`** | `7,148` | `75.6%` | `271` | Patch `14` `+17.4%` decode; Patch `15b` `pp7 +43.3%` |
-| **`Gemma-4-E4B`** (`UD-Q4_K_XL`) | `2.614` | **`226.24`** | **`228.17`** | `9,534` | `66.8%` | `480` | `564/564` bit-exact (`T4`), `0` spills |
-| **`Qwen/Qwen3.6-35B-A3B`** *(official)* | `2.489` | **`216.70`** | `-- (Q8_0)` | `5,087` | `60.9%` | `327` | `+46.9%` vs Stock `147.50 t/s` |
-| **`Inkling-2-Mini-48L`** (`UD-IQ4_XS`) | `3.766` | **`134.09`** | **`136.25`** | `2,602` | `57.0%` | `605` | Patches `10 + 17` (`1,918 -> 605` ops), `0/0` NaNs |
-| **`Qwen/Qwen3.8-27B`** *(official)* | `16.833` | **`46.38`** | `-- (Q8_0)` | `1,524` | **`88.2%`** | `537` | **`Stock-MTP K=6 107.45 cold`** (`2.32x`), `402/564` exact |
+| Model (RTX 3090 `sm_86`, `rooflab v0.6.0`) | Provenance | `Stock -> v0.6.0` (`Q8_0` `tg128`) | Speedup | `J/tok` (`Delta`) | `% STREAM` | Live Spec (`22b/25a/25b/25c`) & OpenAI Chat (`26`) Peak |
+| :--- | :--- | ---: | ---: | ---: | ---: | :--- |
+| **`LFM2.5-24B-A2B`** (`Q4_0`) | `OFFICIAL` | `274.96 ->` **`391.69`** | **`1.425x`** | `0.611` (`-34.8%`) | `65.0%` | Chat `T=0.7` Patch `26` `+8.49%`; Patch `21` honestly reverted (`-1.23%`) |
+| **`Gemma-4-E2B-IT`** (`UD-Q4_K_XL`) | `OFFICIAL` | `228.41 ->` **`398.07`** | **`1.743x`** | `0.649` (`-42.9%`) | `57.8%` | Patch `24` `+4.78%` (`6/6` bit-exact); `pp512 17,832` |
+| **`empero-ai/Qwen3.8-35B-A3B-Distill`** (`IQ3_M`) | `COMMUNITY DISTILL` | `151.67 ->` **`286.12`** | **`1.886x`** | `0.890` (`-50.9%`) | `55.0%` | **`MTP K=3 d2t`: `335.68` (`2.082x`, warm `400.05`)**; **Chat `T=0.7`: `184.58` (`+65.65%`)** |
+| **`Gemma-4-26B-A4B-IT`** (`UD-Q4_K_XL`) | `OFFICIAL` | `158.57 ->` **`279.26`** | **`1.761x`** | `0.946` (`-46.0%`) | `69.2%` | **`MTP K=6`: `384.19` (`2.546x`, `-61.9% J/tok`)**; **Chat `T=0.7`: `162.80` (`+59.01%`)**; `c=8 630.83` |
+| **`empero-ai/Qwen3.8-4B-Distill`** (`Q4_K_M`) | `COMMUNITY DISTILL` | `171.08 ->` **`239.04`** | **`1.397x`** | `1.113` (`-30.9%`) | `75.0%` | Patch `15b` `pp7 +43.3%`; Patch `22` `+0.82%` |
+| **`Gemma-4-E4B-IT`** (`UD-Q4_K_XL`) | `OFFICIAL` | `151.26 ->` **`231.54`** | **`1.531x`** | `1.178` (`-36.3%`) | `68.5%` | Patch `24` `+2.96%` (`6/6` bit-exact); `564/564` bit-exact (`T4`) |
+| **`Qwen/Qwen3.6-35B-A3B`** (`UD-IQ4_XS`) | `OFFICIAL` | `142.50 ->` **`219.75`** | **`1.542x`** | `1.234` (`-36.8%`) | `61.9%` | **`DFlash2`: `273.42` (`1.625x`, `-41.1% J/tok`)**; Patch `22` `+0.85%` |
+| **`Inkling-2-Mini-48L`** (`UD-IQ4_XS`) | `OFFICIAL` | `60.09 ->` **`133.56`** | **`2.223x`** | `2.011` (`-54.5%`) | `56.9%` | Patch `23` `F16 138.76 t/s`, `d=2048 +3.83%`, `0/0` NaNs |
+| **`Qwen/Qwen3.8-27B`** (`UD-Q4_K_XL`) | `OFFICIAL` | `41.35 ->` **`46.31`** | **`1.120x`** | `6.263` (`-11.1%`) | **`88.2%`** | **`MTP K=6 d2t`: `100.50` (`1.362x`, cold `106.92`, edit `137.70`)**; `-cts f16` `46.52` (`-72 MiB`) |
 
-![RTX 3090 rooflab v0.5.0 9-Model Throughput & STREAM Table](../assets/figures/rtx3090_model_comparison_table.png)
+> **Opt-In Lossless `d2t` Draft-Vocab Sidecar (Patch `25b`):** Build a `40K` byte-exact draft `lm_head` sidecar (`6.06x` smaller head, `0%` target quality loss) via `python3 patches/build_d2t_sidecar.py --src-gguf /path/to/model.gguf --out-gguf /path/to/d2t_40k.gguf --draft-vocab 40960 --counts-json /path/to/counts.json` and pass `ORION_MTP_DRAFT_VOCAB_GGUF=/path/to/d2t_40k.gguf` at `llama-server` launch.
 
-![RTX 3090 rooflab v0.5.0 Speedup vs Stock Baseline](../assets/figures/rtx3090_vs_stock_baseline_table.png)
+![RTX 3090 rooflab v0.6.0 9-Model Throughput & STREAM Table](../assets/figures/rtx3090_model_comparison_table.png)
 
-- **Reports:** [rooflab_wave5_final_9model_audit.json](../data/rooflab_wave5_final_9model_audit.json), [w5_context_ladder.json](../data/w5_context_ladder.json), [w5_live_concurrency.json](../data/w5_live_concurrency.json), [w5_final_spec_showdown.json](../data/w5_final_spec_showdown.json), [qwen38_35b_spec_round_anatomy.json](../data/qwen38_35b_spec_round_anatomy.json) (`72.58%` verify / `27.21%` draft / `0.19%` host+D2H / `0.02%` rollback).
+![RTX 3090 rooflab v0.6.0 Speedup vs Stock Baseline](../assets/figures/rtx3090_vs_stock_baseline_table.png)
+
+- **Reports:** [v060_final_rtx3090_cumulative_report.json](../data/v060_final_rtx3090_cumulative_report.json) (`v0.6.0` `15/15` counterbalanced `AB/BA` + `J/tok`), [rooflab_wave5_final_9model_audit.json](../data/rooflab_wave5_final_9model_audit.json), [w5_context_ladder.json](../data/w5_context_ladder.json), [w5_live_concurrency.json](../data/w5_live_concurrency.json), [w5_final_spec_showdown.json](../data/w5_final_spec_showdown.json), [qwen38_35b_spec_round_anatomy.json](../data/qwen38_35b_spec_round_anatomy.json).
 - **Track A Full TBO & `ncu`/SASS QA (`rooflab v0.5.0` `00..20`):** [wave5_full_tbo_21097.json](../data/wave5_full_tbo_21097.json) (`21,095/21,097` PASS across `156` unique ops + `test-spec-k-controller` & `test-spec-v2-tree` PASS; only 2 upstream `GATED_DELTA_NET K=5` failures matching Stock `82/84` -> **`0 / 21,097` patchset regressions**) and [ncu_wave5_warp_stall_audit.json](../data/ncu_wave5_warp_stall_audit.json) (`ERR_NVGPUCTRPERM` under containerized host `NVreg_RestrictProfilingToAdminUsers=1`, automatically captured with `sm_89` `rooflab cuda-bench sass-audit` fallback across all `17` custom TUs / `654` kernels).
 
 ---
@@ -219,4 +221,5 @@ Every kernel and host-loop optimization above can be toggled at launch time via 
 - `ORION_DISABLE_QKV_PREP=1` / `ORION_DISABLE_FA_SHORT=1`: Disable Patch `07` `F16` `QKV_PREP` and short-ctx `F16` FlashAttention.
 - `ORION_DISABLE_QKV_PREP_Q8=1` / `ORION_DISABLE_FA_SHORT_Q8=1` / `ORION_DISABLE_FA_SHORT_Q8_FWHT=1` / `ORION_DISABLE_PURE_ARGMAX_TOPO_FIX=1`: Bisect Patch `08` `Q8_0` FWHT `QKV_PREP`, `FA_SHORT_Q8`, and `Chandra-OCR-2` multi-ubatch topology fix.
 - `ORION_DISABLE_QWEN4B_W5=1` / `ORION_DISABLE_SOA32_VERIFY_W5=1` / `ORION_DISABLE_G4_W5=1` / `ORION_DISABLE_INKLING_W5=1` / `ORION_DISABLE_QWEN_W5_P18=1` / `ORION_DISABLE_SOA128_VERIFY_W5=1` / `ORION_DISABLE_W5_P20=1`: Bisect Patches `14..20` individually (see [ROLLBACK_AND_RELEASE_RUNBOOK.md](ROLLBACK_AND_RELEASE_RUNBOOK.md)).
+- `ORION_DISABLE_GDN_W6=1` / `ORION_GDN_STATE_F16=1` / `ORION_DISABLE_SOA32_W6=1` / `ORION_DISABLE_INKLING_W6=1` / `ORION_DISABLE_G4_PLE_W6=1` / `ORION_DISABLE_W6_LABD=1` / `ORION_DISABLE_DFLASH2_TREE=1` / `ORION_MTP_DRAFT_VOCAB_GGUF=<path>` / `ORION_DISABLE_MTP_DRAFT_VOCAB=1` / `ORION_DISABLE_Q8_MQ_FATTN=1` / `ORION_DISABLE_W6_GPU_SAMPLER=1`: Control or bisect all `8` `v0.6.0` patches (`22..26`) at zero rebuild cost.
 - `ORION_DISABLE_R2_SM86=1`: Recommended `sm_86` workaround flag kept on RTX 3090 runs.

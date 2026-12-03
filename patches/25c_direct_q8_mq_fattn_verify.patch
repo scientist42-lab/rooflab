@@ -1,0 +1,1293 @@
+diff --git a/ggml/src/ggml-cuda/fattn-mq-q8.cuh b/ggml/src/ggml-cuda/fattn-mq-q8.cuh
+new file mode 100644
+--- /dev/null
++++ b/ggml/src/ggml-cuda/fattn-mq-q8.cuh
+@@ -0,0 +1,1239 @@
++#pragma once
++
++// Orion Wave-6 Patch 25c: Direct Q8_0 KV Tensor Core Multi-Query Split-KV Verify Attention
++// Eliminates fattn-common.cuh full-cache to_fp16_cuda K/V dequantization and F16 scratch VRAM
++// for speculative verification batches B=2..16 across D in {128, 256, 512}.
++// Arch guard: NVIDIA Ampere..Blackwell (>= GGML_CUDA_CC_AMPERE && < GGML_CUDA_CC_RUBIN).
++// Kill switch: ORION_DISABLE_Q8_MQ_FATTN=1.
++
++#include "common.cuh"
++#include "fattn-common.cuh"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++
++static inline bool orion_q8_mq_fattn_disabled() {
++    static const bool disabled = []() {
++        const char * e = getenv("ORION_DISABLE_Q8_MQ_FATTN");
++        return e != nullptr && e[0] != '\0' && e[0] != '0';
++    }();
++    return disabled;
++}
++
++static __device__ __forceinline__ uint2 orion_mq_cvt4_s8_to_h2x2(uint32_t w) {
++    const uint32_t u = w ^ 0x80808080u;
++    const uint32_t lo = __byte_perm(u, 0x64646464u, 0x4140u);
++    const uint32_t hi = __byte_perm(u, 0x64646464u, 0x4342u);
++    const half2 bias = __halves2half2(__short_as_half(0x6480), __short_as_half(0x6480));
++    const half2 hlo = __hsub2(*reinterpret_cast<const half2 *>(&lo), bias);
++    const half2 hhi = __hsub2(*reinterpret_cast<const half2 *>(&hi), bias);
++    uint2 out;
++    out.x = *reinterpret_cast<const uint32_t *>(&hlo);
++    out.y = *reinterpret_cast<const uint32_t *>(&hhi);
++    return out;
++}
++
++static __device__ __forceinline__ uint32_t orion_mq_smem_u32addr(const void * p) {
++    return static_cast<uint32_t>(__cvta_generic_to_shared(p));
++}
++
++template <int BYTES>
++static __device__ __forceinline__ void orion_mq_cp_async_ca(uint32_t smem_addr, const void * gmem_ptr) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE && __CUDA_ARCH__ < GGML_CUDA_CC_RUBIN
++    asm volatile("cp.async.ca.shared.global [%0], [%1], %2;\n"
++                 :: "r"(smem_addr), "l"(gmem_ptr), "n"(BYTES));
++#else
++    GGML_UNUSED_VARS(smem_addr, gmem_ptr);
++#endif
++}
++
++static __device__ __forceinline__ void orion_mq_cp_async_commit() {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE && __CUDA_ARCH__ < GGML_CUDA_CC_RUBIN
++    asm volatile("cp.async.commit_group;\n" ::);
++#endif
++}
++
++template <int N>
++static __device__ __forceinline__ void orion_mq_cp_async_wait() {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE && __CUDA_ARCH__ < GGML_CUDA_CC_RUBIN
++    asm volatile("cp.async.wait_group %0;\n" :: "n"(N));
++#endif
++}
++
++static __device__ __forceinline__ void orion_mq_ldmatrix_x4(uint32_t (&r)[4], uint32_t addr) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE && __CUDA_ARCH__ < GGML_CUDA_CC_RUBIN
++    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];"
++                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
++                 : "r"(addr));
++#else
++    r[0] = r[1] = r[2] = r[3] = addr;
++#endif
++}
++
++static __device__ __forceinline__ void orion_mq_ldmatrix_x2(uint32_t (&r)[2], uint32_t addr) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE && __CUDA_ARCH__ < GGML_CUDA_CC_RUBIN
++    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];"
++                 : "=r"(r[0]), "=r"(r[1])
++                 : "r"(addr));
++#else
++    r[0] = r[1] = addr;
++#endif
++}
++
++static __device__ __forceinline__ void orion_mq_ldmatrix_x2_trans(uint32_t (&r)[2], uint32_t addr) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE && __CUDA_ARCH__ < GGML_CUDA_CC_RUBIN
++    asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0, %1}, [%2];"
++                 : "=r"(r[0]), "=r"(r[1])
++                 : "r"(addr));
++#else
++    r[0] = r[1] = addr;
++#endif
++}
++
++static __device__ __forceinline__ void orion_mq_mma_m16n8k16_f16_f32(
++        float (&d)[4], const uint32_t (&a)[4], const uint32_t (&b)[2]) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE && __CUDA_ARCH__ < GGML_CUDA_CC_RUBIN
++    asm volatile(
++        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
++        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
++        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
++        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
++#else
++    GGML_UNUSED_VARS(d, a, b);
++#endif
++}
++
++static __device__ __forceinline__ int orion_mq_q_swz_col(int row, int col) {
++    return col ^ ((row & 7) << 3);
++}
++
++template <int BN, int CHUNK_BLKS, int NTHREADS>
++static __device__ __forceinline__ void orion_mq_async_load_raw_q8(
++        uint32_t smem_raw_base,
++        const char * __restrict__ base_hd,
++        const int64_t nb1,
++        const int j_base,
++        const int j_end,
++        const int blk_start) {
++    constexpr int ROW_BYTES      = CHUNK_BLKS * 34;
++    constexpr int CP_BYTES       = (ROW_BYTES % 16 == 0) ? 16 : 8;
++    constexpr int CHUNKS_PER_ROW = ROW_BYTES / CP_BYTES;
++    constexpr int TOTAL          = BN * CHUNKS_PER_ROW;
++    const int tid = threadIdx.x;
++    const int64_t byte_off_blk = (int64_t) blk_start * 34;
++
++#pragma unroll
++    for (int idx = tid; idx < TOTAL; idx += NTHREADS) {
++        const int tok = idx / CHUNKS_PER_ROW;
++        const int c   = idx % CHUNKS_PER_ROW;
++        const int j   = j_base + tok;
++        const uint32_t dst_addr = smem_raw_base + (uint32_t) (tok * ROW_BYTES + c * CP_BYTES);
++        if (j < j_end) {
++            const char * src = base_hd + (int64_t) j * nb1 + byte_off_blk + c * CP_BYTES;
++            orion_mq_cp_async_ca<CP_BYTES>(dst_addr, src);
++        } else {
++            if constexpr (CP_BYTES == 16) {
++                *reinterpret_cast<uint4 *>(__cvta_shared_to_generic(dst_addr)) = make_uint4(0u, 0u, 0u, 0u);
++            } else {
++                *reinterpret_cast<uint2 *>(__cvta_shared_to_generic(dst_addr)) = make_uint2(0u, 0u);
++            }
++        }
++    }
++}
++
++template <int BN, int ROW_BLKS, int NTHREADS, int STRIDE_H>
++static __device__ __forceinline__ void orion_mq_dequant_q8_d128(
++        const char * __restrict__ smem_raw,
++        const int blk_off_in_row,
++        half * __restrict__ smem_f16) {
++    constexpr int ROW_BYTES  = ROW_BLKS * 34;
++    constexpr int TOTAL_BLKS = BN * 4;
++    constexpr int NGRPS      = NTHREADS / 8;
++    const int tid      = threadIdx.x;
++    const int sub_lane = tid & 7;
++    const int grp_id   = tid >> 3;
++
++#pragma unroll
++    for (int idx = grp_id; idx < TOTAL_BLKS; idx += NGRPS) {
++        const int tok = idx >> 2;
++        const int lb  = idx & 3;
++        const block_q8_0 * b = reinterpret_cast<const block_q8_0 *>(smem_raw + tok * ROW_BYTES) + (blk_off_in_row + lb);
++        const half2 hd = __half2half2(b->d);
++        const uint16_t * p16 = reinterpret_cast<const uint16_t *>(b->qs + sub_lane * 4);
++        const uint32_t w = (uint32_t) p16[0] | ((uint32_t) p16[1] << 16);
++        const uint2 h2p = orion_mq_cvt4_s8_to_h2x2(w);
++        const half2 h0 = __hmul2(*reinterpret_cast<const half2 *>(&h2p.x), hd);
++        const half2 h1 = __hmul2(*reinterpret_cast<const half2 *>(&h2p.y), hd);
++        uint2 out;
++        out.x = *reinterpret_cast<const uint32_t *>(&h0);
++        out.y = *reinterpret_cast<const uint32_t *>(&h1);
++        *reinterpret_cast<uint2 *>(smem_f16 + tok * STRIDE_H + lb * 32 + sub_lane * 4) = out;
++    }
++}
++
++template <int D, int NW_M>
++__launch_bounds__(NW_M * 32, 2)
++static __global__ void k_orion_fa_mq_q8_d128_256(
++        const float * __restrict__ Q,
++        const char  * __restrict__ K_base,
++        const char  * __restrict__ V_base,
++        const half  * __restrict__ mask,
++        const float * __restrict__ sinks,
++        float       * __restrict__ part_O,
++        float2      * __restrict__ part_ml,
++        float       * __restrict__ dst_direct,
++        const int n_kv, const int B, const int Hq, const int Hkv, const int nsplits,
++        const int64_t q_s1, const int64_t q_s2, const int64_t q_s3,
++        const int64_t k_nb1, const int64_t k_nb2, const int64_t k_nb3,
++        const int64_t v_nb1, const int64_t v_nb2, const int64_t v_nb3,
++        const int64_t mask_s1, const int64_t mask_s3,
++        const int64_t dst_s1, const int64_t dst_s2, const int64_t dst_s3,
++        const float scale,
++        const float logit_softcap) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE && __CUDA_ARCH__ < GGML_CUDA_CC_RUBIN
++    static_assert(D == 128 || D == 256, "D must be 128 or 256");
++    constexpr int NTHREADS  = NW_M * 32;
++    constexpr int M_CTA     = NW_M * 16;
++    constexpr int BN        = 16;
++    constexpr int ROW_BLKS  = D / 32;
++    constexpr int ROW_BYTES = ROW_BLKS * 34;
++    constexpr int STRIDE_KV = 136;
++    constexpr int ND        = D / 8;
++
++    const int m_tile_grp = blockIdx.x;
++    const int split_id   = blockIdx.y;
++    const int hkv_seq    = blockIdx.z;
++    const int seq_id     = hkv_seq / Hkv;
++    const int hkv        = hkv_seq % Hkv;
++    const int gqa        = Hq / Hkv;
++    const int M_total    = B * gqa;
++    const int row_base   = m_tile_grp * M_CTA;
++
++    const int tid  = threadIdx.x;
++    const int wid  = tid >> 5;
++    const int lane = tid & 31;
++    const int g    = lane >> 2;
++    const int q    = lane & 3;
++    const int mi   = lane >> 3;
++    const int l8   = lane & 7;
++
++    const int kv_per_split = (n_kv + nsplits - 1) / nsplits;
++    const int j_start = split_id * kv_per_split;
++    const int j_end   = min(j_start + kv_per_split, n_kv);
++
++    __shared__ half  s_Q[M_CTA * D];
++    __shared__ alignas(16) char s_raw[2][BN * ROW_BYTES];
++    __shared__ half  s_KV[BN * STRIDE_KV];
++    __shared__ float s_qscale[M_CTA];
++
++    for (int r = wid; r < M_CTA; r += NW_M) {
++        const int r_glob = row_base + r;
++        float row_max = 0.0f;
++        const float * qp = nullptr;
++        if (r_glob < M_total) {
++            const int b_idx  = r_glob / gqa;
++            const int hq_idx = hkv * gqa + (r_glob % gqa);
++            qp = Q + (int64_t) seq_id * q_s3 + (int64_t) hq_idx * q_s2 + (int64_t) b_idx * q_s1;
++            for (int d = lane; d < D; d += 32) {
++                row_max = fmaxf(row_max, fabsf(qp[d] * scale));
++            }
++        }
++#pragma unroll
++        for (int off = 16; off > 0; off >>= 1) {
++            row_max = fmaxf(row_max, __shfl_xor_sync(0xffffffffu, row_max, off));
++        }
++        const float q_sc  = (row_max > 1e-30f) ? (row_max * 0.0625f) : 1.0f;
++        const float q_inv = scale / q_sc;
++        if (lane == 0) {
++            s_qscale[r] = q_sc;
++        }
++        for (int c8 = lane; c8 < D / 8; c8 += 32) {
++            const int d0    = c8 * 8;
++            const int d_swz = orion_mq_q_swz_col(r, d0);
++            half * dst_h = s_Q + r * D + d_swz;
++            if (qp != nullptr) {
++                const float4 f0 = *reinterpret_cast<const float4 *>(qp + d0);
++                const float4 f1 = *reinterpret_cast<const float4 *>(qp + d0 + 4);
++                half2 h[4];
++                h[0] = __floats2half2_rn(f0.x * q_inv, f0.y * q_inv);
++                h[1] = __floats2half2_rn(f0.z * q_inv, f0.w * q_inv);
++                h[2] = __floats2half2_rn(f1.x * q_inv, f1.y * q_inv);
++                h[3] = __floats2half2_rn(f1.z * q_inv, f1.w * q_inv);
++                *reinterpret_cast<uint4 *>(dst_h) = *reinterpret_cast<const uint4 *>(h);
++            } else {
++                *reinterpret_cast<uint4 *>(dst_h) = make_uint4(0u, 0u, 0u, 0u);
++            }
++        }
++    }
++
++    const char * k_hd  = K_base + (int64_t) seq_id * k_nb3 + (int64_t) hkv * k_nb2;
++    const char * v_hd  = V_base + (int64_t) seq_id * v_nb3 + (int64_t) hkv * v_nb2;
++    const half * m_seq = mask ? (mask + (int64_t) seq_id * mask_s3) : nullptr;
++
++    const uint32_t s_Q_base    = orion_mq_smem_u32addr(s_Q);
++    const uint32_t s_KV_base   = orion_mq_smem_u32addr(s_KV);
++    const uint32_t s_raw0_base = orion_mq_smem_u32addr(s_raw[0]);
++    const uint32_t s_raw1_base = orion_mq_smem_u32addr(s_raw[1]);
++
++    if (j_start < j_end) {
++        orion_mq_async_load_raw_q8<BN, ROW_BLKS, NTHREADS>(s_raw0_base, k_hd, k_nb1, j_start, j_end, 0);
++        orion_mq_cp_async_commit();
++    }
++    __syncthreads();
++
++    const int r0  = wid * 16 + g;
++    const int r1  = r0 + 8;
++    const int rg0 = row_base + r0;
++    const int rg1 = row_base + r1;
++    const float qs0 = s_qscale[r0];
++    const float qs1 = s_qscale[r1];
++    const half * mp0 = (m_seq && rg0 < M_total) ? (m_seq + (int64_t) (rg0 / gqa) * mask_s1) : nullptr;
++    const half * mp1 = (m_seq && rg1 < M_total) ? (m_seq + (int64_t) (rg1 / gqa) * mask_s1) : nullptr;
++
++    float m_run0 = -INFINITY, m_run1 = -INFINITY;
++    float l_run0 = 0.0f,      l_run1 = 0.0f;
++
++    float o_acc[ND][4];
++#pragma unroll
++    for (int nt = 0; nt < ND; ++nt) {
++        o_acc[nt][0] = 0.0f;
++        o_acc[nt][1] = 0.0f;
++        o_acc[nt][2] = 0.0f;
++        o_acc[nt][3] = 0.0f;
++    }
++
++    for (int j_base = j_start; j_base < j_end; j_base += BN) {
++        orion_mq_async_load_raw_q8<BN, ROW_BLKS, NTHREADS>(s_raw1_base, v_hd, v_nb1, j_base, j_end, 0);
++        orion_mq_cp_async_commit();
++
++        orion_mq_cp_async_wait<1>();
++        __syncthreads();
++
++        float s0[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
++        float s1[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
++
++#pragma unroll
++        for (int dt = 0; dt < D; dt += 128) {
++            orion_mq_dequant_q8_d128<BN, ROW_BLKS, NTHREADS, STRIDE_KV>(s_raw[0], dt / 32, s_KV);
++            __syncthreads();
++
++#pragma unroll
++            for (int ks = 0; ks < 128; ks += 16) {
++                uint32_t a_frag[4];
++                const int a_row = wid * 16 + 8 * (mi & 1) + l8;
++                const int a_col = orion_mq_q_swz_col(a_row, dt + ks + 8 * (mi >> 1));
++                orion_mq_ldmatrix_x4(a_frag, s_Q_base + (uint32_t) ((a_row * D + a_col) * sizeof(half)));
++
++                uint32_t b0[2], b1[2];
++                const int b_col = ks + 8 * (mi & 1);
++                orion_mq_ldmatrix_x2(b0, s_KV_base + (uint32_t) ((l8 * STRIDE_KV + b_col) * sizeof(half)));
++                orion_mq_ldmatrix_x2(b1, s_KV_base + (uint32_t) (((8 + l8) * STRIDE_KV + b_col) * sizeof(half)));
++
++                orion_mq_mma_m16n8k16_f16_f32(s0, a_frag, b0);
++                orion_mq_mma_m16n8k16_f16_f32(s1, a_frag, b1);
++            }
++            __syncthreads();
++        }
++
++        const int j_next = j_base + BN;
++        if (j_next < j_end) {
++            orion_mq_async_load_raw_q8<BN, ROW_BLKS, NTHREADS>(s_raw0_base, k_hd, k_nb1, j_next, j_end, 0);
++            orion_mq_cp_async_commit();
++        }
++
++        const int jj0 = j_base + 2 * q;
++        const int jj1 = jj0 + 1;
++        const int jj2 = jj0 + 8;
++        const int jj3 = jj2 + 1;
++
++        float r0_s0 = (jj0 < j_end && rg0 < M_total) ? (s0[0] * qs0) : -INFINITY;
++        float r0_s1 = (jj1 < j_end && rg0 < M_total) ? (s0[1] * qs0) : -INFINITY;
++        float r0_s2 = (jj2 < j_end && rg0 < M_total) ? (s1[0] * qs0) : -INFINITY;
++        float r0_s3 = (jj3 < j_end && rg0 < M_total) ? (s1[1] * qs0) : -INFINITY;
++
++        float r1_s0 = (jj0 < j_end && rg1 < M_total) ? (s0[2] * qs1) : -INFINITY;
++        float r1_s1 = (jj1 < j_end && rg1 < M_total) ? (s0[3] * qs1) : -INFINITY;
++        float r1_s2 = (jj2 < j_end && rg1 < M_total) ? (s1[2] * qs1) : -INFINITY;
++        float r1_s3 = (jj3 < j_end && rg1 < M_total) ? (s1[3] * qs1) : -INFINITY;
++
++        if (logit_softcap != 0.0f) {
++            if (isfinite(r0_s0)) r0_s0 = logit_softcap * tanhf(r0_s0);
++            if (isfinite(r0_s1)) r0_s1 = logit_softcap * tanhf(r0_s1);
++            if (isfinite(r0_s2)) r0_s2 = logit_softcap * tanhf(r0_s2);
++            if (isfinite(r0_s3)) r0_s3 = logit_softcap * tanhf(r0_s3);
++            if (isfinite(r1_s0)) r1_s0 = logit_softcap * tanhf(r1_s0);
++            if (isfinite(r1_s1)) r1_s1 = logit_softcap * tanhf(r1_s1);
++            if (isfinite(r1_s2)) r1_s2 = logit_softcap * tanhf(r1_s2);
++            if (isfinite(r1_s3)) r1_s3 = logit_softcap * tanhf(r1_s3);
++        }
++        if (mp0) {
++            if (jj0 < j_end) r0_s0 += __half2float(mp0[jj0]);
++            if (jj1 < j_end) r0_s1 += __half2float(mp0[jj1]);
++            if (jj2 < j_end) r0_s2 += __half2float(mp0[jj2]);
++            if (jj3 < j_end) r0_s3 += __half2float(mp0[jj3]);
++        }
++        if (mp1) {
++            if (jj0 < j_end) r1_s0 += __half2float(mp1[jj0]);
++            if (jj1 < j_end) r1_s1 += __half2float(mp1[jj1]);
++            if (jj2 < j_end) r1_s2 += __half2float(mp1[jj2]);
++            if (jj3 < j_end) r1_s3 += __half2float(mp1[jj3]);
++        }
++
++        float m0 = fmaxf(fmaxf(r0_s0, r0_s1), fmaxf(r0_s2, r0_s3));
++        float m1 = fmaxf(fmaxf(r1_s0, r1_s1), fmaxf(r1_s2, r1_s3));
++        m0 = fmaxf(m0, __shfl_xor_sync(0xffffffffu, m0, 1));
++        m0 = fmaxf(m0, __shfl_xor_sync(0xffffffffu, m0, 2));
++        m1 = fmaxf(m1, __shfl_xor_sync(0xffffffffu, m1, 1));
++        m1 = fmaxf(m1, __shfl_xor_sync(0xffffffffu, m1, 2));
++
++        float a0 = 1.0f, a1 = 1.0f;
++        if (isfinite(m0)) {
++            const float mn = fmaxf(m_run0, m0);
++            a0 = isfinite(m_run0) ? expf(m_run0 - mn) : 0.0f;
++            m_run0 = mn;
++        }
++        if (isfinite(m1)) {
++            const float mn = fmaxf(m_run1, m1);
++            a1 = isfinite(m_run1) ? expf(m_run1 - mn) : 0.0f;
++            m_run1 = mn;
++        }
++
++        const float p00 = (isfinite(r0_s0) && isfinite(m_run0)) ? expf(r0_s0 - m_run0) : 0.0f;
++        const float p01 = (isfinite(r0_s1) && isfinite(m_run0)) ? expf(r0_s1 - m_run0) : 0.0f;
++        const float p02 = (isfinite(r0_s2) && isfinite(m_run0)) ? expf(r0_s2 - m_run0) : 0.0f;
++        const float p03 = (isfinite(r0_s3) && isfinite(m_run0)) ? expf(r0_s3 - m_run0) : 0.0f;
++
++        const float p10 = (isfinite(r1_s0) && isfinite(m_run1)) ? expf(r1_s0 - m_run1) : 0.0f;
++        const float p11 = (isfinite(r1_s1) && isfinite(m_run1)) ? expf(r1_s1 - m_run1) : 0.0f;
++        const float p12 = (isfinite(r1_s2) && isfinite(m_run1)) ? expf(r1_s2 - m_run1) : 0.0f;
++        const float p13 = (isfinite(r1_s3) && isfinite(m_run1)) ? expf(r1_s3 - m_run1) : 0.0f;
++
++        float lt0 = (p00 + p01) + (p02 + p03);
++        float lt1 = (p10 + p11) + (p12 + p13);
++        lt0 += __shfl_xor_sync(0xffffffffu, lt0, 1);
++        lt0 += __shfl_xor_sync(0xffffffffu, lt0, 2);
++        lt1 += __shfl_xor_sync(0xffffffffu, lt1, 1);
++        lt1 += __shfl_xor_sync(0xffffffffu, lt1, 2);
++        l_run0 = l_run0 * a0 + lt0;
++        l_run1 = l_run1 * a1 + lt1;
++
++        if (a0 != 1.0f) {
++#pragma unroll
++            for (int nt = 0; nt < ND; ++nt) {
++                o_acc[nt][0] *= a0;
++                o_acc[nt][1] *= a0;
++            }
++        }
++        if (a1 != 1.0f) {
++#pragma unroll
++            for (int nt = 0; nt < ND; ++nt) {
++                o_acc[nt][2] *= a1;
++                o_acc[nt][3] *= a1;
++            }
++        }
++
++        const half2 hp0 = __floats2half2_rn(p00, p01);
++        const half2 hp1 = __floats2half2_rn(p10, p11);
++        const half2 hp2 = __floats2half2_rn(p02, p03);
++        const half2 hp3 = __floats2half2_rn(p12, p13);
++        const uint32_t p_frag[4] = {
++            *reinterpret_cast<const uint32_t *>(&hp0),
++            *reinterpret_cast<const uint32_t *>(&hp1),
++            *reinterpret_cast<const uint32_t *>(&hp2),
++            *reinterpret_cast<const uint32_t *>(&hp3),
++        };
++
++        if (j_next < j_end) {
++            orion_mq_cp_async_wait<1>();
++        } else {
++            orion_mq_cp_async_wait<0>();
++        }
++        __syncthreads();
++
++#pragma unroll
++        for (int dt = 0; dt < D; dt += 128) {
++            orion_mq_dequant_q8_d128<BN, ROW_BLKS, NTHREADS, STRIDE_KV>(s_raw[1], dt / 32, s_KV);
++            __syncthreads();
++
++            const int b_row = 8 * (mi & 1) + l8;
++#pragma unroll
++            for (int nt = 0; nt < 16; ++nt) {
++                uint32_t b_frag[2];
++                orion_mq_ldmatrix_x2_trans(b_frag, s_KV_base + (uint32_t) ((b_row * STRIDE_KV + nt * 8) * sizeof(half)));
++                orion_mq_mma_m16n8k16_f16_f32(o_acc[(dt >> 3) + nt], p_frag, b_frag);
++            }
++            __syncthreads();
++        }
++    }
++
++    const int   rgs[2] = { rg0, rg1 };
++    const float ms[2]  = { m_run0, m_run1 };
++    const float ls[2]  = { l_run0, l_run1 };
++
++    if (nsplits == 1) {
++#pragma unroll
++        for (int ri = 0; ri < 2; ++ri) {
++            const int rg = rgs[ri];
++            if (rg >= M_total) continue;
++            const int b_idx  = rg / gqa;
++            const int hq_idx = hkv * gqa + (rg % gqa);
++            float inv_l = 0.0f;
++            if (sinks != nullptr) {
++                const float sv = sinks[hq_idx];
++                const float mn = fmaxf(ms[ri], sv);
++                const float eo = isfinite(ms[ri]) ? expf(ms[ri] - mn) : 0.0f;
++                const float es = expf(sv - mn);
++                const float lt = ls[ri] * eo + es;
++                inv_l = (lt > 0.0f) ? (eo / lt) : 0.0f;
++            } else {
++                inv_l = (ls[ri] > 0.0f) ? (1.0f / ls[ri]) : 0.0f;
++            }
++            float * out_row = dst_direct + (int64_t) seq_id * dst_s3 +
++                              (int64_t) b_idx * dst_s2 + (int64_t) hq_idx * dst_s1;
++#pragma unroll
++            for (int nt = 0; nt < ND; ++nt) {
++                *reinterpret_cast<float2 *>(out_row + nt * 8 + 2 * q) = make_float2(
++                    o_acc[nt][ri * 2 + 0] * inv_l,
++                    o_acc[nt][ri * 2 + 1] * inv_l);
++            }
++        }
++        return;
++    }
++
++#pragma unroll
++    for (int ri = 0; ri < 2; ++ri) {
++        const int rg = rgs[ri];
++        if (rg >= M_total) continue;
++        const int b_idx  = rg / gqa;
++        const int hq_idx = hkv * gqa + (rg % gqa);
++        const int64_t slot = (((int64_t) seq_id * B + b_idx) * Hq + hq_idx) * nsplits + split_id;
++        if (q == 0) {
++            part_ml[slot] = make_float2(ms[ri], ls[ri]);
++        }
++        float * out_row = part_O + slot * D;
++#pragma unroll
++        for (int nt = 0; nt < ND; ++nt) {
++            *reinterpret_cast<float2 *>(out_row + nt * 8 + 2 * q) = make_float2(
++                o_acc[nt][ri * 2 + 0],
++                o_acc[nt][ri * 2 + 1]);
++        }
++    }
++#else
++    GGML_UNUSED_VARS(Q, K_base, V_base, mask, sinks, part_O, part_ml, dst_direct,
++        n_kv, B, Hq, Hkv, nsplits, q_s1, q_s2, q_s3, k_nb1, k_nb2, k_nb3,
++        v_nb1, v_nb2, v_nb3, mask_s1, mask_s3, dst_s1, dst_s2, dst_s3, scale, logit_softcap);
++    NO_DEVICE_CODE;
++#endif
++}
++
++// D=512 variant: NW_M=2 (4 warps = 128 threads, M_CTA=32, 48,000 B static SMEM <= 48 KB!)
++// 100% CUDA Graph safe, 0 cudaFuncSetAttribute calls, 2 CTAs/SM on sm_86/sm_89/sm_120!
++__launch_bounds__(128, 1)
++static __global__ void k_orion_fa_mq_q8_d512(
++        const float * __restrict__ Q,
++        const char  * __restrict__ K_base,
++        const char  * __restrict__ V_base,
++        const half  * __restrict__ mask,
++        const float * __restrict__ sinks,
++        float       * __restrict__ part_O,
++        float2      * __restrict__ part_ml,
++        float       * __restrict__ dst_direct,
++        const int n_kv, const int B, const int Hq, const int Hkv, const int nsplits,
++        const int64_t q_s1, const int64_t q_s2, const int64_t q_s3,
++        const int64_t k_nb1, const int64_t k_nb2, const int64_t k_nb3,
++        const int64_t v_nb1, const int64_t v_nb2, const int64_t v_nb3,
++        const int64_t mask_s1, const int64_t mask_s3,
++        const int64_t dst_s1, const int64_t dst_s2, const int64_t dst_s3,
++        const float scale,
++        const float logit_softcap) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE && __CUDA_ARCH__ < GGML_CUDA_CC_RUBIN
++    constexpr int D          = 512;
++    constexpr int D_HALF     = 256;
++    constexpr int NW_M       = 2;
++    constexpr int NWARPS     = 4;
++    constexpr int NTHREADS   = 128;
++    constexpr int M_CTA      = 32;
++    constexpr int BN         = 16;
++    constexpr int HALF_BLKS  = 8;
++    constexpr int HALF_BYTES = 272;
++    constexpr int STRIDE_KV  = 136;
++    constexpr int ND_HALF    = 32;
++
++    const int m_tile_grp = blockIdx.x;
++    const int split_id   = blockIdx.y;
++    const int hkv_seq    = blockIdx.z;
++    const int seq_id     = hkv_seq / Hkv;
++    const int hkv        = hkv_seq % Hkv;
++    const int gqa        = Hq / Hkv;
++    const int M_total    = B * gqa;
++    const int row_base   = m_tile_grp * M_CTA;
++
++    const int tid  = threadIdx.x;
++    const int wid  = tid >> 5;
++    const int wm   = wid >> 1;
++    const int wd   = wid & 1;
++    const int lane = tid & 31;
++    const int g    = lane >> 2;
++    const int q    = lane & 3;
++    const int mi   = lane >> 3;
++    const int l8   = lane & 7;
++
++    const int kv_per_split = (n_kv + nsplits - 1) / nsplits;
++    const int j_start = split_id * kv_per_split;
++    const int j_end   = min(j_start + kv_per_split, n_kv);
++
++    __shared__ half  s_Q[M_CTA * D];                       // 32,768 B
++    __shared__ alignas(16) char s_raw[2][BN * HALF_BYTES]; //  8,704 B
++    __shared__ half  s_KV[BN * STRIDE_KV];                 //  4,352 B
++    __shared__ float s_qscale[M_CTA];                      //    128 B
++    __shared__ float s_xchg_S[NW_M * 256];                 //  2,048 B -> total 48,000 B <= 49,152 B!
++
++    for (int r = wid; r < M_CTA; r += NWARPS) {
++        const int r_glob = row_base + r;
++        float row_max = 0.0f;
++        const float * qp = nullptr;
++        if (r_glob < M_total) {
++            const int b_idx  = r_glob / gqa;
++            const int hq_idx = hkv * gqa + (r_glob % gqa);
++            qp = Q + (int64_t) seq_id * q_s3 + (int64_t) hq_idx * q_s2 + (int64_t) b_idx * q_s1;
++            for (int d = lane; d < D; d += 32) {
++                row_max = fmaxf(row_max, fabsf(qp[d] * scale));
++            }
++        }
++#pragma unroll
++        for (int off = 16; off > 0; off >>= 1) {
++            row_max = fmaxf(row_max, __shfl_xor_sync(0xffffffffu, row_max, off));
++        }
++        const float q_sc  = (row_max > 1e-30f) ? (row_max * 0.0625f) : 1.0f;
++        const float q_inv = scale / q_sc;
++        if (lane == 0) {
++            s_qscale[r] = q_sc;
++        }
++        for (int c8 = lane; c8 < D / 8; c8 += 32) {
++            const int d0    = c8 * 8;
++            const int d_swz = orion_mq_q_swz_col(r, d0);
++            half * dst_h = s_Q + r * D + d_swz;
++            if (qp != nullptr) {
++                const float4 f0 = *reinterpret_cast<const float4 *>(qp + d0);
++                const float4 f1 = *reinterpret_cast<const float4 *>(qp + d0 + 4);
++                half2 h[4];
++                h[0] = __floats2half2_rn(f0.x * q_inv, f0.y * q_inv);
++                h[1] = __floats2half2_rn(f0.z * q_inv, f0.w * q_inv);
++                h[2] = __floats2half2_rn(f1.x * q_inv, f1.y * q_inv);
++                h[3] = __floats2half2_rn(f1.z * q_inv, f1.w * q_inv);
++                *reinterpret_cast<uint4 *>(dst_h) = *reinterpret_cast<const uint4 *>(h);
++            } else {
++                *reinterpret_cast<uint4 *>(dst_h) = make_uint4(0u, 0u, 0u, 0u);
++            }
++        }
++    }
++
++    const char * k_hd  = K_base + (int64_t) seq_id * k_nb3 + (int64_t) hkv * k_nb2;
++    const char * v_hd  = V_base + (int64_t) seq_id * v_nb3 + (int64_t) hkv * v_nb2;
++    const half * m_seq = mask ? (mask + (int64_t) seq_id * mask_s3) : nullptr;
++
++    const uint32_t s_Q_base    = orion_mq_smem_u32addr(s_Q);
++    const uint32_t s_KV_base   = orion_mq_smem_u32addr(s_KV);
++    const uint32_t s_raw0_base = orion_mq_smem_u32addr(s_raw[0]);
++    const uint32_t s_raw1_base = orion_mq_smem_u32addr(s_raw[1]);
++
++    if (j_start < j_end) {
++        orion_mq_async_load_raw_q8<BN, HALF_BLKS, NTHREADS>(s_raw0_base, k_hd, k_nb1, j_start, j_end, 0);
++        orion_mq_cp_async_commit();
++    }
++    __syncthreads();
++
++    const int r0  = wm * 16 + g;
++    const int r1  = r0 + 8;
++    const int rg0 = row_base + r0;
++    const int rg1 = row_base + r1;
++    const float qs0 = s_qscale[r0];
++    const float qs1 = s_qscale[r1];
++    const half * mp0 = (m_seq && rg0 < M_total) ? (m_seq + (int64_t) (rg0 / gqa) * mask_s1) : nullptr;
++    const half * mp1 = (m_seq && rg1 < M_total) ? (m_seq + (int64_t) (rg1 / gqa) * mask_s1) : nullptr;
++
++    float m_run0 = -INFINITY, m_run1 = -INFINITY;
++    float l_run0 = 0.0f,      l_run1 = 0.0f;
++    float o_acc[ND_HALF][4];
++#pragma unroll
++    for (int nt = 0; nt < ND_HALF; ++nt) {
++        o_acc[nt][0] = 0.0f;
++        o_acc[nt][1] = 0.0f;
++        o_acc[nt][2] = 0.0f;
++        o_acc[nt][3] = 0.0f;
++    }
++
++    for (int j_base = j_start; j_base < j_end; j_base += BN) {
++        orion_mq_async_load_raw_q8<BN, HALF_BLKS, NTHREADS>(s_raw1_base, k_hd, k_nb1, j_base, j_end, HALF_BLKS);
++        orion_mq_cp_async_commit();
++        orion_mq_cp_async_wait<1>();
++        __syncthreads();
++
++        float s0[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
++        float s1[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
++
++#pragma unroll
++        for (int dt = 0; dt < D_HALF; dt += 128) {
++            orion_mq_dequant_q8_d128<BN, HALF_BLKS, NTHREADS, STRIDE_KV>(s_raw[0], dt / 32, s_KV);
++            __syncthreads();
++            if (wd == 0) {
++#pragma unroll
++                for (int ks = 0; ks < 128; ks += 16) {
++                    uint32_t a_frag[4], b0[2], b1[2];
++                    const int a_row = wm * 16 + 8 * (mi & 1) + l8;
++                    const int a_col = orion_mq_q_swz_col(a_row, dt + ks + 8 * (mi >> 1));
++                    orion_mq_ldmatrix_x4(a_frag, s_Q_base + (uint32_t) ((a_row * D + a_col) * sizeof(half)));
++                    const int b_col = ks + 8 * (mi & 1);
++                    orion_mq_ldmatrix_x2(b0, s_KV_base + (uint32_t) ((l8 * STRIDE_KV + b_col) * sizeof(half)));
++                    orion_mq_ldmatrix_x2(b1, s_KV_base + (uint32_t) (((8 + l8) * STRIDE_KV + b_col) * sizeof(half)));
++                    orion_mq_mma_m16n8k16_f16_f32(s0, a_frag, b0);
++                    orion_mq_mma_m16n8k16_f16_f32(s1, a_frag, b1);
++                }
++            }
++            __syncthreads();
++        }
++
++        orion_mq_async_load_raw_q8<BN, HALF_BLKS, NTHREADS>(s_raw0_base, v_hd, v_nb1, j_base, j_end, 0);
++        orion_mq_cp_async_commit();
++        orion_mq_cp_async_wait<1>();
++        __syncthreads();
++
++#pragma unroll
++        for (int dt = 0; dt < D_HALF; dt += 128) {
++            orion_mq_dequant_q8_d128<BN, HALF_BLKS, NTHREADS, STRIDE_KV>(s_raw[1], dt / 32, s_KV);
++            __syncthreads();
++            if (wd == 1) {
++#pragma unroll
++                for (int ks = 0; ks < 128; ks += 16) {
++                    uint32_t a_frag[4], b0[2], b1[2];
++                    const int a_row = wm * 16 + 8 * (mi & 1) + l8;
++                    const int a_col = orion_mq_q_swz_col(a_row, D_HALF + dt + ks + 8 * (mi >> 1));
++                    orion_mq_ldmatrix_x4(a_frag, s_Q_base + (uint32_t) ((a_row * D + a_col) * sizeof(half)));
++                    const int b_col = ks + 8 * (mi & 1);
++                    orion_mq_ldmatrix_x2(b0, s_KV_base + (uint32_t) ((l8 * STRIDE_KV + b_col) * sizeof(half)));
++                    orion_mq_ldmatrix_x2(b1, s_KV_base + (uint32_t) (((8 + l8) * STRIDE_KV + b_col) * sizeof(half)));
++                    orion_mq_mma_m16n8k16_f16_f32(s0, a_frag, b0);
++                    orion_mq_mma_m16n8k16_f16_f32(s1, a_frag, b1);
++                }
++            }
++            __syncthreads();
++        }
++
++        orion_mq_async_load_raw_q8<BN, HALF_BLKS, NTHREADS>(s_raw1_base, v_hd, v_nb1, j_base, j_end, HALF_BLKS);
++        orion_mq_cp_async_commit();
++
++        float * sx = s_xchg_S + wm * 256;
++        if (wd == 1) {
++            sx[g * 16 + 2 * q + 0]       = s0[0];
++            sx[g * 16 + 2 * q + 1]       = s0[1];
++            sx[g * 16 + 2 * q + 8]       = s1[0];
++            sx[g * 16 + 2 * q + 9]       = s1[1];
++            sx[(g + 8) * 16 + 2 * q + 0] = s0[2];
++            sx[(g + 8) * 16 + 2 * q + 1] = s0[3];
++            sx[(g + 8) * 16 + 2 * q + 8] = s1[2];
++            sx[(g + 8) * 16 + 2 * q + 9] = s1[3];
++        }
++        __syncthreads();
++        if (wd == 0) {
++            s0[0] += sx[g * 16 + 2 * q + 0];
++            s0[1] += sx[g * 16 + 2 * q + 1];
++            s1[0] += sx[g * 16 + 2 * q + 8];
++            s1[1] += sx[g * 16 + 2 * q + 9];
++            s0[2] += sx[(g + 8) * 16 + 2 * q + 0];
++            s0[3] += sx[(g + 8) * 16 + 2 * q + 1];
++            s1[2] += sx[(g + 8) * 16 + 2 * q + 8];
++            s1[3] += sx[(g + 8) * 16 + 2 * q + 9];
++            sx[g * 16 + 2 * q + 0]       = s0[0];
++            sx[g * 16 + 2 * q + 1]       = s0[1];
++            sx[g * 16 + 2 * q + 8]       = s1[0];
++            sx[g * 16 + 2 * q + 9]       = s1[1];
++            sx[(g + 8) * 16 + 2 * q + 0] = s0[2];
++            sx[(g + 8) * 16 + 2 * q + 1] = s0[3];
++            sx[(g + 8) * 16 + 2 * q + 8] = s1[2];
++            sx[(g + 8) * 16 + 2 * q + 9] = s1[3];
++        }
++        __syncthreads();
++        if (wd == 1) {
++            s0[0] = sx[g * 16 + 2 * q + 0];
++            s0[1] = sx[g * 16 + 2 * q + 1];
++            s1[0] = sx[g * 16 + 2 * q + 8];
++            s1[1] = sx[g * 16 + 2 * q + 9];
++            s0[2] = sx[(g + 8) * 16 + 2 * q + 0];
++            s0[3] = sx[(g + 8) * 16 + 2 * q + 1];
++            s1[2] = sx[(g + 8) * 16 + 2 * q + 8];
++            s1[3] = sx[(g + 8) * 16 + 2 * q + 9];
++        }
++
++        const int jj0 = j_base + 2 * q;
++        const int jj1 = jj0 + 1;
++        const int jj2 = jj0 + 8;
++        const int jj3 = jj2 + 1;
++
++        float r0_s0 = (jj0 < j_end && rg0 < M_total) ? (s0[0] * qs0) : -INFINITY;
++        float r0_s1 = (jj1 < j_end && rg0 < M_total) ? (s0[1] * qs0) : -INFINITY;
++        float r0_s2 = (jj2 < j_end && rg0 < M_total) ? (s1[0] * qs0) : -INFINITY;
++        float r0_s3 = (jj3 < j_end && rg0 < M_total) ? (s1[1] * qs0) : -INFINITY;
++        float r1_s0 = (jj0 < j_end && rg1 < M_total) ? (s0[2] * qs1) : -INFINITY;
++        float r1_s1 = (jj1 < j_end && rg1 < M_total) ? (s0[3] * qs1) : -INFINITY;
++        float r1_s2 = (jj2 < j_end && rg1 < M_total) ? (s1[2] * qs1) : -INFINITY;
++        float r1_s3 = (jj3 < j_end && rg1 < M_total) ? (s1[3] * qs1) : -INFINITY;
++
++        if (logit_softcap != 0.0f) {
++            if (isfinite(r0_s0)) r0_s0 = logit_softcap * tanhf(r0_s0);
++            if (isfinite(r0_s1)) r0_s1 = logit_softcap * tanhf(r0_s1);
++            if (isfinite(r0_s2)) r0_s2 = logit_softcap * tanhf(r0_s2);
++            if (isfinite(r0_s3)) r0_s3 = logit_softcap * tanhf(r0_s3);
++            if (isfinite(r1_s0)) r1_s0 = logit_softcap * tanhf(r1_s0);
++            if (isfinite(r1_s1)) r1_s1 = logit_softcap * tanhf(r1_s1);
++            if (isfinite(r1_s2)) r1_s2 = logit_softcap * tanhf(r1_s2);
++            if (isfinite(r1_s3)) r1_s3 = logit_softcap * tanhf(r1_s3);
++        }
++        if (mp0) {
++            if (jj0 < j_end) r0_s0 += __half2float(mp0[jj0]);
++            if (jj1 < j_end) r0_s1 += __half2float(mp0[jj1]);
++            if (jj2 < j_end) r0_s2 += __half2float(mp0[jj2]);
++            if (jj3 < j_end) r0_s3 += __half2float(mp0[jj3]);
++        }
++        if (mp1) {
++            if (jj0 < j_end) r1_s0 += __half2float(mp1[jj0]);
++            if (jj1 < j_end) r1_s1 += __half2float(mp1[jj1]);
++            if (jj2 < j_end) r1_s2 += __half2float(mp1[jj2]);
++            if (jj3 < j_end) r1_s3 += __half2float(mp1[jj3]);
++        }
++
++        float m0 = fmaxf(fmaxf(r0_s0, r0_s1), fmaxf(r0_s2, r0_s3));
++        float m1 = fmaxf(fmaxf(r1_s0, r1_s1), fmaxf(r1_s2, r1_s3));
++        m0 = fmaxf(m0, __shfl_xor_sync(0xffffffffu, m0, 1));
++        m0 = fmaxf(m0, __shfl_xor_sync(0xffffffffu, m0, 2));
++        m1 = fmaxf(m1, __shfl_xor_sync(0xffffffffu, m1, 1));
++        m1 = fmaxf(m1, __shfl_xor_sync(0xffffffffu, m1, 2));
++
++        float a0 = 1.0f, a1 = 1.0f;
++        if (isfinite(m0)) {
++            const float mn = fmaxf(m_run0, m0);
++            a0 = isfinite(m_run0) ? expf(m_run0 - mn) : 0.0f;
++            m_run0 = mn;
++        }
++        if (isfinite(m1)) {
++            const float mn = fmaxf(m_run1, m1);
++            a1 = isfinite(m_run1) ? expf(m_run1 - mn) : 0.0f;
++            m_run1 = mn;
++        }
++
++        const float p00 = (isfinite(r0_s0) && isfinite(m_run0)) ? expf(r0_s0 - m_run0) : 0.0f;
++        const float p01 = (isfinite(r0_s1) && isfinite(m_run0)) ? expf(r0_s1 - m_run0) : 0.0f;
++        const float p02 = (isfinite(r0_s2) && isfinite(m_run0)) ? expf(r0_s2 - m_run0) : 0.0f;
++        const float p03 = (isfinite(r0_s3) && isfinite(m_run0)) ? expf(r0_s3 - m_run0) : 0.0f;
++        const float p10 = (isfinite(r1_s0) && isfinite(m_run1)) ? expf(r1_s0 - m_run1) : 0.0f;
++        const float p11 = (isfinite(r1_s1) && isfinite(m_run1)) ? expf(r1_s1 - m_run1) : 0.0f;
++        const float p12 = (isfinite(r1_s2) && isfinite(m_run1)) ? expf(r1_s2 - m_run1) : 0.0f;
++        const float p13 = (isfinite(r1_s3) && isfinite(m_run1)) ? expf(r1_s3 - m_run1) : 0.0f;
++
++        float lt0 = (p00 + p01) + (p02 + p03);
++        float lt1 = (p10 + p11) + (p12 + p13);
++        lt0 += __shfl_xor_sync(0xffffffffu, lt0, 1);
++        lt0 += __shfl_xor_sync(0xffffffffu, lt0, 2);
++        lt1 += __shfl_xor_sync(0xffffffffu, lt1, 1);
++        lt1 += __shfl_xor_sync(0xffffffffu, lt1, 2);
++        l_run0 = l_run0 * a0 + lt0;
++        l_run1 = l_run1 * a1 + lt1;
++
++        if (a0 != 1.0f) {
++#pragma unroll
++            for (int nt = 0; nt < ND_HALF; ++nt) { o_acc[nt][0] *= a0; o_acc[nt][1] *= a0; }
++        }
++        if (a1 != 1.0f) {
++#pragma unroll
++            for (int nt = 0; nt < ND_HALF; ++nt) { o_acc[nt][2] *= a1; o_acc[nt][3] *= a1; }
++        }
++
++        const half2 hp0 = __floats2half2_rn(p00, p01);
++        const half2 hp1 = __floats2half2_rn(p10, p11);
++        const half2 hp2 = __floats2half2_rn(p02, p03);
++        const half2 hp3 = __floats2half2_rn(p12, p13);
++        const uint32_t p_frag[4] = {
++            *reinterpret_cast<const uint32_t *>(&hp0),
++            *reinterpret_cast<const uint32_t *>(&hp1),
++            *reinterpret_cast<const uint32_t *>(&hp2),
++            *reinterpret_cast<const uint32_t *>(&hp3),
++        };
++
++        orion_mq_cp_async_wait<1>();
++        __syncthreads();
++
++#pragma unroll
++        for (int dt = 0; dt < D_HALF; dt += 128) {
++            orion_mq_dequant_q8_d128<BN, HALF_BLKS, NTHREADS, STRIDE_KV>(s_raw[0], dt / 32, s_KV);
++            __syncthreads();
++            if (wd == 0) {
++                const int b_row = 8 * (mi & 1) + l8;
++#pragma unroll
++                for (int nt = 0; nt < 16; ++nt) {
++                    uint32_t b_frag[2];
++                    orion_mq_ldmatrix_x2_trans(b_frag, s_KV_base + (uint32_t) ((b_row * STRIDE_KV + nt * 8) * sizeof(half)));
++                    orion_mq_mma_m16n8k16_f16_f32(o_acc[(dt >> 3) + nt], p_frag, b_frag);
++                }
++            }
++            __syncthreads();
++        }
++
++        const int j_next = j_base + BN;
++        if (j_next < j_end) {
++            orion_mq_async_load_raw_q8<BN, HALF_BLKS, NTHREADS>(s_raw0_base, k_hd, k_nb1, j_next, j_end, 0);
++            orion_mq_cp_async_commit();
++            orion_mq_cp_async_wait<1>();
++        } else {
++            orion_mq_cp_async_wait<0>();
++        }
++        __syncthreads();
++
++#pragma unroll
++        for (int dt = 0; dt < D_HALF; dt += 128) {
++            orion_mq_dequant_q8_d128<BN, HALF_BLKS, NTHREADS, STRIDE_KV>(s_raw[1], dt / 32, s_KV);
++            __syncthreads();
++            if (wd == 1) {
++                const int b_row = 8 * (mi & 1) + l8;
++#pragma unroll
++                for (int nt = 0; nt < 16; ++nt) {
++                    uint32_t b_frag[2];
++                    orion_mq_ldmatrix_x2_trans(b_frag, s_KV_base + (uint32_t) ((b_row * STRIDE_KV + nt * 8) * sizeof(half)));
++                    orion_mq_mma_m16n8k16_f16_f32(o_acc[(dt >> 3) + nt], p_frag, b_frag);
++                }
++            }
++            __syncthreads();
++        }
++    }
++
++    const int   rgs[2] = { rg0, rg1 };
++    const float ms[2]  = { m_run0, m_run1 };
++    const float ls[2]  = { l_run0, l_run1 };
++    const int d_off = wd * D_HALF;
++
++    if (nsplits == 1) {
++#pragma unroll
++        for (int ri = 0; ri < 2; ++ri) {
++            const int rg = rgs[ri];
++            if (rg >= M_total) continue;
++            const int b_idx  = rg / gqa;
++            const int hq_idx = hkv * gqa + (rg % gqa);
++            float inv_l = 0.0f;
++            if (sinks != nullptr) {
++                const float sv = sinks[hq_idx];
++                const float mn = fmaxf(ms[ri], sv);
++                const float eo = isfinite(ms[ri]) ? expf(ms[ri] - mn) : 0.0f;
++                const float es = expf(sv - mn);
++                const float lt = ls[ri] * eo + es;
++                inv_l = (lt > 0.0f) ? (eo / lt) : 0.0f;
++            } else {
++                inv_l = (ls[ri] > 0.0f) ? (1.0f / ls[ri]) : 0.0f;
++            }
++            float * out_row = dst_direct + (int64_t) seq_id * dst_s3 +
++                              (int64_t) b_idx * dst_s2 + (int64_t) hq_idx * dst_s1;
++#pragma unroll
++            for (int nt = 0; nt < ND_HALF; ++nt) {
++                *reinterpret_cast<float2 *>(out_row + d_off + nt * 8 + 2 * q) = make_float2(
++                    o_acc[nt][ri * 2 + 0] * inv_l,
++                    o_acc[nt][ri * 2 + 1] * inv_l);
++            }
++        }
++        return;
++    }
++
++#pragma unroll
++    for (int ri = 0; ri < 2; ++ri) {
++        const int rg = rgs[ri];
++        if (rg >= M_total) continue;
++        const int b_idx  = rg / gqa;
++        const int hq_idx = hkv * gqa + (rg % gqa);
++        const int64_t slot = (((int64_t) seq_id * B + b_idx) * Hq + hq_idx) * nsplits + split_id;
++        if (wd == 0 && q == 0) {
++            part_ml[slot] = make_float2(ms[ri], ls[ri]);
++        }
++        float * out_row = part_O + slot * D;
++#pragma unroll
++        for (int nt = 0; nt < ND_HALF; ++nt) {
++            *reinterpret_cast<float2 *>(out_row + d_off + nt * 8 + 2 * q) = make_float2(
++                o_acc[nt][ri * 2 + 0],
++                o_acc[nt][ri * 2 + 1]);
++        }
++    }
++#else
++    GGML_UNUSED_VARS(Q, K_base, V_base, mask, sinks, part_O, part_ml, dst_direct,
++        n_kv, B, Hq, Hkv, nsplits, q_s1, q_s2, q_s3, k_nb1, k_nb2, k_nb3,
++        v_nb1, v_nb2, v_nb3, mask_s1, mask_s3, dst_s1, dst_s2, dst_s3, scale, logit_softcap);
++    NO_DEVICE_CODE;
++#endif
++}
++
++template <int D>
++__launch_bounds__(128, 2)
++static __global__ void k_orion_fa_mq_q8_combine(
++        const float  * __restrict__ part_O,
++        const float2 * __restrict__ part_ml,
++        const float  * __restrict__ sinks,
++        float        * __restrict__ dst,
++        const int B, const int Hq, const int nsplits,
++        const int64_t dst_s1, const int64_t dst_s2, const int64_t dst_s3) {
++    const int hq_idx = blockIdx.x;
++    const int b_idx  = blockIdx.y;
++    const int seq_id = blockIdx.z;
++    const int tid    = threadIdx.x;
++
++    const int64_t base_slot = (((int64_t) seq_id * B + b_idx) * Hq + hq_idx) * nsplits;
++    __shared__ float s_w[128];
++    __shared__ float s_inv_l;
++
++    if (tid == 0) {
++        float m_max = (sinks != nullptr) ? sinks[hq_idx] : -INFINITY;
++        for (int s = 0; s < nsplits; ++s) {
++            m_max = fmaxf(m_max, part_ml[base_slot + s].x);
++        }
++        float l_tot = (sinks != nullptr && isfinite(m_max)) ? expf(sinks[hq_idx] - m_max) : 0.0f;
++        for (int s = 0; s < nsplits; ++s) {
++            const float2 ml = part_ml[base_slot + s];
++            const float w = (isinf(ml.x) && ml.x < 0.0f) ? 0.0f : expf(ml.x - m_max);
++            s_w[s] = w;
++            l_tot += ml.y * w;
++        }
++        s_inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
++    }
++    __syncthreads();
++
++    const float inv_l = s_inv_l;
++    float * out_row = dst + (int64_t) seq_id * dst_s3 + (int64_t) b_idx * dst_s2 + (int64_t) hq_idx * dst_s1;
++    for (int d = tid; d < D; d += 128) {
++        float acc = 0.0f;
++        for (int s = 0; s < nsplits; ++s) {
++            acc = fmaf(part_O[(base_slot + s) * D + d], s_w[s], acc);
++        }
++        out_row[d] = acc * inv_l;
++    }
++}
++
++static inline bool ggml_cuda_fattn_mq_q8_supported(const int device, const ggml_tensor * dst) {
++    if (orion_q8_mq_fattn_disabled()) {
++        return false;
++    }
++    const int cc = ggml_cuda_info().devices[device].cc;
++    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc < GGML_CUDA_CC_AMPERE || cc >= GGML_CUDA_CC_RUBIN) {
++        return false;
++    }
++
++    const ggml_tensor * Q       = dst->src[0];
++    const ggml_tensor * K       = dst->src[1];
++    const ggml_tensor * V       = dst->src[2];
++    const ggml_tensor * mask    = dst->src[3];
++    const ggml_tensor * sinks   = dst->src[4];
++    const ggml_tensor * kv_rows = dst->src[5];
++    const ggml_tensor * rel_pos = dst->src[6];
++
++    if (!Q || !K || !V || kv_rows != nullptr || rel_pos != nullptr) {
++        return false;
++    }
++    if (ggml_get_op_params_i32(dst, 4) != 0) {
++        return false; // sparse gather handled by MMA_F16
++    }
++    if (Q->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
++        return false;
++    }
++    if (K->type != GGML_TYPE_Q8_0 || V->type != GGML_TYPE_Q8_0) {
++        return false;
++    }
++
++    const int64_t D     = Q->ne[0];
++    const int64_t B     = Q->ne[1];
++    const int64_t Hq    = Q->ne[2];
++    const int64_t n_seq = Q->ne[3];
++    const int64_t n_kv  = K->ne[1];
++    const int64_t Hkv   = K->ne[2];
++
++    if ((D != 128 && D != 256 && D != 512) || K->ne[0] != D || V->ne[0] != D || dst->ne[0] != D) {
++        return false;
++    }
++    if (B < 2 || B > 16 || n_seq < 1 || n_kv < 1 || V->ne[1] != n_kv) {
++        return false;
++    }
++    if (Hkv <= 0 || V->ne[2] != Hkv || Hq <= 0 || (Hq % Hkv) != 0) {
++        return false;
++    }
++    if ((K->ne[3] != 1 && K->ne[3] != n_seq) || (V->ne[3] != 1 && V->ne[3] != n_seq)) {
++        return false;
++    }
++    if (dst->ne[1] != Hq || dst->ne[2] != B || dst->ne[3] != n_seq) {
++        return false;
++    }
++
++    float max_bias = 0.0f;
++    memcpy(&max_bias, (const float *) dst->op_params + 1, sizeof(float));
++    if (max_bias != 0.0f) {
++        return false;
++    }
++
++    if (mask != nullptr) {
++        if (mask->type != GGML_TYPE_F16 || mask->ne[2] != 1 ||
++            (mask->ne[3] != 1 && mask->ne[3] != n_seq) ||
++            mask->ne[0] < n_kv || mask->ne[1] < B ||
++            mask->nb[0] != sizeof(half) || (mask->nb[1] % sizeof(half)) != 0 ||
++            (mask->ne[3] > 1 && (mask->nb[3] % sizeof(half)) != 0)) {
++            return false;
++        }
++    }
++    if (sinks != nullptr) {
++        if (sinks->type != GGML_TYPE_F32 || sinks->ne[0] != Hq || !ggml_is_contiguous(sinks)) {
++            return false;
++        }
++    }
++
++    // Strict alignment verification (note: during get_alloc_size, data pointers may be null -> check strides only)
++    if (Q->nb[0] != sizeof(float) || (Q->nb[1] % 16) != 0 || (Q->nb[2] % 16) != 0 ||
++        (n_seq > 1 && (Q->nb[3] % 16) != 0)) {
++        return false;
++    }
++    if (Q->data != nullptr && ((uintptr_t) Q->data % 16) != 0) {
++        return false;
++    }
++
++    const size_t kv_align = (D == 128) ? 8u : 16u;
++    if (K->nb[0] != sizeof(block_q8_0) || V->nb[0] != sizeof(block_q8_0) ||
++        (K->nb[1] % kv_align) != 0 || (K->nb[2] % kv_align) != 0 || (K->ne[3] > 1 && (K->nb[3] % kv_align) != 0) ||
++        (V->nb[1] % kv_align) != 0 || (V->nb[2] % kv_align) != 0 || (V->ne[3] > 1 && (V->nb[3] % kv_align) != 0)) {
++        return false;
++    }
++    if ((K->data != nullptr && ((uintptr_t) K->data % kv_align) != 0) ||
++        (V->data != nullptr && ((uintptr_t) V->data % kv_align) != 0)) {
++        return false;
++    }
++
++    if (dst->nb[0] != sizeof(float) || (dst->nb[1] % 8) != 0 || (dst->nb[2] % 8) != 0 ||
++        (n_seq > 1 && (dst->nb[3] % 8) != 0)) {
++        return false;
++    }
++    if (dst->data != nullptr && ((uintptr_t) dst->data % 8) != 0) {
++        return false;
++    }
++
++    return true;
++}
++
++static inline void ggml_cuda_flash_attn_ext_mq_q8(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    const ggml_tensor * Q     = dst->src[0];
++    const ggml_tensor * K     = dst->src[1];
++    const ggml_tensor * V     = dst->src[2];
++    const ggml_tensor * mask  = dst->src[3];
++    const ggml_tensor * sinks = dst->src[4];
++
++    const int D     = (int) Q->ne[0];
++    const int B     = (int) Q->ne[1];
++    const int Hq    = (int) Q->ne[2];
++    const int n_seq = (int) Q->ne[3];
++    const int n_kv  = (int) K->ne[1];
++    const int Hkv   = (int) K->ne[2];
++    const int gqa   = Hq / Hkv;
++
++    float scale = 1.0f, logit_softcap = 0.0f;
++    memcpy(&scale,         (const float *) dst->op_params + 0, sizeof(float));
++    memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
++    if (logit_softcap != 0.0f) {
++        scale /= logit_softcap;
++    }
++
++    const int nsm = ggml_cuda_info().devices[ctx.device].nsm;
++    const int M_total = B * gqa;
++    const int nw_m = (D <= 256 && M_total > 32) ? 4 : 2;
++    const int M_CTA = nw_m * 16;
++    const int n_m_tiles = (M_total + M_CTA - 1) / M_CTA;
++    const int base_ctas = n_m_tiles * Hkv * n_seq;
++    const int target_ctas = (n_kv >= 4096) ? (2 * nsm) : nsm;
++    int nsplits = (n_kv <= 256) ? 1 : std::max(1, target_ctas / std::max(1, base_ctas));
++    nsplits = std::min(nsplits, std::min(96, std::max(1, n_kv / 64)));
++    nsplits = std::max(1, nsplits);
++
++    cudaStream_t stream = ctx.stream();
++    ggml_cuda_pool & pool = ctx.pool();
++    ggml_cuda_pool_alloc<float>  part_O(pool);
++    ggml_cuda_pool_alloc<float2> part_ml(pool);
++    if (nsplits > 1) {
++        part_O.alloc((size_t) n_seq * B * Hq * nsplits * D);
++        part_ml.alloc((size_t) n_seq * B * Hq * nsplits);
++    }
++
++    const int64_t q_s1    = (int64_t) (Q->nb[1] / sizeof(float));
++    const int64_t q_s2    = (int64_t) (Q->nb[2] / sizeof(float));
++    const int64_t q_s3    = (n_seq > 1) ? (int64_t) (Q->nb[3] / sizeof(float)) : 0;
++    const int64_t k_nb1   = (int64_t) K->nb[1];
++    const int64_t k_nb2   = (int64_t) K->nb[2];
++    const int64_t k_nb3   = (K->ne[3] > 1) ? (int64_t) K->nb[3] : 0;
++    const int64_t v_nb1   = (int64_t) V->nb[1];
++    const int64_t v_nb2   = (int64_t) V->nb[2];
++    const int64_t v_nb3   = (V->ne[3] > 1) ? (int64_t) V->nb[3] : 0;
++    const int64_t mask_s1 = mask ? (int64_t) (mask->nb[1] / sizeof(half)) : 0;
++    const int64_t mask_s3 = (mask && mask->ne[3] > 1) ? (int64_t) (mask->nb[3] / sizeof(half)) : 0;
++    const int64_t dst_s1  = (int64_t) (dst->nb[1] / sizeof(float));
++    const int64_t dst_s2  = (int64_t) (dst->nb[2] / sizeof(float));
++    const int64_t dst_s3  = (n_seq > 1) ? (int64_t) (dst->nb[3] / sizeof(float)) : 0;
++
++    const float * q_ptr = (const float *) Q->data;
++    const char  * k_ptr = (const char  *) K->data;
++    const char  * v_ptr = (const char  *) V->data;
++    const half  * m_ptr = mask  ? (const half  *) mask->data  : nullptr;
++    const float * s_ptr = sinks ? (const float *) sinks->data : nullptr;
++    float       * o_ptr = (float *) dst->data;
++
++    const dim3 grid_p1(n_m_tiles, nsplits, Hkv * n_seq);
++    if (D == 128) {
++        if (nw_m == 4) {
++            k_orion_fa_mq_q8_d128_256<128, 4><<<grid_p1, 128, 0, stream>>>(
++                q_ptr, k_ptr, v_ptr, m_ptr, s_ptr, part_O.ptr, part_ml.ptr, o_ptr,
++                n_kv, B, Hq, Hkv, nsplits, q_s1, q_s2, q_s3,
++                k_nb1, k_nb2, k_nb3, v_nb1, v_nb2, v_nb3, mask_s1, mask_s3,
++                dst_s1, dst_s2, dst_s3, scale, logit_softcap);
++        } else {
++            k_orion_fa_mq_q8_d128_256<128, 2><<<grid_p1, 64, 0, stream>>>(
++                q_ptr, k_ptr, v_ptr, m_ptr, s_ptr, part_O.ptr, part_ml.ptr, o_ptr,
++                n_kv, B, Hq, Hkv, nsplits, q_s1, q_s2, q_s3,
++                k_nb1, k_nb2, k_nb3, v_nb1, v_nb2, v_nb3, mask_s1, mask_s3,
++                dst_s1, dst_s2, dst_s3, scale, logit_softcap);
++        }
++        CUDA_CHECK(cudaGetLastError());
++        if (nsplits > 1) {
++            k_orion_fa_mq_q8_combine<128><<<dim3(Hq, B, n_seq), 128, 0, stream>>>(
++                part_O.ptr, part_ml.ptr, s_ptr, o_ptr, B, Hq, nsplits, dst_s1, dst_s2, dst_s3);
++            CUDA_CHECK(cudaGetLastError());
++        }
++    } else if (D == 256) {
++        if (nw_m == 4) {
++            k_orion_fa_mq_q8_d128_256<256, 4><<<grid_p1, 128, 0, stream>>>(
++                q_ptr, k_ptr, v_ptr, m_ptr, s_ptr, part_O.ptr, part_ml.ptr, o_ptr,
++                n_kv, B, Hq, Hkv, nsplits, q_s1, q_s2, q_s3,
++                k_nb1, k_nb2, k_nb3, v_nb1, v_nb2, v_nb3, mask_s1, mask_s3,
++                dst_s1, dst_s2, dst_s3, scale, logit_softcap);
++        } else {
++            k_orion_fa_mq_q8_d128_256<256, 2><<<grid_p1, 64, 0, stream>>>(
++                q_ptr, k_ptr, v_ptr, m_ptr, s_ptr, part_O.ptr, part_ml.ptr, o_ptr,
++                n_kv, B, Hq, Hkv, nsplits, q_s1, q_s2, q_s3,
++                k_nb1, k_nb2, k_nb3, v_nb1, v_nb2, v_nb3, mask_s1, mask_s3,
++                dst_s1, dst_s2, dst_s3, scale, logit_softcap);
++        }
++        CUDA_CHECK(cudaGetLastError());
++        if (nsplits > 1) {
++            k_orion_fa_mq_q8_combine<256><<<dim3(Hq, B, n_seq), 128, 0, stream>>>(
++                part_O.ptr, part_ml.ptr, s_ptr, o_ptr, B, Hq, nsplits, dst_s1, dst_s2, dst_s3);
++            CUDA_CHECK(cudaGetLastError());
++        }
++    } else {
++        k_orion_fa_mq_q8_d512<<<grid_p1, 128, 0, stream>>>(
++            q_ptr, k_ptr, v_ptr, m_ptr, s_ptr, part_O.ptr, part_ml.ptr, o_ptr,
++            n_kv, B, Hq, Hkv, nsplits, q_s1, q_s2, q_s3,
++            k_nb1, k_nb2, k_nb3, v_nb1, v_nb2, v_nb3, mask_s1, mask_s3,
++            dst_s1, dst_s2, dst_s3, scale, logit_softcap);
++        CUDA_CHECK(cudaGetLastError());
++        if (nsplits > 1) {
++            k_orion_fa_mq_q8_combine<512><<<dim3(Hq, B, n_seq), 128, 0, stream>>>(
++                part_O.ptr, part_ml.ptr, s_ptr, o_ptr, B, Hq, nsplits, dst_s1, dst_s2, dst_s3);
++            CUDA_CHECK(cudaGetLastError());
++        }
++    }
++}
+diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -6,6 +6,7 @@
+ #include "fattn-vec-rel.cuh"
+ #include "fattn-short-f16.cuh"
+ #include "fattn-short-q8.cuh"
++#include "fattn-mq-q8.cuh"
+ #include "fattn.cuh"
+ 
+ #if !defined(GGML_USE_MUSA)
+@@ -562,6 +563,7 @@
+     BEST_FATTN_KERNEL_TILE_REL = 250,
+     BEST_FATTN_KERNEL_VEC      = 100,
+     BEST_FATTN_KERNEL_VEC_REL  = 150,
++    BEST_FATTN_KERNEL_MQ_Q8    = 350,
+     BEST_FATTN_KERNEL_MMA_F16  = 400,
+ };
+ 
+@@ -772,6 +774,11 @@
+                 return BEST_FATTN_KERNEL_VEC;
+             }
+         }
++        // Orion Wave-6 Patch 25c: Direct Q8_0 KV Tensor Core multi-query verify (B=2..16, D in {128,256,512})
++        // Eliminates to_fp16_cuda full-cache dequantization (4.76x less HBM) & F16 scratch VRAM.
++        if (ggml_cuda_fattn_mq_q8_supported(device, dst)) {
++            return BEST_FATTN_KERNEL_MQ_Q8;
++        }
+         return BEST_FATTN_KERNEL_MMA_F16;
+     }
+ 
+@@ -878,6 +885,7 @@
+             need_f16_V = V->type == GGML_TYPE_F32 || f16_fallback;
+         } break;
+         case BEST_FATTN_KERNEL_VEC_REL:
++        case BEST_FATTN_KERNEL_MQ_Q8:
+         case BEST_FATTN_KERNEL_NONE:
+             break;
+     }
+@@ -911,6 +919,9 @@
+         case BEST_FATTN_KERNEL_VEC_REL:
+             ggml_cuda_flash_attn_ext_vec_rel(ctx, dst);
+             break;
++        case BEST_FATTN_KERNEL_MQ_Q8:
++            ggml_cuda_flash_attn_ext_mq_q8(ctx, dst);
++            break;
+         case BEST_FATTN_KERNEL_MMA_F16:
+             ggml_cuda_flash_attn_ext_mma_f16(ctx, dst);
+             break;

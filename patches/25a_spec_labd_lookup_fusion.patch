@@ -1,0 +1,1221 @@
+diff --git a/common/speculative.h b/common/speculative.h
+--- a/common/speculative.h
++++ b/common/speculative.h
+@@ -3,6 +3,8 @@
+ #include "llama.h"
+ #include "common.h"
+ 
++#include <random>
++
+ struct common_speculative;
+ 
+ // comma separated list the provided types
+@@ -309,6 +311,133 @@
+ // upper bound on per-request target verify outputs needed by confidence-gated dynamic K or tree nodes
+ int32_t orion_spec_conf_dynk_cap(const common_params_speculative * params);
+ 
++// Orion Wave-6 Patch 25a: Lookup-Augmented Block Drafting (LABD) + DFlash2 tree verification
++bool    orion_spec_w6_labd_disabled();
++bool    orion_spec_w6_labd_chain_enabled();
++bool    orion_spec_w6_labd_allow_rs_ckpt();
++bool    orion_spec_dflash2_tree_disabled();
++int32_t orion_spec_w6_labd_cap(const common_params_speculative * params);
++
++struct orion_labd_config {
++    bool    enabled        = true;
++    bool    chain_enabled  = true;
++    int32_t nmin           = 6;
++    int32_t nmax           = 12;
++    int32_t nstrong        = 8;
++    int32_t agree_min      = 2;
++    int32_t nmin_tail      = 4;
++    int32_t long_min       = 6;
++    int32_t k_long         = 15;
++    int32_t sticky_steps   = 2;
++    int32_t chain_minmatch = 10;
++};
++
++struct orion_labd_lookup_result {
++    int32_t      match_len = 0;
++    int32_t      endpos    = -1;
++    int32_t      valid     = 0;
++    llama_tokens tokens;
++};
++
++struct orion_labd_fuse_outcome {
++    bool    take_head       = false;
++    bool    take_tail       = false;
++    bool    has_tail        = false;
++    bool    long_block_used = false;
++    int32_t agree           = 0;
++    int32_t head_overridden = 0;
++    int32_t tail_appended   = 0;
++};
++
++struct orion_labd_seq_state {
++    orion_suffix_automaton sam;
++    size_t      sam_base_offset       = 0;
++    size_t      indexed_len           = 0;
++    llama_token first_tok             = LLAMA_TOKEN_NULL;
++    llama_token mid_tok               = LLAMA_TOKEN_NULL;
++    llama_token last_indexed_tok      = LLAMA_TOKEN_NULL;
++    int32_t     last_draft_block      = 0;
++    int32_t     last_drafted_k        = 0;
++    int32_t     last_accepted_k       = 0;
++    int32_t     prev_normal_match_len = 0;
++    bool        prev_had_tail         = false;
++    bool        prev_want             = false;
++    bool        last_was_chain        = false;
++    bool        chain_active          = false;
++    bool        chain_prev_chain      = false;
++    int32_t     sticky                = 0;
++
++    void reset_request() {
++        sam.reset(65536);
++        sam_base_offset       = 0;
++        indexed_len           = 0;
++        first_tok             = LLAMA_TOKEN_NULL;
++        mid_tok               = LLAMA_TOKEN_NULL;
++        last_indexed_tok      = LLAMA_TOKEN_NULL;
++        last_draft_block      = 0;
++        last_drafted_k        = 0;
++        last_accepted_k       = 0;
++        prev_normal_match_len = 0;
++        prev_had_tail         = false;
++        prev_want             = false;
++        last_was_chain        = false;
++        chain_active          = false;
++        chain_prev_chain      = false;
++        sticky                = 0;
++    }
++};
++
++orion_labd_config orion_labd_make_config_from_env();
++
++void orion_labd_sync_sam(
++        orion_labd_seq_state & st,
++        const llama_tokens   & prompt);
++
++orion_labd_lookup_result orion_labd_suffix_lookup(
++        orion_labd_seq_state    & st,
++        const llama_tokens      & prompt,
++        llama_token               id_last,
++        const orion_labd_config & cfg,
++        int32_t                   k_max);
++
++bool orion_labd_try_chain(
++        orion_labd_seq_state           & st,
++        const orion_labd_lookup_result & lookup,
++        const orion_labd_config        & cfg,
++        int32_t                          n_active_reqs,
++        bool                             is_greedy,
++        int32_t                          k_verify_max,
++        llama_tokens                   & out_draft);
++
++orion_labd_fuse_outcome orion_labd_fuse_proposal(
++        orion_labd_seq_state                       & st,
++        const orion_labd_lookup_result             & lookup,
++        const orion_labd_config                    & cfg,
++        int32_t                                      n_active_reqs,
++        bool                                         batch_allow_long,
++        int32_t                                      k_verify_max,
++        llama_tokens                               & io_draft,
++        std::vector<std::vector<llama_token_data>> * io_q);
++
++void orion_labd_on_accept(
++        orion_labd_seq_state & st,
++        uint16_t               n_accepted);
++
++void orion_tree_build_dflash2_lattice(
++        const float             * lattice,
++        int32_t                   n_embd_dec,
++        int32_t                   beg,
++        int32_t                   n_draft,
++        int32_t                   top_k,
++        llama_token               id_last,
++        int32_t                   n_budget,
++        int32_t                   max_depth,
++        int32_t                   max_width,
++        bool                      probabilistic,
++        float                     temp,
++        std::mt19937            & rng,
++        common_speculative_tree & out_tree);
++
+ // (optional) get/set internal state
+ bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data);
+ void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id, const std::vector<uint8_t> & data);
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -2421,6 +2421,402 @@
+     return cap;
+ }
+ 
++static bool orion_spec_is_neural_type(common_speculative_type t) {
++    switch (t) {
++        case COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE:
++        case COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3:
++        case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:
++        case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:
++        case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:
++        case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:
++        case COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR:
++        case COMMON_SPECULATIVE_TYPE_DRAFT_DFLY:
++            return true;
++        default:
++            return false;
++    }
++}
++
++bool orion_spec_w6_labd_disabled() {
++    return orion_spec_adapt_ctrl::orion_env_flag("ORION_DISABLE_W6_LABD", false);
++}
++
++bool orion_spec_w6_labd_chain_enabled() {
++    return orion_spec_adapt_ctrl::orion_env_flag("ORION_LABD_CHAIN", true);
++}
++
++bool orion_spec_w6_labd_allow_rs_ckpt() {
++    return orion_spec_adapt_ctrl::orion_env_flag("ORION_LABD_ALLOW_RS_CKPT", false);
++}
++
++bool orion_spec_dflash2_tree_disabled() {
++    return orion_spec_adapt_ctrl::orion_env_flag("ORION_DISABLE_DFLASH2_TREE", false);
++}
++
++orion_labd_config orion_labd_make_config_from_env() {
++    orion_labd_config cfg;
++    cfg.enabled        = !orion_spec_w6_labd_disabled();
++    cfg.chain_enabled  = cfg.enabled && orion_spec_w6_labd_chain_enabled();
++    cfg.nmin           = orion_spec_adapt_ctrl::orion_env_int("ORION_LABD_NMIN",           2, 32, 6);
++    cfg.nmax           = orion_spec_adapt_ctrl::orion_env_int("ORION_LABD_NMAX",           cfg.nmin, 64, 12);
++    cfg.nstrong        = orion_spec_adapt_ctrl::orion_env_int("ORION_LABD_NSTRONG",        cfg.nmin, cfg.nmax, std::min(8, cfg.nmax));
++    cfg.agree_min      = orion_spec_adapt_ctrl::orion_env_int("ORION_LABD_AGREE",          0, 16, 2);
++    cfg.nmin_tail      = orion_spec_adapt_ctrl::orion_env_int("ORION_LABD_NMIN_TAIL",      2, cfg.nmax, 4);
++    cfg.long_min       = orion_spec_adapt_ctrl::orion_env_int("ORION_LABD_LONGMIN",        cfg.nmin_tail, cfg.nmax, 6);
++    cfg.k_long         = orion_spec_adapt_ctrl::orion_env_int("ORION_LABD_K_LONG",         4, 15, 15);
++    cfg.sticky_steps   = orion_spec_adapt_ctrl::orion_env_int("ORION_LABD_STICKY",         0, 8,  2);
++    cfg.chain_minmatch = orion_spec_adapt_ctrl::orion_env_int("ORION_LABD_CHAIN_MINMATCH", cfg.nmin_tail, cfg.nmax, std::min(10, cfg.nmax));
++    return cfg;
++}
++
++int32_t orion_spec_w6_labd_cap(const common_params_speculative * params) {
++    if (!params || orion_spec_w6_labd_disabled() || params->has_synth()) {
++        return 0;
++    }
++    const bool has_neural = params->has_dft() || params->has_neural_drafter() ||
++        std::any_of(params->types.begin(), params->types.end(), orion_spec_is_neural_type);
++    if (!has_neural) {
++        return 0;
++    }
++    const orion_labd_config cfg = orion_labd_make_config_from_env();
++    return std::max(std::max(0, params->draft.n_max), cfg.k_long);
++}
++
++void orion_labd_sync_sam(
++        orion_labd_seq_state & st,
++        const llama_tokens   & prompt) {
++    const size_t n = prompt.size();
++    if (n == 0) {
++        if (st.indexed_len > 0) {
++            st.sam.reset(65536);
++            st.sam_base_offset  = 0;
++            st.indexed_len      = 0;
++            st.first_tok        = LLAMA_TOKEN_NULL;
++            st.mid_tok          = LLAMA_TOKEN_NULL;
++            st.last_indexed_tok = LLAMA_TOKEN_NULL;
++        }
++        return;
++    }
++
++    const size_t cap_window = 65536;
++    const size_t keep_half  = 32768;
++
++    bool need_reset = (n < st.indexed_len) || (st.sam_base_offset > st.indexed_len);
++    if (!need_reset && st.indexed_len > 0) {
++        const size_t mid_idx = st.sam_base_offset + (st.indexed_len - st.sam_base_offset) / 2;
++        if (prompt[st.sam_base_offset] != st.first_tok ||
++            prompt[st.indexed_len - 1] != st.last_indexed_tok ||
++            (mid_idx < n && prompt[mid_idx] != st.mid_tok)) {
++            need_reset = true;
++        }
++    }
++    if (!need_reset && (n - st.sam_base_offset) >= cap_window) {
++        need_reset = true;
++    }
++
++    if (need_reset) {
++        st.sam.reset(cap_window);
++        st.sam_base_offset = (n > keep_half) ? (n - keep_half) : 0;
++        st.indexed_len     = st.sam_base_offset;
++    }
++
++    for (size_t i = st.indexed_len; i < n; ++i) {
++        st.sam.extend(prompt[i]);
++    }
++    st.indexed_len      = n;
++    st.first_tok        = prompt[st.sam_base_offset];
++    st.last_indexed_tok = prompt[n - 1];
++    const size_t mid_idx = st.sam_base_offset + (n - st.sam_base_offset) / 2;
++    st.mid_tok          = prompt[mid_idx];
++}
++
++orion_labd_lookup_result orion_labd_suffix_lookup(
++        orion_labd_seq_state    & st,
++        const llama_tokens      & prompt,
++        llama_token               id_last,
++        const orion_labd_config & cfg,
++        int32_t                   k_max) {
++    orion_labd_lookup_result out;
++    const int32_t n = (int32_t) prompt.size();
++    const int32_t total_len = n + 1;
++    if (k_max <= 0 || id_last == LLAMA_TOKEN_NULL || total_len < cfg.nmin_tail + 2) {
++        return out;
++    }
++
++    orion_labd_sync_sam(st, prompt);
++
++    auto get_tok = [&](int32_t idx) -> llama_token {
++        return (idx < n) ? prompt[idx] : id_last;
++    };
++
++    const int32_t q_len = std::min(cfg.nmax, total_len);
++    llama_token query[64];
++    const int32_t q_capped = std::min<int32_t>(q_len, 64);
++    for (int32_t i = 0; i < q_capped; ++i) {
++        query[i] = get_tok(total_len - q_capped + i);
++    }
++
++    int64_t best_score = -1;
++    auto consider_ep = [&](int32_t ep) {
++        if (ep < cfg.nmin_tail - 1 || ep >= n) {
++            return;
++        }
++        const int32_t max_l = std::min(q_capped, ep + 1);
++        int32_t ml = 0;
++        while (ml < max_l) {
++            const llama_token a = get_tok(ep - ml);
++            const llama_token b = get_tok(n - ml);
++            if (a == LLAMA_TOKEN_NULL || a != b) {
++                break;
++            }
++            ml++;
++        }
++        if (ml >= cfg.nmin_tail) {
++            const int64_t score = ((int64_t) ml << 32) | (int64_t) ep;
++            if (score > best_score) {
++                best_score = score;
++            }
++        }
++    };
++
++    // Phase 1: O(nmax) suffix automaton lookup across the indexed window
++    if (st.sam.states.size() > 1) {
++        int32_t cur = 0;
++        int32_t cur_len = 0;
++        for (int32_t i = 0; i < q_capped; ++i) {
++            const llama_token t = query[i];
++            if (t == LLAMA_TOKEN_NULL) {
++                cur = 0;
++                cur_len = 0;
++                continue;
++            }
++            while (cur > 0 && sam_find_next(st.sam.states[cur], t) < 0) {
++                cur = st.sam.states[cur].link;
++                cur_len = st.sam.states[cur].len;
++            }
++            const int32_t nxt = sam_find_next(st.sam.states[cur], t);
++            if (nxt >= 0) {
++                cur = nxt;
++                cur_len++;
++            } else {
++                cur = 0;
++                cur_len = 0;
++            }
++        }
++
++        for (int32_t s = cur; s > 0; s = st.sam.states[s].link) {
++            const int32_t eff_len = std::min(cur_len, st.sam.states[s].len);
++            if (eff_len < cfg.nmin_tail) {
++                break;
++            }
++            const int32_t cands[2] = { st.sam.states[s].latest_endpos, st.sam.states[s].prev_endpos };
++            for (const int32_t ep_sam : cands) {
++                if (ep_sam >= 0) {
++                    const int64_t ep64 = (int64_t) st.sam_base_offset + (int64_t) ep_sam;
++                    if (ep64 < (int64_t) n) {
++                        consider_ep((int32_t) ep64);
++                    }
++                }
++            }
++        }
++    }
++
++    // Phase 2: Exact bounded tail scan covering un-rebuilt dirty tokens and overlapping periods
++    const int32_t tail_span = (int32_t) st.sam.dirty_tokens + q_capped + 4;
++    const int32_t scan_lo = std::max<int32_t>(cfg.nmin_tail - 1, n - tail_span);
++    for (int32_t ep = n - 1; ep >= scan_lo; --ep) {
++        if (prompt[ep] != id_last) {
++            continue;
++        }
++        consider_ep(ep);
++    }
++
++    if (best_score < 0) {
++        return out;
++    }
++
++    out.match_len = (int32_t) (best_score >> 32);
++    out.endpos    = (int32_t) (best_score & 0xFFFFFFFFLL);
++
++    const int32_t avail = std::min(k_max, n - out.endpos);
++    out.tokens.reserve((size_t) std::max(0, avail));
++    for (int32_t i = 0; i < avail; ++i) {
++        const llama_token tok = get_tok(out.endpos + 1 + i);
++        if (tok == LLAMA_TOKEN_NULL) {
++            break;
++        }
++        out.tokens.push_back(tok);
++    }
++    out.valid = (int32_t) out.tokens.size();
++    return out;
++}
++
++bool orion_labd_try_chain(
++        orion_labd_seq_state           & st,
++        const orion_labd_lookup_result & lookup,
++        const orion_labd_config        & cfg,
++        int32_t                          n_active_reqs,
++        bool                             is_greedy,
++        int32_t                          k_verify_max,
++        llama_tokens                   & out_draft) {
++    if (!cfg.enabled || !cfg.chain_enabled || n_active_reqs != 1 || !is_greedy || k_verify_max <= 0) {
++        st.chain_active     = false;
++        st.chain_prev_chain = false;
++        return false;
++    }
++
++    const bool prev_missed = (st.last_drafted_k > 0) && (st.last_accepted_k < st.last_drafted_k);
++    bool engage = false;
++    if (st.chain_active) {
++        if (prev_missed || lookup.match_len < cfg.nmin_tail || lookup.valid <= 0) {
++            st.chain_active     = false;
++            st.chain_prev_chain = true;
++            return false;
++        }
++        st.chain_prev_chain = true;
++        engage = true;
++    } else {
++        if (!st.chain_prev_chain &&
++            st.prev_normal_match_len >= cfg.chain_minmatch &&
++            lookup.match_len >= cfg.nmin_tail &&
++            lookup.valid > 0) {
++            st.chain_active     = true;
++            st.chain_prev_chain = true;
++            engage = true;
++        } else {
++            st.chain_prev_chain = false;
++            return false;
++        }
++    }
++
++    if (!engage) {
++        return false;
++    }
++
++    const int32_t emit_k = std::min({ cfg.k_long, k_verify_max, lookup.valid });
++    if (emit_k <= 0) {
++        st.chain_active = false;
++        return false;
++    }
++
++    out_draft.assign(lookup.tokens.begin(), lookup.tokens.begin() + emit_k);
++    st.last_draft_block = emit_k;
++    st.last_drafted_k   = emit_k;
++    st.last_was_chain   = true;
++    return true;
++}
++
++orion_labd_fuse_outcome orion_labd_fuse_proposal(
++        orion_labd_seq_state                       & st,
++        const orion_labd_lookup_result             & lookup,
++        const orion_labd_config                    & cfg,
++        int32_t                                      n_active_reqs,
++        bool                                         batch_allow_long,
++        int32_t                                      k_verify_max,
++        llama_tokens                               & io_draft,
++        std::vector<std::vector<llama_token_data>> * io_q) {
++    orion_labd_fuse_outcome out;
++    const int32_t draft_block = (int32_t) io_draft.size();
++    if (!cfg.enabled || draft_block <= 0) {
++        st.last_draft_block = draft_block;
++        st.last_drafted_k   = draft_block;
++        st.last_was_chain   = false;
++        return out;
++    }
++
++    const bool has_q = (io_q != nullptr) && (io_q->size() == (size_t) draft_block);
++
++    st.last_was_chain        = false;
++    st.chain_prev_chain      = false;
++    st.prev_normal_match_len = lookup.match_len;
++
++    int32_t agree = 0;
++    const int32_t check_lim = std::min(draft_block, lookup.valid);
++    while (agree < check_lim && io_draft[agree] == lookup.tokens[agree]) {
++        agree++;
++    }
++    out.agree = agree;
++
++    const bool take_head_strong = (lookup.match_len >= cfg.nstrong);
++    const bool take_head_agree  = (lookup.match_len >= cfg.nmin) && (agree >= cfg.agree_min);
++    const bool take_head        = take_head_strong || take_head_agree;
++    const bool take_tail        = (lookup.match_len >= cfg.nmin_tail) && (take_head || agree >= draft_block);
++    const bool has_tail         = (lookup.match_len >= cfg.long_min) &&
++                                  (lookup.valid > draft_block) &&
++                                  take_tail &&
++                                  (k_verify_max > draft_block);
++
++    out.take_head = take_head;
++    out.take_tail = take_tail;
++    out.has_tail  = has_tail;
++
++    // Adaptive K=draft_block -> K_LONG=15 hysteresis: require 2 consecutive saturated rounds
++    // (ordinary prose stays at B <= draft_block + 1). STICKY applies strictly to single-req.
++    const bool prev_saturated = (st.last_draft_block > 0) && (st.last_accepted_k >= st.last_draft_block);
++    const bool want           = st.prev_had_tail && prev_saturated;
++
++    bool long_block = false;
++    if (batch_allow_long && want && st.prev_want) {
++        long_block = true;
++        st.sticky  = (n_active_reqs == 1) ? cfg.sticky_steps : 0;
++    } else if (batch_allow_long && n_active_reqs == 1 && st.sticky > 0) {
++        long_block = true;
++        st.sticky--;
++    } else {
++        long_block = false;
++        st.sticky  = 0;
++    }
++    if (n_active_reqs > 1) {
++        st.sticky = 0;
++    }
++    st.prev_want     = want;
++    st.prev_had_tail = has_tail;
++
++    // Head fusion with exact lossless point-mass q rewrite:
++    // - Strong match (match_len >= nstrong): measurable w.r.t. history before drafting, so every
++    //   head position < head_lim deterministically uses lookup token and point-mass q.
++    // - Agreement match (nmin <= match_len < nstrong && agree >= agree_min): positions [0..agree_min)
++    //   already equal lookup and keep original neural q; positions [agree_min..head_lim) are
++    //   deterministically overridden conditioned on [0..agree_min) and get point-mass q.
++    if (take_head) {
++        const int32_t head_lim = std::min(draft_block, lookup.valid);
++        const int32_t q_start  = take_head_strong ? 0 : cfg.agree_min;
++        for (int32_t idx = q_start; idx < head_lim; ++idx) {
++            if (io_draft[idx] != lookup.tokens[idx]) {
++                io_draft[idx] = lookup.tokens[idx];
++                out.head_overridden++;
++            }
++            if (has_q) {
++                (*io_q)[idx].assign(1, llama_token_data{ io_draft[idx], 0.0f, 1.0f });
++            }
++        }
++    }
++
++    // Zero-cost lookup tail extension up to K_LONG=15
++    if (long_block && take_tail && lookup.valid > draft_block && k_verify_max > draft_block) {
++        const int32_t tail_lim = std::min({ cfg.k_long, k_verify_max, lookup.valid });
++        for (int32_t idx = draft_block; idx < tail_lim; ++idx) {
++            const llama_token tok = lookup.tokens[idx];
++            io_draft.push_back(tok);
++            if (has_q) {
++                io_q->push_back({ llama_token_data{ tok, 0.0f, 1.0f } });
++            }
++            out.tail_appended++;
++        }
++        out.long_block_used = (out.tail_appended > 0);
++    }
++
++    st.last_draft_block = draft_block;
++    st.last_drafted_k   = (int32_t) io_draft.size();
++    return out;
++}
++
++void orion_labd_on_accept(
++        orion_labd_seq_state & st,
++        uint16_t               n_accepted) {
++    st.last_accepted_k = (int32_t) n_accepted;
++}
++
+ struct orion_spec_conf_dynk_ctrl {
+     bool    enabled     = false;
+     bool    is_moe      = false;
+@@ -3924,6 +4320,215 @@
+     orion_tree_canonicalize_bfs(out_tree);
+ }
+ 
++void orion_tree_build_dflash2_lattice(
++        const float             * lattice,
++        int32_t                   n_embd_dec,
++        int32_t                   beg,
++        int32_t                   n_draft,
++        int32_t                   top_k,
++        llama_token               id_last,
++        int32_t                   n_budget,
++        int32_t                   max_depth,
++        int32_t                   max_width,
++        bool                      probabilistic,
++        float                     temp,
++        std::mt19937            & rng,
++        common_speculative_tree & out_tree) {
++    out_tree.clear();
++    if (!lattice || n_draft <= 0 || top_k <= 0 || n_budget <= 0 || max_depth <= 0) {
++        return;
++    }
++    if (n_embd_dec < top_k + top_k * top_k) {
++        return;
++    }
++
++    const int32_t budget    = std::clamp(n_budget, 1, 63);
++    const int32_t eff_depth = std::min(n_draft, max_depth);
++    const int32_t eff_width = std::clamp(max_width, 1, std::min(top_k, 8));
++    const float   eff_temp  = (probabilistic && temp > 0.0f) ? temp : 1.0f;
++
++    struct lattice_cand {
++        llama_token id;
++        float       score;
++        float       p;
++        int32_t     k_idx;
++    };
++
++    auto compute_cond = [&](int32_t step_i, int32_t pred_k) -> std::vector<lattice_cand> {
++        const float * row    = lattice + (size_t) (beg + step_i) * (size_t) n_embd_dec;
++        const float * scores = row + top_k + (size_t) pred_k * (size_t) top_k;
++        float s_max = scores[0];
++        for (int32_t k = 1; k < top_k; ++k) {
++            if (scores[k] > s_max) {
++                s_max = scores[k];
++            }
++        }
++        std::vector<lattice_cand> cands;
++        cands.reserve((size_t) top_k);
++        double sum = 0.0;
++        for (int32_t k = 0; k < top_k; ++k) {
++            const float w = std::exp((scores[k] - s_max) / eff_temp);
++            if (w > 0.0f && std::isfinite(w)) {
++                cands.push_back({ (llama_token) row[k], scores[k], w, k });
++                sum += (double) w;
++            }
++        }
++        if (sum <= 0.0) {
++            return {};
++        }
++        const float inv = (float) (1.0 / sum);
++        for (auto & c : cands) {
++            c.p *= inv;
++        }
++        // Sort by descending probability, deterministic ascending token id tie-break
++        std::sort(cands.begin(), cands.end(), [](const lattice_cand & a, const lattice_cand & b) {
++            if (a.p != b.p) {
++                return a.p > b.p;
++            }
++            return a.id < b.id;
++        });
++        // Deduplicate any repeated candidate token ids while preserving probability mass
++        std::vector<lattice_cand> uniq;
++        uniq.reserve(cands.size());
++        for (const auto & c : cands) {
++            bool merged = false;
++            for (auto & u : uniq) {
++                if (u.id == c.id) {
++                    u.p += c.p;
++                    merged = true;
++                    break;
++                }
++            }
++            if (!merged) {
++                uniq.push_back(c);
++            }
++        }
++        return uniq;
++    };
++
++    common_speculative_tree_node root;
++    root.token         = id_last;
++    root.parent        = -1;
++    root.depth         = 0;
++    root.ancestor_mask = 1ULL;
++    root.prob          = 1.0f;
++    root.cum_prob      = 1.0f;
++    out_tree.nodes.push_back(std::move(root));
++
++    std::vector<int32_t> node_cand_idx;
++    node_cand_idx.reserve((size_t) budget + 1);
++    node_cand_idx.push_back(0);
++
++    auto add_child = [&](int32_t parent_idx, llama_token tok, float p, float cum_p, int32_t k_idx) -> int32_t {
++        if ((int32_t) out_tree.nodes.size() >= budget + 1) {
++            return -1;
++        }
++        const int32_t idx = (int32_t) out_tree.nodes.size();
++        common_speculative_tree_node node;
++        node.token         = tok;
++        node.parent        = parent_idx;
++        node.depth         = out_tree.nodes[parent_idx].depth + 1;
++        node.ancestor_mask = out_tree.nodes[parent_idx].ancestor_mask | (1ULL << idx);
++        node.prob          = p;
++        node.cum_prob      = cum_p;
++        out_tree.nodes.push_back(std::move(node));
++        out_tree.nodes[parent_idx].children.push_back(idx);
++        node_cand_idx.push_back(k_idx);
++        return idx;
++    };
++
++    if (probabilistic) {
++        std::vector<int32_t> frontier = { 0 };
++        for (int32_t d = 0; d < eff_depth && !frontier.empty() && (int32_t) out_tree.nodes.size() < budget + 1; ++d) {
++            std::sort(frontier.begin(), frontier.end(), [&](int32_t a, int32_t b) {
++                return out_tree.nodes[a].cum_prob > out_tree.nodes[b].cum_prob;
++            });
++            std::vector<int32_t> next_frontier;
++            for (const int32_t p_idx : frontier) {
++                const int32_t rem = (budget + 1) - (int32_t) out_tree.nodes.size();
++                if (rem <= 0) {
++                    break;
++                }
++                const auto cands = compute_cond(d + 1, node_cand_idx[p_idx]);
++                if (cands.empty()) {
++                    continue;
++                }
++                std::vector<llama_token_data> q_d;
++                q_d.reserve(cands.size());
++                for (const auto & c : cands) {
++                    q_d.push_back({ c.id, c.score, c.p });
++                }
++                const int32_t w = std::min(rem, d == 0 ? std::min(eff_width, 4) : std::min(eff_width, 2));
++                out_tree.nodes[p_idx].q_dist = q_d;
++                const auto drawn = orion_tree_sample_children_wo_replacement(q_d, w, rng, 0.04f);
++                for (const auto & ch : drawn) {
++                    int32_t k_found = 0;
++                    for (const auto & c : cands) {
++                        if (c.id == ch.first) {
++                            k_found = c.k_idx;
++                            break;
++                        }
++                    }
++                    const int32_t cid = add_child(p_idx, ch.first, ch.second, out_tree.nodes[p_idx].cum_prob * ch.second, k_found);
++                    if (cid > 0) {
++                        next_frontier.push_back(cid);
++                    }
++                }
++            }
++            frontier = std::move(next_frontier);
++        }
++        if (out_tree.nodes.size() < 2) {
++            out_tree.clear();
++            return;
++        }
++        orion_tree_canonicalize_bfs(out_tree);
++        return;
++    }
++
++    // Greedy Sequoia probability-ranked expansion conditioned on each parent's selector candidate index
++    struct cand_edge {
++        int32_t     parent;
++        llama_token tok;
++        float       prob;
++        float       cum_prob;
++        int32_t     k_idx;
++    };
++    auto cmp = [](const cand_edge & a, const cand_edge & b) { return a.cum_prob < b.cum_prob; };
++    std::vector<cand_edge> heap;
++    auto push_parent = [&](int32_t p_idx) {
++        const int32_t d = out_tree.nodes[p_idx].depth;
++        if (d >= eff_depth) {
++            return;
++        }
++        const auto cands = compute_cond(d + 1, node_cand_idx[p_idx]);
++        const int32_t w = std::min<int32_t>((int32_t) cands.size(), d == 0 ? std::max(eff_width, 3) : eff_width);
++        for (int32_t i = 0; i < w; ++i) {
++            if (i > 0 && cands[i].p < 0.04f) {
++                continue;
++            }
++            const float cp = out_tree.nodes[p_idx].cum_prob * cands[i].p;
++            heap.push_back({ p_idx, cands[i].id, cands[i].p, cp, cands[i].k_idx });
++            std::push_heap(heap.begin(), heap.end(), cmp);
++        }
++    };
++    push_parent(0);
++    while (!heap.empty() && (int32_t) out_tree.nodes.size() < budget + 1) {
++        std::pop_heap(heap.begin(), heap.end(), cmp);
++        const cand_edge e = heap.back();
++        heap.pop_back();
++        const int32_t cid = add_child(e.parent, e.tok, e.prob, e.cum_prob, e.k_idx);
++        if (cid > 0) {
++            push_parent(cid);
++        }
++    }
++
++    if (out_tree.nodes.size() < 2) {
++        out_tree.clear();
++        return;
++    }
++    orion_tree_canonicalize_bfs(out_tree);
++}
++
+ // DFlash: block-diffusion drafting with a draft-side KV cache injection
+ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
+     common_params_speculative_draft params;
+@@ -5605,10 +6210,18 @@
+         common_speculative_impl_draft_dflash::begin(seq_id, prompt);
+     }
+ 
++    bool supports_tree() const override {
++        return !orion_spec_dflash2_tree_disabled() && common_speculative_impl_draft_dflash::supports_tree();
++    }
++
+     void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
+         dyn_telem.on_accept(params.ctx_tgt, seq_id, n_accepted, is_other, dyn_k);
+-        if (!is_other && seq_id == w8_bonus_seq_id) {
+-            w8_last_accepted = n_accepted;
++        if (seq_id == w8_bonus_seq_id) {
++            if (is_other) {
++                w8_bonus_valid = false;
++            } else {
++                w8_last_accepted = n_accepted;
++            }
+         }
+         adapt_ctrl.on_accept(seq_id, n_accepted, is_other);
+     }
+@@ -5632,6 +6245,7 @@
+             bool hit = false;
+             if (n_active == 1 && active_seq == w8.pred_seq_id) {
+                 auto & dp = dparams[active_seq];
++                const bool  is_tree_req      = (dp.result_tree != nullptr) && supports_tree();
+                 const bool  is_sample        = params.probabilistic && dp.result_q;
+                 const int32_t main_nd        = dyn_k.is_enabled()
+                     ? dyn_k.select_k(active_seq, dp.n_max)
+@@ -5640,7 +6254,7 @@
+                 const float main_psurv_min   = main_use_psurv ? adapt_ctrl.cur_p_surv(active_seq) : 0.0f;
+                 const bool  main_allow_trunc = adapt_ctrl.allow_trunc;
+                 cached_n_draft[active_seq]   = main_nd;
+-                if (!is_sample && w8_bonus_valid && (int32_t) w8_last_accepted == w8_bonus_k &&
++                if (!is_tree_req && !is_sample && w8_bonus_valid && (int32_t) w8_last_accepted == w8_bonus_k &&
+                     main_nd == w8.pred_n_draft &&
+                     main_use_psurv == w8.pred_use_psurv &&
+                     main_psurv_min == w8.pred_psurv_min &&
+@@ -5681,6 +6295,7 @@
+         std::vector<int32_t> n_block    (n_seq,  0);
+         std::vector<int32_t> n_draft_seq(n_seq,  0);
+         std::vector<bool>    want_bonus (n_seq,  false);
++        std::vector<bool>    want_tree  (n_seq,  false);
+ 
+         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+             auto & dp = dparams[seq_id];
+@@ -5688,9 +6303,16 @@
+                 continue;
+             }
+ 
+-            const int32_t n_draft = cached_n_draft[seq_id] >= 0
++            want_tree[seq_id] = (dp.result_tree != nullptr) && supports_tree();
++            int32_t n_draft = cached_n_draft[seq_id] >= 0
+                 ? cached_n_draft[seq_id]
+                 : (dyn_k.is_enabled() ? dyn_k.select_k(seq_id, dp.n_max) : adapt_ctrl.pre_draft(seq_id));
++            if (want_tree[seq_id]) {
++                n_draft = std::min(block_size - 1, std::max(std::max(1, n_draft), params.tree_max_depth));
++                if (dp.n_max_ctx > 0) {
++                    n_draft = std::min(n_draft, dp.n_max_ctx);
++                }
++            }
+             if (n_draft <= 0) {
+                 continue;
+             }
+@@ -5701,11 +6323,14 @@
+ 
+             const int32_t n = (int32_t) dp.pos0;
+             const bool is_sample = params.probabilistic && dp.result_q;
+-            const bool wb = w8_predraft_enabled && !is_sample && seq_id == 0 &&
++            const bool wb = w8_predraft_enabled && !want_tree[seq_id] && !is_sample && seq_id == 0 &&
+                             n_draft + 2 <= block_size && n_draft + 2 <= 8 &&
+                             (uint64_t) dp.pos0 + (uint64_t) (n_draft + 2) <= llama_n_ctx_seq(ctx_dft);
+ 
+             const int32_t n_block_tokens = wb ? (n_draft + 2) : (n_draft + 1);
++            if ((uint64_t) dp.pos0 + (uint64_t) n_block_tokens > llama_n_ctx_seq(ctx_dft)) {
++                continue;
++            }
+             i_block_beg[seq_id] = batch.size();
+             n_block    [seq_id] = n_block_tokens;
+             n_draft_seq[seq_id] = n_draft;
+@@ -5752,6 +6377,35 @@
+                 dflash2_rng[seq_id].seed(dp.seed == LLAMA_DEFAULT_SEED ? std::random_device{}() : dp.seed ^ 0x85ebca6bu);
+             }
+ 
++            if (want_tree[seq_id] && dp.result_tree != nullptr) {
++                const int32_t tree_budget = dp.n_max_ctx > 0
++                    ? std::min(params.n_tree_nodes, dp.n_max_ctx)
++                    : params.n_tree_nodes;
++                const bool use_prob = sample && dp.temp > 0.0f;
++                orion_tree_build_dflash2_lattice(
++                        lattice,
++                        n_embd_dec,
++                        beg,
++                        n_draft,
++                        selector_top_k,
++                        dp.id_last,
++                        tree_budget,
++                        params.tree_max_depth,
++                        params.tree_branch_width,
++                        use_prob,
++                        temp,
++                        dflash2_rng[seq_id],
++                        *dp.result_tree);
++                if (dp.result_tree->n_draft_nodes() < (size_t) std::max(1, params.n_min)) {
++                    dp.result_tree->clear();
++                }
++                if (!dp.result_tree->empty()) {
++                    adapt_ctrl.on_draft_done(seq_id, std::min(n_draft, params.tree_max_depth));
++                    dyn_k.on_draft_issued(seq_id, std::min(n_draft, params.tree_max_depth));
++                    continue;
++                }
++            }
++
+             std::vector<float>   probs;
+             std::vector<int32_t> sorted_idx;
+ 
+@@ -8376,6 +9030,18 @@
+     std::vector<common_speculative_impl *> impl_last;
+ 
+     std::vector<double> synth_probs;
++
++    // Orion Wave-6 Patch 25a: LABD lookup fusion & greedy drafter-free chain controller
++    orion_labd_config                 labd_cfg;
++    std::vector<orion_labd_seq_state> labd_seq;
++    std::vector<bool>                 labd_chain_last;
++    std::vector<bool>                 labd_tail_last;
++    bool                              labd_active           = false;
++    size_t                            labd_chain_steps      = 0;
++    size_t                            labd_head_hits        = 0;
++    size_t                            labd_tail_steps       = 0;
++    size_t                            labd_chain_tokens     = 0;
++    size_t                            labd_chain_acc_tokens = 0;
+ };
+ 
+ static common_ngram_map get_common_ngram_map(
+@@ -9133,10 +9799,24 @@
+     }
+ 
+     common_speculative_ptr result(new common_speculative {
+-        /* .dparams     = */ common_speculative_draft_params_vec(n_seq),
+-        /* .impls       = */ std::move(impls),
+-        /* .impl_last   = */ std::vector<common_speculative_impl *>(n_seq, nullptr),
+-        /* .synth_probs = */ {},
++        /* .dparams               = */ common_speculative_draft_params_vec(n_seq),
++        /* .impls                 = */ std::move(impls),
++        /* .impl_last             = */ std::vector<common_speculative_impl *>(n_seq, nullptr),
++        /* .synth_probs           = */ {},
++        /* .labd_cfg              = */ orion_labd_make_config_from_env(),
++        /* .labd_seq              = */ std::vector<orion_labd_seq_state>(n_seq),
++        /* .labd_chain_last       = */ std::vector<bool>(n_seq, false),
++        /* .labd_tail_last        = */ std::vector<bool>(n_seq, false),
++        /* .labd_active           = */ false,
++        /* .labd_chain_steps      = */ 0,
++        /* .labd_head_hits        = */ 0,
++        /* .labd_tail_steps       = */ 0,
++        /* .labd_chain_tokens     = */ 0,
++        /* .labd_chain_acc_tokens = */ 0,
++    });
++
++    const bool has_neural_impl = std::any_of(result->impls.begin(), result->impls.end(), [](const auto & impl) {
++        return orion_spec_is_neural_type(impl->type);
+     });
+ 
+     const int32_t n_max_configured = common_speculative_n_max(&params);
+@@ -9164,6 +9844,15 @@
+                 rates.size(), acceptance_length, string_join(rates_str, ", ").c_str());
+     }
+ 
++    result->labd_active = result->labd_cfg.enabled && has_neural_impl && result->synth_probs.empty();
++    if (result->labd_active) {
++        SPC_TRC("Orion W6 LABD enabled (nmin=%d nmax=%d nstrong=%d agree=%d nmin_tail=%d k_long=%d sticky=%d chain=%d chain_minmatch=%d)\n",
++                result->labd_cfg.nmin, result->labd_cfg.nmax, result->labd_cfg.nstrong,
++                result->labd_cfg.agree_min, result->labd_cfg.nmin_tail, result->labd_cfg.k_long,
++                result->labd_cfg.sticky_steps, (int) result->labd_cfg.chain_enabled,
++                result->labd_cfg.chain_minmatch);
++    }
++
+     return result.release();
+ }
+ 
+@@ -9189,6 +9878,13 @@
+         return;
+     }
+ 
++    if (spec->labd_active && seq_id >= 0 && seq_id < (llama_seq_id) spec->labd_seq.size()) {
++        spec->labd_seq[seq_id].reset_request();
++        orion_labd_sync_sam(spec->labd_seq[seq_id], prompt);
++        spec->labd_chain_last[seq_id] = false;
++        spec->labd_tail_last[seq_id]  = false;
++    }
++
+     for (auto & impl : spec->impls) {
+         common_time_meas tm(impl->t_begin_us, !impl->gen_perf);
+         impl->begin(seq_id, prompt);
+@@ -9236,25 +9932,95 @@
+     }
+ 
+     auto & dparams = spec->dparams;
++    const size_t n_seq = dparams.size();
+ 
++    int n_drafting_initial = 0;
+     {
+-        int n_drafting = 0;
+-
+-        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) dparams.size(); ++seq_id) {
++        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+             auto & dp = dparams[seq_id];
+             GGML_ASSERT(!dp.drafting || dp.result->empty());
+ 
+             if (dp.drafting) {
+-                n_drafting++;
++                n_drafting_initial++;
+             }
+         }
+ 
+-        if (n_drafting == 0) {
++        if (n_drafting_initial == 0) {
++            return;
++        }
++    }
++
++    const bool any_supports_tree = common_speculative_can_tree(spec);
++    std::vector<orion_labd_lookup_result> labd_lookups;
++    std::vector<bool>                     labd_eligible;
++    bool batch_allow_long = true;
++
++    if (spec->labd_active) {
++        labd_lookups.resize(n_seq);
++        labd_eligible.assign(n_seq, false);
++
++        int n_active_linear = 0;
++        int n_want_long     = 0;
++        int n_remaining     = n_drafting_initial;
++
++        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
++            auto & dp = dparams[seq_id];
++            if (!dp.drafting) {
++                continue;
++            }
++            spec->labd_chain_last[seq_id] = false;
++            spec->labd_tail_last[seq_id]  = false;
++
++            const bool want_tree = (dp.result_tree != nullptr) && any_supports_tree;
++            if (want_tree || dp.prompt == nullptr) {
++                spec->labd_seq[seq_id].chain_active     = false;
++                spec->labd_seq[seq_id].chain_prev_chain = false;
++                continue;
++            }
++
++            const int32_t k_verify_max = dp.n_max_ctx > 0
++                ? std::min(spec->labd_cfg.k_long, dp.n_max_ctx)
++                : spec->labd_cfg.k_long;
++            labd_lookups[seq_id] = orion_labd_suffix_lookup(
++                    spec->labd_seq[seq_id], *dp.prompt, dp.id_last, spec->labd_cfg, k_verify_max);
++            labd_eligible[seq_id] = true;
++            n_active_linear++;
++
++            const auto & st = spec->labd_seq[seq_id];
++            const bool prev_sat = (st.last_draft_block > 0) && (st.last_accepted_k >= st.last_draft_block);
++            if (st.prev_had_tail && prev_sat && st.prev_want) {
++                n_want_long++;
++            }
++
++            // Greedy-only drafter-free chain fast-path (single-request, temp <= 0, no rejection sampling)
++            const bool is_greedy = (dp.temp <= 0.0f) && (dp.result_q == nullptr);
++            if (orion_labd_try_chain(
++                    spec->labd_seq[seq_id], labd_lookups[seq_id], spec->labd_cfg,
++                    n_drafting_initial, is_greedy, k_verify_max, *dp.result)) {
++                dp.drafting = false;
++                spec->impl_last[seq_id]       = nullptr;
++                spec->labd_chain_last[seq_id] = true;
++                spec->labd_chain_steps++;
++                spec->labd_chain_tokens += dp.result->size();
++                n_remaining--;
++            }
++        }
++
++        if (n_active_linear > 1) {
++            // Multi-request unanimity guard: expand K only if every active linear sequence wants it
++            batch_allow_long = (n_want_long == n_active_linear);
++        }
++
++        if (n_remaining == 0) {
+             return;
+         }
+     }
+ 
+     for (auto & impl : spec->impls) {
++        if (spec->labd_active && impl->type == COMMON_SPECULATIVE_TYPE_NGRAM_SUFFIX) {
++            continue;
++        }
++
+         {
+             common_time_meas tm(impl->t_draft_us, !impl->gen_perf);
+             impl->draft(dparams);
+@@ -9290,6 +10056,32 @@
+                             dp.result_q->resize(hard_limit);
+                         }
+                     }
++
++                    if (spec->labd_active &&
++                        orion_spec_is_neural_type(impl->type) &&
++                        !result.empty() &&
++                        seq_id < (llama_seq_id) labd_eligible.size() &&
++                        labd_eligible[seq_id]) {
++                        const int32_t k_verify_max = dp.n_max_ctx > 0
++                            ? std::min(spec->labd_cfg.k_long, dp.n_max_ctx)
++                            : spec->labd_cfg.k_long;
++                        const auto outcome = orion_labd_fuse_proposal(
++                                spec->labd_seq[seq_id],
++                                labd_lookups[seq_id],
++                                spec->labd_cfg,
++                                n_drafting_initial,
++                                batch_allow_long,
++                                k_verify_max,
++                                result,
++                                dp.result_q);
++                        spec->labd_tail_last[seq_id] = outcome.long_block_used;
++                        if (outcome.take_head) {
++                            spec->labd_head_hits++;
++                        }
++                        if (outcome.long_block_used) {
++                            spec->labd_tail_steps++;
++                        }
++                    }
+                 }
+ 
+                 const size_t n_tok_gen = has_tree ? dp.result_tree->n_draft_nodes() : result.size();
+@@ -9331,6 +10123,18 @@
+ }
+ 
+ void common_speculative_accept_tree(common_speculative * spec, llama_seq_id seq_id, uint16_t n_accepted, int32_t last_verify_node) {
++    if (spec->labd_active && seq_id >= 0 && seq_id < (llama_seq_id) spec->labd_seq.size()) {
++        orion_labd_on_accept(spec->labd_seq[seq_id], n_accepted);
++        if (spec->labd_chain_last[seq_id]) {
++            spec->labd_chain_last[seq_id] = false;
++            spec->labd_chain_acc_tokens += n_accepted;
++            for (auto & impl_other : spec->impls) {
++                impl_other->accept(seq_id, n_accepted, true);
++            }
++            return;
++        }
++    }
++
+     common_speculative_impl * impl = spec->impl_last[seq_id];
+ 
+     if (impl == nullptr) {
+@@ -9338,6 +10142,15 @@
+         return;
+     }
+ 
++    uint16_t impl_acc = n_accepted;
++    if (spec->labd_active && seq_id >= 0 && seq_id < (llama_seq_id) spec->labd_tail_last.size() && spec->labd_tail_last[seq_id]) {
++        spec->labd_tail_last[seq_id] = false;
++        const int32_t db = spec->labd_seq[seq_id].last_draft_block;
++        if (db > 0 && (int32_t) impl_acc > db) {
++            impl_acc = (uint16_t) db;
++        }
++    }
++
+     {
+         common_time_meas tm(impl->t_accept_us, !impl->gen_perf);
+ 
+@@ -9355,9 +10168,9 @@
+         }
+ 
+         if (last_verify_node >= 0) {
+-            impl->accept_tree(seq_id, n_accepted, last_verify_node, false);
++            impl->accept_tree(seq_id, impl_acc, last_verify_node, false);
+         } else {
+-            impl->accept(seq_id, n_accepted, false);
++            impl->accept(seq_id, impl_acc, false);
+         }
+         impl->n_call_accept++;
+     }
+@@ -9448,4 +10261,14 @@
+                 str_stats.c_str(),
+                 str_perf.c_str());
+     }
++
++    if (spec->labd_active && (spec->labd_head_hits > 0 || spec->labd_tail_steps > 0 || spec->labd_chain_steps > 0)) {
++        SPC_TRC("statistics %16s: #head hits = %6zu, #long tails = %6zu, #chain steps = %6zu, #chain gen = %6zu, #chain acc = %5zu\n",
++                "orion-w6-labd",
++                spec->labd_head_hits,
++                spec->labd_tail_steps,
++                spec->labd_chain_steps,
++                spec->labd_chain_tokens,
++                spec->labd_chain_acc_tokens);
++    }
+ }
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -61,9 +61,11 @@
+         return { params.n_batch, 1 };
+     }
+ 
+-    const int32_t spec_n_cap = std::max(
++    const int32_t spec_n_cap = std::max({
+             common_speculative_n_max(&params.speculative),
+-            orion_spec_conf_dynk_cap(&params.speculative));
++            orion_spec_conf_dynk_cap(&params.speculative),
++            orion_spec_w6_labd_cap(&params.speculative),
++    });
+     auto result = common_speculative_get_output_limits(
+             params.n_batch, params.n_parallel, spec_n_cap);
+ 
+@@ -4255,6 +4257,14 @@
+ 
+         const bool spec_reject = slot.use_spec_rejection();
+         const bool use_tree    = can_tree_for_slot(slot);
++        int32_t n_max_ctx_eff  = n_draft_max;
++        if (!use_tree && ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS &&
++            !orion_spec_w6_labd_allow_rs_ckpt()) {
++            const int32_t rs_cap = (int32_t) llama_n_rs_seq(ctx_tgt);
++            if (rs_cap > 0) {
++                n_max_ctx_eff = std::min(n_max_ctx_eff, std::max(rs_cap, params_base.speculative.draft.n_max));
++            }
++        }
+         common_speculative_get_draft_params(spec.get(), slot.id) = {
+             /* .drafting    = */ true,
+             /* .n_max       = */ n_draft_max,
+@@ -4265,7 +4275,7 @@
+             /* .result_q    = */ spec_reject ? &slot.spec_draft_q : nullptr,
+             /* .temp        = */ slot.task->params.sampling.temp,
+             /* .seed        = */ slot.task->params.sampling.seed,
+-            /* .n_max_ctx   = */ n_draft_max,
++            /* .n_max_ctx   = */ n_max_ctx_eff,
+             /* .result_tree = */ use_tree ? &slot.spec_tree : nullptr,
+         };
+     }
+@@ -5550,8 +5560,8 @@
+             slot.stats.n_draft_verif_steps += 1;
+ 
+             auto & n_accepted_per_pos = slot.n_accepted_per_pos;
+-            if (n_accepted_per_pos.empty()) {
+-                n_accepted_per_pos.resize(common_speculative_n_max(spec.get()), 0);
++            if (n_accepted_per_pos.size() < n_accepted) {
++                n_accepted_per_pos.resize(std::max<size_t>(n_accepted, (size_t) common_speculative_n_max(spec.get())), 0);
+             }
+             for (size_t i = 0; i < n_accepted && i < n_accepted_per_pos.size(); ++i) {
+                 n_accepted_per_pos[i]++;
+@@ -5659,8 +5669,8 @@
+         slot.stats.n_draft_verif_steps += 1;
+ 
+         auto & n_accepted_per_pos = slot.n_accepted_per_pos;
+-        if (n_accepted_per_pos.empty()) {
+-            n_accepted_per_pos.resize(common_speculative_n_max(spec.get()), 0);
++        if (n_accepted_per_pos.size() < n_accepted) {
++            n_accepted_per_pos.resize(std::max<size_t>(n_accepted, (size_t) common_speculative_n_max(spec.get())), 0);
+         }
+         for (size_t i = 0; i < n_accepted && i < n_accepted_per_pos.size(); ++i) {
+             n_accepted_per_pos[i]++;

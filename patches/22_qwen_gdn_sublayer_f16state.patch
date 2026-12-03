@@ -1,0 +1,1496 @@
+diff --git a/common/arg.cpp b/common/arg.cpp
+index 0ae0cf4..1eded5b 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -2462,6 +2462,24 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.cache_type_v = kv_cache_type_from_str(value);
+         }
+     ).set_env("LLAMA_ARG_CACHE_TYPE_V"));
++    add_opt(common_arg(
++        {"-cts", "--cache-type-s"}, "TYPE",
++        string_format(
++            "Recurrent S state cache data type for GDN hybrid models\n"
++            "allowed values: f32, f16\n"
++            "(default: %s)",
++            ggml_type_name(params.cache_type_s)
++        ),
++        [](common_params & params, const std::string & value) {
++            if (value == "f32") {
++                params.cache_type_s = GGML_TYPE_F32;
++            } else if (value == "f16") {
++                params.cache_type_s = GGML_TYPE_F16;
++            } else {
++                throw std::invalid_argument("invalid recurrent state cache type '" + value + "' (expected f32 or f16)");
++            }
++        }
++    ).set_env("LLAMA_ARG_CACHE_TYPE_S"));
+     add_opt(common_arg(
+         {"--hellaswag"},
+         "compute HellaSwag score over random tasks from datafile supplied with -f",
+diff --git a/common/common.cpp b/common/common.cpp
+index 47f6c00..11d3927 100644
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -1793,6 +1793,7 @@ struct llama_context_params common_context_params_to_llama(const common_params &
+ 
+     cparams.type_k = params.cache_type_k;
+     cparams.type_v = params.cache_type_v;
++    cparams.type_s = params.cache_type_s;
+ 
+     cparams.moe_cache_size      = params.moe_cache_size;
+     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
+diff --git a/common/common.h b/common/common.h
+index 8e50740..8a73b92 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -371,6 +371,7 @@ struct common_params_speculative_draft {
+ 
+     ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
+     ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
++    ggml_type cache_type_s = GGML_TYPE_F32; // Recurrent S state cache data type (f32 default, opt-in f16)
+ 
+     bool no_kv_offload     = false; // disable KV cache offloading for the draft model
+     bool no_kv_offload_set = false; // whether --kv-offload-draft / --no-kv-offload-draft was explicitly set
+@@ -674,6 +675,7 @@ struct common_params {
+ 
+     ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
+     ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
++    ggml_type cache_type_s = GGML_TYPE_F32; // Recurrent S state cache data type (f32 default, opt-in f16)
+ 
+     size_t      moe_cache_size      = 0;    // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
+     float       moe_cache_cpu_share = 0.0f; // share of the MoE cache misses computed on the CPU instead of uploaded
+diff --git a/ggml/src/ggml-cuda/gated_delta_net.cu b/ggml/src/ggml-cuda/gated_delta_net.cu
+index 52b0203..90f0b8c 100644
+--- a/ggml/src/ggml-cuda/gated_delta_net.cu
++++ b/ggml/src/ggml-cuda/gated_delta_net.cu
+@@ -3,7 +3,352 @@
+ #include "ggml-cuda/common.cuh"
+ 
+ #include <cstdint>
++#include <cstdlib>
++#include <cstring>
+ #include <mutex>
++#include <type_traits>
++
++bool ggml_cuda_gdn_w6_disabled() {
++    static const bool disabled = []() {
++        const char * e = std::getenv("ORION_DISABLE_GDN_W6");
++        return e != nullptr && e[0] != '\0' && e[0] != '0';
++    }();
++    return disabled;
++}
++
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++namespace {
++
++__device__ __forceinline__ float gdn_w6_fast_silu(float x) {
++    return (x < -88.0f) ? 0.0f : (x / (1.0f + __expf(-x)));
++}
++
++__device__ __forceinline__ uint32_t gdn_w6_pack_h2(float a, float b) {
++    a = fmaxf(-65504.0f, fminf(65504.0f, a));
++    b = fmaxf(-65504.0f, fminf(65504.0f, b));
++    const half2 h = __float22half2_rn(make_float2(a, b));
++    uint32_t u;
++    memcpy(&u, &h, sizeof(u));
++    return u;
++}
++
++__device__ __forceinline__ float2 gdn_w6_unpack_h2(uint32_t u) {
++    half2 h;
++    memcpy(&h, &u, sizeof(h));
++    return __half22float2(h);
++}
++
++template <typename StateT>
++__device__ __forceinline__ void gdn_w6_load_col_l8(const StateT * col_ptr, int lic, float4 s[4]) {
++    if (col_ptr == nullptr) {
++#pragma unroll
++        for (int r = 0; r < 4; ++r) {
++            s[r] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
++        }
++        return;
++    }
++    if constexpr (std::is_same<StateT, half>::value) {
++        const uint2 * sip = (const uint2 *) col_ptr;
++#pragma unroll
++        for (int r = 0; r < 4; ++r) {
++            const uint2 u = __ldg(sip + r * 8 + lic);
++            const float2 p0 = gdn_w6_unpack_h2(u.x);
++            const float2 p1 = gdn_w6_unpack_h2(u.y);
++            s[r] = make_float4(p0.x, p0.y, p1.x, p1.y);
++        }
++    } else {
++        const float4 * sip = (const float4 *) col_ptr;
++#pragma unroll
++        for (int r = 0; r < 4; ++r) {
++            s[r] = __ldg(sip + r * 8 + lic);
++        }
++    }
++}
++
++template <typename StateT>
++__device__ __forceinline__ void gdn_w6_store_col_l8(StateT * col_ptr, int lic, const float4 s[4]) {
++    if constexpr (std::is_same<StateT, half>::value) {
++        uint2 * sop = (uint2 *) col_ptr;
++#pragma unroll
++        for (int r = 0; r < 4; ++r) {
++            sop[r * 8 + lic] = make_uint2(gdn_w6_pack_h2(s[r].x, s[r].y), gdn_w6_pack_h2(s[r].z, s[r].w));
++        }
++    } else {
++        float4 * sop = (float4 *) col_ptr;
++#pragma unroll
++        for (int r = 0; r < 4; ++r) {
++            sop[r * 8 + lic] = s[r];
++        }
++    }
++}
++
++// Wave 6 Patch 22: Vectorized lanes_per_col=8 GDN kernel (S_v=128, !KDA, 4 warps, grid.z=8, 0 B SMEM, 0 barriers).
++// Uses exact 128B-coalesced 4x float4 (F32) / 64B-coalesced 4x uint2 (F16) with identical element layout
++// and stride-1 coalesced 4x float4 Q/K loads + 3-step warp_reduce_sum<8>.
++// Supports direct recurrent cache reads, keep_rs_t rollback snapshots, ReplaySSM, and F32/F16 states.
++template <typename StateInT, typename StateOutT, bool keep_rs_t, bool has_replay>
++__launch_bounds__(128, 4)
++static __global__ void gated_delta_net_cuda_w6_l8_vec(
++        const float * __restrict__ q,
++        const float * __restrict__ k,
++        const float * __restrict__ v,
++        const float * __restrict__ g,
++        const float * __restrict__ beta,
++        const StateInT * __restrict__ curr_state,
++        float * __restrict__ dst,
++        StateOutT * __restrict__ state,
++        int64_t H,
++        int64_t n_tokens,
++        int64_t sq1, int64_t sq2, int64_t sq3,
++        int64_t sv1, int64_t sv2, int64_t sv3,
++        int64_t sb1, int64_t sb2, int64_t sb3,
++        const uint3 neqk1_magic,
++        const uint3 rq3_magic,
++        float scale,
++        int64_t state_slot_stride,
++        int K,
++        float * __restrict__ ring,
++        const int32_t * __restrict__ replay_meta,
++        int64_t ring_row_stride,
++        int64_t ring_tok_stride,
++        int64_t ring_mem_size,
++        int K_ring,
++        int neqk1,
++        bool flush_only,
++        bool same_state_buf,
++        const StateInT * __restrict__ state_in_base,
++        const int32_t * __restrict__ state_in_ids,
++        int64_t state_in_stride) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE && __CUDA_ARCH__ < GGML_CUDA_CC_RUBIN
++    constexpr int S_v = 128;
++
++    const uint32_t h_idx    = blockIdx.x;
++    const uint32_t sequence = blockIdx.y;
++    const int      lane     = (int) threadIdx.x;
++    const int      wid      = (int) threadIdx.y;
++    const int      ciw      = lane >> 3; // 0..3
++    const int      lic      = lane & 7;  // 0..7
++    const int      col      = ((int) blockIdx.z * 4 + wid) * 4 + ciw;
++
++    const uint32_t iq1 = fastmodulo(h_idx, neqk1_magic);
++    const uint32_t iq3 = fastdiv(sequence, rq3_magic);
++
++    const int64_t state_out_head_off = ((int64_t) sequence * H + (int64_t) h_idx) * (S_v * S_v);
++    StateOutT * so_head = state + state_out_head_off;
++
++    const StateInT * si_head = nullptr;
++    if (state_in_base != nullptr && state_in_ids != nullptr) {
++        const int32_t row_id = state_in_ids[sequence];
++        if (row_id >= 0) {
++            si_head = state_in_base + (int64_t) row_id * state_in_stride + (int64_t) h_idx * (S_v * S_v);
++        }
++    } else if (curr_state != nullptr) {
++        si_head = curr_state + state_out_head_off;
++    }
++
++    ggml_cuda_pdl_sync();
++
++    float4 s[4];
++    gdn_w6_load_col_l8(si_head ? (si_head + (int64_t) col * S_v) : nullptr, lic, s);
++
++    int write_pending = 0;
++    int write_bank    = 0;
++    int dst_cell      = 0;
++    const int64_t ring_v_off  = (int64_t) neqk1 * S_v;
++    const int64_t ring_gb_off = ring_v_off + H * S_v;
++
++    if constexpr (has_replay) {
++        int d_tau = __ldg(&replay_meta[sequence * 6 + 0]);
++        if (d_tau < 0) {
++            d_tau = 0;
++        }
++        if (d_tau > K_ring) {
++            d_tau = K_ring;
++        }
++        const int read_bank = __ldg(&replay_meta[sequence * 6 + 1]);
++        write_bank          = __ldg(&replay_meta[sequence * 6 + 2]);
++        write_pending       = __ldg(&replay_meta[sequence * 6 + 3]);
++        const int src0_cell = __ldg(&replay_meta[sequence * 6 + 4]);
++        dst_cell            = __ldg(&replay_meta[sequence * 6 + 5]);
++
++        const bool actual_same_buf = std::is_same<StateInT, StateOutT>::value &&
++            ((state_in_base != nullptr && state_in_ids != nullptr)
++                ? ((const void *) si_head == (const void *) so_head)
++                : same_state_buf);
++
++        if (d_tau > 0) {
++            const float * ring_rd = ring + ((int64_t) read_bank * ring_mem_size + src0_cell) * ring_row_stride;
++            for (int t = 0; t < d_tau; ++t) {
++                const float * rt = ring_rd + (int64_t) t * ring_tok_stride;
++                const float * kr_ptr = rt + (int64_t) iq1 * S_v;
++                const float * vr_ptr = rt + ring_v_off + (int64_t) h_idx * S_v;
++                const float gv = __expf(__ldg(&rt[ring_gb_off + h_idx]));
++                const float bv = __ldg(&rt[ring_gb_off + H + h_idx]);
++                const float vc = __ldg(&vr_ptr[col]);
++
++                float4 kr[4];
++                if ((((uintptr_t) kr_ptr) & 15u) == 0u) {
++                    const float4 * kp = (const float4 *) kr_ptr;
++#pragma unroll
++                    for (int r = 0; r < 4; ++r) {
++                        kr[r] = __ldg(kp + r * 8 + lic);
++                    }
++                } else {
++#pragma unroll
++                    for (int r = 0; r < 4; ++r) {
++                        const int base = (r * 8 + lic) * 4;
++                        kr[r] = make_float4(
++                            __ldg(&kr_ptr[base + 0]), __ldg(&kr_ptr[base + 1]),
++                            __ldg(&kr_ptr[base + 2]), __ldg(&kr_ptr[base + 3]));
++                    }
++                }
++
++                float kv_p = 0.0f;
++#pragma unroll
++                for (int r = 0; r < 4; ++r) {
++                    kv_p = fmaf(s[r].x, kr[r].x, fmaf(s[r].y, kr[r].y, fmaf(s[r].z, kr[r].z, fmaf(s[r].w, kr[r].w, kv_p))));
++                }
++                const float kv_col = warp_reduce_sum<8>(kv_p);
++                const float d = (vc - gv * kv_col) * bv;
++#pragma unroll
++                for (int r = 0; r < 4; ++r) {
++                    s[r].x = fmaf(kr[r].x, d, gv * s[r].x);
++                    s[r].y = fmaf(kr[r].y, d, gv * s[r].y);
++                    s[r].z = fmaf(kr[r].z, d, gv * s[r].z);
++                    s[r].w = fmaf(kr[r].w, d, gv * s[r].w);
++                }
++            }
++            if (write_pending || flush_only) {
++                gdn_w6_store_col_l8(so_head + (int64_t) col * S_v, lic, s);
++            }
++        } else if ((write_pending || flush_only) && !actual_same_buf) {
++            gdn_w6_store_col_l8(so_head + (int64_t) col * S_v, lic, s);
++        }
++
++        if (flush_only) {
++            return;
++        }
++    }
++
++    const float * q_base  = q + (int64_t) iq3 * sq3 + (int64_t) iq1 * sq1;
++    const float * k_base  = k + (int64_t) iq3 * sq3 + (int64_t) iq1 * sq1;
++    const float * v_base  = v + (int64_t) sequence * sv3 + (int64_t) h_idx * sv1;
++    const int64_t gb_base = (int64_t) sequence * sb3 + (int64_t) h_idx * sb1;
++    float * attn_data     = dst + ((int64_t) sequence * n_tokens * H + (int64_t) h_idx) * S_v;
++
++    for (int t = 0; t < (int) n_tokens; ++t) {
++        const float4 * qp = (const float4 *) (q_base + (int64_t) t * sq2);
++        const float4 * kp = (const float4 *) (k_base + (int64_t) t * sq2);
++        const float * v_t = v_base + (int64_t) t * sv2;
++        const int64_t gb_off = gb_base + (int64_t) t * sb2;
++        const float g_raw = __ldg(&g[gb_off]);
++        const float gv    = __expf(g_raw);
++        const float bv    = __ldg(&beta[gb_off]);
++        const float vc    = __ldg(&v_t[col]);
++
++        float4 kr[4], qr[4];
++#pragma unroll
++        for (int r = 0; r < 4; ++r) {
++            kr[r] = __ldg(kp + r * 8 + lic);
++            qr[r] = __ldg(qp + r * 8 + lic);
++        }
++
++        float kv_p = 0.0f;
++#pragma unroll
++        for (int r = 0; r < 4; ++r) {
++            kv_p = fmaf(s[r].x, kr[r].x, fmaf(s[r].y, kr[r].y, fmaf(s[r].z, kr[r].z, fmaf(s[r].w, kr[r].w, kv_p))));
++        }
++        const float kv_col = warp_reduce_sum<8>(kv_p);
++        const float d = (vc - gv * kv_col) * bv;
++
++        float ap = 0.0f;
++#pragma unroll
++        for (int r = 0; r < 4; ++r) {
++            s[r].x = fmaf(kr[r].x, d, gv * s[r].x);
++            s[r].y = fmaf(kr[r].y, d, gv * s[r].y);
++            s[r].z = fmaf(kr[r].z, d, gv * s[r].z);
++            s[r].w = fmaf(kr[r].w, d, gv * s[r].w);
++            ap = fmaf(s[r].x, qr[r].x, fmaf(s[r].y, qr[r].y, fmaf(s[r].z, qr[r].z, fmaf(s[r].w, qr[r].w, ap))));
++        }
++        const float attn_col = warp_reduce_sum<8>(ap);
++        if (lic == 0) {
++            attn_data[col] = attn_col * scale;
++        }
++        attn_data += S_v * H;
++
++        if constexpr (has_replay) {
++            if (write_pending && t < K_ring && blockIdx.z == 0 && wid == 0) {
++                float * wt = ring + ((int64_t) write_bank * ring_mem_size + dst_cell) * ring_row_stride + (int64_t) t * ring_tok_stride;
++                const float * k_t_sc = k_base + (int64_t) t * sq2;
++                if ((int) h_idx < neqk1) {
++                    float * wk = wt + (int64_t) iq1 * S_v;
++#pragma unroll
++                    for (int j = 0; j < 4; ++j) {
++                        wk[j * 32 + lane] = __ldg(&k_t_sc[j * 32 + lane]);
++                    }
++                }
++                float * wv = wt + ring_v_off + (int64_t) h_idx * S_v;
++#pragma unroll
++                for (int j = 0; j < 4; ++j) {
++                    wv[j * 32 + lane] = __ldg(&v_t[j * 32 + lane]);
++                }
++                if (lane == 0) {
++                    wt[ring_gb_off + h_idx]     = g_raw;
++                    wt[ring_gb_off + H + h_idx] = bv;
++                }
++            }
++        }
++
++        if constexpr (keep_rs_t) {
++            const int target_slot = (int) n_tokens - 1 - t;
++            if (target_slot >= 0 && target_slot < K) {
++                gdn_w6_store_col_l8(so_head + (int64_t) target_slot * state_slot_stride + (int64_t) col * S_v, lic, s);
++            }
++        }
++    }
++
++    if constexpr (has_replay) {
++        if (write_pending && blockIdx.z == 0 && wid == 0) {
++            float * ring_wr = ring + ((int64_t) write_bank * ring_mem_size + dst_cell) * ring_row_stride;
++            for (int t_pad = (int) n_tokens; t_pad < K_ring; ++t_pad) {
++                float * wt = ring_wr + (int64_t) t_pad * ring_tok_stride;
++                if ((int) h_idx < neqk1) {
++                    float * wk = wt + (int64_t) iq1 * S_v;
++#pragma unroll
++                    for (int j = 0; j < 4; ++j) {
++                        wk[j * 32 + lane] = 0.0f;
++                    }
++                }
++                float * wv = wt + ring_v_off + (int64_t) h_idx * S_v;
++#pragma unroll
++                for (int j = 0; j < 4; ++j) {
++                    wv[j * 32 + lane] = 0.0f;
++                }
++                if (lane == 0) {
++                    wt[ring_gb_off + h_idx]     = 0.0f;
++                    wt[ring_gb_off + H + h_idx] = 0.0f;
++                }
++            }
++        }
++    }
++
++    if constexpr (!keep_rs_t) {
++        if (!has_replay || !write_pending) {
++            gdn_w6_store_col_l8(so_head + (int64_t) col * S_v, lic, s);
++        }
++    }
++#else
++    GGML_UNUSED_VARS(
++        q, k, v, g, beta, curr_state, dst, state, H, n_tokens,
++        sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1_magic, rq3_magic,
++        scale, state_slot_stride, K, ring, replay_meta, ring_row_stride,
++        ring_tok_stride, ring_mem_size, K_ring, neqk1, flush_only, same_state_buf,
++        state_in_base, state_in_ids, state_in_stride);
++#endif
++}
++
++} // namespace
++#endif
+ 
+ constexpr int gdn_cols_per_warp = 4;
+ 
+@@ -148,7 +493,7 @@ gated_delta_net_cuda(const float * q,
+                     state[col * S_v + i] = s_shard[r];
+                 }
+             }
+-        } else if ((write_pending || flush_only) && !same_state_buf) {
++        } else if ((write_pending || flush_only) && !((state_in_base != nullptr && state_in_ids != nullptr) ? (curr_state == (state + col * S_v)) : same_state_buf)) {
+ #pragma unroll
+             for (int r = 0; r < rows_per_lane; r++) {
+                 const int i = r * lanes_per_col + lane_in_col;
+@@ -700,7 +1045,7 @@ template <bool KDA, bool keep_rs_t, bool has_replay = false>
+ static void launch_gated_delta_net(
+         const float * q_d, const float * k_d, const float * v_d,
+         const float * g_d, const float * b_d, const float * s_d,
+-        float * dst_d, float * state_d,
++        float * dst_d, void * state_d,
+         int64_t S_v,   int64_t H, int64_t n_tokens, int64_t n_seqs,
+         int64_t sq1,   int64_t sq2, int64_t sq3,
+         int64_t sv1,   int64_t sv2, int64_t sv3,
+@@ -710,7 +1055,8 @@ static void launch_gated_delta_net(
+         float * ring_d = nullptr, const int32_t * replay_meta_d = nullptr,
+         int64_t ring_row_stride = 0, int64_t ring_tok_stride = 0,
+         int64_t ring_mem_size = 0, int K_ring = 0, bool flush_only = false,
+-        const float * state_in_base = nullptr, const int32_t * state_in_ids = nullptr, int64_t state_in_stride = 0) {
++        const void * state_in_base = nullptr, const int32_t * state_in_ids = nullptr, int64_t state_in_stride = 0,
++        ggml_type state_in_type = GGML_TYPE_F32, ggml_type state_out_type = GGML_TYPE_F32) {
+     //TODO: Add chunked kernel for even faster pre-fill
+     const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
+     // four columns per warp (see the kernel); shrink the CTA when the wider CTA would leave
+@@ -728,7 +1074,7 @@ static void launch_gated_delta_net(
+     const uint3 neqk1_magic = init_fastdiv_values(neqk1);
+     const uint3 rq3_magic   = init_fastdiv_values(rq3);
+ 
+-    const bool same_state_buf  = (s_d == state_d);
++    const bool same_state_buf   = (state_in_type == state_out_type && (const void *) s_d == state_d);
+     const bool has_direct_state = (state_in_base != nullptr && state_in_ids != nullptr);
+ 
+     if constexpr (!KDA) {
+@@ -738,8 +1084,65 @@ static void launch_gated_delta_net(
+         }();
+         const int dev = ggml_cuda_get_device();
+         const int cc  = ggml_cuda_info().devices[dev].cc;
++
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++        const bool is_f16_state = (state_in_type == GGML_TYPE_F16 || state_out_type == GGML_TYPE_F16);
++        const bool state_in_aligned = has_direct_state
++            ? ((((uintptr_t) state_in_base & 15u) == 0u) && (((state_in_stride * (int64_t) ggml_type_size(state_in_type)) & 15) == 0))
++            : ((((uintptr_t) s_d & 15u) == 0u));
++        const bool state_out_aligned =
++            (((uintptr_t) state_d & 15u) == 0u) &&
++            (!keep_rs_t || (((state_slot_stride * (int64_t) ggml_type_size(state_out_type)) & 15) == 0));
++        const bool is_w6_l8_ok =
++            !ggml_cuda_gdn_w6_disabled() && S_v == 128 && warp_size == 32 &&
++            GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_AMPERE && cc < GGML_CUDA_CC_RUBIN &&
++            (is_f16_state || n_tokens < 64) &&
++            ((sq1 & 3) == 0) && ((sq2 & 3) == 0) && ((sq3 & 3) == 0) &&
++            (((uintptr_t) q_d & 15u) == 0u) && (((uintptr_t) k_d & 15u) == 0u) &&
++            state_in_aligned && state_out_aligned;
++        if (is_w6_l8_ok) {
++            const dim3 g_dims((uint32_t) H, (uint32_t) n_seqs, 8u);
++            const dim3 b_dims(32u, 4u, 1u);
++            const ggml_cuda_kernel_launch_params lp(g_dims, b_dims, 0, stream);
++            if (state_in_type == GGML_TYPE_F16 && state_out_type == GGML_TYPE_F16) {
++                ggml_cuda_kernel_launch(gated_delta_net_cuda_w6_l8_vec<half, half, keep_rs_t, has_replay>, lp,
++                    q_d, k_d, v_d, g_d, b_d, (const half *) s_d, dst_d, (half *) state_d, H, n_tokens,
++                    sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3,
++                    neqk1_magic, rq3_magic, scale, state_slot_stride, K,
++                    ring_d, replay_meta_d, ring_row_stride, ring_tok_stride, ring_mem_size, K_ring, (int) neqk1, flush_only, same_state_buf,
++                    (const half *) state_in_base, state_in_ids, state_in_stride);
++                return;
++            } else if (state_in_type == GGML_TYPE_F32 && state_out_type == GGML_TYPE_F16) {
++                ggml_cuda_kernel_launch(gated_delta_net_cuda_w6_l8_vec<float, half, keep_rs_t, has_replay>, lp,
++                    q_d, k_d, v_d, g_d, b_d, s_d, dst_d, (half *) state_d, H, n_tokens,
++                    sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3,
++                    neqk1_magic, rq3_magic, scale, state_slot_stride, K,
++                    ring_d, replay_meta_d, ring_row_stride, ring_tok_stride, ring_mem_size, K_ring, (int) neqk1, flush_only, same_state_buf,
++                    (const float *) state_in_base, state_in_ids, state_in_stride);
++                return;
++            } else if (state_in_type == GGML_TYPE_F16 && state_out_type == GGML_TYPE_F32) {
++                ggml_cuda_kernel_launch(gated_delta_net_cuda_w6_l8_vec<half, float, keep_rs_t, has_replay>, lp,
++                    q_d, k_d, v_d, g_d, b_d, (const half *) s_d, dst_d, (float *) state_d, H, n_tokens,
++                    sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3,
++                    neqk1_magic, rq3_magic, scale, state_slot_stride, K,
++                    ring_d, replay_meta_d, ring_row_stride, ring_tok_stride, ring_mem_size, K_ring, (int) neqk1, flush_only, same_state_buf,
++                    (const half *) state_in_base, state_in_ids, state_in_stride);
++                return;
++            } else {
++                ggml_cuda_kernel_launch(gated_delta_net_cuda_w6_l8_vec<float, float, keep_rs_t, has_replay>, lp,
++                    q_d, k_d, v_d, g_d, b_d, s_d, dst_d, (float *) state_d, H, n_tokens,
++                    sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3,
++                    neqk1_magic, rq3_magic, scale, state_slot_stride, K,
++                    ring_d, replay_meta_d, ring_row_stride, ring_tok_stride, ring_mem_size, K_ring, (int) neqk1, flush_only, same_state_buf,
++                    (const float *) state_in_base, state_in_ids, state_in_stride);
++                return;
++            }
++        }
++#endif
++
+         const bool is_pascal_vec4_ok =
+             !has_direct_state && !disable_u2_gdn && S_v == 128 && warp_size == 32 &&
++            state_in_type == GGML_TYPE_F32 && state_out_type == GGML_TYPE_F32 &&
+             GGML_CUDA_CC_IS_NVIDIA(cc) && cc < GGML_CUDA_CC_VOLTA &&
+             ((sq1 & 3) == 0) && ((sq2 & 3) == 0) && ((sq3 & 3) == 0) &&
+             (!has_replay || (
+@@ -757,7 +1160,7 @@ static void launch_gated_delta_net(
+                 dim3 b_dims(32, 4, 1);
+                 const ggml_cuda_kernel_launch_params lp(g_dims, b_dims, 0, stream);
+                 ggml_cuda_kernel_launch(gated_delta_net_cuda_pascal_vec4_1cpw<keep_rs_t, has_replay>, lp,
+-                    q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_tokens,
++                    q_d, k_d, v_d, g_d, b_d, s_d, dst_d, (float *) state_d, H, n_tokens,
+                     sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3,
+                     neqk1_magic, rq3_magic, scale, state_slot_stride, K,
+                     ring_d, replay_meta_d, ring_row_stride, ring_tok_stride, ring_mem_size, K_ring, (int) neqk1, flush_only, same_state_buf);
+@@ -767,7 +1170,7 @@ static void launch_gated_delta_net(
+                 dim3 b_dims(32, 4, 1);
+                 const ggml_cuda_kernel_launch_params lp(g_dims, b_dims, 0, stream);
+                 ggml_cuda_kernel_launch(gated_delta_net_cuda_pascal_2cpw_smem<keep_rs_t, has_replay>, lp,
+-                    q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_tokens,
++                    q_d, k_d, v_d, g_d, b_d, s_d, dst_d, (float *) state_d, H, n_tokens,
+                     sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3,
+                     neqk1_magic, rq3_magic, scale, state_slot_stride, K,
+                     ring_d, replay_meta_d, ring_row_stride, ring_tok_stride, ring_mem_size, K_ring, (int) neqk1, flush_only, same_state_buf);
+@@ -776,40 +1179,43 @@ static void launch_gated_delta_net(
+         }
+     }
+ 
++    GGML_ASSERT(state_in_type == GGML_TYPE_F32 && state_out_type == GGML_TYPE_F32);
++    float * state_f32 = (float *) state_d;
++    const float * state_in_f32 = (const float *) state_in_base;
+     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, stream);
+     switch (S_v) {
+         case 16:
+             ggml_cuda_kernel_launch(gated_delta_net_cuda<16, KDA, keep_rs_t, gdn_cols_per_warp, has_replay>, launch_params,
+-                q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
++                q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_f32, H,
+                 n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+                 sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K,
+                 ring_d, replay_meta_d, ring_row_stride, ring_tok_stride, ring_mem_size, K_ring, (int) neqk1, flush_only, same_state_buf,
+-                state_in_base, state_in_ids, state_in_stride);
++                state_in_f32, state_in_ids, state_in_stride);
+             break;
+         case 32:
+             ggml_cuda_kernel_launch(gated_delta_net_cuda<32, KDA, keep_rs_t, gdn_cols_per_warp, has_replay>, launch_params,
+-                q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
++                q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_f32, H,
+                 n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+                 sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K,
+                 ring_d, replay_meta_d, ring_row_stride, ring_tok_stride, ring_mem_size, K_ring, (int) neqk1, flush_only, same_state_buf,
+-                state_in_base, state_in_ids, state_in_stride);
++                state_in_f32, state_in_ids, state_in_stride);
+             break;
+         case 64: {
+             ggml_cuda_kernel_launch(gated_delta_net_cuda<64, KDA, keep_rs_t, gdn_cols_per_warp, has_replay>, launch_params,
+-                q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
++                q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_f32, H,
+                 n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+                 sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K,
+                 ring_d, replay_meta_d, ring_row_stride, ring_tok_stride, ring_mem_size, K_ring, (int) neqk1, flush_only, same_state_buf,
+-                state_in_base, state_in_ids, state_in_stride);
++                state_in_f32, state_in_ids, state_in_stride);
+             break;
+         }
+         case 128: {
+             ggml_cuda_kernel_launch(gated_delta_net_cuda<128, KDA, keep_rs_t, gdn_cols_per_warp, has_replay>, launch_params,
+-                q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
++                q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_f32, H,
+                 n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+                 sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K,
+                 ring_d, replay_meta_d, ring_row_stride, ring_tok_stride, ring_mem_size, K_ring, (int) neqk1, flush_only, same_state_buf,
+-                state_in_base, state_in_ids, state_in_stride);
++                state_in_f32, state_in_ids, state_in_stride);
+             break;
+         }
+         default:
+@@ -924,17 +1330,21 @@ static void ggml_cuda_op_gated_delta_net_impl(
+     const bool keep_rs = K > 1;
+ 
+     // recurrent state -> gdn_out tail (after attention scores), or the cache when fusing
+-    float *         state_d           = dst_d + S_v * H * n_tokens * n_seqs;
++    void *          state_d           = (void *) (dst_d + S_v * H * n_tokens * n_seqs);
+     int64_t         state_slot_stride = S_v * S_v * H * n_seqs;
+-    const float *   state_in_base     = nullptr;
++    const void *    state_in_base     = nullptr;
+     const int32_t * state_in_ids      = nullptr;
+     int64_t         state_in_stride   = 0;
++    ggml_type       state_in_type     = GGML_TYPE_F32;
++    ggml_type       state_out_type    = GGML_TYPE_F32;
+     if (cache != nullptr) {
+         state_d           = cache->data;
+         state_slot_stride = cache->slot_stride;
+         state_in_base     = cache->state_in_base;
+         state_in_ids      = cache->state_in_ids;
+         state_in_stride   = cache->state_in_stride;
++        state_in_type     = cache->state_in_type;
++        state_out_type    = cache->state_out_type;
+     }
+ 
+     const bool has_direct_state = (state_in_base != nullptr && state_in_ids != nullptr);
+@@ -942,9 +1352,9 @@ static void ggml_cuda_op_gated_delta_net_impl(
+     const bool flush_only       = has_replay && ggml_get_op_params_i32(dst, 1) != 0;
+     const int  K_ring           = has_replay ? ggml_get_op_params_i32(dst, 2) : 0;
+ 
+-    if (!has_replay && !has_direct_state) {
++    if (!has_replay && !has_direct_state && state_in_type == GGML_TYPE_F32 && state_out_type == GGML_TYPE_F32) {
+         ggml_cuda_gdn_mma_args args = ggml_cuda_gdn_mma_args_from_tensor(dst);
+-        args.state_out = state_d;
++        args.state_out = (float *) state_d;
+         if (ggml_cuda_gdn_mma_launch(ctx.device, args, stream)) {
+             return;
+         }
+@@ -972,18 +1382,21 @@ static void ggml_cuda_op_gated_delta_net_impl(
+         launch_gated_delta_net<false, false, true>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
+             S_v, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+             sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, stream,
+-            ring_d, replay_meta_d, ring_row_stride, ring_tok_stride, ring_mem_size, K_ring, flush_only);
++            ring_d, replay_meta_d, ring_row_stride, ring_tok_stride, ring_mem_size, K_ring, flush_only,
++            state_in_base, state_in_ids, state_in_stride, state_in_type, state_out_type);
+     } else {
+         if (keep_rs) {
+             launch_gated_delta_net<false, true>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
+                 S_v, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+                 sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, stream,
+-                nullptr, nullptr, 0, 0, 0, 0, false, state_in_base, state_in_ids, state_in_stride);
++                nullptr, nullptr, 0, 0, 0, 0, false, state_in_base, state_in_ids, state_in_stride,
++                state_in_type, state_out_type);
+         } else {
+             launch_gated_delta_net<false, false>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
+                 S_v, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+                 sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, stream,
+-                nullptr, nullptr, 0, 0, 0, 0, false, state_in_base, state_in_ids, state_in_stride);
++                nullptr, nullptr, 0, 0, 0, 0, false, state_in_base, state_in_ids, state_in_stride,
++                state_in_type, state_out_type);
+         }
+     }
+ }
+@@ -1275,35 +1688,445 @@ static __global__ void gdn_super_b1_f32_kernel(
+ #endif
+ }
+ 
++// Wave 6 Patch 22: Super-fused B=1 GDN sublayer kernel (Z=2, 8 warps = 256t, Ampere..Blackwell).
++// Key optimizations over Wave-5 gdn_super_b1_f32_kernel:
++//   1. 6-warp cooperative, 100%-coalesced, 0-bank-conflict conv1d prologue (cl = j*32 + lane)
++//   2. Deferred cnt_qk atomic merged into post-state-loop barrier (eliminates 1 CTA sync + critical-path atomic)
++//   3. Coalesced float4 r_out writebacks overlapped with epilogue RMS_NORM + SiLU + optional Q8_1 quantize
++//   4. Supports both default FP32 state (SUB_W=32, float4) and opt-in FP16 state (SUB_W=16, uint4 128-bit, clamped [-65504, 65504])
++template <typename StateT, bool WRITE_Q8>
++__launch_bounds__(256, 3)
++static __global__ void gdn_super_b1_w6_kernel(
++        const float * __restrict__ r_in_base,
++        const int32_t * __restrict__ r_in_ids,
++        int64_t r_in_stride,
++        int64_t n_r_rows,
++        float * __restrict__ r_out_dst,
++        const float * __restrict__ qkv_cur,
++        const float * __restrict__ conv_w,
++        uint32_t q_dim,
++        uint32_t k_dim,
++        float eps_q,
++        float scale_q,
++        float eps_k,
++        float scale_k,
++        const float * __restrict__ g_in,
++        const float * __restrict__ beta_in,
++        const StateT * __restrict__ s_in_base,
++        const int32_t * __restrict__ s_in_ids,
++        int64_t s_in_stride,
++        StateT * __restrict__ s_out_dst,
++        float * __restrict__ attn_tmp,
++        const float * __restrict__ ssm_norm,
++        const float * __restrict__ z_in,
++        float eps_norm,
++        float * __restrict__ dst,
++        block_q8_1 * __restrict__ dst_q8,
++        int * __restrict__ done_buf,
++        int H,
++        int neqk1,
++        int qk_readers,
++        float gdn_scale) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE && __CUDA_ARCH__ < GGML_CUDA_CC_RUBIN
++    constexpr int S_v = 128;
++    constexpr int Z = 2;
++    constexpr int COLS_PER_CTA = S_v / Z; // 64
++    constexpr bool IS_F16 = std::is_same<StateT, half>::value;
++
++    const int h_idx = (int) blockIdx.x;
++    const int z_idx = (int) blockIdx.y;
++    const int wid   = (int) threadIdx.y;
++    const int lane  = (int) threadIdx.x;
++    const int iq1   = h_idx % neqk1;
++
++    __shared__ alignas(16) float s_q[128];
++    __shared__ alignas(16) float s_k[128];
++    __shared__ alignas(16) float s_v[128];
++    __shared__ alignas(16) float s_rq[384];
++    __shared__ alignas(16) float s_rk[384];
++    __shared__ alignas(16) float s_rv[384];
++    __shared__ float s_ss[4];
++    __shared__ int   s_write_qk;
++    __shared__ int   s_is_last;
++    __shared__ float s_inv_rms;
++
++    const int32_t r_row_id = r_in_ids[0];
++    const float * r_src_base = (r_row_id >= 0 && int64_t(r_row_id) < n_r_rows)
++        ? (r_in_base + int64_t(r_row_id) * r_in_stride)
++        : nullptr;
++
++    // 6-warp coalesced, 0-bank-conflict cooperative conv1d: wid 0..1 -> Q, wid 2..3 -> K, wid 4..5 -> V
++    if (wid < 6) {
++        const int grp = wid >> 1;
++        const uint32_t half_id = (uint32_t) (wid & 1);
++        const uint32_t ch_off  = half_id * 64u;
++        const uint32_t base_head = (grp == 0) ? ((uint32_t) iq1 * 128u)
++                                 : (grp == 1) ? (q_dim + (uint32_t) iq1 * 128u)
++                                              : (q_dim + k_dim + (uint32_t) h_idx * 128u);
++        const uint32_t ch_base = base_head + ch_off;
++        float * s_rbuf = ((grp == 0) ? s_rq : (grp == 1) ? s_rk : s_rv) + half_id * 192u;
++        float * s_out  = ((grp == 0) ? s_q  : (grp == 1) ? s_k  : s_v)  + ch_off;
++        const float * rs = r_src_base ? (r_src_base + (size_t) ch_base * 3u) : nullptr;
++        const float * ws = conv_w + (size_t) ch_base * 4u;
++        const float * xs = qkv_cur + ch_base;
++
++        if (rs == nullptr) {
++            float4 * sr4 = (float4 *) s_rbuf;
++            sr4[lane] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
++            if (lane < 16) {
++                sr4[32 + lane] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
++            }
++        } else if ((((uintptr_t) rs) & 15u) == 0u) {
++            const float4 * rs4 = (const float4 *) rs;
++            float4 * sr4 = (float4 *) s_rbuf;
++            sr4[lane] = __ldg(rs4 + lane);
++            if (lane < 16) {
++                sr4[32 + lane] = __ldg(rs4 + 32 + lane);
++            }
++        } else {
++            for (uint32_t i = (uint32_t) lane; i < 192u; i += 32u) {
++                s_rbuf[i] = __ldg(&rs[i]);
++            }
++        }
++        __syncwarp();
++
++        float ss = 0.0f;
++#pragma unroll
++        for (int j = 0; j < 2; ++j) {
++            const uint32_t cl = (uint32_t) j * 32u + (uint32_t) lane;
++            const float r0 = s_rbuf[cl * 3u + 0u];
++            const float r1 = s_rbuf[cl * 3u + 1u];
++            const float r2 = s_rbuf[cl * 3u + 2u];
++            const float4 wv = __ldg(((const float4 *) ws) + cl);
++            const float x   = __ldg(&xs[cl]);
++            const float cv  = fmaf(r0, wv.x, fmaf(r1, wv.y, fmaf(r2, wv.z, x * wv.w)));
++            const float val = gdn_w6_fast_silu(cv);
++            s_rbuf[cl * 3u + 0u] = r1;
++            s_rbuf[cl * 3u + 1u] = r2;
++            s_rbuf[cl * 3u + 2u] = x;
++            s_out[cl] = val;
++            ss = fmaf(val, val, ss);
++        }
++        if (grp < 2) {
++            ss = warp_reduce_sum<32>(ss);
++            if (lane == 0) {
++                s_ss[wid] = ss;
++            }
++        }
++    }
++    __syncthreads();
++
++    const float inv_q = rsqrtf((s_ss[0] + s_ss[1]) * (1.0f / 128.0f) + eps_q) * scale_q;
++    const float inv_k = rsqrtf((s_ss[2] + s_ss[3]) * (1.0f / 128.0f) + eps_k) * scale_k;
++    const float gv    = __expf(__ldg(&g_in[h_idx]));
++    const float bv    = __ldg(&beta_in[h_idx]);
++
++    const int32_t s_row_id = s_in_ids[0];
++    const StateT * si_head = (s_row_id >= 0)
++        ? (s_in_base + (int64_t) s_row_id * s_in_stride + (int64_t) h_idx * (S_v * S_v))
++        : nullptr;
++    StateT * so_head = s_out_dst + (int64_t) h_idx * (S_v * S_v);
++    float * attn_h   = attn_tmp + (int64_t) h_idx * S_v;
++
++    if constexpr (!IS_F16) {
++        constexpr int CPW = COLS_PER_CTA / 8; // 8
++        float4 qv = ((const float4 *) s_q)[lane];
++        float4 kv = ((const float4 *) s_k)[lane];
++        qv.x *= inv_q; qv.y *= inv_q; qv.z *= inv_q; qv.w *= inv_q;
++        kv.x *= inv_k; kv.y *= inv_k; kv.z *= inv_k; kv.w *= inv_k;
++
++        const float4 * si = (const float4 *) si_head;
++        float4 *       so = (float4 *) so_head;
++        const int col_base = z_idx * COLS_PER_CTA + wid * CPW;
++
++#pragma unroll
++        for (int cb = 0; cb < CPW; cb += 4) {
++            float4 s[4];
++            float vc[4];
++#pragma unroll
++            for (int c = 0; c < 4; ++c) {
++                const int col = col_base + cb + c;
++                s[c]  = si ? __ldg(si + col * 32 + lane) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
++                vc[c] = s_v[col];
++            }
++            float kd[4];
++#pragma unroll
++            for (int c = 0; c < 4; ++c) {
++                kd[c] = warp_reduce_sum<32>(s[c].x * kv.x + s[c].y * kv.y + s[c].z * kv.z + s[c].w * kv.w);
++            }
++#pragma unroll
++            for (int c = 0; c < 4; ++c) {
++                const int col = col_base + cb + c;
++                const float d = (vc[c] - gv * kd[c]) * bv;
++                s[c].x = fmaf(kv.x, d, gv * s[c].x);
++                s[c].y = fmaf(kv.y, d, gv * s[c].y);
++                s[c].z = fmaf(kv.z, d, gv * s[c].z);
++                s[c].w = fmaf(kv.w, d, gv * s[c].w);
++                so[col * 32 + lane] = s[c];
++                const float ap = warp_reduce_sum<32>(s[c].x * qv.x + s[c].y * qv.y + s[c].z * qv.z + s[c].w * qv.w);
++                if (lane == 0) {
++                    const float aval = ap * gdn_scale;
++                    asm volatile("st.global.cg.f32 [%0], %1;" :: "l"(attn_h + col), "f"(aval));
++                }
++            }
++        }
++    } else {
++        // Opt-in FP16 recurrent state: WIDTH=16, uint4 128-bit loads/stores, FP32 recurrence math + [-65504, 65504] clamp
++        constexpr int CPS = COLS_PER_CTA / 16; // 4
++        const int sub = lane >> 4;
++        const int lic = lane & 15;
++        const int sg  = wid * 2 + sub;
++
++        float4 q0 = ((const float4 *) s_q)[lic * 2 + 0];
++        float4 q1 = ((const float4 *) s_q)[lic * 2 + 1];
++        float4 k0 = ((const float4 *) s_k)[lic * 2 + 0];
++        float4 k1 = ((const float4 *) s_k)[lic * 2 + 1];
++        q0.x *= inv_q; q0.y *= inv_q; q0.z *= inv_q; q0.w *= inv_q;
++        q1.x *= inv_q; q1.y *= inv_q; q1.z *= inv_q; q1.w *= inv_q;
++        k0.x *= inv_k; k0.y *= inv_k; k0.z *= inv_k; k0.w *= inv_k;
++        k1.x *= inv_k; k1.y *= inv_k; k1.z *= inv_k; k1.w *= inv_k;
++        const float kq = warp_reduce_sum<16>(
++            q0.x * k0.x + q0.y * k0.y + q0.z * k0.z + q0.w * k0.w +
++            q1.x * k1.x + q1.y * k1.y + q1.z * k1.z + q1.w * k1.w);
++
++        const int col_base = z_idx * COLS_PER_CTA + sg * CPS;
++#pragma unroll
++        for (int cb = 0; cb < CPS; cb += 2) {
++            const uint4 * pi0 = si_head ? (const uint4 *) (si_head + (col_base + cb)     * S_v) : nullptr;
++            const uint4 * pi1 = si_head ? (const uint4 *) (si_head + (col_base + cb + 1) * S_v) : nullptr;
++            uint4 * po0 = (uint4 *) (so_head + (col_base + cb)     * S_v);
++            uint4 * po1 = (uint4 *) (so_head + (col_base + cb + 1) * S_v);
++            const uint4 h0 = pi0 ? __ldg(pi0 + lic) : make_uint4(0u, 0u, 0u, 0u);
++            const uint4 h1 = pi1 ? __ldg(pi1 + lic) : make_uint4(0u, 0u, 0u, 0u);
++            const float2 a00 = gdn_w6_unpack_h2(h0.x), a01 = gdn_w6_unpack_h2(h0.y);
++            const float2 a10 = gdn_w6_unpack_h2(h0.z), a11 = gdn_w6_unpack_h2(h0.w);
++            const float2 b00 = gdn_w6_unpack_h2(h1.x), b01 = gdn_w6_unpack_h2(h1.y);
++            const float2 b10 = gdn_w6_unpack_h2(h1.z), b11 = gdn_w6_unpack_h2(h1.w);
++            float4 a0 = make_float4(a00.x, a00.y, a01.x, a01.y);
++            float4 a1 = make_float4(a10.x, a10.y, a11.x, a11.y);
++            float4 b0 = make_float4(b00.x, b00.y, b01.x, b01.y);
++            float4 b1 = make_float4(b10.x, b10.y, b11.x, b11.y);
++
++            const float kd0 = warp_reduce_sum<16>(
++                a0.x * k0.x + a0.y * k0.y + a0.z * k0.z + a0.w * k0.w +
++                a1.x * k1.x + a1.y * k1.y + a1.z * k1.z + a1.w * k1.w);
++            const float sq0 = warp_reduce_sum<16>(
++                a0.x * q0.x + a0.y * q0.y + a0.z * q0.z + a0.w * q0.w +
++                a1.x * q1.x + a1.y * q1.y + a1.z * q1.z + a1.w * q1.w);
++            const float kd1 = warp_reduce_sum<16>(
++                b0.x * k0.x + b0.y * k0.y + b0.z * k0.z + b0.w * k0.w +
++                b1.x * k1.x + b1.y * k1.y + b1.z * k1.z + b1.w * k1.w);
++            const float sq1 = warp_reduce_sum<16>(
++                b0.x * q0.x + b0.y * q0.y + b0.z * q0.z + b0.w * q0.w +
++                b1.x * q1.x + b1.y * q1.y + b1.z * q1.z + b1.w * q1.w);
++
++            const float d0 = (s_v[col_base + cb]     - gv * kd0) * bv;
++            const float d1 = (s_v[col_base + cb + 1] - gv * kd1) * bv;
++            if (lic == 0) {
++                const float o0 = fmaf(d0, kq, gv * sq0) * gdn_scale;
++                const float o1 = fmaf(d1, kq, gv * sq1) * gdn_scale;
++                asm volatile("st.global.cg.f32 [%0], %1;" :: "l"(attn_h + col_base + cb),     "f"(o0));
++                asm volatile("st.global.cg.f32 [%0], %1;" :: "l"(attn_h + col_base + cb + 1), "f"(o1));
++            }
++            a0.x = fmaf(k0.x, d0, gv * a0.x); a0.y = fmaf(k0.y, d0, gv * a0.y);
++            a0.z = fmaf(k0.z, d0, gv * a0.z); a0.w = fmaf(k0.w, d0, gv * a0.w);
++            a1.x = fmaf(k1.x, d0, gv * a1.x); a1.y = fmaf(k1.y, d0, gv * a1.y);
++            a1.z = fmaf(k1.z, d0, gv * a1.z); a1.w = fmaf(k1.w, d0, gv * a1.w);
++            b0.x = fmaf(k0.x, d1, gv * b0.x); b0.y = fmaf(k0.y, d1, gv * b0.y);
++            b0.z = fmaf(k0.z, d1, gv * b0.z); b0.w = fmaf(k0.w, d1, gv * b0.w);
++            b1.x = fmaf(k1.x, d1, gv * b1.x); b1.y = fmaf(k1.y, d1, gv * b1.y);
++            b1.z = fmaf(k1.z, d1, gv * b1.z); b1.w = fmaf(k1.w, d1, gv * b1.w);
++            po0[lic] = make_uint4(
++                gdn_w6_pack_h2(a0.x, a0.y), gdn_w6_pack_h2(a0.z, a0.w),
++                gdn_w6_pack_h2(a1.x, a1.y), gdn_w6_pack_h2(a1.z, a1.w));
++            po1[lic] = make_uint4(
++                gdn_w6_pack_h2(b0.x, b0.y), gdn_w6_pack_h2(b0.z, b0.w),
++                gdn_w6_pack_h2(b1.x, b1.y), gdn_w6_pack_h2(b1.z, b1.w));
++        }
++    }
++
++    __syncthreads();
++    // Single combined post-loop atomic barrier: wid 0 -> cnt_g, wid 1 -> deferred cnt_qk
++    if (lane == 0) {
++        if (wid == 0) {
++            int prev_g = 0;
++            int * cnt_g = done_buf + h_idx;
++            asm volatile("atom.global.acq_rel.gpu.add.s32 %0, [%1], 1;" : "=r"(prev_g) : "l"(cnt_g) : "memory");
++            if (prev_g == Z - 1) {
++                *cnt_g = 0;
++                s_is_last = 1;
++            } else {
++                s_is_last = 0;
++            }
++        } else if (wid == 1) {
++            int prev_qk = 0;
++            int * cnt_qk = done_buf + 128 + iq1;
++            asm volatile("atom.global.acq_rel.gpu.add.s32 %0, [%1], 1;" : "=r"(prev_qk) : "l"(cnt_qk) : "memory");
++            if (prev_qk == qk_readers - 1) {
++                *cnt_qk = 0;
++                s_write_qk = 1;
++            } else {
++                s_write_qk = 0;
++            }
++        }
++    }
++    __syncthreads();
++
++    auto write_r4 = [&](float * dst_r, const float * src_s) {
++        if ((((uintptr_t) dst_r) & 15u) == 0u) {
++            float4 * d4 = (float4 *) dst_r;
++            const float4 * s4 = (const float4 *) src_s;
++            d4[lane]      = s4[lane];
++            d4[lane + 32] = s4[lane + 32];
++            d4[lane + 64] = s4[lane + 64];
++        } else {
++            for (uint32_t i = (uint32_t) lane; i < 384u; i += 32u) {
++                dst_r[i] = src_s[i];
++            }
++        }
++    };
++
++    if (s_write_qk) {
++        if (wid == 5) {
++            write_r4(r_out_dst + (size_t) ((uint32_t) iq1 * 128u) * 3u, s_rq);
++        } else if (wid == 6) {
++            write_r4(r_out_dst + (size_t) (q_dim + (uint32_t) iq1 * 128u) * 3u, s_rk);
++        }
++    }
++
++    if (s_is_last) {
++        if (wid == 4) {
++            write_r4(r_out_dst + (size_t) (q_dim + k_dim + (uint32_t) h_idx * 128u) * 3u, s_rv);
++        } else if (wid == 0) {
++            float4 xv;
++            asm volatile("ld.global.cg.v4.f32 {%0, %1, %2, %3}, [%4];"
++                : "=f"(xv.x), "=f"(xv.y), "=f"(xv.z), "=f"(xv.w)
++                : "l"(((const float4 *) attn_h) + lane));
++            ((float4 *) s_v)[lane] = xv;
++            float ss = xv.x * xv.x + xv.y * xv.y + xv.z * xv.z + xv.w * xv.w;
++            ss = warp_reduce_sum<32>(ss);
++            if (lane == 0) {
++                s_inv_rms = rsqrtf(ss * (1.0f / 128.0f) + eps_norm);
++            }
++        }
++        __syncthreads();
++
++        if (wid < 4) {
++            const uint32_t c = (uint32_t) wid * 32u + (uint32_t) lane;
++            const float inv  = s_inv_rms;
++            const float zv   = __ldg(&z_in[(size_t) h_idx * 128u + c]);
++            const float val  = ((inv * s_v[c]) * __ldg(&ssm_norm[c])) * gdn_w6_fast_silu(zv);
++            dst[(size_t) h_idx * 128u + c] = val;
++            if constexpr (WRITE_Q8) {
++                float amax = fabsf(val);
++#pragma unroll
++                for (int m = 16; m > 0; m >>= 1) {
++                    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, m));
++                }
++                const float  d = amax / 127.0f;
++                const int8_t q = (amax == 0.0f) ? 0 : (int8_t) roundf(val / d);
++                int sum = (int) q;
++#pragma unroll
++                for (int m = 16; m > 0; m >>= 1) {
++                    sum += __shfl_xor_sync(0xFFFFFFFFu, sum, m);
++                }
++                const uint32_t ib = (uint32_t) h_idx * 4u + (uint32_t) wid;
++                dst_q8[ib].qs[lane] = q;
++                if (lane == 0) {
++                    const float d_clamped  = fminf(d, 65504.0f);
++                    const float ds_clamped = fmaxf(-65504.0f, fminf(d * (float) sum, 65504.0f));
++                    dst_q8[ib].ds = make_half2(d_clamped, ds_clamped);
++                }
++            }
++        }
++    }
++    GGML_UNUSED_VARS(H, dst_q8);
++#else
++    GGML_UNUSED_VARS(
++        r_in_base, r_in_ids, r_in_stride, n_r_rows, r_out_dst, qkv_cur, conv_w,
++        q_dim, k_dim, eps_q, scale_q, eps_k, scale_k, g_in, beta_in,
++        s_in_base, s_in_ids, s_in_stride, s_out_dst, attn_tmp, ssm_norm, z_in,
++        eps_norm, dst, dst_q8, done_buf, H, neqk1, qk_readers, gdn_scale);
++#endif
++}
++
+ } // namespace
+ #endif
+ 
+ void ggml_cuda_op_gdn_super_b1(ggml_backend_cuda_context & ctx, const ggml_cuda_gdn_super_b1_args & args) {
+ #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+     GGML_ASSERT(args.H > 0 && args.H <= 128 && args.neqk1 > 0 && args.neqk1 <= 64 && (args.H % args.neqk1) == 0);
++    GGML_ASSERT(args.s_in_type == args.s_out_type);
+     int * done_buf = get_gdn_super_done_buf(ctx.device);
+     GGML_ASSERT(done_buf != nullptr);
+     const dim3 grid((uint32_t) args.H, 2u, 1u);
+     const dim3 block(32u, 8u, 1u);
+     const int qk_readers = 2 * (args.H / args.neqk1);
+-    if (args.dst_q8 != nullptr) {
+-        gdn_super_b1_f32_kernel<true><<<grid, block, 0, ctx.stream()>>>(
+-            args.r_in_base, args.r_in_ids, args.r_in_stride, args.n_r_rows, args.r_out_dst,
+-            args.qkv_cur, args.conv_w, (uint32_t) args.q_dim, (uint32_t) args.k_dim,
+-            args.eps_q, args.scale_q, args.eps_k, args.scale_k,
+-            args.g_in, args.beta_in, args.s_in_base, args.s_in_ids, args.s_in_stride,
+-            args.s_out_dst, args.attn_tmp, args.ssm_norm, args.z_in, args.eps_norm,
+-            args.dst, reinterpret_cast<block_q8_1 *>(args.dst_q8), done_buf,
+-            args.H, args.neqk1, qk_readers, args.gdn_scale);
++    const int cc = ggml_cuda_info().devices[ctx.device].cc;
++    const bool use_w6 = !ggml_cuda_gdn_w6_disabled() &&
++        GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_AMPERE && cc < GGML_CUDA_CC_RUBIN;
++
++    if (args.s_in_type == GGML_TYPE_F16) {
++        GGML_ASSERT(use_w6);
++        if (args.dst_q8 != nullptr) {
++            gdn_super_b1_w6_kernel<half, true><<<grid, block, 0, ctx.stream()>>>(
++                args.r_in_base, args.r_in_ids, args.r_in_stride, args.n_r_rows, args.r_out_dst,
++                args.qkv_cur, args.conv_w, (uint32_t) args.q_dim, (uint32_t) args.k_dim,
++                args.eps_q, args.scale_q, args.eps_k, args.scale_k,
++                args.g_in, args.beta_in, (const half *) args.s_in_base, args.s_in_ids, args.s_in_stride,
++                (half *) args.s_out_dst, args.attn_tmp, args.ssm_norm, args.z_in, args.eps_norm,
++                args.dst, reinterpret_cast<block_q8_1 *>(args.dst_q8), done_buf,
++                args.H, args.neqk1, qk_readers, args.gdn_scale);
++        } else {
++            gdn_super_b1_w6_kernel<half, false><<<grid, block, 0, ctx.stream()>>>(
++                args.r_in_base, args.r_in_ids, args.r_in_stride, args.n_r_rows, args.r_out_dst,
++                args.qkv_cur, args.conv_w, (uint32_t) args.q_dim, (uint32_t) args.k_dim,
++                args.eps_q, args.scale_q, args.eps_k, args.scale_k,
++                args.g_in, args.beta_in, (const half *) args.s_in_base, args.s_in_ids, args.s_in_stride,
++                (half *) args.s_out_dst, args.attn_tmp, args.ssm_norm, args.z_in, args.eps_norm,
++                args.dst, nullptr, done_buf,
++                args.H, args.neqk1, qk_readers, args.gdn_scale);
++        }
++    } else if (use_w6) {
++        if (args.dst_q8 != nullptr) {
++            gdn_super_b1_w6_kernel<float, true><<<grid, block, 0, ctx.stream()>>>(
++                args.r_in_base, args.r_in_ids, args.r_in_stride, args.n_r_rows, args.r_out_dst,
++                args.qkv_cur, args.conv_w, (uint32_t) args.q_dim, (uint32_t) args.k_dim,
++                args.eps_q, args.scale_q, args.eps_k, args.scale_k,
++                args.g_in, args.beta_in, (const float *) args.s_in_base, args.s_in_ids, args.s_in_stride,
++                (float *) args.s_out_dst, args.attn_tmp, args.ssm_norm, args.z_in, args.eps_norm,
++                args.dst, reinterpret_cast<block_q8_1 *>(args.dst_q8), done_buf,
++                args.H, args.neqk1, qk_readers, args.gdn_scale);
++        } else {
++            gdn_super_b1_w6_kernel<float, false><<<grid, block, 0, ctx.stream()>>>(
++                args.r_in_base, args.r_in_ids, args.r_in_stride, args.n_r_rows, args.r_out_dst,
++                args.qkv_cur, args.conv_w, (uint32_t) args.q_dim, (uint32_t) args.k_dim,
++                args.eps_q, args.scale_q, args.eps_k, args.scale_k,
++                args.g_in, args.beta_in, (const float *) args.s_in_base, args.s_in_ids, args.s_in_stride,
++                (float *) args.s_out_dst, args.attn_tmp, args.ssm_norm, args.z_in, args.eps_norm,
++                args.dst, nullptr, done_buf,
++                args.H, args.neqk1, qk_readers, args.gdn_scale);
++        }
+     } else {
+-        gdn_super_b1_f32_kernel<false><<<grid, block, 0, ctx.stream()>>>(
+-            args.r_in_base, args.r_in_ids, args.r_in_stride, args.n_r_rows, args.r_out_dst,
+-            args.qkv_cur, args.conv_w, (uint32_t) args.q_dim, (uint32_t) args.k_dim,
+-            args.eps_q, args.scale_q, args.eps_k, args.scale_k,
+-            args.g_in, args.beta_in, args.s_in_base, args.s_in_ids, args.s_in_stride,
+-            args.s_out_dst, args.attn_tmp, args.ssm_norm, args.z_in, args.eps_norm,
+-            args.dst, nullptr, done_buf,
+-            args.H, args.neqk1, qk_readers, args.gdn_scale);
++        if (args.dst_q8 != nullptr) {
++            gdn_super_b1_f32_kernel<true><<<grid, block, 0, ctx.stream()>>>(
++                args.r_in_base, args.r_in_ids, args.r_in_stride, args.n_r_rows, args.r_out_dst,
++                args.qkv_cur, args.conv_w, (uint32_t) args.q_dim, (uint32_t) args.k_dim,
++                args.eps_q, args.scale_q, args.eps_k, args.scale_k,
++                args.g_in, args.beta_in, (const float *) args.s_in_base, args.s_in_ids, args.s_in_stride,
++                (float *) args.s_out_dst, args.attn_tmp, args.ssm_norm, args.z_in, args.eps_norm,
++                args.dst, reinterpret_cast<block_q8_1 *>(args.dst_q8), done_buf,
++                args.H, args.neqk1, qk_readers, args.gdn_scale);
++        } else {
++            gdn_super_b1_f32_kernel<false><<<grid, block, 0, ctx.stream()>>>(
++                args.r_in_base, args.r_in_ids, args.r_in_stride, args.n_r_rows, args.r_out_dst,
++                args.qkv_cur, args.conv_w, (uint32_t) args.q_dim, (uint32_t) args.k_dim,
++                args.eps_q, args.scale_q, args.eps_k, args.scale_k,
++                args.g_in, args.beta_in, (const float *) args.s_in_base, args.s_in_ids, args.s_in_stride,
++                (float *) args.s_out_dst, args.attn_tmp, args.ssm_norm, args.z_in, args.eps_norm,
++                args.dst, nullptr, done_buf,
++                args.H, args.neqk1, qk_readers, args.gdn_scale);
++        }
+     }
+     CUDA_CHECK(cudaGetLastError());
+ #else
+diff --git a/ggml/src/ggml-cuda/gated_delta_net.cuh b/ggml/src/ggml-cuda/gated_delta_net.cuh
+index ce059a1..4a08b9c 100644
+--- a/ggml/src/ggml-cuda/gated_delta_net.cuh
++++ b/ggml/src/ggml-cuda/gated_delta_net.cuh
+@@ -3,13 +3,17 @@
+ 
+ // fused-kernel recurrent-state output; strides in elements (per-seq stride is always D, set in-kernel)
+ struct ggml_cuda_gated_delta_net_fused_cache {
+-    float *         data            = nullptr; // rollback slot 0
+-    int64_t         slot_stride     = 0;       // between rollback slots (0 when K==1)
+-    const float *   state_in_base   = nullptr; // optional direct recurrent cache buffer
++    void *          data            = nullptr; // rollback slot 0 (F32 or opt-in F16)
++    int64_t         slot_stride     = 0;       // between rollback slots in elements (0 when K==1)
++    const void *    state_in_base   = nullptr; // optional direct recurrent cache buffer (F32 or F16)
+     const int32_t * state_in_ids    = nullptr; // optional device row index (size n_seqs)
+-    int64_t         state_in_stride = 0;       // stride in floats between cache rows
++    int64_t         state_in_stride = 0;       // stride in elements between cache rows
++    ggml_type       state_in_type   = GGML_TYPE_F32;
++    ggml_type       state_out_type  = GGML_TYPE_F32;
+ };
+ 
++bool ggml_cuda_gdn_w6_disabled();
++
+ void ggml_cuda_op_gated_delta_net(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+ 
+ // same op, but writes the snapshot(s) into the cache instead of dst (see ggml_cuda_try_gdn_cache_fusion)
+@@ -33,10 +37,12 @@ struct ggml_cuda_gdn_super_b1_args {
+ 
+     const float *   g_in        = nullptr;
+     const float *   beta_in     = nullptr;
+-    const float *   s_in_base   = nullptr;
++    const void *    s_in_base   = nullptr;
+     const int32_t * s_in_ids    = nullptr;
+     int64_t         s_in_stride = 0;
+-    float *         s_out_dst   = nullptr;
++    void *          s_out_dst   = nullptr;
++    ggml_type       s_in_type   = GGML_TYPE_F32;
++    ggml_type       s_out_type  = GGML_TYPE_F32;
+     float *         attn_tmp    = nullptr;
+ 
+     const float *   ssm_norm    = nullptr;
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 59fe2f4..13536cf 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -5932,7 +5932,7 @@ static bool ggml_cuda_should_fuse_rms_norm_mul_rope(const ggml_tensor * rms_norm
+ // match gated_delta_net + the strided cpy that scatters its state snapshots into the cache
+ // (slot i -> rollback group i, slot 0 newest), so the kernel can write them and skip the cpy.
+ static int ggml_cuda_try_gdn_cache_fusion(
+-        const ggml_cgraph * cgraph, int node_idx, ggml_cuda_gated_delta_net_fused_cache & fused_state_cpy) {
++        const ggml_cgraph * cgraph, int node_idx, ggml_cuda_gated_delta_net_fused_cache & fused_state_cpy, int cc = -1) {
+     const ggml_tensor * gdn = cgraph->nodes[node_idx];
+     // the kernel skips the snapshot tail, so the gdn output must not be a graph output
+     if (gdn->op != GGML_OP_GATED_DELTA_NET || gdn->type != GGML_TYPE_F32 ||
+@@ -5940,7 +5940,10 @@ static int ggml_cuda_try_gdn_cache_fusion(
+         return 0;
+     }
+ 
++    const ggml_tensor * src_q     = gdn->src[0];
++    const ggml_tensor * src_k     = gdn->src[1];
+     const ggml_tensor * src_v     = gdn->src[2];
++    const ggml_tensor * src_g     = gdn->src[3];
+     const int64_t       S_v       = src_v->ne[0];
+     const int64_t       H         = src_v->ne[1];
+     const int64_t       n_tokens  = src_v->ne[2];
+@@ -5981,22 +5984,35 @@ static int ggml_cuda_try_gdn_cache_fusion(
+ 
+     // dst is the [D, n_seqs, n_written] cache view; require nb[1] == D (the per-seq stride the kernel
+     // assumes). ggml_cpy pins src to the same element count.
++    const bool dst_is_f32 = (dst->type == GGML_TYPE_F32);
++    const bool dst_is_f16_ok =
++        dst->type == GGML_TYPE_F16 &&
++        !ggml_cuda_gdn_w6_disabled() &&
++        cc >= GGML_CUDA_CC_AMPERE && cc < GGML_CUDA_CC_RUBIN && GGML_CUDA_CC_IS_NVIDIA(cc) &&
++        S_v == 128 && n_tokens < 64 && src_g != nullptr && src_g->ne[0] == 1 &&
++        src_q != nullptr && src_k != nullptr &&
++        (((uintptr_t) dst->data & 15u) == 0u) &&
++        (((uintptr_t) src_q->data & 15u) == 0u) && (((uintptr_t) src_k->data & 15u) == 0u) &&
++        ((src_q->nb[1] & 15u) == 0u) && ((src_q->nb[2] & 15u) == 0u) && ((src_q->nb[3] & 15u) == 0u) &&
++        (K <= 1 || (dst->nb[2] & 15u) == 0u);
+     const std::array<int64_t, GGML_MAX_DIMS> expected_ne = { D, n_seqs, n_written, 1 };
+-    if (dst->op != GGML_OP_VIEW || dst->type != GGML_TYPE_F32 || dst->data == nullptr ||
++    if (dst->op != GGML_OP_VIEW || (!dst_is_f32 && !dst_is_f16_ok) || dst->data == nullptr ||
+         !std::equal(expected_ne.begin(), expected_ne.end(), dst->ne) ||
+-        dst->nb[0] != ggml_type_size(GGML_TYPE_F32) || dst->nb[1] != (size_t) ggml_row_size(GGML_TYPE_F32, D)) {
++        dst->nb[0] != ggml_type_size(dst->type) || dst->nb[1] != (size_t) ggml_row_size(dst->type, D)) {
+         return 0;
+     }
+ 
+-    fused_state_cpy.data        = (float *) dst->data; // rollback group 0 (newest)
+-    fused_state_cpy.slot_stride = K > 1 ? (int64_t) (dst->nb[2] / sizeof(float)) : 0;
++    fused_state_cpy.data           = dst->data; // rollback group 0 (newest)
++    fused_state_cpy.slot_stride    = K > 1 ? (int64_t) (dst->nb[2] / ggml_type_size(dst->type)) : 0;
++    fused_state_cpy.state_out_type = dst->type;
+     return skip;
+ }
+ 
+ struct ggml_cuda_gdn_direct_entry {
+-    const float *   state_in_base   = nullptr;
++    const void *    state_in_base   = nullptr;
+     const int32_t * state_in_ids    = nullptr;
+     int64_t         state_in_stride = 0;
++    ggml_type       state_in_type   = GGML_TYPE_F32;
+ };
+ 
+ static std::mutex & ggml_cuda_gdn_direct_mutex() {
+@@ -6264,12 +6280,19 @@ static void ggml_cuda_prepare_gdn_direct_state(
+     };
+     std::unordered_map<const ggml_tensor *, conv_direct_meta> conv_by_sc_q;
+ 
++    const bool w6_gdn_ok = !ggml_cuda_gdn_w6_disabled();
+     for (int gdn_idx = 0; gdn_idx < n_nodes; ++gdn_idx) {
+         const ggml_tensor * gdn = cgraph->nodes[gdn_idx];
+         if (gdn->op != GGML_OP_GATED_DELTA_NET || gdn->type != GGML_TYPE_F32 ||
+-                gdn->src[6] != nullptr || gdn->src[2] == nullptr || gdn->src[3] == nullptr || gdn->src[5] == nullptr) {
++                gdn->src[2] == nullptr || gdn->src[3] == nullptr || gdn->src[5] == nullptr) {
++            continue;
++        }
++        const bool is_replay = (gdn->src[6] != nullptr);
++        if (is_replay && (!w6_gdn_ok || gdn->src[7] == nullptr)) {
+             continue;
+         }
++        const ggml_tensor * src_q = gdn->src[0];
++        const ggml_tensor * src_k = gdn->src[1];
+         const ggml_tensor * src_v = gdn->src[2];
+         const ggml_tensor * src_g = gdn->src[3];
+         const int64_t S_v      = src_v->ne[0];
+@@ -6277,12 +6300,13 @@ static void ggml_cuda_prepare_gdn_direct_state(
+         const int64_t n_tokens = src_v->ne[2];
+         const int64_t n_seqs   = src_v->ne[3];
+         const int64_t D        = S_v * S_v * H;
+-        if (n_tokens != 1 || n_seqs != 1 || src_g->ne[0] != 1) {
++        const int64_t max_direct_tokens = w6_gdn_ok ? 32 : 1;
++        if (n_tokens < 1 || n_tokens > max_direct_tokens || n_seqs != 1 || src_g->ne[0] != 1) {
+             continue;
+         }
+ 
+         ggml_cuda_gated_delta_net_fused_cache tmp_cache;
+-        const int gdn_skip = ggml_cuda_try_gdn_cache_fusion(cgraph, gdn_idx, tmp_cache);
++        const int gdn_skip = ggml_cuda_try_gdn_cache_fusion(cgraph, gdn_idx, tmp_cache, cc);
+         if (gdn_skip <= 0) {
+             continue;
+         }
+@@ -6318,9 +6342,21 @@ static void ggml_cuda_prepare_gdn_direct_state(
+                 states->buffer->buft != dev_buft || ids->buffer->buft != dev_buft) {
+             continue;
+         }
+-        if (states->type != GGML_TYPE_F32 || states->nb[0] != sizeof(float) ||
++        const bool states_is_f32 = (states->type == GGML_TYPE_F32);
++        const bool states_is_f16_ok =
++            states->type == GGML_TYPE_F16 &&
++            w6_gdn_ok && S_v == 128 &&
++            src_q != nullptr && src_k != nullptr &&
++            (((uintptr_t) states->data & 15u) == 0u) && ((states->nb[1] & 15u) == 0u) &&
++            (((uintptr_t) src_q->data & 15u) == 0u) && (((uintptr_t) src_k->data & 15u) == 0u) &&
++            ((src_q->nb[1] & 15u) == 0u) && ((src_q->nb[2] & 15u) == 0u) && ((src_q->nb[3] & 15u) == 0u);
++        if ((!states_is_f32 && !states_is_f16_ok) ||
++                states->nb[0] != ggml_type_size(states->type) ||
+                 states->ne[0] != D || !ggml_is_contiguous_rows(states) ||
+-                states->nb[1] < (size_t) D * sizeof(float)) {
++                states->nb[1] < (size_t) D * ggml_type_size(states->type)) {
++            continue;
++        }
++        if (states->type != tmp_cache.state_out_type && !states_is_f32) {
+             continue;
+         }
+         if (ids->type != GGML_TYPE_I32 ||
+@@ -6342,10 +6378,16 @@ static void ggml_cuda_prepare_gdn_direct_state(
+                 break;
+             }
+         }
++        const size_t s_out_elem = ggml_type_size(tmp_cache.state_out_type);
++        const int64_t K_slots   = std::max<int64_t>(1, ggml_get_op_params_i32(gdn, 0));
++        const int64_t n_wr      = std::min<int64_t>(n_tokens, K_slots);
++        const size_t dst_bytes  = (n_wr > 1 && tmp_cache.slot_stride > 0)
++            ? ((size_t) (n_wr - 1) * (size_t) tmp_cache.slot_stride + (size_t) D) * s_out_elem
++            : (size_t) D * s_out_elem;
+         const uintptr_t ids0 = (uintptr_t) ids->data;
+         const uintptr_t ids1 = ids0 + ggml_backend_buft_get_alloc_size(ids->buffer->buft, ids);
+         const uintptr_t dst0 = (uintptr_t) tmp_cache.data;
+-        const uintptr_t dst1 = dst0 + (size_t) D * sizeof(float);
++        const uintptr_t dst1 = dst0 + dst_bytes;
+         if (!safe ||
+                 ggml_cuda_tensors_mem_overlap(gdn, states) ||
+                 ggml_cuda_tensors_mem_overlap(gdn, ids) ||
+@@ -6355,11 +6397,14 @@ static void ggml_cuda_prepare_gdn_direct_state(
+ 
+         skip_nodes[gr_idx] = 1;
+         direct_entries[gdn] = {
+-            (const float *) states->data,
++            states->data,
+             (const int32_t *) ids->data,
+-            (int64_t) (states->nb[1] / sizeof(float)),
++            (int64_t) (states->nb[1] / ggml_type_size(states->type)),
++            states->type,
+         };
+-        gdn_metas.push_back({ gdn_idx, gdn_skip, states, ids, tmp_cache });
++        if (n_tokens == 1 && !is_replay && states->type == tmp_cache.state_out_type) {
++            gdn_metas.push_back({ gdn_idx, gdn_skip, states, ids, tmp_cache });
++        }
+     }
+ 
+     auto next_compute = [&](int idx) -> int {
+@@ -6757,7 +6802,7 @@ static void ggml_cuda_prepare_gdn_direct_state(
+                 }
+             }
+ 
+-            const size_t s_out_bytes = (size_t) D * sizeof(float);
++            const size_t s_out_bytes = (size_t) D * ggml_type_size(gm.tmp_cache.state_out_type);
+             const size_t attn_bytes  = (size_t) (H * 128) * sizeof(float);
+             const ggml_tensor * live_in[10] = {
+                 cm.qkv_t, cm.states_r, cm.r_out_v, cm.ids_r, cm.conv_w,
+@@ -6821,6 +6866,8 @@ static void ggml_cuda_prepare_gdn_direct_state(
+             se.args.s_in_ids    = direct_entries[gdn].state_in_ids;
+             se.args.s_in_stride = direct_entries[gdn].state_in_stride;
+             se.args.s_out_dst   = gm.tmp_cache.data;
++            se.args.s_in_type   = direct_entries[gdn].state_in_type;
++            se.args.s_out_type  = gm.tmp_cache.state_out_type;
+             se.args.attn_tmp    = (float *) gdn->data;
+             se.args.ssm_norm    = (const float *) w_norm->data;
+             se.args.z_in        = (const float *) mm_z->data;
+@@ -14277,13 +14324,15 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
+             }
+         }
+         ggml_cuda_gated_delta_net_fused_cache fused_state_cpy;
+-        const int nodes_to_skip = ggml_cuda_try_gdn_cache_fusion(cgraph, i, fused_state_cpy);
++        const int gdn_cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
++        const int nodes_to_skip = ggml_cuda_try_gdn_cache_fusion(cgraph, i, fused_state_cpy, gdn_cc);
+         if (nodes_to_skip > 0) {
+             ggml_cuda_gdn_direct_entry direct_entry;
+             if (ggml_cuda_lookup_gdn_direct(cuda_ctx, node, direct_entry)) {
+                 fused_state_cpy.state_in_base   = direct_entry.state_in_base;
+                 fused_state_cpy.state_in_ids    = direct_entry.state_in_ids;
+                 fused_state_cpy.state_in_stride = direct_entry.state_in_stride;
++                fused_state_cpy.state_in_type   = direct_entry.state_in_type;
+             }
+ #ifdef GGML_CUDA_DEBUG
+             GGML_LOG_INFO("%s: fused gated_delta_net snapshot copies for %s (skipped %d nodes)\n",
+diff --git a/include/llama.h b/include/llama.h
+index c994f39..97adf92 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -406,6 +406,7 @@ extern "C" {
+ 
+         enum ggml_type type_k; // data type for K cache [EXPERIMENTAL]
+         enum ggml_type type_v; // data type for V cache [EXPERIMENTAL]
++        enum ggml_type type_s; // data type for recurrent S state cache (F32 default, opt-in F16) [EXPERIMENTAL]
+ 
+         size_t moe_cache_size;      // device cache in bytes for the experts kept in host memory, split among the devices like the layers, 0 = disabled [EXPERIMENTAL]
+         float  moe_cache_cpu_share; // share of the MoE cache misses computed on the CPU instead of uploaded, 0 = all uploaded [EXPERIMENTAL]
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index d15370a..2012a1e 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -540,6 +540,7 @@ llama_context::llama_context(
+         llama_memory_params params_mem = {
+             /*.type_k    =*/ params.type_k,
+             /*.type_v    =*/ params.type_v,
++            /*.type_s    =*/ params.type_s,
+             /*.swa_full  =*/ params.swa_full,
+             /*.ctx_type  =*/ cparams.ctx_type,
+             /*.mem_other =*/ llama_get_memory(cparams.ctx_other),
+@@ -4756,6 +4757,7 @@ llama_context_params llama_context_default_params() {
+         /*.cb_eval_user_data           =*/ nullptr,
+         /*.type_k                      =*/ GGML_TYPE_F16,
+         /*.type_v                      =*/ GGML_TYPE_F16,
++        /*.type_s                      =*/ GGML_TYPE_F32,
+         /*.moe_cache_size              =*/ 0,
+         /*.moe_cache_cpu_share         =*/ 0.0f,
+         /*.abort_callback              =*/ nullptr,
+@@ -4813,6 +4815,12 @@ llama_context * llama_init_from_model(
+         }
+     }
+ 
++    if (params.type_s != GGML_TYPE_F32 && params.type_s != GGML_TYPE_F16) {
++        LLAMA_LOG_ERROR("%s: unsupported recurrent state cache type '%s' (supported: f32, f16)\n",
++                __func__, ggml_type_name(params.type_s));
++        return nullptr;
++    }
++
+     if ((model->hparams.is_mla() || model->arch == LLM_ARCH_DEEPSEEK4 || model->arch == LLM_ARCH_DEEPSEEK41) && params.type_k != params.type_v) {
+         LLAMA_LOG_ERROR("%s: model does not support different K (%s) and V (%s) cache types\n", __func__, ggml_type_name(params.type_k), ggml_type_name(params.type_v));
+         return nullptr;
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 246f91c..d3c3efb 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -4460,7 +4460,7 @@ ggml_tensor * llm_graph_context::build_rs(
+     const auto * kv_state = inp->mctx;
+ 
+     if (kv_state->has_replay_ssm() && (uint32_t) s->ne[1] == kv_state->get_size() && !get_state_rows) {
+-        if (n_seqs == 1 && kv_state->get_size() == 1 && kv_state->get_n_rs() == 1) {
++        if (n_seqs == 1 && kv_state->get_size() == 1 && kv_state->get_n_rs() == 1 && s->type == GGML_TYPE_F32) {
+             ggml_tensor * states = ggml_reshape_2d(ctx0, s, state_size, s->ne[1]);
+             const int32_t rs_zero = kv_state->get_rs_z();
+             ggml_tensor * state_zero = ggml_view_1d(ctx0, states, state_size*(rs_zero >= 0), rs_zero*states->nb[1]*(rs_zero >= 0));
+diff --git a/src/llama-memory-recurrent.cpp b/src/llama-memory-recurrent.cpp
+index af42a13..918185e 100644
+--- a/src/llama-memory-recurrent.cpp
++++ b/src/llama-memory-recurrent.cpp
+@@ -56,7 +56,7 @@ llama_memory_recurrent::llama_memory_recurrent(
+         const uint32_t H   = hparams.ssm_dt_rank;
+         const bool valid_dims =
+             is_gdn_arch &&
+-            type_s == GGML_TYPE_F32 &&
++            (type_s == GGML_TYPE_F32 || type_s == GGML_TYPE_F16) &&
+             hparams.n_embd_head_kda == 0 &&
+             (S_v == 16 || S_v == 32 || S_v == 64 || S_v == 128) &&
+             H > 0 &&
+diff --git a/src/llama-memory.h b/src/llama-memory.h
+index 562fe08..f926fba 100644
+--- a/src/llama-memory.h
++++ b/src/llama-memory.h
+@@ -20,6 +20,8 @@ struct llama_memory_params {
+     // kv cache
+     ggml_type type_k;
+     ggml_type type_v;
++    // recurrent S state cache (F32 default, opt-in F16 for GDN architectures)
++    ggml_type type_s;
+ 
+     // use full-size SWA cache
+     bool swa_full;
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 06b985d..5f2b3fc 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -3561,6 +3561,27 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+                         }
+                     }
+ 
++                    const bool is_gdn_state_arch =
++                        arch == LLM_ARCH_QWEN35      ||
++                        arch == LLM_ARCH_QWEN35MOE   ||
++                        arch == LLM_ARCH_QWEN3NEXT   ||
++                        arch == LLM_ARCH_QWEN4EXP    ||
++                        arch == LLM_ARCH_CLOVER_MOE  ||
++                        arch == LLM_ARCH_GLM5_NEXT   ||
++                        arch == LLM_ARCH_BAILINGMOE3 ||
++                        arch == LLM_ARCH_ZONOS3      ||
++                        arch == LLM_ARCH_KIMI_K3     ||
++                        arch == LLM_ARCH_KIMI_K31;
++                    const char * env_gdn_f16 = std::getenv("ORION_GDN_STATE_F16");
++                    const char * env_gdn_f16_dis = std::getenv("ORION_DISABLE_GDN_STATE_F16");
++                    const bool req_gdn_f16 =
++                        params.type_s == GGML_TYPE_F16 ||
++                        (env_gdn_f16 != nullptr && env_gdn_f16[0] != '\0' && env_gdn_f16[0] != '0');
++                    const bool dis_gdn_f16 =
++                        env_gdn_f16_dis != nullptr && env_gdn_f16_dis[0] != '\0' && env_gdn_f16_dis[0] != '0';
++                    const ggml_type recurrent_type_s =
++                        (is_gdn_state_arch && req_gdn_f16 && !dis_gdn_f16) ? GGML_TYPE_F16 : GGML_TYPE_F32;
++
+                     if (hparams.swa_type != LLAMA_SWA_TYPE_NONE) {
+                         // Use hybrid-iswa for hybrid models with SWA
+                         res = new llama_memory_hybrid_iswa(
+@@ -3573,7 +3594,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+                             /* attn_kv_size      */ cparams.n_ctx_seq,
+                             /* attn_n_ubatch     */ cparams.n_ubatch,
+                             /* recurrent_type_r  */ GGML_TYPE_F32,
+-                            /* recurrent_type_s  */ GGML_TYPE_F32,
++                            /* recurrent_type_s  */ recurrent_type_s,
+                             /* recurrent_rs_size */ std::max((uint32_t) 1, cparams.n_seq_max),
+                             /* n_seq_max         */ cparams.n_seq_max,
+                             /* n_rs_seq          */ cparams.n_rs_seq,
+@@ -3594,7 +3615,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+                             /* attn_n_swa        */ hparams.n_swa,
+                             /* attn_swa_type     */ hparams.swa_type,
+                             /* recurrent_type_k  */ GGML_TYPE_F32,
+-                            /* recurrent_type_v  */ GGML_TYPE_F32,
++                            /* recurrent_type_v  */ recurrent_type_s,
+                             /* recurrent_kv_size */ std::max((uint32_t) 1, cparams.n_seq_max),
+                             /* n_seq_max         */ cparams.n_seq_max,
+                             /* n_rs_seq          */ cparams.n_rs_seq,
+@@ -3614,7 +3635,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+                             /* attn_n_swa        */ hparams.n_swa,
+                             /* attn_swa_type     */ hparams.swa_type,
+                             /* recurrent_type_k  */ GGML_TYPE_F32,
+-                            /* recurrent_type_v  */ GGML_TYPE_F32,
++                            /* recurrent_type_v  */ recurrent_type_s,
+                             /* recurrent_kv_size */ std::max((uint32_t) 1, cparams.n_seq_max),
+                             /* n_seq_max         */ cparams.n_seq_max,
+                             /* n_rs_seq          */ cparams.n_rs_seq,

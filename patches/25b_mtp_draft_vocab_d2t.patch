@@ -1,0 +1,435 @@
+diff --git a/src/llama-model.h b/src/llama-model.h
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -938,6 +938,7 @@
+     struct ggml_tensor * d2t = nullptr;  // draft to target vocabulary mapping
+     struct ggml_tensor * d2t_i32 = nullptr; // I32 copy of d2t for GPU get_rows
+     bool d2t_is_strictly_sorted = false;
++    struct ggml_tensor * mtp_draft_head = nullptr; // optional reduced-vocab [n_embd, n_vocab_draft] LM head for MTP/assistant drafting
+ 
+     // dspark
+     struct ggml_tensor * dspark_markov_w1   = nullptr;
+@@ -1167,6 +1168,9 @@
+     // helper: make the prism.hadamard rotation and sign tensors for the folded weights
+     void load_tensors_hadamard();
+ 
++    // Orion Wave-6 Patch 25b: optional runtime sidecar loader for reduced-vocab MTP/assistant d2t draft head
++    void load_mtp_draft_vocab_sidecar();
++
+     // helper: read the SWA pattern as one flag per layer, or as a period expanded by set_swa_pattern
+     void load_swa_pattern(llama_model_loader & ml, uint32_t n_pattern, bool dense_first = false);
+ 
+@@ -1183,6 +1187,8 @@
+ 
+ const char * llm_type_name(llm_type type);
+ 
++bool orion_mtp_draft_vocab_disabled();
++
+ // convenience macro for loading local variables for load_tensors() in llama_model_base
+ // note: cast to int64_t since we will use these for the tensor dimensions
+ #define LLAMA_LOAD_LOCALS \
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -2281,6 +2281,8 @@
+         ggml_backend_tensor_get(per_layer_tok_embd_s, &per_layer_tok_embd_scale, 0, sizeof(per_layer_tok_embd_scale));
+     }
+ 
++    load_mtp_draft_vocab_sidecar();
++
+     if (d2t && d2t->type == GGML_TYPE_I64 && ggml_nelements(d2t) > 0) {
+         const size_t n_d2t = ggml_nelements(d2t);
+         std::vector<int64_t> d2t_host(n_d2t);
+@@ -2348,6 +2350,194 @@
+     return true;
+ }
+ 
++bool orion_mtp_draft_vocab_disabled() {
++    const char * env = std::getenv("ORION_DISABLE_MTP_DRAFT_VOCAB");
++    return env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0;
++}
++
++void llama_model_base::load_mtp_draft_vocab_sidecar() {
++    if (orion_mtp_draft_vocab_disabled()) {
++        return;
++    }
++    const char * sidecar_path = std::getenv("ORION_MTP_DRAFT_VOCAB_GGUF");
++    if (sidecar_path == nullptr || sidecar_path[0] == '\0') {
++        return;
++    }
++    if (d2t != nullptr || mtp_draft_head != nullptr) {
++        return;
++    }
++    if (hparams.n_layer_nextn == 0 && arch != LLM_ARCH_GEMMA4_ASSISTANT) {
++        return;
++    }
++
++    ggml_context * raw_meta = nullptr;
++    gguf_init_params gp = {
++        /*.no_alloc =*/ true,
++        /*.ctx      =*/ &raw_meta,
++    };
++    gguf_context_ptr gguf_sc { gguf_init_from_file(sidecar_path, gp) };
++    ggml_context_ptr meta_sc { raw_meta };
++    if (!gguf_sc || !meta_sc) {
++        LLAMA_LOG_WARN("%s: failed to open ORION_MTP_DRAFT_VOCAB_GGUF='%s', falling back to full vocab\n",
++                __func__, sidecar_path);
++        return;
++    }
++
++    const int64_t n_vocab_tgt = (int64_t) vocab.n_tokens();
++    const int64_t tv_key = gguf_find_key(gguf_sc.get(), "orion.d2t.target_vocab");
++    if (tv_key >= 0) {
++        int64_t tv_val = -1;
++        const gguf_type kt = gguf_get_kv_type(gguf_sc.get(), tv_key);
++        if (kt == GGUF_TYPE_UINT32) {
++            tv_val = (int64_t) gguf_get_val_u32(gguf_sc.get(), tv_key);
++        } else if (kt == GGUF_TYPE_INT32) {
++            tv_val = (int64_t) gguf_get_val_i32(gguf_sc.get(), tv_key);
++        } else if (kt == GGUF_TYPE_UINT64) {
++            tv_val = (int64_t) gguf_get_val_u64(gguf_sc.get(), tv_key);
++        } else if (kt == GGUF_TYPE_INT64) {
++            tv_val = gguf_get_val_i64(gguf_sc.get(), tv_key);
++        }
++        if (tv_val > 0 && n_vocab_tgt > 0 && tv_val != n_vocab_tgt) {
++            LLAMA_LOG_INFO("%s: skipping MTP draft vocab sidecar '%s' (target_vocab=%lld != model vocab=%lld)\n",
++                    __func__, sidecar_path, (long long) tv_val, (long long) n_vocab_tgt);
++            return;
++        }
++    }
++
++    ggml_tensor * m_d2t = ggml_get_tensor(meta_sc.get(), "d2t");
++    ggml_tensor * m_w   = ggml_get_tensor(meta_sc.get(), "draft_lm_head.weight");
++    if (!m_w) {
++        m_w = ggml_get_tensor(meta_sc.get(), "output.weight");
++    }
++    if (!m_d2t || !m_w) {
++        LLAMA_LOG_WARN("%s: sidecar '%s' missing 'd2t' or 'draft_lm_head.weight'/'output.weight'\n",
++                __func__, sidecar_path);
++        return;
++    }
++
++    const int64_t n_embd_model = (int64_t) hparams.n_embd;
++    if (m_d2t->type != GGML_TYPE_I64 || m_d2t->ne[0] <= 0 || m_d2t->ne[1] != 1) {
++        LLAMA_LOG_WARN("%s: sidecar '%s' invalid d2t tensor shape/type\n", __func__, sidecar_path);
++        return;
++    }
++    if (m_w->ne[0] != n_embd_model || m_w->ne[1] != m_d2t->ne[0]) {
++        LLAMA_LOG_INFO("%s: skipping sidecar '%s' (head [%lld, %lld] != model n_embd=%lld / d2t=%lld)\n",
++                __func__, sidecar_path, (long long) m_w->ne[0], (long long) m_w->ne[1],
++                (long long) n_embd_model, (long long) m_d2t->ne[0]);
++        return;
++    }
++    if (n_vocab_tgt > 0 && m_d2t->ne[0] > n_vocab_tgt) {
++        LLAMA_LOG_WARN("%s: sidecar '%s' draft vocab %lld > target vocab %lld\n",
++                __func__, sidecar_path, (long long) m_d2t->ne[0], (long long) n_vocab_tgt);
++        return;
++    }
++
++    const int64_t idx_d2t = gguf_find_tensor(gguf_sc.get(), m_d2t->name);
++    const int64_t idx_w   = gguf_find_tensor(gguf_sc.get(), m_w->name);
++    if (idx_d2t < 0 || idx_w < 0) {
++        return;
++    }
++    const uint64_t data_off = (uint64_t) gguf_get_data_offset(gguf_sc.get());
++    const uint64_t off_d2t  = data_off + (uint64_t) gguf_get_tensor_offset(gguf_sc.get(), idx_d2t);
++    const uint64_t off_w    = data_off + (uint64_t) gguf_get_tensor_offset(gguf_sc.get(), idx_w);
++
++    ggml_backend_buffer_type_t buft = ggml_backend_cpu_buffer_type();
++    if (output && output->buffer) {
++        buft = ggml_backend_buffer_get_type(output->buffer);
++    } else if (tok_embd && tok_embd->buffer) {
++        buft = ggml_backend_buffer_get_type(tok_embd->buffer);
++    }
++    if (ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft)) {
++        if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
++            buft = ggml_backend_dev_buffer_type(dev);
++        }
++    }
++
++    ggml_init_params init_p = {
++        /*.mem_size   =*/ 2 * ggml_tensor_overhead(),
++        /*.mem_buffer =*/ NULL,
++        /*.no_alloc   =*/ true,
++    };
++    ggml_context_ptr ctx_sc { ggml_init(init_p) };
++    if (!ctx_sc) {
++        return;
++    }
++
++    ggml_tensor * t_d2t = ggml_new_tensor_1d(ctx_sc.get(), GGML_TYPE_I64, m_d2t->ne[0]);
++    ggml_set_name(t_d2t, "mtp.d2t");
++    ggml_tensor * t_w = ggml_new_tensor_2d(ctx_sc.get(), m_w->type, m_w->ne[0], m_w->ne[1]);
++    ggml_set_name(t_w, "mtp.draft_lm_head.weight");
++
++    if (ggml_nbytes(t_d2t) != ggml_nbytes(m_d2t) || ggml_nbytes(t_w) != ggml_nbytes(m_w)) {
++        return;
++    }
++
++    ggml_backend_buffer_ptr buf_sc { ggml_backend_alloc_ctx_tensors_from_buft(ctx_sc.get(), buft) };
++    if (!buf_sc) {
++        LLAMA_LOG_WARN("%s: failed to allocate %.2f MiB on %s for MTP draft vocab sidecar\n",
++                __func__, (double) (ggml_nbytes(t_d2t) + ggml_nbytes(t_w)) / (1024.0 * 1024.0),
++                ggml_backend_buft_name(buft));
++        return;
++    }
++    ggml_backend_buffer_set_usage(buf_sc.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++
++    struct file_guard {
++        FILE * f = nullptr;
++        ~file_guard() { if (f) std::fclose(f); }
++    } fg { std::fopen(sidecar_path, "rb") };
++    if (!fg.f) {
++        LLAMA_LOG_WARN("%s: failed to reopen sidecar '%s'\n", __func__, sidecar_path);
++        return;
++    }
++
++    // Read & validate d2t indices before uploading
++    const size_t n_d2t = (size_t) t_d2t->ne[0];
++    std::vector<int64_t> d2t_host(n_d2t);
++    if (fseeko(fg.f, (off_t) off_d2t, SEEK_SET) != 0 ||
++        std::fread(d2t_host.data(), sizeof(int64_t), n_d2t, fg.f) != n_d2t) {
++        LLAMA_LOG_WARN("%s: failed reading d2t from '%s'\n", __func__, sidecar_path);
++        return;
++    }
++    for (size_t i = 0; i < n_d2t; ++i) {
++        if (d2t_host[i] < 0 || (n_vocab_tgt > 0 && d2t_host[i] >= n_vocab_tgt)) {
++            LLAMA_LOG_WARN("%s: sidecar '%s' d2t[%zu]=%lld out of range [0, %lld)\n",
++                    __func__, sidecar_path, i, (long long) d2t_host[i], (long long) n_vocab_tgt);
++            return;
++        }
++    }
++    ggml_backend_tensor_set(t_d2t, d2t_host.data(), 0, n_d2t * sizeof(int64_t));
++
++    // Stream draft_lm_head.weight in 16 MiB chunks to bound peak host staging RAM
++    const size_t total_w = ggml_nbytes(t_w);
++    const size_t chunk_sz = std::min<size_t>(total_w, 16u * 1024u * 1024u);
++    std::vector<uint8_t> chunk(chunk_sz);
++    if (fseeko(fg.f, (off_t) off_w, SEEK_SET) != 0) {
++        return;
++    }
++    size_t done = 0;
++    while (done < total_w) {
++        const size_t cur_n = std::min(chunk_sz, total_w - done);
++        if (std::fread(chunk.data(), 1, cur_n, fg.f) != cur_n) {
++            LLAMA_LOG_WARN("%s: failed reading draft_lm_head.weight from '%s'\n", __func__, sidecar_path);
++            return;
++        }
++        ggml_backend_tensor_set(t_w, chunk.data(), done, cur_n);
++        done += cur_n;
++    }
++
++    d2t = t_d2t;
++    mtp_draft_head = t_w;
++
++    std::vector<ggml_backend_buffer_ptr> buffers;
++    buffers.emplace_back(std::move(buf_sc));
++    pimpl->ctxs_bufs.emplace_back(std::move(ctx_sc), std::move(buffers));
++
++    LLAMA_LOG_INFO("%s: loaded MTP draft vocab sidecar '%s' (%zu/%lld rows, %s, %.2f MiB on %s)\n",
++            __func__, sidecar_path, n_d2t, (long long) n_vocab_tgt,
++            ggml_type_name(t_w->type), (double) total_w / (1024.0 * 1024.0),
++            ggml_backend_buft_name(buft));
++}
++
+ // read and check the prism.hadamard metadata, and record the folded weights (load_tensors_hadamard makes the tensors)
+ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
+     uint32_t hadamard_version = 0;
+diff --git a/src/models/models.h b/src/models/models.h
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -17,6 +17,27 @@
+     return ggml_scale(ctx, ggml_rms_norm(ctx, x, eps/n), 1.0f/sqrtf(n));
+ }
+ 
++// Orion Wave-6 Patch 25b: scatter reduced-vocab draft logits [n_vocab_draft, n_outputs]
++// into full target vocab [n_vocab_full, n_outputs] with -INFINITY outside the d2t support.
++static inline ggml_tensor * build_d2t_scatter_logits(
++        ggml_context * ctx,
++        ggml_tensor  * draft_logits,
++        ggml_tensor  * d2t,
++        int64_t        n_vocab_full) {
++    const int64_t n_draft_vocab = draft_logits->ne[0];
++    const int64_t n_outputs     = draft_logits->ne[1];
++
++    GGML_ASSERT(d2t != nullptr);
++    GGML_ASSERT(d2t->type == GGML_TYPE_I64);
++    GGML_ASSERT(d2t->ne[0] == n_draft_vocab);
++
++    ggml_tensor * full_logits = ggml_fill(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_vocab_full, n_outputs), -INFINITY);
++    ggml_tensor * scattered   = ggml_set_rows(ctx, full_logits,
++            ggml_reshape_3d(ctx, draft_logits, 1,             n_draft_vocab, n_outputs),
++            ggml_reshape_3d(ctx, d2t,          n_draft_vocab, 1,             1));
++    return ggml_reshape_2d(ctx, scattered, n_vocab_full, n_outputs);
++}
++
+ //
+ // base classes
+ //
+diff --git a/src/models/qwen35.cpp b/src/models/qwen35.cpp
+--- a/src/models/qwen35.cpp
++++ b/src/models/qwen35.cpp
+@@ -122,7 +122,19 @@
+         layer.nextn.enorm            = create_tensor(tn(LLM_TENSOR_NEXTN_ENORM,            "weight", il), { n_embd },              mtp_flags);
+         layer.nextn.hnorm            = create_tensor(tn(LLM_TENSOR_NEXTN_HNORM,            "weight", il), { n_embd },              mtp_flags);
+         layer.nextn.embed_tokens     = create_tensor(tn(LLM_TENSOR_NEXTN_EMBED_TOKENS,     "weight", il), { n_embd, n_vocab },     mtp_flags|TENSOR_NOT_REQUIRED);
+-        layer.nextn.shared_head_head = create_tensor(tn(LLM_TENSOR_NEXTN_SHARED_HEAD_HEAD, "weight", il), { n_embd, n_vocab },     mtp_flags|TENSOR_NOT_REQUIRED);
++        // Orion Wave-6 Patch 25b: optional embedded reduced-vocab d2t draft head
++        int64_t n_vocab_sh = n_vocab;
++        if (const struct ggml_tensor * d2t_meta = ml.get_tensor_meta("d2t")) {
++            const std::string sh_name = tn(LLM_TENSOR_NEXTN_SHARED_HEAD_HEAD, "weight", il);
++            const struct ggml_tensor * sh_meta = ml.get_tensor_meta(sh_name.c_str());
++            if (sh_meta && sh_meta->ne[1] == d2t_meta->ne[0] && d2t_meta->ne[0] > 0) {
++                n_vocab_sh = d2t_meta->ne[0];
++                if (!d2t) {
++                    d2t = create_tensor(tn(LLM_TENSOR_D2T), { n_vocab_sh }, mtp_flags|TENSOR_NOT_REQUIRED);
++                }
++            }
++        }
++        layer.nextn.shared_head_head = create_tensor(tn(LLM_TENSOR_NEXTN_SHARED_HEAD_HEAD, "weight", il), { n_embd, n_vocab_sh },  mtp_flags|TENSOR_NOT_REQUIRED);
+         layer.nextn.shared_head_norm = create_tensor(tn(LLM_TENSOR_NEXTN_SHARED_HEAD_NORM, "weight", il), { n_embd },              mtp_flags|TENSOR_NOT_REQUIRED);
+     };
+ 
+@@ -659,10 +671,26 @@
+     cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+     cb(cur, "mtp_shared_head_norm", -1);
+ 
+-    ggml_tensor * head_w = layer.nextn.shared_head_head ? layer.nextn.shared_head_head : model.output;
+-    ggml_tensor * head_s = layer.nextn.shared_head_head ? layer.nextn.shared_head_head_s : model.output_s;
+-    GGML_ASSERT(head_w && "QWEN35 MTP: missing LM head (nextn.shared_head_head or model.output)");
+-    cur = build_lora_mm(head_w, cur, head_s);
++    const bool use_draft_vocab = !orion_mtp_draft_vocab_disabled() && model.d2t != nullptr;
++    ggml_tensor * draft_head_w = nullptr;
++    if (use_draft_vocab) {
++        if (model.mtp_draft_head && model.mtp_draft_head->ne[1] == model.d2t->ne[0]) {
++            draft_head_w = model.mtp_draft_head;
++        } else if (layer.nextn.shared_head_head && layer.nextn.shared_head_head->ne[1] == model.d2t->ne[0]) {
++            draft_head_w = layer.nextn.shared_head_head;
++        }
++    }
++    if (draft_head_w) {
++        cur = build_lora_mm(draft_head_w, cur, nullptr);
++        cur = build_d2t_scatter_logits(ctx0, cur, model.d2t, (int64_t) model.vocab.n_tokens());
++    } else {
++        const bool sh_full = layer.nextn.shared_head_head &&
++            layer.nextn.shared_head_head->ne[1] == (int64_t) model.vocab.n_tokens();
++        ggml_tensor * head_w = sh_full ? layer.nextn.shared_head_head : model.output;
++        ggml_tensor * head_s = sh_full ? layer.nextn.shared_head_head_s : model.output_s;
++        GGML_ASSERT(head_w && "QWEN35 MTP: missing LM head (nextn.shared_head_head or model.output)");
++        cur = build_lora_mm(head_w, cur, head_s);
++    }
+     cb(cur, "result_output", -1);
+ 
+     res->t_logits = cur;
+diff --git a/src/models/qwen35moe.cpp b/src/models/qwen35moe.cpp
+--- a/src/models/qwen35moe.cpp
++++ b/src/models/qwen35moe.cpp
+@@ -134,7 +134,19 @@
+         layer.nextn.enorm            = create_tensor(tn(LLM_TENSOR_NEXTN_ENORM,            "weight", il), { n_embd },              mtp_flags);
+         layer.nextn.hnorm            = create_tensor(tn(LLM_TENSOR_NEXTN_HNORM,            "weight", il), { n_embd },              mtp_flags);
+         layer.nextn.embed_tokens     = create_tensor(tn(LLM_TENSOR_NEXTN_EMBED_TOKENS,     "weight", il), { n_embd, n_vocab },     mtp_flags|TENSOR_NOT_REQUIRED);
+-        layer.nextn.shared_head_head = create_tensor(tn(LLM_TENSOR_NEXTN_SHARED_HEAD_HEAD, "weight", il), { n_embd, n_vocab },     mtp_flags|TENSOR_NOT_REQUIRED);
++        // Orion Wave-6 Patch 25b: optional embedded reduced-vocab d2t draft head
++        int64_t n_vocab_sh = n_vocab;
++        if (const struct ggml_tensor * d2t_meta = ml.get_tensor_meta("d2t")) {
++            const std::string sh_name = tn(LLM_TENSOR_NEXTN_SHARED_HEAD_HEAD, "weight", il);
++            const struct ggml_tensor * sh_meta = ml.get_tensor_meta(sh_name.c_str());
++            if (sh_meta && sh_meta->ne[1] == d2t_meta->ne[0] && d2t_meta->ne[0] > 0) {
++                n_vocab_sh = d2t_meta->ne[0];
++                if (!d2t) {
++                    d2t = create_tensor(tn(LLM_TENSOR_D2T), { n_vocab_sh }, mtp_flags|TENSOR_NOT_REQUIRED);
++                }
++            }
++        }
++        layer.nextn.shared_head_head = create_tensor(tn(LLM_TENSOR_NEXTN_SHARED_HEAD_HEAD, "weight", il), { n_embd, n_vocab_sh },  mtp_flags|TENSOR_NOT_REQUIRED);
+         layer.nextn.shared_head_norm = create_tensor(tn(LLM_TENSOR_NEXTN_SHARED_HEAD_NORM, "weight", il), { n_embd },              mtp_flags|TENSOR_NOT_REQUIRED);
+     };
+ 
+@@ -701,10 +713,26 @@
+     cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+     cb(cur, "mtp_shared_head_norm", -1);
+ 
+-    ggml_tensor * head_w = layer.nextn.shared_head_head ? layer.nextn.shared_head_head : model.output;
+-    ggml_tensor * head_s = layer.nextn.shared_head_head ? layer.nextn.shared_head_head_s : model.output_s;
+-    GGML_ASSERT(head_w && "QWEN35MOE MTP: missing LM head (nextn.shared_head_head or model.output)");
+-    cur = build_lora_mm(head_w, cur, head_s);
++    const bool use_draft_vocab = !orion_mtp_draft_vocab_disabled() && model.d2t != nullptr;
++    ggml_tensor * draft_head_w = nullptr;
++    if (use_draft_vocab) {
++        if (model.mtp_draft_head && model.mtp_draft_head->ne[1] == model.d2t->ne[0]) {
++            draft_head_w = model.mtp_draft_head;
++        } else if (layer.nextn.shared_head_head && layer.nextn.shared_head_head->ne[1] == model.d2t->ne[0]) {
++            draft_head_w = layer.nextn.shared_head_head;
++        }
++    }
++    if (draft_head_w) {
++        cur = build_lora_mm(draft_head_w, cur, nullptr);
++        cur = build_d2t_scatter_logits(ctx0, cur, model.d2t, (int64_t) model.vocab.n_tokens());
++    } else {
++        const bool sh_full = layer.nextn.shared_head_head &&
++            layer.nextn.shared_head_head->ne[1] == (int64_t) model.vocab.n_tokens();
++        ggml_tensor * head_w = sh_full ? layer.nextn.shared_head_head : model.output;
++        ggml_tensor * head_s = sh_full ? layer.nextn.shared_head_head_s : model.output_s;
++        GGML_ASSERT(head_w && "QWEN35MOE MTP: missing LM head (nextn.shared_head_head or model.output)");
++        cur = build_lora_mm(head_w, cur, head_s);
++    }
+     cb(cur, "result_output", -1);
+ 
+     res->t_logits = cur;
+diff --git a/src/models/gemma4-assistant.cpp b/src/models/gemma4-assistant.cpp
+--- a/src/models/gemma4-assistant.cpp
++++ b/src/models/gemma4-assistant.cpp
+@@ -18,7 +18,7 @@
+     ml.get_key(LLM_KV_ATTENTION_VALUE_LENGTH_SWA,   hparams.n_embd_head_v_swa);
+ }
+ 
+-void llama_model_gemma4_assistant::load_arch_tensors(llama_model_loader &) {
++void llama_model_gemma4_assistant::load_arch_tensors(llama_model_loader & ml_in) {
+     LLAMA_LOAD_LOCALS;
+ 
+     if (n_embd_head_k != n_embd_head_v) {
+@@ -31,8 +31,22 @@
+         throw std::runtime_error("Gemma 4 assistant requires embedding_length_out to carry the target hidden size");
+     }
+ 
+-    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, 0);
+-    output   = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, TENSOR_DUPLICATED);
++    // Orion Wave-6 Patch 25b: optional embedded reduced-vocab d2t draft head
++    int embd_flags = 0;
++    if (const struct ggml_tensor * d2t_meta = ml_in.get_tensor_meta("d2t")) {
++        const int64_t n_vocab_draft = d2t_meta->ne[0];
++        if (n_vocab_draft > 0) {
++            d2t = create_tensor(tn(LLM_TENSOR_D2T), { n_vocab_draft }, 0);
++            const struct ggml_tensor * out_meta = ml_in.get_tensor_meta("output.weight");
++            if (out_meta && out_meta->ne[1] == n_vocab_draft) {
++                mtp_draft_head = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), { n_embd, n_vocab_draft }, 0);
++                embd_flags = TENSOR_NOT_REQUIRED;
++            }
++        }
++    }
++
++    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, embd_flags);
++    output   = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, embd_flags|TENSOR_DUPLICATED);
+ 
+     output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), { n_embd }, 0);
+ 
+@@ -185,7 +199,18 @@
+     cur = build_norm(cur, model.output_norm, nullptr, LLM_NORM_RMS, -1);
+     cb(cur, "result_norm", -1);
+ 
+-    ggml_tensor * logits = build_lora_mm(model.output, cur);
++    const bool use_draft_vocab = !orion_mtp_draft_vocab_disabled() &&
++        model.d2t != nullptr &&
++        model.mtp_draft_head != nullptr &&
++        model.mtp_draft_head->ne[1] == model.d2t->ne[0];
++    ggml_tensor * logits = nullptr;
++    if (use_draft_vocab) {
++        logits = build_lora_mm(model.mtp_draft_head, cur);
++        logits = build_d2t_scatter_logits(ctx0, logits, model.d2t, (int64_t) model.vocab.n_tokens());
++    } else {
++        GGML_ASSERT(model.output && "GEMMA4 ASSISTANT: missing output LM head");
++        logits = build_lora_mm(model.output, cur);
++    }
+     cb(logits, "result_output", -1);
+     res->t_logits = logits;
+ 

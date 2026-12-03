@@ -1,0 +1,1926 @@
+diff --git a/ggml/src/ggml-cuda/top-k.cu b/ggml/src/ggml-cuda/top-k.cu
+index e4dbd2e..aa415b6 100644
+--- a/ggml/src/ggml-cuda/top-k.cu
++++ b/ggml/src/ggml-cuda/top-k.cu
+@@ -4,6 +4,8 @@
+ #include <climits>
+ #include <cmath>
+ #include <cstdint>
++#include <cstdlib>
++#include <cstring>
+ 
+ // Adjusted implementation thresholds from #28547, can be overridden at build time
+ #ifndef GGML_CUDA_TOP_K_NCOLS_THRESHOLD_BITONIC
+@@ -920,6 +922,987 @@ static void launch_fast_cta_radix_topk(
+     }
+ }
+ 
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++// Wave-6 Patch 26: Fused 1-warp GPU Small-K (<= 64) and Unified Full-Vocab (top_k = 0)
++// Stochastic Sampler (top_k / top_p / min_p / temp / dist -> 4 B int32 token, 0 spills, CUDA Graph safe).
++static constexpr int32_t  ORION_W6_SAMPLER_MAGIC = 0x5736534D; // "W6SM"
++static constexpr uint32_t ORION_W6_STAGE_NONE    = 0u;
++static constexpr uint32_t ORION_W6_STAGE_TOP_P   = 1u;
++static constexpr uint32_t ORION_W6_STAGE_MIN_P   = 2u;
++static constexpr uint32_t ORION_W6_STAGE_TEMP    = 3u;
++
++struct OrionW6SamplerParams {
++    int32_t  top_k;
++    float    top_p;
++    float    min_p;
++    float    temp;
++    int32_t  min_keep_top_p;
++    int32_t  min_keep_min_p;
++    uint32_t order_code;
++};
++
++struct alignas(8) OrionW6ChunkStat {
++    float max_val;
++    float sum_exp;
++};
++
++static bool orion_w6_gpu_sampler_disabled() {
++    static const bool disabled = []() {
++        const char * e = std::getenv("ORION_DISABLE_W6_GPU_SAMPLER");
++        return e != nullptr && e[0] != '\0' && e[0] != '0';
++    }();
++    return disabled;
++}
++
++__device__ __forceinline__ float orion_w6_ordered_u32_to_f32(uint32_t key) {
++    const uint32_t mask = ((key >> 31) - 1u) | 0x80000000u;
++    return __uint_as_float(key ^ mask);
++}
++
++__device__ __forceinline__ float orion_w6_warp_inc_sum(float x, int lane) {
++#pragma unroll
++    for (int off = 1; off < 32; off <<= 1) {
++        const float up = __shfl_up_sync(0xFFFFFFFFu, x, off);
++        if (lane >= off) {
++            x += up;
++        }
++    }
++    return x;
++}
++
++__device__ __forceinline__ uint32_t orion_w6_warp_inc_sum_u32(uint32_t x, int lane) {
++#pragma unroll
++    for (int off = 1; off < 32; off <<= 1) {
++        const uint32_t up = __shfl_up_sync(0xFFFFFFFFu, x, off);
++        if (lane >= off) {
++            x += up;
++        }
++    }
++    return x;
++}
++
++__device__ __forceinline__ float orion_w6_warp_reduce_sum(float x) {
++#pragma unroll
++    for (int off = 16; off > 0; off >>= 1) {
++        x += __shfl_xor_sync(0xFFFFFFFFu, x, off);
++    }
++    return x;
++}
++
++__device__ __forceinline__ void orion_w6_online_merge(float & m, float & z, float om, float oz) {
++    if (om > m) {
++        z = (m > -INFINITY ? z * expf(m - om) : 0.0f) + oz;
++        m = om;
++    } else if (om > -INFINITY && m > -INFINITY) {
++        z += oz * expf(om - m);
++    }
++}
++
++__device__ __forceinline__ void orion_w6_warp_reduce_online(float & m, float & z) {
++#pragma unroll
++    for (int off = 16; off > 0; off >>= 1) {
++        const float om = __shfl_xor_sync(0xFFFFFFFFu, m, off);
++        const float oz = __shfl_xor_sync(0xFFFFFFFFu, z, off);
++        orion_w6_online_merge(m, z, om, oz);
++    }
++}
++
++__device__ __forceinline__ void orion_w6_warp_bitonic_sort32_desc(float & v, int32_t & idx, int lane) {
++#pragma unroll
++    for (int size = 2; size <= 32; size <<= 1) {
++        const bool stage_dir = ((lane & size) == 0);
++#pragma unroll
++        for (int stride = size >> 1; stride > 0; stride >>= 1) {
++            const float   ov = __shfl_xor_sync(0xFFFFFFFFu, v,   stride);
++            const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, idx, stride);
++            const bool is_low   = ((lane & stride) == 0);
++            const bool want_max = (stage_dir == is_low);
++            const bool o_better = topk_better_max(ov, oi, v, idx);
++            if (want_max == o_better) {
++                v   = ov;
++                idx = oi;
++            }
++        }
++    }
++}
++
++__device__ __forceinline__ int32_t orion_w6_warp0_sample_sorted64(
++        float v0, int32_t i0,
++        float v1, int32_t i1,
++        int k_active,
++        const OrionW6SamplerParams & sp,
++        float u_raw,
++        bool  use_ext_z,
++        float ext_global_max,
++        float ext_global_sum,
++        int   lane) {
++    if (lane >= k_active) {
++        v0 = -INFINITY;
++    }
++    if (lane + 32 >= k_active) {
++        v1 = -INFINITY;
++    }
++
++#pragma unroll
++    for (int s = 0; s < 4; ++s) {
++        const uint32_t st = (sp.order_code >> (2 * s)) & 3u;
++        if (st == ORION_W6_STAGE_NONE) {
++            break;
++        }
++        if (st == ORION_W6_STAGE_TEMP) {
++            if (sp.temp > 0.0f && sp.temp != 1.0f) {
++                const float inv_t = 1.0f / sp.temp;
++                if (v0 > -INFINITY) {
++                    v0 *= inv_t;
++                }
++                if (v1 > -INFINITY) {
++                    v1 *= inv_t;
++                }
++                use_ext_z = false;
++            }
++        } else if (st == ORION_W6_STAGE_MIN_P) {
++            if (sp.min_p > 0.0f) {
++                const float max_v = __shfl_sync(0xFFFFFFFFu, v0, 0);
++                if (isfinite(max_v)) {
++                    const float thresh = max_v + logf(sp.min_p);
++                    const int   mk     = sp.min_keep_min_p > 1 ? sp.min_keep_min_p : 1;
++                    if (lane >= mk && v0 < thresh) {
++                        v0 = -INFINITY;
++                    }
++                    if ((lane + 32) >= mk && v1 < thresh) {
++                        v1 = -INFINITY;
++                    }
++                    use_ext_z = false;
++                }
++            }
++        } else if (st == ORION_W6_STAGE_TOP_P) {
++            if (sp.top_p < 1.0f) {
++                const float max_v = use_ext_z ? ext_global_max : __shfl_sync(0xFFFFFFFFu, v0, 0);
++                if (isfinite(max_v)) {
++                    const float w0   = (v0 > -INFINITY) ? expf(v0 - max_v) : 0.0f;
++                    const float w1   = (v1 > -INFINITY) ? expf(v1 - max_v) : 0.0f;
++                    const float p0   = orion_w6_warp_inc_sum(w0, lane);
++                    const float sum0 = __shfl_sync(0xFFFFFFFFu, p0, 31);
++                    const float p1   = orion_w6_warp_inc_sum(w1, lane) + sum0;
++                    const float tot  = use_ext_z ? ext_global_sum : __shfl_sync(0xFFFFFFFFu, p1, 31);
++                    const float tgt  = sp.top_p * tot;
++                    const int   mk   = sp.min_keep_top_p > 1 ? sp.min_keep_top_p : 1;
++                    const bool  c0   = (lane < k_active) && (p0 >= tgt) && ((lane + 1) >= mk);
++                    const bool  c1   = ((lane + 32) < k_active) && (p1 >= tgt) && ((lane + 33) >= mk);
++                    const uint32_t m0 = __ballot_sync(0xFFFFFFFFu, c0);
++                    const uint32_t m1 = __ballot_sync(0xFFFFFFFFu, c1);
++                    int cutoff = k_active - 1;
++                    if (m0 != 0u) {
++                        cutoff = __ffs(m0) - 1;
++                    } else if (m1 != 0u) {
++                        cutoff = 32 + __ffs(m1) - 1;
++                    }
++                    if (lane > cutoff) {
++                        v0 = -INFINITY;
++                    }
++                    if ((lane + 32) > cutoff) {
++                        v1 = -INFINITY;
++                    }
++                    use_ext_z = false;
++                }
++            }
++        }
++    }
++
++    const float max_v = __shfl_sync(0xFFFFFFFFu, v0, 0);
++    const bool  ok    = isfinite(max_v);
++    const float w0    = (ok && v0 > -INFINITY) ? expf(v0 - max_v) : ((lane == 0) ? 1.0f : 0.0f);
++    const float w1    = (ok && v1 > -INFINITY) ? expf(v1 - max_v) : 0.0f;
++    const float p0    = orion_w6_warp_inc_sum(w0, lane);
++    const float sum0  = __shfl_sync(0xFFFFFFFFu, p0, 31);
++    const float p1    = orion_w6_warp_inc_sum(w1, lane) + sum0;
++    const float tot   = __shfl_sync(0xFFFFFFFFu, p1, 31);
++
++    const float u     = fminf(fmaxf(u_raw, 0.0f), 1.0f);
++    const float tgt   = u * tot;
++    const uint32_t dm0 = __ballot_sync(0xFFFFFFFFu, (w0 > 0.0f) && (p0 >= tgt));
++    const uint32_t dm1 = __ballot_sync(0xFFFFFFFFu, (w1 > 0.0f) && (p1 >= tgt));
++
++    int32_t tok;
++    if (dm0 != 0u) {
++        tok = __shfl_sync(0xFFFFFFFFu, i0, __ffs(dm0) - 1);
++    } else if (dm1 != 0u) {
++        tok = __shfl_sync(0xFFFFFFFFu, i1, __ffs(dm1) - 1);
++    } else {
++        const uint32_t a1 = __ballot_sync(0xFFFFFFFFu, w1 > 0.0f);
++        const uint32_t a0 = __ballot_sync(0xFFFFFFFFu, w0 > 0.0f);
++        if (a1 != 0u) {
++            tok = __shfl_sync(0xFFFFFFFFu, i1, 31 - __clz(a1));
++        } else if (a0 != 0u) {
++            tok = __shfl_sync(0xFFFFFFFFu, i0, 31 - __clz(a0));
++        } else {
++            tok = __shfl_sync(0xFFFFFFFFu, i0, 0);
++        }
++    }
++    return (tok == INT32_MAX) ? 0 : tok;
++}
++
++static __global__ void orion_w6_smallk_1warp_sample_f32(
++        const float   * __restrict__ logits,
++        const int32_t * __restrict__ candidates,
++        const float   * __restrict__ uniforms,
++        int32_t       * __restrict__ dst,
++        int64_t                      ncols,
++        OrionW6SamplerParams         sp) {
++    const int64_t row  = blockIdx.x;
++    const int     lane = threadIdx.x;
++
++    const float * rowx = logits + row * ncols;
++    float   kv[2];
++    int32_t ki[2];
++
++    const int32_t idx0 = lane;
++    const int32_t idx1 = lane + 32;
++    kv[0] = (idx0 < ncols) ? topk_clean_f32(rowx[idx0]) : -INFINITY;
++    ki[0] = (idx0 < ncols) ? (candidates ? candidates[idx0] : idx0) : INT32_MAX;
++    kv[1] = (idx1 < ncols) ? topk_clean_f32(rowx[idx1]) : -INFINITY;
++    ki[1] = (idx1 < ncols) ? (candidates ? candidates[idx1] : idx1) : INT32_MAX;
++
++    orion_w6_warp_bitonic_sort32_desc(kv[0], ki[0], lane);
++    topk_warp_bitonic_sort32_asc(kv[1], ki[1], lane);
++    {
++        const float   a_v = kv[0];
++        const int32_t a_i = ki[0];
++        const float   b_v = kv[1];
++        const int32_t b_i = ki[1];
++        const bool    b_better = topk_better_max(b_v, b_i, a_v, a_i);
++        kv[0] = b_better ? b_v : a_v;
++        ki[0] = b_better ? b_i : a_i;
++        kv[1] = b_better ? a_v : b_v;
++        ki[1] = b_better ? a_i : b_i;
++        topk_warp_bitonic_clean32_desc(kv[0], ki[0], lane);
++        topk_warp_bitonic_clean32_desc(kv[1], ki[1], lane);
++    }
++
++    int k_act = (int) ncols;
++    if (sp.top_k > 0 && sp.top_k < k_act) {
++        k_act = sp.top_k;
++    }
++    const int32_t tok = orion_w6_warp0_sample_sorted64(
++            kv[0], ki[0], kv[1], ki[1], k_act, sp, uniforms[row], false, -INFINITY, 1.0f, lane);
++    if (lane == 0) {
++        dst[row] = tok;
++    }
++}
++
++template <int BLOCK_SIZE, int R>
++static __global__ void orion_w6_topk_stage2_sample_f32(
++        const TopKValIdx * __restrict__ scratch,
++        const int32_t    * __restrict__ candidates,
++        const float      * __restrict__ uniforms,
++        int32_t          * __restrict__ dst,
++        int                             k,
++        int                             n_splits,
++        OrionW6SamplerParams            sp) {
++    constexpr int N_WARPS = BLOCK_SIZE / WARP_SIZE;
++    constexpr int WARP_K  = 32 * R;
++    const int64_t row     = blockIdx.x;
++    const int     tid     = threadIdx.x;
++    const int     warp_id = tid / WARP_SIZE;
++    const int     lane    = tid & (WARP_SIZE - 1);
++
++    __shared__ float      s_qv[N_WARPS][32];
++    __shared__ int32_t    s_qi[N_WARPS][32];
++    __shared__ TopKValIdx s_merge[N_WARPS * WARP_K];
++
++    float   kv[R];
++    int32_t ki[R];
++#pragma unroll
++    for (int r = 0; r < R; ++r) {
++        kv[r] = -INFINITY;
++        ki[r] = INT32_MAX;
++    }
++    float   tau_v = -INFINITY;
++    int32_t tau_i = INT32_MAX;
++    int     q_cnt = 0;
++
++    const TopKValIdx * rows    = scratch + row * n_splits * k;
++    const int          total   = n_splits * k;
++    const int          n_iters = (total + BLOCK_SIZE - 1) / BLOCK_SIZE;
++    for (int it = 0; it < n_iters; ++it) {
++        const int        i     = tid + it * BLOCK_SIZE;
++        const bool       valid = (i < total);
++        const TopKValIdx p     = valid ? rows[i] : TopKValIdx{ -INFINITY, INT32_MAX };
++        topk_warp_push_cand<R>(kv, ki, s_qv[warp_id], s_qi[warp_id], q_cnt,
++                valid && topk_better_max(p.val, p.idx, tau_v, tau_i), p.val, p.idx, lane, tau_v, tau_i);
++    }
++    if (q_cnt > 0) {
++        topk_warp_flush_queue<R>(kv, ki, s_qv[warp_id], s_qi[warp_id], q_cnt, lane);
++    }
++    topk_block_merge_warps<BLOCK_SIZE, R>(kv, ki, s_merge, warp_id, lane);
++
++    if (warp_id == 0) {
++        const float v0 = (lane < k) ? s_merge[lane].val : -INFINITY;
++        int32_t     i0 = (lane < k) ? s_merge[lane].idx : INT32_MAX;
++        const float v1 = (R == 2 && (lane + 32) < k) ? s_merge[lane + 32].val : -INFINITY;
++        int32_t     i1 = (R == 2 && (lane + 32) < k) ? s_merge[lane + 32].idx : INT32_MAX;
++        if (candidates != nullptr) {
++            if (i0 != INT32_MAX) {
++                i0 = candidates[i0];
++            }
++            if (i1 != INT32_MAX) {
++                i1 = candidates[i1];
++            }
++        }
++        const int32_t tok = orion_w6_warp0_sample_sorted64(
++                v0, i0, v1, i1, k, sp, uniforms[row], false, -INFINITY, 1.0f, lane);
++        if (lane == 0) {
++            dst[row] = tok;
++        }
++    }
++}
++
++template <int BLOCK_SIZE>
++static __global__ void orion_w6_fullvocab_stage1_f32(
++        const float      * __restrict__ x,
++        TopKValIdx       * __restrict__ scratch_topk,
++        OrionW6ChunkStat * __restrict__ scratch_stat,
++        int64_t                         ncols,
++        int                             n_splits,
++        float                           pre_inv_temp) {
++    constexpr int N_WARPS = BLOCK_SIZE / 32;
++    constexpr int R       = 2;
++    constexpr int WARP_K  = 64;
++
++    const int64_t row      = blockIdx.y;
++    const int     split_id = blockIdx.x;
++    const int     tid      = threadIdx.x;
++    const int     warp_id  = tid >> 5;
++    const int     lane     = tid & 31;
++
++    __shared__ float      s_qv[N_WARPS][32];
++    __shared__ int32_t    s_qi[N_WARPS][32];
++    __shared__ TopKValIdx s_merge[N_WARPS * WARP_K];
++    __shared__ float      s_m[N_WARPS];
++    __shared__ float      s_z[N_WARPS];
++
++    float   kv[2] = { -INFINITY, -INFINITY };
++    int32_t ki[2] = { INT32_MAX, INT32_MAX };
++    float   tau_v = -INFINITY;
++    int32_t tau_i = INT32_MAX;
++    int     q_cnt = 0;
++
++    float local_m = -INFINITY;
++    float local_z = 0.0f;
++
++    const float * rowx      = x + row * ncols;
++    const int64_t stride    = (int64_t) n_splits * BLOCK_SIZE;
++    const bool    aligned16 = ((((uintptr_t) rowx) & 15u) == 0u);
++
++    auto accum_mz = [&](float v) {
++        if (v > -INFINITY) {
++            if (v > local_m) {
++                local_z = (local_m > -INFINITY ? local_z * __expf(local_m - v) : 0.0f) + 1.0f;
++                local_m = v;
++            } else {
++                local_z += __expf(v - local_m);
++            }
++        }
++    };
++
++    if (aligned16) {
++        const int64_t  n_vec4   = ncols >> 2;
++        const float4 * rowx4    = reinterpret_cast<const float4 *>(rowx);
++        const int64_t  base_vec = (int64_t) split_id * BLOCK_SIZE + tid;
++        const int64_t  n_iters  = (n_vec4 - (int64_t) split_id * BLOCK_SIZE + stride - 1) / stride;
++        for (int64_t it = 0; it < n_iters; ++it) {
++            const int64_t v     = base_vec + it * stride;
++            const bool    valid = (v < n_vec4);
++            float4 f = { -INFINITY, -INFINITY, -INFINITY, -INFINITY };
++            if (valid) {
++                f = rowx4[v];
++            }
++            const int32_t b  = (int32_t) (v << 2);
++            const float   vx = valid ? topk_clean_f32(f.x) * pre_inv_temp : -INFINITY;
++            const float   vy = valid ? topk_clean_f32(f.y) * pre_inv_temp : -INFINITY;
++            const float   vz = valid ? topk_clean_f32(f.z) * pre_inv_temp : -INFINITY;
++            const float   vw = valid ? topk_clean_f32(f.w) * pre_inv_temp : -INFINITY;
++            if (valid) {
++                accum_mz(vx);
++                accum_mz(vy);
++                accum_mz(vz);
++                accum_mz(vw);
++            }
++            topk_warp_push_cand<R>(kv, ki, s_qv[warp_id], s_qi[warp_id], q_cnt,
++                    valid && topk_better_max(vx, b + 0, tau_v, tau_i), vx, b + 0, lane, tau_v, tau_i);
++            topk_warp_push_cand<R>(kv, ki, s_qv[warp_id], s_qi[warp_id], q_cnt,
++                    valid && topk_better_max(vy, b + 1, tau_v, tau_i), vy, b + 1, lane, tau_v, tau_i);
++            topk_warp_push_cand<R>(kv, ki, s_qv[warp_id], s_qi[warp_id], q_cnt,
++                    valid && topk_better_max(vz, b + 2, tau_v, tau_i), vz, b + 2, lane, tau_v, tau_i);
++            topk_warp_push_cand<R>(kv, ki, s_qv[warp_id], s_qi[warp_id], q_cnt,
++                    valid && topk_better_max(vw, b + 3, tau_v, tau_i), vw, b + 3, lane, tau_v, tau_i);
++        }
++        const int64_t tail_start = n_vec4 << 2;
++        if (tail_start < ncols) {
++            const int64_t n_tail = (ncols - tail_start - (int64_t) split_id * BLOCK_SIZE + stride - 1) / stride;
++            for (int64_t it = 0; it < n_tail; ++it) {
++                const int64_t col   = tail_start + (int64_t) split_id * BLOCK_SIZE + tid + it * stride;
++                const bool    valid = (col < ncols);
++                const float   val   = valid ? topk_clean_f32(rowx[col]) * pre_inv_temp : -INFINITY;
++                if (valid) {
++                    accum_mz(val);
++                }
++                topk_warp_push_cand<R>(kv, ki, s_qv[warp_id], s_qi[warp_id], q_cnt,
++                        valid && topk_better_max(val, (int32_t) col, tau_v, tau_i), val, (int32_t) col, lane, tau_v, tau_i);
++            }
++        }
++    } else {
++        const int64_t n_iters = (ncols - (int64_t) split_id * BLOCK_SIZE + stride - 1) / stride;
++        for (int64_t it = 0; it < n_iters; ++it) {
++            const int64_t col   = (int64_t) split_id * BLOCK_SIZE + tid + it * stride;
++            const bool    valid = (col < ncols);
++            const float   val   = valid ? topk_clean_f32(rowx[col]) * pre_inv_temp : -INFINITY;
++            if (valid) {
++                accum_mz(val);
++            }
++            topk_warp_push_cand<R>(kv, ki, s_qv[warp_id], s_qi[warp_id], q_cnt,
++                    valid && topk_better_max(val, (int32_t) col, tau_v, tau_i), val, (int32_t) col, lane, tau_v, tau_i);
++        }
++    }
++
++    if (q_cnt > 0) {
++        topk_warp_flush_queue<R>(kv, ki, s_qv[warp_id], s_qi[warp_id], q_cnt, lane);
++    }
++    topk_block_merge_warps<BLOCK_SIZE, R>(kv, ki, s_merge, warp_id, lane);
++
++    if (tid < 64) {
++        scratch_topk[(row * n_splits + split_id) * 64 + tid] = s_merge[tid];
++    }
++
++    orion_w6_warp_reduce_online(local_m, local_z);
++    if (lane == 0) {
++        s_m[warp_id] = local_m;
++        s_z[warp_id] = local_z;
++    }
++    __syncthreads();
++    if (warp_id == 0) {
++        float bm = (lane < N_WARPS) ? s_m[lane] : -INFINITY;
++        float bz = (lane < N_WARPS) ? s_z[lane] : 0.0f;
++        orion_w6_warp_reduce_online(bm, bz);
++        if (lane == 0) {
++            scratch_stat[row * n_splits + split_id] = { bm, bz };
++        }
++    }
++}
++
++template <int BLOCK_SIZE>
++static __global__ void orion_w6_fullvocab_stage2_cert_f32(
++        const TopKValIdx       * __restrict__ scratch_topk,
++        const OrionW6ChunkStat * __restrict__ scratch_stat,
++        const int32_t          * __restrict__ candidates,
++        const float            * __restrict__ uniforms,
++        int32_t                * __restrict__ dst,
++        OrionW6ChunkStat       * __restrict__ global_stat,
++        int32_t                * __restrict__ done_flag,
++        int                                   n_splits,
++        OrionW6SamplerParams                  sp) {
++    constexpr int N_WARPS = BLOCK_SIZE / 32;
++    constexpr int R       = 2;
++    constexpr int WARP_K  = 64;
++
++    const int64_t row     = blockIdx.x;
++    const int     tid     = threadIdx.x;
++    const int     warp_id = tid >> 5;
++    const int     lane    = tid & 31;
++
++    __shared__ float      s_qv[N_WARPS][32];
++    __shared__ int32_t    s_qi[N_WARPS][32];
++    __shared__ TopKValIdx s_merge[N_WARPS * WARP_K];
++
++    float   kv[2] = { -INFINITY, -INFINITY };
++    int32_t ki[2] = { INT32_MAX, INT32_MAX };
++    float   tau_v = -INFINITY;
++    int32_t tau_i = INT32_MAX;
++    int     q_cnt = 0;
++
++    const TopKValIdx * rows    = scratch_topk + row * n_splits * 64;
++    const int          total   = n_splits * 64;
++    const int          n_iters = (total + BLOCK_SIZE - 1) / BLOCK_SIZE;
++    for (int it = 0; it < n_iters; ++it) {
++        const int        i     = tid + it * BLOCK_SIZE;
++        const bool       valid = (i < total);
++        const TopKValIdx p     = valid ? rows[i] : TopKValIdx{ -INFINITY, INT32_MAX };
++        topk_warp_push_cand<R>(kv, ki, s_qv[warp_id], s_qi[warp_id], q_cnt,
++                valid && topk_better_max(p.val, p.idx, tau_v, tau_i), p.val, p.idx, lane, tau_v, tau_i);
++    }
++    if (q_cnt > 0) {
++        topk_warp_flush_queue<R>(kv, ki, s_qv[warp_id], s_qi[warp_id], q_cnt, lane);
++    }
++    topk_block_merge_warps<BLOCK_SIZE, R>(kv, ki, s_merge, warp_id, lane);
++
++    if (warp_id == 0) {
++        float gm = -INFINITY;
++        float gz = 0.0f;
++        for (int s = lane; s < n_splits; s += 32) {
++            const OrionW6ChunkStat cs = scratch_stat[row * n_splits + s];
++            orion_w6_online_merge(gm, gz, cs.max_val, cs.sum_exp);
++        }
++        orion_w6_warp_reduce_online(gm, gz);
++
++        const float v0 = s_merge[lane].val;
++        int32_t     i0 = s_merge[lane].idx;
++        const float v1 = s_merge[lane + 32].val;
++        int32_t     i1 = s_merge[lane + 32].idx;
++
++        const float w0   = (isfinite(gm) && v0 > -INFINITY) ? expf(v0 - gm) : 0.0f;
++        const float w1   = (isfinite(gm) && v1 > -INFINITY) ? expf(v1 - gm) : 0.0f;
++        const float s64  = orion_w6_warp_reduce_sum(w0 + w1);
++        const float v63  = __shfl_sync(0xFFFFFFFFu, v1, 31);
++        const float v0_m = __shfl_sync(0xFFFFFFFFu, v0, 0);
++
++        uint32_t first_trunc = ORION_W6_STAGE_NONE;
++        uint32_t rem_order   = 0u;
++        int      rem_shift   = 0;
++        bool     past_lead_t = false;
++#pragma unroll
++        for (int s = 0; s < 4; ++s) {
++            const uint32_t st = (sp.order_code >> (2 * s)) & 3u;
++            if (st == ORION_W6_STAGE_NONE) {
++                break;
++            }
++            if (st == ORION_W6_STAGE_TEMP && !past_lead_t) {
++                continue;
++            }
++            past_lead_t = true;
++            if (first_trunc == ORION_W6_STAGE_NONE) {
++                if (st == ORION_W6_STAGE_TOP_P && sp.top_p < 1.0f) {
++                    first_trunc = ORION_W6_STAGE_TOP_P;
++                } else if (st == ORION_W6_STAGE_MIN_P && sp.min_p > 0.0f) {
++                    first_trunc = ORION_W6_STAGE_MIN_P;
++                }
++            }
++            rem_order |= (st << rem_shift);
++            rem_shift += 2;
++        }
++
++        bool cert_ok = false;
++        if (!isfinite(gm)) {
++            cert_ok = true;
++        } else if (first_trunc == ORION_W6_STAGE_TOP_P) {
++            cert_ok = (sp.min_keep_top_p <= 64) && (s64 >= sp.top_p * gz * 1.00001f);
++        } else if (first_trunc == ORION_W6_STAGE_MIN_P) {
++            const float thresh = v0_m + logf(sp.min_p);
++            cert_ok = (sp.min_keep_min_p <= 64) && (v63 < thresh);
++        }
++
++        if (cert_ok) {
++            if (candidates != nullptr) {
++                if (i0 != INT32_MAX) {
++                    i0 = candidates[i0];
++                }
++                if (i1 != INT32_MAX) {
++                    i1 = candidates[i1];
++                }
++            }
++            OrionW6SamplerParams sp_rem = sp;
++            sp_rem.order_code = rem_order;
++            const bool use_ext = (first_trunc == ORION_W6_STAGE_TOP_P);
++            const int32_t tok = orion_w6_warp0_sample_sorted64(
++                    v0, i0, v1, i1, 64, sp_rem, uniforms[row], use_ext, gm, gz, lane);
++            if (lane == 0) {
++                dst[row]       = tok;
++                done_flag[row] = 1;
++            }
++        } else if (lane == 0) {
++            global_stat[row] = { gm, gz };
++            done_flag[row]   = 0;
++        }
++    }
++}
++
++static __global__ void orion_w6_fullvocab_stage3_fallback_f32(
++        const float            * __restrict__ x,
++        const int32_t          * __restrict__ candidates,
++        const float            * __restrict__ uniforms,
++        const OrionW6ChunkStat * __restrict__ global_stat,
++        const int32_t          * __restrict__ done_flag,
++        int32_t                * __restrict__ dst,
++        int64_t                               ncols,
++        float                                 pre_inv_temp,
++        OrionW6SamplerParams                  sp) {
++    const int64_t row = blockIdx.x;
++    if (done_flag[row] != 0) {
++        return;
++    }
++
++    const int tid     = threadIdx.x;
++    const int warp_id = tid >> 5;
++    const int lane    = tid & 31;
++
++    __shared__ float    s_mass[256];
++    __shared__ uint32_t s_cnt[256];
++    __shared__ uint32_t s_prefix;
++    __shared__ float    s_rem_mass;
++    __shared__ int32_t  s_rem_keep;
++    __shared__ float    s_warp_f[8];
++    __shared__ uint32_t s_warp_u[8];
++    __shared__ int32_t  s_eq_used;
++    __shared__ float    s_cum_mass;
++    __shared__ int32_t  s_chosen;
++
++    const float * rowx = x + row * ncols;
++    const float   gm   = global_stat[row].max_val;
++    float         gz   = global_stat[row].sum_exp;
++
++    float post_inv_temp = 1.0f;
++    const bool has_top_p = (sp.top_p < 1.0f);
++    const bool has_min_p = (sp.min_p > 0.0f);
++    bool  min_p_before  = false;
++    bool  saw_trunc     = false;
++#pragma unroll
++    for (int s = 0; s < 4; ++s) {
++        const uint32_t st = (sp.order_code >> (2 * s)) & 3u;
++        if (st == ORION_W6_STAGE_NONE) {
++            break;
++        }
++        if (st == ORION_W6_STAGE_TOP_P && has_top_p) {
++            saw_trunc = true;
++        } else if (st == ORION_W6_STAGE_MIN_P && has_min_p) {
++            if (!saw_trunc) {
++                min_p_before = true;
++            }
++            saw_trunc = true;
++        } else if (st == ORION_W6_STAGE_TEMP && saw_trunc && sp.temp > 0.0f && sp.temp != 1.0f) {
++            post_inv_temp = 1.0f / sp.temp;
++        }
++    }
++
++    const float min_p_thresh = (has_min_p && isfinite(gm)) ? (gm + logf(sp.min_p)) : -INFINITY;
++
++    if (min_p_before && has_top_p) {
++        float lz = 0.0f;
++        for (int64_t col = tid; col < ncols; col += 256) {
++            const float v = topk_clean_f32(rowx[col]) * pre_inv_temp;
++            if (v >= min_p_thresh && v > -INFINITY) {
++                lz += expf(v - gm);
++            }
++        }
++        lz = orion_w6_warp_reduce_sum(lz);
++        if (lane == 0) {
++            s_warp_f[warp_id] = lz;
++        }
++        __syncthreads();
++        if (warp_id == 0) {
++            float b = (lane < 8) ? s_warp_f[lane] : 0.0f;
++            b = orion_w6_warp_reduce_sum(b);
++            if (lane == 0) {
++                s_warp_f[0] = b;
++            }
++        }
++        __syncthreads();
++        gz = s_warp_f[0];
++    }
++
++    uint32_t tau_key = 0u;
++    int32_t  eq_keep = INT32_MAX;
++
++    if (has_top_p && isfinite(gm) && gz > 0.0f) {
++        if (tid == 0) {
++            s_prefix   = 0u;
++            s_rem_mass = sp.top_p * gz;
++            s_rem_keep = sp.min_keep_top_p > 1 ? sp.min_keep_top_p : 1;
++        }
++        __syncthreads();
++
++        for (int pass = 0; pass < 4; ++pass) {
++            const int      shift = 24 - pass * 8;
++            const uint32_t pmask = (pass == 0) ? 0u : (~((1u << (shift + 8)) - 1u));
++            const uint32_t cur_p = s_prefix;
++
++            s_mass[tid] = 0.0f;
++            s_cnt[tid]  = 0u;
++            __syncthreads();
++
++            for (int64_t col = tid; col < ncols; col += 256) {
++                const float v = topk_clean_f32(rowx[col]) * pre_inv_temp;
++                if (min_p_before && v < min_p_thresh) {
++                    continue;
++                }
++                const uint32_t key = topk_clean_f32_to_u32(v);
++                if (pass == 0 || (key & pmask) == (cur_p & pmask)) {
++                    const uint32_t b = (key >> shift) & 255u;
++                    const float    w = (v > -INFINITY) ? expf(v - gm) : 0.0f;
++                    atomicAdd(&s_mass[b], w);
++                    atomicAdd(&s_cnt[b], 1u);
++                }
++            }
++            __syncthreads();
++
++            if (tid < 32) {
++                float    rem_m     = s_rem_mass;
++                int32_t  rem_k     = s_rem_keep;
++                uint32_t chosen    = 0u;
++                bool     found     = false;
++                uint32_t last_nz_b = 0u;
++                bool     has_nz    = false;
++
++                for (int base = 224; base >= 0; base -= 32) {
++                    const uint32_t b  = (uint32_t) (base + (31 - lane));
++                    const float    mb = s_mass[b];
++                    const uint32_t cb = s_cnt[b];
++                    const float    pm = orion_w6_warp_inc_sum(mb, lane);
++                    const uint32_t pc = orion_w6_warp_inc_sum_u32(cb, lane);
++
++                    const uint32_t nz_mask = __ballot_sync(0xFFFFFFFFu, cb > 0u);
++                    if (nz_mask != 0u) {
++                        const int last_l = 31 - __clz(nz_mask);
++                        last_nz_b = (uint32_t) (base + (31 - last_l));
++                        has_nz = true;
++                    }
++
++                    const uint32_t hit = __ballot_sync(0xFFFFFFFFu, (cb > 0u) && (pm >= rem_m) && ((int32_t) pc >= rem_k));
++                    if (hit != 0u) {
++                        const int win = __ffs(hit) - 1;
++                        chosen = (uint32_t) (base + (31 - win));
++                        const float    prev_m = __shfl_sync(0xFFFFFFFFu, pm - mb, win);
++                        const uint32_t prev_c = __shfl_sync(0xFFFFFFFFu, pc - cb, win);
++                        rem_m -= prev_m;
++                        rem_k -= (int32_t) prev_c;
++                        found = true;
++                        break;
++                    }
++                    rem_m -= __shfl_sync(0xFFFFFFFFu, pm, 31);
++                    rem_k -= (int32_t) __shfl_sync(0xFFFFFFFFu, pc, 31);
++                }
++                if (!found && has_nz) {
++                    chosen = last_nz_b;
++                }
++                if (lane == 0) {
++                    s_prefix  |= (chosen << shift);
++                    s_rem_mass = rem_m;
++                    s_rem_keep = rem_k;
++                }
++            }
++            __syncthreads();
++        }
++
++        tau_key = s_prefix;
++        const float tau_v = orion_w6_ordered_u32_to_f32(tau_key);
++        const float w_tau = (tau_v > -INFINITY) ? expf(tau_v - gm) : 0.0f;
++        const int32_t need_m = (w_tau > 0.0f && s_rem_mass > 0.0f) ? (int32_t) ceilf(s_rem_mass / w_tau) : 0;
++        const int32_t need_k = s_rem_keep > 0 ? s_rem_keep : 0;
++        eq_keep = max(max(need_m, need_k), 1);
++    }
++
++    if (tid == 0) {
++        s_eq_used = 0;
++    }
++    __syncthreads();
++
++    float z_surv_local = 0.0f;
++    const int64_t n_chunks = (ncols + 255) / 256;
++    for (int64_t ch = 0; ch < n_chunks; ++ch) {
++        const int64_t  col = ch * 256 + tid;
++        const bool     inb = (col < ncols);
++        const float    v   = inb ? (topk_clean_f32(rowx[col]) * pre_inv_temp) : -INFINITY;
++        const uint32_t key = topk_clean_f32_to_u32(v);
++        const bool     eq  = inb && has_top_p && (key == tau_key) && (!min_p_before || v >= min_p_thresh);
++
++        const uint32_t eq_ballot = __ballot_sync(0xFFFFFFFFu, eq);
++        if (lane == 0) {
++            s_warp_u[warp_id] = __popc(eq_ballot);
++        }
++        __syncthreads();
++
++        int32_t eq_rank = 0;
++        if (eq) {
++            int32_t prev = s_eq_used;
++            for (int w = 0; w < warp_id; ++w) {
++                prev += (int32_t) s_warp_u[w];
++            }
++            eq_rank = prev + __popc(eq_ballot & ((1u << lane) - 1u));
++        }
++        const bool pass_topp = !has_top_p || (key > tau_key) || (eq && eq_rank < eq_keep);
++        const bool pass_minp = !has_min_p || (v >= min_p_thresh);
++        if (inb && pass_topp && pass_minp && v > -INFINITY) {
++            z_surv_local += expf((v - gm) * post_inv_temp);
++        }
++        __syncthreads();
++        if (tid == 0) {
++            int32_t add = 0;
++            for (int w = 0; w < 8; ++w) {
++                add += (int32_t) s_warp_u[w];
++            }
++            s_eq_used += add;
++        }
++        __syncthreads();
++    }
++
++    z_surv_local = orion_w6_warp_reduce_sum(z_surv_local);
++    if (lane == 0) {
++        s_warp_f[warp_id] = z_surv_local;
++    }
++    __syncthreads();
++    if (warp_id == 0) {
++        float b = (lane < 8) ? s_warp_f[lane] : 0.0f;
++        b = orion_w6_warp_reduce_sum(b);
++        if (lane == 0) {
++            s_warp_f[0] = b;
++            s_eq_used   = 0;
++            s_cum_mass  = 0.0f;
++            s_chosen    = -1;
++        }
++    }
++    __syncthreads();
++
++    const float z_surv = s_warp_f[0];
++    const float u      = fminf(fmaxf(uniforms[row], 0.0f), 1.0f);
++    const float tgt    = u * z_surv;
++
++    int32_t last_surv = 0;
++    for (int64_t ch = 0; ch < n_chunks && s_chosen < 0; ++ch) {
++        const int64_t  col = ch * 256 + tid;
++        const bool     inb = (col < ncols);
++        const float    v   = inb ? (topk_clean_f32(rowx[col]) * pre_inv_temp) : -INFINITY;
++        const uint32_t key = topk_clean_f32_to_u32(v);
++        const bool     eq  = inb && has_top_p && (key == tau_key) && (!min_p_before || v >= min_p_thresh);
++
++        const uint32_t eq_ballot = __ballot_sync(0xFFFFFFFFu, eq);
++        if (lane == 0) {
++            s_warp_u[warp_id] = __popc(eq_ballot);
++        }
++        __syncthreads();
++
++        int32_t eq_rank = 0;
++        if (eq) {
++            int32_t prev = s_eq_used;
++            for (int w = 0; w < warp_id; ++w) {
++                prev += (int32_t) s_warp_u[w];
++            }
++            eq_rank = prev + __popc(eq_ballot & ((1u << lane) - 1u));
++        }
++        const bool pass_topp = !has_top_p || (key > tau_key) || (eq && eq_rank < eq_keep);
++        const bool pass_minp = !has_min_p || (v >= min_p_thresh);
++        const bool active    = inb && pass_topp && pass_minp && (v > -INFINITY);
++        const float w        = active ? expf((v - gm) * post_inv_temp) : 0.0f;
++
++        const float wp = orion_w6_warp_inc_sum(w, lane);
++        if (lane == 31) {
++            s_warp_f[warp_id] = wp;
++        }
++        __syncthreads();
++
++        float warp_base = s_cum_mass;
++        for (int w_i = 0; w_i < warp_id; ++w_i) {
++            warp_base += s_warp_f[w_i];
++        }
++        const float pref = warp_base + wp;
++        const uint32_t hit = __ballot_sync(0xFFFFFFFFu, active && (pref >= tgt));
++        if (lane == 0) {
++            s_cnt[warp_id] = (hit != 0u) ? (uint32_t) (__ffs(hit) - 1) : 256u;
++        }
++        if (active) {
++            last_surv = (int32_t) col;
++        }
++        __syncthreads();
++
++        if (tid == 0) {
++            for (int w_i = 0; w_i < 8; ++w_i) {
++                if (s_cnt[w_i] < 256u) {
++                    s_chosen = (int32_t) (ch * 256 + w_i * 32 + (int32_t) s_cnt[w_i]);
++                    break;
++                }
++            }
++            float chunk_sum = 0.0f;
++            int32_t add_eq  = 0;
++            for (int w_i = 0; w_i < 8; ++w_i) {
++                chunk_sum += s_warp_f[w_i];
++                add_eq    += (int32_t) s_warp_u[w_i];
++            }
++            s_cum_mass += chunk_sum;
++            s_eq_used  += add_eq;
++        }
++        __syncthreads();
++    }
++
++    if (tid == 0) {
++        const int32_t col_win = (s_chosen >= 0) ? s_chosen : last_surv;
++        dst[row] = (candidates != nullptr) ? candidates[col_win] : col_win;
++    }
++}
++
++static void launch_orion_w6_fused_stochastic(
++        ggml_cuda_pool & pool,
++        const float   * src,
++        const float   * uniforms,
++        const int32_t * candidates,
++        int32_t       * dst,
++        int64_t         ncols,
++        int64_t         nrows,
++        const OrionW6SamplerParams & sp,
++        cudaStream_t    stream) {
++    if (nrows <= 0) {
++        return;
++    }
++    if (ncols <= 64) {
++        orion_w6_smallk_1warp_sample_f32<<<(unsigned int) nrows, 32, 0, stream>>>(
++                src, candidates, uniforms, dst, ncols, sp);
++        return;
++    }
++    if (sp.top_k >= 1 && sp.top_k <= 64) {
++        const int k = sp.top_k;
++        int n_splits = 1;
++        if (ncols > 4096 && nrows <= 64) {
++            const int target_ctas = (nrows <= 4) ? 32 : (nrows <= 16 ? 12 : 4);
++            const int64_t min_chunk = std::max<int64_t>(2048, (int64_t) k * 4);
++            n_splits = std::max(1, std::min(target_ctas, (int) (ncols / min_chunk)));
++        }
++        ggml_cuda_pool_alloc<TopKValIdx> scratch_alloc(pool, (size_t) nrows * (size_t) n_splits * (size_t) k);
++        TopKValIdx * scratch = scratch_alloc.get();
++        const dim3 grid1((unsigned int) n_splits, (unsigned int) nrows, 1);
++        if (k <= 32) {
++            fast_warp_topk_stage1_f32<256, 1, false><<<grid1, 256, 0, stream>>>(src, scratch, ncols, k, n_splits);
++            orion_w6_topk_stage2_sample_f32<256, 1><<<(unsigned int) nrows, 256, 0, stream>>>(
++                    scratch, candidates, uniforms, dst, k, n_splits, sp);
++        } else {
++            fast_warp_topk_stage1_f32<256, 2, false><<<grid1, 256, 0, stream>>>(src, scratch, ncols, k, n_splits);
++            orion_w6_topk_stage2_sample_f32<256, 2><<<(unsigned int) nrows, 256, 0, stream>>>(
++                    scratch, candidates, uniforms, dst, k, n_splits, sp);
++        }
++        return;
++    }
++
++    // Unified Full-Vocab (top_k = 0): 3-launch CUDA-Graph-safe top-64 exact cert + exact radix fallback
++    int n_splits = 1;
++    if (ncols > 2048 && nrows <= 64) {
++        const int target_ctas = (nrows <= 4) ? 32 : (nrows <= 16 ? 12 : 4);
++        n_splits = std::max(1, std::min(target_ctas, (int) (ncols / 2048)));
++    }
++    float pre_inv_temp = 1.0f;
++    if (sp.temp > 0.0f && sp.temp != 1.0f) {
++        for (int s = 0; s < 4; ++s) {
++            const uint32_t st = (sp.order_code >> (2 * s)) & 3u;
++            if (st == ORION_W6_STAGE_TEMP) {
++                pre_inv_temp = 1.0f / sp.temp;
++                break;
++            }
++            if (st == ORION_W6_STAGE_TOP_P || st == ORION_W6_STAGE_MIN_P || st == ORION_W6_STAGE_NONE) {
++                break;
++            }
++        }
++    }
++
++    ggml_cuda_pool_alloc<TopKValIdx>       scratch_topk(pool, (size_t) nrows * (size_t) n_splits * 64u);
++    ggml_cuda_pool_alloc<OrionW6ChunkStat> scratch_stat(pool, (size_t) nrows * (size_t) n_splits);
++    ggml_cuda_pool_alloc<OrionW6ChunkStat> global_stat(pool, (size_t) nrows);
++    ggml_cuda_pool_alloc<int32_t>          done_flag(pool, (size_t) nrows);
++
++    const dim3 grid1((unsigned int) n_splits, (unsigned int) nrows, 1);
++    orion_w6_fullvocab_stage1_f32<256><<<grid1, 256, 0, stream>>>(
++            src, scratch_topk.get(), scratch_stat.get(), ncols, n_splits, pre_inv_temp);
++    orion_w6_fullvocab_stage2_cert_f32<256><<<(unsigned int) nrows, 256, 0, stream>>>(
++            scratch_topk.get(), scratch_stat.get(), candidates, uniforms, dst,
++            global_stat.get(), done_flag.get(), n_splits, sp);
++    orion_w6_fullvocab_stage3_fallback_f32<<<(unsigned int) nrows, 256, 0, stream>>>(
++            src, candidates, uniforms, global_stat.get(), done_flag.get(), dst, ncols, pre_inv_temp, sp);
++}
++#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++
+ } // namespace
+ 
+ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+@@ -940,6 +1923,33 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+ 
+     const int device = ggml_cuda_get_device();
+ 
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++    if (dst->src[1] != nullptr) {
++        int32_t magic = 0;
++        std::memcpy(&magic, dst->op_params, sizeof(int32_t));
++        const int cc = ggml_cuda_info().devices[device].cc;
++        if (!orion_w6_gpu_sampler_disabled() &&
++            magic == ORION_W6_SAMPLER_MAGIC &&
++            GGML_CUDA_CC_IS_NVIDIA(cc) &&
++            cc >= GGML_CUDA_CC_AMPERE && cc < GGML_CUDA_CC_RUBIN) {
++            GGML_ASSERT(k == 1);
++            GGML_ASSERT(dst->src[1]->type == GGML_TYPE_F32);
++            const float   * uniforms_d   = (const float *) dst->src[1]->data;
++            const int32_t * candidates_d = dst->src[2] != nullptr ? (const int32_t *) dst->src[2]->data : nullptr;
++            OrionW6SamplerParams sp{};
++            std::memcpy(&sp.top_k,          (const char *) dst->op_params + 4,  sizeof(int32_t));
++            std::memcpy(&sp.top_p,          (const char *) dst->op_params + 8,  sizeof(float));
++            std::memcpy(&sp.min_p,          (const char *) dst->op_params + 12, sizeof(float));
++            std::memcpy(&sp.temp,           (const char *) dst->op_params + 16, sizeof(float));
++            std::memcpy(&sp.min_keep_top_p, (const char *) dst->op_params + 20, sizeof(int32_t));
++            std::memcpy(&sp.min_keep_min_p, (const char *) dst->op_params + 24, sizeof(int32_t));
++            std::memcpy(&sp.order_code,     (const char *) dst->op_params + 28, sizeof(uint32_t));
++            launch_orion_w6_fused_stochastic(pool, src0_d, uniforms_d, candidates_d, dst_d, ncols, nrows, sp, stream);
++            return;
++        }
++    }
++#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++
+ #ifdef CUB_TOP_K_AVAILABLE
+     // a single row always uses DeviceTopK if available
+     const bool bitonic_short    = nrows > 1 && ncols <= GGML_CUDA_TOP_K_NCOLS_THRESHOLD_BITONIC;
+diff --git a/ggml/src/ggml-cuda/softmax.cu b/ggml/src/ggml-cuda/softmax.cu
+index b9182af..f1aa711 100644
+--- a/ggml/src/ggml-cuda/softmax.cu
++++ b/ggml/src/ggml-cuda/softmax.cu
+@@ -10,6 +10,7 @@
+ #endif // GGML_USE_HIP
+ 
+ #include <cstdint>
++#include <cstdlib>
+ #include <utility>
+ 
+ template <typename T>
+@@ -387,6 +388,177 @@ __launch_bounds__(8*WARP_SIZE, 1) static __global__ void soft_max_f32_paralleliz
+     }
+ }
+ 
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++// Wave-6 Patch 26: Non-cooperative 2-launch multi-block wide-row softmax (nrows in [2, 64], ncols >= 16384).
++// Parallelizes across both rows (blockIdx.y) and column chunks (blockIdx.x), 100% CUDA Graph compatible, 0 spills.
++struct alignas(8) OrionW6SoftmaxStat {
++    float max_val;
++    float sum_exp;
++};
++
++static bool orion_w6_softmax_disabled() {
++    static const bool disabled = []() {
++        const char * e = std::getenv("ORION_DISABLE_W6_GPU_SAMPLER");
++        return e != nullptr && e[0] != '\0' && e[0] != '0';
++    }();
++    return disabled;
++}
++
++__device__ __forceinline__ void orion_w6_sm_online_merge(float & m, float & z, float om, float oz) {
++    if (om > m) {
++        z = (m > -INFINITY ? z * expf(m - om) : 0.0f) + oz;
++        m = om;
++    } else if (om > -INFINITY && m > -INFINITY) {
++        z += oz * expf(om - m);
++    }
++}
++
++__device__ __forceinline__ void orion_w6_sm_warp_reduce_online(float & m, float & z) {
++#pragma unroll
++    for (int off = 16; off > 0; off >>= 1) {
++        const float om = __shfl_xor_sync(0xFFFFFFFFu, m, off);
++        const float oz = __shfl_xor_sync(0xFFFFFFFFu, z, off);
++        orion_w6_sm_online_merge(m, z, om, oz);
++    }
++}
++
++static __global__ void orion_w6_wide_softmax_p1(
++        const float        * __restrict__ x,
++        OrionW6SoftmaxStat * __restrict__ stats,
++        int64_t                           ncols,
++        float                             scale,
++        int                               nchunks) {
++    const int64_t row   = blockIdx.y;
++    const int     chunk = blockIdx.x;
++    const int     tid   = threadIdx.x;
++    const int     wid   = tid >> 5;
++    const int     lane  = tid & 31;
++
++    __shared__ float s_m[8];
++    __shared__ float s_z[8];
++
++    const int64_t chunk_sz = (ncols + nchunks - 1) / nchunks;
++    const int64_t c_beg    = (int64_t) chunk * chunk_sz;
++    const int64_t c_end    = min(ncols, c_beg + chunk_sz);
++    const float * rowx     = x + row * ncols;
++
++    float lm = -INFINITY;
++    float lz = 0.0f;
++
++    auto upd = [&](float v) {
++        if (v > -INFINITY) {
++            if (v > lm) {
++                lz = (lm > -INFINITY ? lz * __expf(lm - v) : 0.0f) + 1.0f;
++                lm = v;
++            } else {
++                lz += __expf(v - lm);
++            }
++        }
++    };
++
++    if ((((uintptr_t) (rowx + c_beg)) & 15u) == 0u && ((c_end - c_beg) >= 4)) {
++        const int64_t  len4 = (c_end - c_beg) >> 2;
++        const float4 * p4   = reinterpret_cast<const float4 *>(rowx + c_beg);
++        for (int64_t i = tid; i < len4; i += 256) {
++            const float4 f = p4[i];
++            upd(f.x * scale);
++            upd(f.y * scale);
++            upd(f.z * scale);
++            upd(f.w * scale);
++        }
++        const int64_t tail = c_beg + (len4 << 2);
++        for (int64_t col = tail + tid; col < c_end; col += 256) {
++            upd(rowx[col] * scale);
++        }
++    } else {
++        for (int64_t col = c_beg + tid; col < c_end; col += 256) {
++            upd(rowx[col] * scale);
++        }
++    }
++
++    orion_w6_sm_warp_reduce_online(lm, lz);
++    if (lane == 0) {
++        s_m[wid] = lm;
++        s_z[wid] = lz;
++    }
++    __syncthreads();
++    if (wid == 0) {
++        float bm = (lane < 8) ? s_m[lane] : -INFINITY;
++        float bz = (lane < 8) ? s_z[lane] : 0.0f;
++        orion_w6_sm_warp_reduce_online(bm, bz);
++        if (lane == 0) {
++            stats[row * nchunks + chunk] = { bm, bz };
++        }
++    }
++}
++
++static __global__ void orion_w6_wide_softmax_p2(
++        const float              * __restrict__ x,
++        const OrionW6SoftmaxStat * __restrict__ stats,
++        float                    * __restrict__ dst,
++        int64_t                                 ncols,
++        float                                   scale,
++        int                                     nchunks) {
++    const int64_t row   = blockIdx.y;
++    const int     chunk = blockIdx.x;
++    const int     tid   = threadIdx.x;
++    const int     wid   = tid >> 5;
++    const int     lane  = tid & 31;
++
++    __shared__ float s_gm;
++    __shared__ float s_inv_z;
++
++    if (wid == 0) {
++        float gm = -INFINITY;
++        float gz = 0.0f;
++        for (int c = lane; c < nchunks; c += 32) {
++            const OrionW6SoftmaxStat cs = stats[row * nchunks + c];
++            orion_w6_sm_online_merge(gm, gz, cs.max_val, cs.sum_exp);
++        }
++        orion_w6_sm_warp_reduce_online(gm, gz);
++        if (lane == 0) {
++            s_gm    = gm;
++            s_inv_z = (gz > 0.0f) ? (1.0f / gz) : 0.0f;
++        }
++    }
++    __syncthreads();
++
++    const float   gm       = s_gm;
++    const float   inv_z    = s_inv_z;
++    const int64_t chunk_sz = (ncols + nchunks - 1) / nchunks;
++    const int64_t c_beg    = (int64_t) chunk * chunk_sz;
++    const int64_t c_end    = min(ncols, c_beg + chunk_sz);
++    const float * rowx     = x + row * ncols;
++    float       * rowd     = dst + row * ncols;
++
++    const bool aligned = ((((uintptr_t) (rowx + c_beg)) & 15u) == 0u) &&
++                         ((((uintptr_t) (rowd + c_beg)) & 15u) == 0u) &&
++                         ((c_end - c_beg) >= 4);
++    if (aligned) {
++        const int64_t  len4 = (c_end - c_beg) >> 2;
++        const float4 * p4   = reinterpret_cast<const float4 *>(rowx + c_beg);
++        float4       * d4   = reinterpret_cast<float4 *>(rowd + c_beg);
++        for (int64_t i = tid; i < len4; i += 256) {
++            const float4 f = p4[i];
++            float4 o;
++            o.x = __expf(f.x * scale - gm) * inv_z;
++            o.y = __expf(f.y * scale - gm) * inv_z;
++            o.z = __expf(f.z * scale - gm) * inv_z;
++            o.w = __expf(f.w * scale - gm) * inv_z;
++            d4[i] = o;
++        }
++        const int64_t tail = c_beg + (len4 << 2);
++        for (int64_t col = tail + tid; col < c_end; col += 256) {
++            rowd[col] = __expf(rowx[col] * scale - gm) * inv_z;
++        }
++    } else {
++        for (int64_t col = c_beg + tid; col < c_end; col += 256) {
++            rowd[col] = __expf(rowx[col] * scale - gm) * inv_z;
++        }
++    }
++}
++#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++
+ template <typename T>
+ static void soft_max_f32_cuda(const float *                                x,
+                               const T *                                    mask,
+@@ -412,6 +584,29 @@ static void soft_max_f32_cuda(const float *                                x,
+     if (nbytes_shared <= smpbo) {
+         launch_soft_max_kernels<32, 64, 128, 256, 512, 1024, 2048, 4096>(x, mask, sinks, dst, params, stream, block_dims, block_nums, nbytes_shared);
+     } else {
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++        const int     cc    = ggml_cuda_info().devices[id].cc;
++        const int64_t nrows = params.ne01 * params.ne02 * params.ne03;
++        if (!orion_w6_softmax_disabled() &&
++            GGML_CUDA_CC_IS_NVIDIA(cc) &&
++            cc >= GGML_CUDA_CC_AMPERE && cc < GGML_CUDA_CC_RUBIN &&
++            mask == nullptr && sinks == nullptr && params.max_bias == 0.0f &&
++            ncols_x >= 16384 &&
++            ((nrows >= 2 && nrows <= 64) || (nrows == 1 && params.scale != 1.0f))) {
++            int nchunks = (nrows <= 2) ? 64 : (nrows <= 8 ? 32 : (nrows <= 16 ? 16 : 8));
++            const int max_chunks = (int) (ncols_x / 512);
++            if (nchunks > max_chunks) {
++                nchunks = max_chunks;
++            }
++            if (nchunks >= 2) {
++                ggml_cuda_pool_alloc<OrionW6SoftmaxStat> stats_alloc(ctx.pool(), (size_t) nrows * (size_t) nchunks);
++                const dim3 grid((unsigned int) nchunks, (unsigned int) nrows, 1);
++                orion_w6_wide_softmax_p1<<<grid, 256, 0, stream>>>(x, stats_alloc.get(), ncols_x, params.scale, nchunks);
++                orion_w6_wide_softmax_p2<<<grid, 256, 0, stream>>>(x, stats_alloc.get(), dst, ncols_x, params.scale, nchunks);
++                return;
++            }
++        }
++#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+         // Parallelize across SMs for top-p/dist-sampling
+         // The heuristic for parallelizing rows across SMs vs parallelizing single row & looping over all rows was done on the basis of a B6000 GPU and
+         // Can be adapted further for lower-SM-count GPUs, though keeping data in registers should be implemented first as that is the optimal solution.
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 59fe2f4..b832b21 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -19360,6 +19360,26 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+         case GGML_OP_SUM:
+             return ggml_is_contiguously_allocated(op->src[0]);
+         case GGML_OP_TOP_K:
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++            if (op->src[1] != nullptr) {
++                static const bool disable_w6 = []() {
++                    const char * e = std::getenv("ORION_DISABLE_W6_GPU_SAMPLER");
++                    return e != nullptr && e[0] != '\0' && e[0] != '0';
++                }();
++                const int cc = ggml_cuda_info().devices[dev_ctx->device].cc;
++                int32_t magic = 0;
++                memcpy(&magic, op->op_params, sizeof(int32_t));
++                return !disable_w6 &&
++                       GGML_CUDA_CC_IS_NVIDIA(cc) &&
++                       cc >= GGML_CUDA_CC_AMPERE && cc < GGML_CUDA_CC_RUBIN &&
++                       magic == 0x5736534D &&
++                       op->type == GGML_TYPE_I32 && op->ne[0] == 1 &&
++                       op->src[0] != nullptr && op->src[0]->type == GGML_TYPE_F32 &&
++                       op->src[0]->ne[0] <= INT_MAX && ggml_is_contiguous(op->src[0]) &&
++                       op->src[1]->type == GGML_TYPE_F32 &&
++                       (op->src[2] == nullptr || op->src[2]->type == GGML_TYPE_I32);
++            }
++#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+             return op->src[0]->ne[0] <= INT_MAX;
+         case GGML_OP_ARGSORT:
+ #ifndef GGML_CUDA_USE_CUB
+diff --git a/src/llama-sampler.h b/src/llama-sampler.h
+index 938be23..6291440 100644
+--- a/src/llama-sampler.h
++++ b/src/llama-sampler.h
+@@ -37,11 +37,23 @@ struct llama_sampler_chain {
+     bool                       init_res                   = false;
+     ggml_backend_buffer_type_t init_buft                  = nullptr;
+     uint32_t                   init_n_outputs_max_per_seq = 0;
++
++    // Wave-6 Patch 26: fused 1-warp GPU stochastic sampling tail metadata (graph-local)
++    bool     w6_fused_stochastic = false;
++    size_t   w6_fused_tail_start = 0;
++    int32_t  w6_top_k            = 0;
++    float    w6_top_p            = 1.0f;
++    float    w6_min_p            = 0.0f;
++    float    w6_temp             = 1.0f;
++    int32_t  w6_min_keep_top_p   = 1;
++    int32_t  w6_min_keep_min_p   = 1;
++    uint32_t w6_order_code       = 0;
+ };
+ 
+ uint32_t llama_sampler_backend_n_nodes(const llama_sampler * sampler);
+ void llama_sampler_backend_begin(llama_sampler * sampler);
+ bool llama_sampler_is_backend_pure_argmax(const llama_sampler * sampler);
++bool llama_sampler_is_backend_w6_fused_stochastic(const llama_sampler * sampler);
+ 
+ struct llama_sampler * llama_sampler_init_dry_testing(
+         float   dry_multiplier,
+diff --git a/src/llama-sampler.cpp b/src/llama-sampler.cpp
+index c42f5d7..7d5c107 100644
+--- a/src/llama-sampler.cpp
++++ b/src/llama-sampler.cpp
+@@ -732,6 +732,15 @@ static void llama_sampler_chain_free(struct llama_sampler * smpl) {
+ }
+ 
+ static int32_t llama_sampler_top_k_get_k(const struct llama_sampler * smpl);
++static bool    llama_sampler_w6_try_init_fused_tail(
++        llama_sampler_chain        * chain,
++        ggml_backend_buffer_type_t   buft,
++        uint32_t                     n_outputs_max_per_seq);
++static void    llama_sampler_w6_fused_tail_apply(
++        llama_sampler_chain        * chain,
++        struct ggml_context        * ctx,
++        struct ggml_cgraph         * gf,
++        struct llama_sampler_data  * data);
+ 
+ static bool llama_sampler_chain_backend_init(
+         struct llama_sampler       * smpl,
+@@ -750,12 +759,21 @@ static bool llama_sampler_chain_backend_init(
+     chain->init_buft                  = buft;
+     chain->init_n_outputs_max_per_seq = n_outputs_max_per_seq;
+     chain->init_res                   = false;
++    chain->w6_fused_stochastic        = false;
++
++    if (llama_sampler_w6_try_init_fused_tail(chain, buft, n_outputs_max_per_seq)) {
++        auto probe = llama_sampler_backend_probe_graph(smpl, 128*1024, GGML_DEFAULT_GRAPH_SIZE, false);
++        chain->n_nodes  = llama_sampler_backend_probe_n_nodes(probe);
++        chain->init_res = true;
++        return true;
++    }
+ 
+     bool res = true;
+     bool backend_prefix = true;
+     bool has_narrowed = false;
+ 
+-    for (auto & smpl : chain->samplers) {
++    for (size_t idx_s = 0; idx_s < chain->samplers.size(); ++idx_s) {
++        auto & smpl = chain->samplers[idx_s];
+         bool cur_prefix = backend_prefix;
+ 
+         // to be able to run a sampler on the backend, it has to:
+@@ -781,6 +799,16 @@ static bool llama_sampler_chain_backend_init(
+                 const int32_t tk = llama_sampler_top_k_get_k(smpl.ptr);
+                 if (tk >= 1 && tk <= 256) {
+                     has_narrowed = true;
++                    // When fused stochastic GPU tail is inactive (e.g. n_outputs_max_per_seq > 1 for
++                    // speculative rejection sampling or non-CUDA backend), stop GPU offload right
++                    // after narrowing top_k so CPU builds exact cur_p without multi-op GPU tail overhead.
++                    if (idx_s + 1 < chain->samplers.size()) {
++                        const auto * tail_last = chain->samplers.back().ptr;
++                        const char * last_name = (tail_last && tail_last->iface->name) ? tail_last->iface->name(tail_last) : "";
++                        if (std::strcmp(last_name, "greedy") != 0 && std::strcmp(last_name, "+greedy") != 0) {
++                            backend_prefix = false;
++                        }
++                    }
+                 }
+             }
+         }
+@@ -831,6 +859,17 @@ static void llama_sampler_chain_backend_apply(
+ 
+     GGML_ASSERT(chain->is_init && "llama_sampler_chain_backend_init() not called");
+ 
++    if (chain->w6_fused_stochastic) {
++        for (size_t i = 0; i < chain->w6_fused_tail_start; ++i) {
++            auto & entry = chain->samplers[i];
++            if (entry.is_backend && entry.ptr->iface->backend_apply) {
++                entry.ptr->iface->backend_apply(entry.ptr, ctx, gf, data);
++            }
++        }
++        llama_sampler_w6_fused_tail_apply(chain, ctx, gf, data);
++        return;
++    }
++
+     for (auto & smpl : chain->samplers) {
+         if (!smpl.is_backend) {
+             break;
+@@ -915,6 +954,15 @@ struct llama_sampler * llama_sampler_chain_init(struct llama_sampler_chain_param
+             /* .init_res                   = */ false,
+             /* .init_buft                  = */ nullptr,
+             /* .init_n_outputs_max_per_seq = */ 0,
++            /* .w6_fused_stochastic        = */ false,
++            /* .w6_fused_tail_start        = */ 0,
++            /* .w6_top_k                   = */ 0,
++            /* .w6_top_p                   = */ 1.0f,
++            /* .w6_min_p                   = */ 0.0f,
++            /* .w6_temp                    = */ 1.0f,
++            /* .w6_min_keep_top_p          = */ 1,
++            /* .w6_min_keep_min_p          = */ 1,
++            /* .w6_order_code              = */ 0,
+         }
+     );
+ }
+@@ -1524,6 +1572,14 @@ bool llama_sampler_is_backend_pure_argmax(const llama_sampler * sampler) {
+     return saw_greedy;
+ }
+ 
++bool llama_sampler_is_backend_w6_fused_stochastic(const llama_sampler * sampler) {
++    if (sampler == nullptr || sampler->iface != &llama_sampler_chain_i) {
++        return false;
++    }
++    const auto * chain = (const llama_sampler_chain *) sampler->ctx;
++    return chain->is_init && chain->w6_fused_stochastic && chain->w6_fused_tail_start == 0;
++}
++
+ // top-k
+ 
+ struct llama_sampler_top_k : public llama_sampler_backend {
+@@ -2500,6 +2556,238 @@ struct llama_sampler * llama_sampler_init_temp_ext(float temp, float delta, floa
+     return res;
+ }
+ 
++// Wave-6 Patch 26: Fused 1-warp GPU stochastic sampler chain matcher & emitter
++static bool llama_sampler_w6_gpu_sampler_disabled() {
++    static const bool disabled = []() {
++        const char * e = std::getenv("ORION_DISABLE_W6_GPU_SAMPLER");
++        return e != nullptr && e[0] != '\0' && e[0] != '0';
++    }();
++    return disabled;
++}
++
++static bool llama_sampler_w6_try_init_fused_tail(
++        llama_sampler_chain        * chain,
++        ggml_backend_buffer_type_t   buft,
++        uint32_t                     n_outputs_max_per_seq) {
++    if (llama_sampler_w6_gpu_sampler_disabled() || n_outputs_max_per_seq != 1 || buft == nullptr || chain->samplers.empty()) {
++        return false;
++    }
++    auto * device = ggml_backend_buft_get_device(buft);
++    if (device == nullptr || std::strncmp(ggml_backend_dev_name(device), "CUDA", 4) != 0) {
++        return false;
++    }
++    if (chain->samplers.back().ptr->iface != &llama_sampler_dist_i) {
++        return false;
++    }
++
++    const size_t n = chain->samplers.size();
++    size_t tail_start = n - 1;
++    while (tail_start > 0) {
++        const auto * p = chain->samplers[tail_start - 1].ptr;
++        if (p->iface == &llama_sampler_empty_i ||
++            p->iface == &llama_sampler_top_k_i ||
++            p->iface == &llama_sampler_top_p_i ||
++            p->iface == &llama_sampler_min_p_i ||
++            p->iface == &llama_sampler_temp_i ||
++            p->iface == &llama_sampler_temp_ext_i) {
++            --tail_start;
++        } else {
++            break;
++        }
++    }
++
++    // All prefix samplers before tail_start must be backend-supported (e.g. logit_bias, penalties)
++    for (size_t i = 0; i < tail_start; ++i) {
++        auto * p = chain->samplers[i].ptr;
++        if (p->iface->backend_init == nullptr || p->iface->backend_apply == nullptr) {
++            return false;
++        }
++        if (!llama_sampler_backend_support(p, buft)) {
++            return false;
++        }
++    }
++
++    int32_t  top_k          = 0;
++    float    top_p          = 1.0f;
++    float    min_p          = 0.0f;
++    float    temp           = 1.0f;
++    int32_t  min_keep_top_p = 1;
++    int32_t  min_keep_min_p = 1;
++    uint32_t order_code     = 0u;
++    int      order_shift    = 0;
++
++    bool saw_top_k = false;
++    bool saw_top_p = false;
++    bool saw_min_p = false;
++    bool saw_temp  = false;
++
++    constexpr uint32_t W6_STAGE_TOP_P = 1u;
++    constexpr uint32_t W6_STAGE_MIN_P = 2u;
++    constexpr uint32_t W6_STAGE_TEMP  = 3u;
++
++    for (size_t i = tail_start; i + 1 < n; ++i) {
++        const auto * p = chain->samplers[i].ptr;
++        if (p->iface == &llama_sampler_empty_i) {
++            continue;
++        } else if (p->iface == &llama_sampler_top_k_i) {
++            const auto * sctx = (const llama_sampler_top_k *) p->ctx;
++            if (saw_top_k || saw_top_p || saw_min_p || sctx->k < 1 || sctx->k > 64) {
++                return false;
++            }
++            saw_top_k = true;
++            top_k = sctx->k;
++        } else if (p->iface == &llama_sampler_top_p_i) {
++            const auto * sctx = (const llama_sampler_top_p *) p->ctx;
++            if (saw_top_p || sctx->min_keep > 64 || sctx->p >= 1.0f || order_shift >= 8) {
++                return false;
++            }
++            saw_top_p = true;
++            top_p = sctx->p;
++            min_keep_top_p = (int32_t) std::max<size_t>(1, sctx->min_keep);
++            order_code |= (W6_STAGE_TOP_P << order_shift);
++            order_shift += 2;
++        } else if (p->iface == &llama_sampler_min_p_i) {
++            const auto * sctx = (const llama_sampler_min_p *) p->ctx;
++            if (saw_min_p || sctx->min_keep > 64 || sctx->p <= 0.0f || order_shift >= 8) {
++                return false;
++            }
++            saw_min_p = true;
++            min_p = sctx->p;
++            min_keep_min_p = (int32_t) std::max<size_t>(1, sctx->min_keep);
++            order_code |= (W6_STAGE_MIN_P << order_shift);
++            order_shift += 2;
++        } else if (p->iface == &llama_sampler_temp_i) {
++            const auto * sctx = (const llama_sampler_temp *) p->ctx;
++            if (saw_temp || sctx->temp <= 0.0f || order_shift >= 8) {
++                return false;
++            }
++            saw_temp = true;
++            temp = sctx->temp;
++            order_code |= (W6_STAGE_TEMP << order_shift);
++            order_shift += 2;
++        } else if (p->iface == &llama_sampler_temp_ext_i) {
++            const auto * sctx = (const llama_sampler_temp_ext *) p->ctx;
++            if (saw_temp || sctx->delta > 0.0f || sctx->temp <= 0.0f || order_shift >= 8) {
++                return false;
++            }
++            saw_temp = true;
++            temp = sctx->temp;
++            order_code |= (W6_STAGE_TEMP << order_shift);
++            order_shift += 2;
++        } else {
++            return false;
++        }
++    }
++
++    // Probe device support for the single fused GGML_OP_TOP_K stochastic node (checks CUDA CC sm_80..120)
++    {
++        ggml_init_params gparams = {
++            /* .mem_size   = */ 8 * ggml_tensor_overhead() + ggml_graph_overhead_custom(8, false),
++            /* .mem_buffer = */ nullptr,
++            /* .no_alloc   = */ true,
++        };
++        ggml_context_ptr ctx_ptr { ggml_init(gparams) };
++        if (!ctx_ptr) {
++            return false;
++        }
++        auto * gctx = ctx_ptr.get();
++        ggml_tensor * t_logits = ggml_new_tensor_1d(gctx, GGML_TYPE_F32, 128 * 1024);
++        ggml_tensor * t_unif   = ggml_new_tensor_1d(gctx, GGML_TYPE_F32, 1);
++        ggml_tensor * t_op     = ggml_top_k(gctx, t_logits, 1);
++        t_op->src[1] = t_unif;
++        const int32_t magic = 0x5736534D;
++        std::memcpy(t_op->op_params, &magic, sizeof(int32_t));
++        if (!ggml_backend_dev_supports_op(device, t_op)) {
++            return false;
++        }
++    }
++
++    // Commit prefix + fused tail backend initialization
++    for (size_t i = 0; i < tail_start; ++i) {
++        auto & entry = chain->samplers[i];
++        const bool ok = entry.ptr->iface->backend_init(entry.ptr, buft, n_outputs_max_per_seq);
++        GGML_ASSERT(ok);
++        entry.is_backend = true;
++    }
++
++    for (size_t i = tail_start; i + 1 < n; ++i) {
++        auto & entry = chain->samplers[i];
++        auto * p = entry.ptr;
++        if (p->iface == &llama_sampler_top_k_i) {
++            ((llama_sampler_top_k *) p->ctx)->init(true);
++        } else if (p->iface == &llama_sampler_top_p_i) {
++            ((llama_sampler_top_p *) p->ctx)->init(true);
++        } else if (p->iface == &llama_sampler_min_p_i) {
++            ((llama_sampler_min_p *) p->ctx)->init(true);
++        } else if (p->iface == &llama_sampler_temp_i) {
++            ((llama_sampler_temp *) p->ctx)->init(true);
++        } else if (p->iface == &llama_sampler_temp_ext_i) {
++            ((llama_sampler_temp_ext *) p->ctx)->init(true);
++        }
++        entry.is_backend = true;
++    }
++
++    auto & dist_entry = chain->samplers.back();
++    auto * dist_ctx   = (llama_sampler_dist *) dist_entry.ptr->ctx;
++    dist_ctx->init(true);
++    dist_ctx->backend_transactional     = false;
++    dist_ctx->rng_backend               = dist_ctx->rng;
++    dist_ctx->n_backend_draws_generated = 0;
++    dist_ctx->n_backend_draws_committed = 0;
++    dist_entry.is_backend = true;
++
++    chain->w6_fused_stochastic = true;
++    chain->w6_fused_tail_start = tail_start;
++    chain->w6_top_k            = top_k;
++    chain->w6_top_p            = top_p;
++    chain->w6_min_p            = min_p;
++    chain->w6_temp             = temp;
++    chain->w6_min_keep_top_p   = min_keep_top_p;
++    chain->w6_min_keep_min_p   = min_keep_min_p;
++    chain->w6_order_code       = order_code;
++    return true;
++}
++
++static void llama_sampler_w6_fused_tail_apply(
++        llama_sampler_chain       * chain,
++        struct ggml_context       * ctx,
++        struct ggml_cgraph        * gf,
++        struct llama_sampler_data * data) {
++    GGML_UNUSED(gf);
++    auto * dist_smpl = chain->samplers.back().ptr;
++    auto * dist_ctx  = (llama_sampler_dist *) dist_smpl->ctx;
++
++    ggml_tensor * inp_uniform = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
++    ggml_format_name(inp_uniform, "w6_uniform_%zu", dist_ctx->inp_uniforms.size());
++    ggml_set_input(inp_uniform);
++    dist_ctx->inp_uniforms.push_back(inp_uniform);
++
++    struct ggml_tensor * logits = data->logits;
++    if (ggml_nrows(logits) == 1) {
++        logits = ggml_reshape_1d(ctx, logits, ggml_nelements(logits));
++    }
++
++    struct ggml_tensor * sampled = ggml_top_k(ctx, logits, 1);
++    ggml_set_name(sampled, "w6_fused_stochastic_token");
++    sampled->src[1] = inp_uniform;
++    sampled->src[2] = data->candidates;
++
++    const int32_t magic = 0x5736534D;
++    std::memcpy((char *) sampled->op_params + 0,  &magic,                 sizeof(int32_t));
++    std::memcpy((char *) sampled->op_params + 4,  &chain->w6_top_k,       sizeof(int32_t));
++    std::memcpy((char *) sampled->op_params + 8,  &chain->w6_top_p,       sizeof(float));
++    std::memcpy((char *) sampled->op_params + 12, &chain->w6_min_p,       sizeof(float));
++    std::memcpy((char *) sampled->op_params + 16, &chain->w6_temp,        sizeof(float));
++    std::memcpy((char *) sampled->op_params + 20, &chain->w6_min_keep_top_p, sizeof(int32_t));
++    std::memcpy((char *) sampled->op_params + 24, &chain->w6_min_keep_min_p, sizeof(int32_t));
++    std::memcpy((char *) sampled->op_params + 28, &chain->w6_order_code,  sizeof(uint32_t));
++
++    data->sampled    = sampled;
++    data->logits     = nullptr;
++    data->probs      = nullptr;
++    data->candidates = nullptr;
++}
++
+ // xtc
+ 
+ struct llama_sampler_xtc {
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 246f91c..2f4dad4 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -5146,6 +5146,43 @@ void llm_graph_context::build_sampling() const {
+             }
+         }
+ 
++        if (llama_sampler_is_backend_w6_fused_stochastic(sampler) && cparams.n_outputs_max_per_seq == 1) {
++            if (rows.size() == 1) {
++                ggml_tensor * logits_seq = ggml_view_1d(
++                        ctx0, res->t_logits, res->t_logits->ne[0], (size_t) rows[0] * res->t_logits->nb[1]);
++                ggml_format_name(logits_seq, "logits_seq_%d_0", seq_id);
++
++                struct llama_sampler_data data = {
++                    /* .logits     = */ logits_seq,
++                    /* .probs      = */ nullptr,
++                    /* .sampled    = */ nullptr,
++                    /* .candidates = */ nullptr,
++                };
++                sampler->iface->backend_apply(sampler, ctx0, gf, &data);
++                if (data.sampled != nullptr) {
++                    res->t_sampling_all.push_back(data.sampled);
++                    res->t_sampled[rows[0]] = data.sampled;
++                    ggml_build_forward_expand(gf, data.sampled);
++                }
++                continue;
++            } else if (rows.empty()) {
++                ggml_tensor * logits_rows = ggml_view_2d(
++                        ctx0, res->t_logits, res->t_logits->ne[0], 0, res->t_logits->nb[1], 0);
++                struct llama_sampler_data data = {
++                    /* .logits     = */ logits_rows,
++                    /* .probs      = */ nullptr,
++                    /* .sampled    = */ nullptr,
++                    /* .candidates = */ nullptr,
++                };
++                sampler->iface->backend_apply(sampler, ctx0, gf, &data);
++                if (data.sampled != nullptr) {
++                    res->t_sampling_all.push_back(data.sampled);
++                    ggml_build_forward_expand(gf, data.sampled);
++                }
++                continue;
++            }
++        }
++
+         if (logits_t == nullptr) {
+             logits_t = ggml_pad(ctx0, res->t_logits, 0, 1, 0, 0);
+         }
+diff --git a/common/sampling.cpp b/common/sampling.cpp
+index 765b0e2..d834c35 100644
+--- a/common/sampling.cpp
++++ b/common/sampling.cpp
+@@ -396,7 +396,12 @@ struct common_sampler * common_sampler_init(
+ 
+     bool is_greedy_fast_chain = false;
+     bool is_topk_prefix_chain = false;
++    bool is_w6_gpu_stochastic_chain = false;
+     const int32_t n_vocab_model = vocab ? llama_vocab_n_tokens(vocab) : 0;
++    static const bool disable_w6_gpu_sampler = []() {
++        const char * e = std::getenv("ORION_DISABLE_W6_GPU_SAMPLER");
++        return e != nullptr && e[0] != '\0' && e[0] != '0';
++    }();
+ 
+     if (params.mirostat == 0) {
+         const bool has_adaptive_p = std::find(params.samplers.begin(), params.samplers.end(), COMMON_SAMPLER_TYPE_ADAPTIVE_P) != params.samplers.end();
+@@ -445,6 +450,32 @@ struct common_sampler * common_sampler_init(
+         }
+         is_topk_prefix_chain = can_topk_prefix;
+ 
++        if (!disable_w6_gpu_sampler && !greedy_chain && params.backend_sampling &&
++            !grmr && !rbudget && !has_adaptive_p &&
++            params.n_probs == 0 && params.dynatemp_range <= 0.0f &&
++            params.top_k <= 64 && params.min_keep <= 64) {
++            bool all_gpu_stochastic = true;
++            bool saw_trunc_before_topk = false;
++            for (const auto & cnstr : params.samplers) {
++                if ((cnstr == COMMON_SAMPLER_TYPE_DRY && params.dry_multiplier > 0.0f) ||
++                    (cnstr == COMMON_SAMPLER_TYPE_TOP_N_SIGMA && params.top_n_sigma >= 0.0f) ||
++                    (cnstr == COMMON_SAMPLER_TYPE_TYPICAL_P && params.typ_p < 1.0f) ||
++                    (cnstr == COMMON_SAMPLER_TYPE_XTC && params.xtc_probability > 0.0f && params.xtc_threshold <= 0.5f) ||
++                    cnstr == COMMON_SAMPLER_TYPE_INFILL) {
++                    all_gpu_stochastic = false;
++                    break;
++                }
++                if ((cnstr == COMMON_SAMPLER_TYPE_TOP_P && params.top_p < 1.0f) ||
++                    (cnstr == COMMON_SAMPLER_TYPE_MIN_P && params.min_p > 0.0f)) {
++                    saw_trunc_before_topk = true;
++                } else if (cnstr == COMMON_SAMPLER_TYPE_TOP_K && params.top_k >= 1 && saw_trunc_before_topk) {
++                    all_gpu_stochastic = false;
++                    break;
++                }
++            }
++            is_w6_gpu_stochastic_chain = all_gpu_stochastic;
++        }
++
+         bool use_adaptive_p = false; // see below
+         bool inserted_cpu_tail = false;
+ 
+@@ -467,7 +498,7 @@ struct common_sampler * common_sampler_init(
+                         break; // top_k(k>=1) and k<=0 preserve exact argmax when after mutators
+                     }
+                     samplers.push_back(llama_sampler_init_top_k(params.top_k));
+-                    if (can_topk_prefix && !inserted_cpu_tail) {
++                    if (can_topk_prefix && !is_w6_gpu_stochastic_chain && !inserted_cpu_tail) {
+                         // Narrow <= 256 candidates on GPU (<= 2 KB D2H), then execute top_p/min_p/temp/dist on CPU.
+                         samplers.push_back(llama_sampler_init(&common_sampler_cpu_tail_i, nullptr));
+                         inserted_cpu_tail = true;
+@@ -566,7 +597,7 @@ struct common_sampler * common_sampler_init(
+         params.backend_sampling = false;
+     }
+ 
+-    if (params.backend_sampling && !is_greedy_fast_chain && !is_topk_prefix_chain && n_vocab_model > 256) {
++    if (params.backend_sampling && !is_greedy_fast_chain && !is_topk_prefix_chain && !is_w6_gpu_stochastic_chain && n_vocab_model > 256) {
+         // Avoid copying multi-megabyte full-vocab logits/probs/candidates when not narrowed on GPU.
+         params.backend_sampling = false;
+     }
+diff --git a/common/speculative.h b/common/speculative.h
+index 46351b8..850f4f3 100644
+--- a/common/speculative.h
++++ b/common/speculative.h
+@@ -83,6 +83,11 @@ struct common_speculative_draft_params {
+     // remaining target context budget (-1 if unbounded), and optional tree draft container
+     int32_t                        n_max_ctx   = -1;
+     struct common_speculative_tree * result_tree = nullptr;
++
++    // Wave-6 Patch 26: optional target support truncation params for lossless T > 0 draft alignment
++    int32_t top_k = 0;
++    float   top_p = 1.0f;
++    float   min_p = 0.0f;
+ };
+ 
+ // Track 7B.1: O(N) Suffix Automaton for multi-turn PLD+ draft lookup
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index 56b898a..2a51f3d 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -162,15 +162,28 @@ struct orion_dft_backend_samplers {
+     }
+ };
+ 
+-// Rebuild seq_id's draft sampler at the target's temperature: rejection weighs q against p, so
+-// both have to sample alike. Only temp and seed carry over; the draft keeps its own top_k.
++// Rebuild seq_id's draft sampler at the target's temperature and support truncation:
++// rejection weighs q against p, so aligning draft truncation (top_k <= 64, top_p, min_p)
++// strictly reduces TV(p, q) and eliminates out-of-support rejections with 0% quality loss.
+ static void spec_retune(
+         std::vector<common_sampler_ptr> & smpls,
+         std::vector<common_params_sampling> & cfg,
+         const llama_model * model,
+         llama_seq_id seq_id,
+         float temp,
+-        uint32_t seed) {
++        uint32_t seed,
++        int32_t tgt_top_k = 0,
++        float   tgt_top_p = 1.0f,
++        float   tgt_min_p = 0.0f) {
++    static const bool disable_w6 = []() {
++        const char * e = std::getenv("ORION_DISABLE_W6_GPU_SAMPLER");
++        return e != nullptr && e[0] != '\0' && e[0] != '0';
++    }();
++
++    const int32_t eff_top_k = (!disable_w6 && tgt_top_k >= 1 && tgt_top_k <= 64) ? tgt_top_k : 10;
++    const float   eff_top_p = (!disable_w6 && tgt_top_p > 0.0f && tgt_top_p < 1.0f) ? tgt_top_p : 1.0f;
++    const float   eff_min_p = (!disable_w6 && tgt_min_p > 0.0f && tgt_min_p < 1.0f) ? tgt_min_p : 0.0f;
++
+     if (cfg.size() != smpls.size()) {
+         const size_t n_old = cfg.size();
+         cfg.resize(smpls.size());
+@@ -183,20 +196,33 @@ static void spec_retune(
+ 
+     auto & cur = cfg[seq_id];
+ 
+-    if (cur.temp == temp && cur.seed == seed) {
++    if (cur.temp == temp && cur.seed == seed &&
++        cur.top_k == eff_top_k && cur.top_p == eff_top_p && cur.min_p == eff_min_p) {
+         return;
+     }
+ 
+-    cur.temp = temp;
+-    cur.seed = seed;
++    cur.temp  = temp;
++    cur.seed  = seed;
++    cur.top_k = eff_top_k;
++    cur.top_p = eff_top_p;
++    cur.min_p = eff_min_p;
+ 
+     common_params_sampling sparams;
+     sparams.no_perf  = false;
+-    sparams.top_k    = 10;
++    sparams.top_k    = cur.top_k;
++    sparams.top_p    = cur.top_p;
++    sparams.min_p    = cur.min_p;
+     sparams.temp     = cur.temp;
+     // must be explicit, the default reseeds at random; mixed so it differs from the target's
+     sparams.seed     = cur.seed == LLAMA_DEFAULT_SEED ? cur.seed : cur.seed ^ 0x85ebca6bu;
+-    sparams.samplers = { COMMON_SAMPLER_TYPE_TOP_K, COMMON_SAMPLER_TYPE_TEMPERATURE };
++    sparams.samplers = { COMMON_SAMPLER_TYPE_TOP_K };
++    if (eff_top_p < 1.0f) {
++        sparams.samplers.push_back(COMMON_SAMPLER_TYPE_TOP_P);
++    }
++    if (eff_min_p > 0.0f) {
++        sparams.samplers.push_back(COMMON_SAMPLER_TYPE_MIN_P);
++    }
++    sparams.samplers.push_back(COMMON_SAMPLER_TYPE_TEMPERATURE);
+ 
+     smpls[seq_id].reset(common_sampler_init(model, sparams));
+ }
+@@ -3034,7 +3060,7 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
+ 
+             // result_q is only set when the caller wants rejection, so it also gates the retune
+             if (dp.result_q) {
+-                spec_retune(smpls, smpls_cfg, llama_get_model(ctx_dft), seq_id, dp.temp, dp.seed);
++                spec_retune(smpls, smpls_cfg, llama_get_model(ctx_dft), seq_id, dp.temp, dp.seed, dp.top_k, dp.top_p, dp.min_p);
+             }
+ 
+             // a reset reseeds the chain, which breaks probabilistic drafting
+@@ -6869,7 +6895,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+             }
+             backend_samplers.select_for_seq(seq_id, !use_prob);
+             if (use_prob) {
+-                spec_retune(smpls, smpls_cfg, llama_get_model(ctx_dft), seq_id, dp.temp, dp.seed);
++                spec_retune(smpls, smpls_cfg, llama_get_model(ctx_dft), seq_id, dp.temp, dp.seed, dp.top_k, dp.top_p, dp.min_p);
+                 if (dp.seed != LLAMA_DEFAULT_SEED) {
+                     tree_rngs[seq_id].seed(dp.seed ^ (uint32_t) dp.pos0);
+                 }
+@@ -7131,7 +7157,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+ 
+             // result_q is only set when the caller wants rejection, so it also gates the retune
+             if (dp.result_q) {
+-                spec_retune(smpls, smpls_cfg, llama_get_model(ctx_dft), seq_id, dp.temp, dp.seed);
++                spec_retune(smpls, smpls_cfg, llama_get_model(ctx_dft), seq_id, dp.temp, dp.seed, dp.top_k, dp.top_p, dp.min_p);
+             }
+ 
+             // a reset reseeds the chain, which breaks probabilistic drafting
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 19fad98..71605ba 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -4449,6 +4449,12 @@ private:
+                         }
+ 
+                         prepare_slot_spec_draft(slot, n_draft_max, prompt_ptr);
++                        {
++                            auto & dp_w6 = common_speculative_get_draft_params(spec.get(), slot.id);
++                            dp_w6.top_k = slot.task->params.sampling.top_k;
++                            dp_w6.top_p = slot.task->params.sampling.top_p;
++                            dp_w6.min_p = slot.task->params.sampling.min_p;
++                        }
+ 
+                         drafting.push_back(&slot);
+                     }
+@@ -5763,6 +5769,12 @@ private:
+                     slot.spec_draft_q.clear();
+                     const llama_tokens * prompt_ptr = &slot.prompt.tokens.get_tokens();
+                     prepare_slot_spec_draft(slot, n_draft_max, prompt_ptr);
++                    {
++                        auto & dp_w6 = common_speculative_get_draft_params(spec.get(), slot.id);
++                        dp_w6.top_k = slot.task->params.sampling.top_k;
++                        dp_w6.top_p = slot.task->params.sampling.top_p;
++                        dp_w6.min_p = slot.task->params.sampling.min_p;
++                    }
+                     if (ctx_dft && !common_speculative_w14_lora_draft_disabled() && !params_base.speculative.draft.lora_adapters.empty()) {
+                         common_set_adapter_lora(ctx_dft, slot.lora_draft);
+                     }
