@@ -128,6 +128,7 @@ class TestStrixHaloKit(unittest.TestCase):
             self.assertEqual(by_id["drm_sysfs_uma"]["status"], "WARN")
             self.assertEqual(by_id["rocm_hip"]["status"], "WARN")
 
+    @unittest.skipIf(os.name == "nt", "Linux sysfs RAPL path with colon")
     def test_power_sampler_rapl_fallback(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             sys_root = Path(td) / "sys"
@@ -335,21 +336,22 @@ class TestStrixHaloKit(unittest.TestCase):
         payload = json.loads(proc.stdout)
         self.assertEqual(payload["status"], "PASS")
 
-        sh_path = REPO_ROOT / "kits/strix_halo/run_strix_halo_day1.sh"
-        self.assertTrue(os.access(sh_path, os.X_OK), "run_strix_halo_day1.sh must be executable")
-        syntax = subprocess.run(["bash", "-n", str(sh_path)], capture_output=True, text=True, check=False)
-        self.assertEqual(syntax.returncode, 0, msg=syntax.stderr)
+        if os.name != "nt":
+            sh_path = REPO_ROOT / "kits/strix_halo/run_strix_halo_day1.sh"
+            self.assertTrue(os.access(sh_path, os.X_OK), "run_strix_halo_day1.sh must be executable")
+            syntax = subprocess.run(["bash", "-n", str(sh_path)], capture_output=True, text=True, check=False)
+            self.assertEqual(syntax.returncode, 0, msg=syntax.stderr)
 
-        dry = subprocess.run(
-            [str(sh_path), "--dry-run", "--model", "Qwen3.6-35B.gguf"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        self.assertEqual(dry.returncode, 0, msg=dry.stderr)
-        self.assertIn("--doctor", dry.stdout)
-        self.assertIn("--bench", dry.stdout)
-        self.assertIn("--compare-chart", dry.stdout)
+            dry = subprocess.run(
+                [str(sh_path), "--dry-run", "--model", "Qwen3.6-35B.gguf"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(dry.returncode, 0, msg=dry.stderr)
+            self.assertIn("--doctor", dry.stdout)
+            self.assertIn("--bench", dry.stdout)
+            self.assertIn("--compare-chart", dry.stdout)
 
         host_path_re = re.compile(r"/" + r"home/[A-Za-z0-9._-]+")
         for rel in (

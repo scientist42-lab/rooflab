@@ -252,12 +252,12 @@ def _execute_single_request(
     require_probs_field: bool,
 ) -> dict[str, Any]:
     client = _KeepAliveClient(scheme, host, port, timeout_s)
-    t0 = time.monotonic()
+    t0 = time.perf_counter()
     try:
         body_bytes = json.dumps(payload, allow_nan=False).encode("utf-8")
         _conn, resp = client.request_and_getresponse("POST", path, body=body_bytes, headers=headers)
         raw = resp.read(2 * 1024 * 1024)
-        elapsed_ms = (time.monotonic() - t0) * 1000.0
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
         if resp.status != 200:
             snippet = raw.decode("utf-8", errors="replace")[:200]
             return {
@@ -276,7 +276,7 @@ def _execute_single_request(
             **meta,
         }
     except Exception as exc:
-        elapsed_ms = (time.monotonic() - t0) * 1000.0
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
         return {
             "ok": False,
             "status": 0,
@@ -329,12 +329,12 @@ def run_contract_smoke(
         headers["Authorization"] = f"Bearer {api_key}"
 
     run_cases = list(cases) if cases is not None else build_contract_cases(full_matrix=full_matrix)
-    t_suite0 = time.monotonic()
+    t_suite0 = time.perf_counter()
     results: list[dict[str, Any]] = []
 
     for case in run_cases:
         n_par = max(1, int(case.np))
-        t_case0 = time.monotonic()
+        t_case0 = time.perf_counter()
         if n_par == 1:
             payload = _build_request_payload(
                 case,
@@ -387,7 +387,7 @@ def run_contract_smoke(
                 ]
                 slot_res = [f.result() for f in futs]
 
-        case_ms = (time.monotonic() - t_case0) * 1000.0
+        case_ms = (time.perf_counter() - t_case0) * 1000.0
         case_ok = all(bool(r.get("ok")) for r in slot_res)
         first_err = next((r.get("error") for r in slot_res if not r.get("ok")), None)
         results.append(
@@ -402,7 +402,7 @@ def run_contract_smoke(
             }
         )
 
-    total_elapsed_s = time.monotonic() - t_suite0
+    total_elapsed_s = time.perf_counter() - t_suite0
     coverage = {
         key: all(
             any((r.get(key) == val and r.get("passed")) for r in results)
