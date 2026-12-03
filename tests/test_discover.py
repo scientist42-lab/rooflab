@@ -435,12 +435,13 @@ class TestDiscoverFiveLayerAndFeedbackLoop(unittest.TestCase):
         self.assertEqual(parsed["target"]["arch"], "sm_86")
         self.assertIn("nogo_feedback_loop", parsed)
 
-        script_path = repo_root / "scripts" / "benchmark_your_gpu.sh"
-        syn = subprocess.run(["bash", "-n", str(script_path)], capture_output=True, text=True, check=False)
-        self.assertEqual(syn.returncode, 0, msg=syn.stderr)
-        hlp = subprocess.run(["bash", str(script_path), "--help"], capture_output=True, text=True, check=False)
-        self.assertEqual(hlp.returncode, 0, msg=hlp.stderr)
-        self.assertIn("--no-discover", hlp.stdout)
+        if os.name != "nt":
+            script_path = repo_root / "scripts" / "benchmark_your_gpu.sh"
+            syn = subprocess.run(["bash", "-n", str(script_path)], capture_output=True, text=True, check=False)
+            self.assertEqual(syn.returncode, 0, msg=syn.stderr)
+            hlp = subprocess.run(["bash", str(script_path), "--help"], capture_output=True, text=True, check=False)
+            self.assertEqual(hlp.returncode, 0, msg=hlp.stderr)
+            self.assertIn("--no-discover", hlp.stdout)
 
     def test_ozaki_fp64_crt_reference_cu_gen_parse_mock_run_and_cli(self) -> None:
         from unittest.mock import patch

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Workstation Orion Wave 5 - Universal BF16 9-Pillar Multi-Domain imatrix & KLD Verification Pipeline.
+rooflab - Universal BF16 9-Pillar Multi-Domain imatrix & KLD Verification Pipeline.
 
 Hardware-independent quality pipeline built for 96 GB Blackwell G4 (sm_120), 80 GB H100 (sm_90),
 A100 (sm_80), and L4 (sm_89) Colab runtimes. Produces portable, hardware-agnostic GGUF v3
@@ -25,7 +25,7 @@ Pipeline Stages:
   Stage 1: Binary Discovery / Native CUDA Build (llama-imatrix, llama-quantize, llama-perplexity):
            Auto-discovers matching sm_120/sm_90/sm_80/sm_89 CT-1 binary caches (including
            orion_colab_bin_w5_native.tar.gz) or builds ONLY the 3 tools cleanly from
-           llama.cpp @ e300919 (+ optional Orion patches).
+           llama.cpp @ e300919 (+ optional rooflab patches).
   Stage 2: Weighted 9-Pillar Calibration Corpus & Disjoint Held-Out KLD Eval Assembly:
            - Deficit-scheduled interleaving preserves the exact 9-pillar 100% ratio even on
              partial chunk runs.
@@ -82,7 +82,6 @@ import json
 import math
 import os
 import re
-import resource
 import shutil
 import stat
 import struct
@@ -95,6 +94,12 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
+try:
+    import resource as _resource
+except ImportError:
+    _resource = None
+resource: Any = _resource
+
 
 # ---------------------------------------------------------------------------
 # 1. Core-Dump Hygiene, Constants & Model Catalog
@@ -103,6 +108,8 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 def enforce_no_core_dumps() -> None:
     """Enforce RLIMIT_CORE=0 for this process and all inherited subprocesses."""
+    if resource is None:
+        return
     try:
         resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     except (ValueError, OSError):
@@ -371,7 +378,7 @@ DEFAULT_KLD_SPLITS: Tuple[str, ...] = (
     "long_ctx_rag",
 )
 
-# Exact excerpts from Workstation Orion P52 domain_bench.py & A/B evaluation prompts.
+# Exact excerpts from ThinkPad P52 domain_bench.py & A/B evaluation prompts.
 # Any calibration or KLD eval segment sharing an 8-word shingle with these is rejected.
 P52_EVAL_SENTINEL_TEXTS: Tuple[str, ...] = (
     "Refactor this C++ helper to add an explicit null-pointer guard and keep the exact signature: "
@@ -2085,8 +2092,9 @@ def run_self_test() -> int:
     print("Running job_w5_universal_bf16_imatrix.py --self-test (pure CPU, offline, 9-pillar mix)...")
 
     # Test 1: RLIMIT_CORE=0, 5-model catalog & locked 9-pillar 100% weights
-    soft_core, _ = resource.getrlimit(resource.RLIMIT_CORE)
-    assert soft_core == 0, f"Expected RLIMIT_CORE soft=0, got {soft_core}"
+    if resource is not None:
+        soft_core, _ = resource.getrlimit(resource.RLIMIT_CORE)
+        assert soft_core == 0, f"Expected RLIMIT_CORE soft=0, got {soft_core}"
     assert set(MODEL_CATALOG.keys()) == {"lfm3", "gemma4-e2b", "gemma4-26b", "qwen36-35b", "inkling2"}
     assert len(CALIB_DOMAIN_WEIGHTS) == 9 and sum(CALIB_DOMAIN_WEIGHTS.values()) == 100
     assert CALIB_DOMAIN_WEIGHTS["de_prose"] + CALIB_DOMAIN_WEIGHTS["de_legal_fin"] == 22
@@ -2322,7 +2330,7 @@ def run_self_test() -> int:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    ap = argparse.ArgumentParser(description="Orion Wave-5 Universal BF16 9-Pillar imatrix & KLD Gate")
+    ap = argparse.ArgumentParser(description="Universal BF16 9-Pillar imatrix & KLD Gate")
     ap.add_argument("--self-test", action="store_true", help="Run pure-CPU offline self-tests and exit")
     args = ap.parse_args(argv)
     if args.self_test:

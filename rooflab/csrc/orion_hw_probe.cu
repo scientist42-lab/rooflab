@@ -1,4 +1,4 @@
-// Workstation Orion Layer 0 v2: Portable Silicon System Identification Micro-Probe
+// rooflab Layer 0 v2: Portable Silicon System Identification Micro-Probe
 //
 // Self-contained C++17 / CUDA micro-probe (schema_version "2.0.0") measuring:
 //   Env Hygiene : runtime sysctls (perf_event_paranoid, sched_schedstats, nmi_watchdog,
@@ -66,11 +66,24 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <sched.h>
+#include <unistd.h>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <malloc.h>
+#include <windows.h>
+#else
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
-#include <unistd.h>
+#endif
+
+#ifdef __APPLE__
+#include <mach/mach.h>
+#endif
 
 #ifdef __linux__
 #include <linux/perf_event.h>
@@ -93,6 +106,7 @@ volatile uint64_t g_sink_u64 = 0;
 volatile double g_sink_f64 = 0.0;
 
 void enforce_no_core_dumps() {
+#ifndef _WIN32
     struct rlimit rl;
     rl.rlim_cur = 0;
     rl.rlim_max = 0;
@@ -102,6 +116,7 @@ void enforce_no_core_dumps() {
             (void)setrlimit(RLIMIT_CORE, &rl);
         }
     }
+#endif
 }
 
 uint64_t xorshift64(uint64_t & s) {
@@ -112,6 +127,7 @@ uint64_t xorshift64(uint64_t & s) {
 }
 
 uint64_t read_monotonic_raw_ns() {
+#ifndef _WIN32
     struct timespec ts;
 #ifdef CLOCK_MONOTONIC_RAW
     if (clock_gettime(CLOCK_MONOTONIC_RAW, &ts) == 0) {
@@ -122,11 +138,16 @@ uint64_t read_monotonic_raw_ns() {
         return static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL + static_cast<uint64_t>(ts.tv_nsec);
     }
     return 0ULL;
+#else
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count()
+    );
+#endif
 }
 
 uint64_t read_thread_cputime_ns() {
+#if !defined(_WIN32) && defined(CLOCK_THREAD_CPUTIME_ID)
     struct timespec ts;
-#ifdef CLOCK_THREAD_CPUTIME_ID
     if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0) {
         return static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL + static_cast<uint64_t>(ts.tv_nsec);
     }
@@ -452,25 +473,89 @@ private:
 };
 
 void * alloc_aligned(size_t alignment, size_t size) {
+#ifdef _WIN32
+    return _aligned_malloc(size, alignment);
+#else
     void * ptr = nullptr;
     if (posix_memalign(&ptr, alignment, size) != 0) return nullptr;
     return ptr;
+#endif
+}
+
+void free_aligned(void * ptr) {
+    if (!ptr) return;
+#ifdef _WIN32
+    _aligned_free(ptr);
+#else
+    std::free(ptr);
+#endif
+}
+
+void * alloc_anon_pages(size_t bytes) {
+#ifdef _WIN32
+    return VirtualAlloc(nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+#else
+    void * ptr = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return (ptr == MAP_FAILED) ? nullptr : ptr;
+#endif
+}
+
+void free_anon_pages(void * ptr, size_t bytes) {
+    if (!ptr) return;
+#ifdef _WIN32
+    (void)bytes;
+    VirtualFree(ptr, 0, MEM_RELEASE);
+#else
+    munmap(ptr, bytes);
+#endif
 }
 
 size_t get_host_avail_ram_bytes() {
-    long pages = sysconf(_SC_AVPHYS_PAGES);
+#ifdef _WIN32
+    MEMORYSTATUSEX st;
+    st.dwLength = sizeof(st);
+    if (GlobalMemoryStatusEx(&st) && st.ullAvailPhys > 0) {
+        return static_cast<size_t>(st.ullAvailPhys);
+    }
+    return 4ULL * 1024ULL * 1024ULL * 1024ULL;
+#else
     long psize = sysconf(_SC_PAGESIZE);
+#ifdef _SC_AVPHYS_PAGES
+    long pages = sysconf(_SC_AVPHYS_PAGES);
     if (pages > 0 && psize > 0) return static_cast<size_t>(pages) * static_cast<size_t>(psize);
+#elif defined(__APPLE__)
+    mach_port_t host = mach_host_self();
+    vm_size_t page_size = 0;
+    vm_statistics64_data_t vm_stat;
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    if (host_page_size(host, &page_size) == KERN_SUCCESS &&
+        host_statistics64(host, HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&vm_stat), &count) == KERN_SUCCESS) {
+        uint64_t avail = static_cast<uint64_t>(vm_stat.free_count + vm_stat.inactive_count) * static_cast<uint64_t>(page_size);
+        if (avail > 0) return static_cast<size_t>(avail);
+    }
+#endif
+#ifdef _SC_PHYS_PAGES
     long total_pages = sysconf(_SC_PHYS_PAGES);
     if (total_pages > 0 && psize > 0) return (static_cast<size_t>(total_pages) * static_cast<size_t>(psize)) / 2;
+#endif
     return 4ULL * 1024ULL * 1024ULL * 1024ULL;
+#endif
 }
 
 size_t get_host_total_ram_bytes() {
+#ifdef _WIN32
+    MEMORYSTATUSEX st;
+    st.dwLength = sizeof(st);
+    if (GlobalMemoryStatusEx(&st) && st.ullTotalPhys > 0) {
+        return static_cast<size_t>(st.ullTotalPhys);
+    }
+    return 8ULL * 1024ULL * 1024ULL * 1024ULL;
+#else
     long pages = sysconf(_SC_PHYS_PAGES);
     long psize = sysconf(_SC_PAGESIZE);
     if (pages > 0 && psize > 0) return static_cast<size_t>(pages) * static_cast<size_t>(psize);
     return 8ULL * 1024ULL * 1024ULL * 1024ULL;
+#endif
 }
 
 void pin_current_thread(int cpu_id) {
@@ -1043,7 +1128,7 @@ CpuPmuResult run_cpu_pmu_sidecar(const EnvHygiene & env, bool skip_pmu) {
     res.status = res.supported ? "ok" : "denied_or_multiplexed";
 
     probe_tier_b_uncore(cbuf, cbytes, res);
-    std::free(cbuf);
+    free_aligned(cbuf);
 #endif
     return res;
 }
@@ -1223,8 +1308,8 @@ LoadedLatencyResult run_probe1e_loaded_latency(const EnvHygiene & env, int logic
     per_gen_bytes = std::max<size_t>(4ULL << 20, (per_gen_bytes / 4096ULL) * 4096ULL);
 
     // Allocate verified-THP chase buffer
-    void * raw_chase = mmap(nullptr, chase_bytes + huge_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (raw_chase == MAP_FAILED) {
+    void * raw_chase = alloc_anon_pages(chase_bytes + huge_sz);
+    if (raw_chase == nullptr) {
         out.reason = "mmap_failed";
         return out;
     }
@@ -1250,8 +1335,8 @@ LoadedLatencyResult run_probe1e_loaded_latency(const EnvHygiene & env, int logic
         for (size_t i = 0; i < gen_elems; ++i) p[i] = 1.0 + static_cast<double>(i & 7) * 0.01;
     }
     if (!gen_ok) {
-        for (double * p : gen_bufs) std::free(p);
-        munmap(raw_chase, chase_bytes + huge_sz);
+        for (double * p : gen_bufs) free_aligned(p);
+        free_anon_pages(raw_chase, chase_bytes + huge_sz);
         out.reason = "gen_alloc_failed";
         return out;
     }
@@ -1429,8 +1514,8 @@ LoadedLatencyResult run_probe1e_loaded_latency(const EnvHygiene & env, int logic
         out.rw21_chase_ns = rw_lat;
     }
 
-    for (double * p : gen_bufs) std::free(p);
-    munmap(raw_chase, chase_bytes + huge_sz);
+    for (double * p : gen_bufs) free_aligned(p);
+    free_anon_pages(raw_chase, chase_bytes + huge_sz);
     out.ok = true;
     return out;
 }
@@ -1456,8 +1541,8 @@ DramaRowConflictResult run_probe1f_drama(const EnvHygiene & env, size_t avail_ra
         return out;
     }
 
-    void * raw = mmap(nullptr, pool_bytes + huge_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (raw == MAP_FAILED) {
+    void * raw = alloc_anon_pages(pool_bytes + huge_sz);
+    if (raw == nullptr) {
         out.reason = "mmap_failed";
         return out;
     }
@@ -1470,7 +1555,7 @@ DramaRowConflictResult run_probe1f_drama(const EnvHygiene & env, size_t avail_ra
     out.thp_backed_pct = read_smaps_thp_backed_pct(const_cast<const uint8_t *>(buf), pool_bytes);
     out.pool_mib = pool_bytes / (1024ULL * 1024ULL);
     if (out.thp_backed_pct < 50.0) {
-        munmap(raw, pool_bytes + huge_sz);
+        free_anon_pages(raw, pool_bytes + huge_sz);
         out.reason = "thp_not_backed";
         return out;
     }
@@ -1534,7 +1619,7 @@ DramaRowConflictResult run_probe1f_drama(const EnvHygiene & env, size_t avail_ra
         }
     }
     g_sink_u64 = g_sink_u64 + sink;
-    munmap(raw, pool_bytes + huge_sz);
+    free_anon_pages(raw, pool_bytes + huge_sz);
 
     if (pair_medians.size() < 16) {
         out.reason = "insufficient_valid_samples";
@@ -1581,10 +1666,8 @@ CpuImcResult run_probe1_cpu_imc(const EnvHygiene & env, int warmup, int trials, 
         16ULL << 20, 32ULL << 20, 64ULL << 20, 128ULL << 20, 256ULL << 20
     };
 
-    uint8_t * chase_buf = static_cast<uint8_t *>(
-        mmap(nullptr, max_ws, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)
-    );
-    if (chase_buf != MAP_FAILED) {
+    uint8_t * chase_buf = static_cast<uint8_t *>(alloc_anon_pages(max_ws));
+    if (chase_buf != nullptr) {
         for (size_t ws : ws_list) {
             if (ws > max_ws) continue;
             size_t n_nodes = ws / stride_cl;
@@ -1625,7 +1708,7 @@ CpuImcResult run_probe1_cpu_imc(const EnvHygiene & env, int warmup, int trials, 
             cp.ns_per_access = compute_stats(std::move(samples));
             res.latency_ladder.push_back(cp);
         }
-        munmap(chase_buf, max_ws);
+        free_anon_pages(chase_buf, max_ws);
     }
 
     // 1b. 4 KiB vs verified MADV_HUGEPAGE 2 MiB TLB latency delta (64 MiB working set)
@@ -1639,8 +1722,8 @@ CpuImcResult run_probe1_cpu_imc(const EnvHygiene & env, int warmup, int trials, 
 
         auto bench_tlb = [&](bool huge, double & thp_pct_out) -> Stats {
             const size_t map_bytes = tlb_bytes + huge_align;
-            void * raw = mmap(nullptr, map_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-            if (raw == MAP_FAILED) return Stats{};
+            void * raw = alloc_anon_pages(map_bytes);
+            if (raw == nullptr) return Stats{};
             uintptr_t aligned_addr = (reinterpret_cast<uintptr_t>(raw) + huge_align - 1ULL) & ~(huge_align - 1ULL);
             uint8_t * p = reinterpret_cast<uint8_t *>(aligned_addr);
 #ifdef MADV_HUGEPAGE
@@ -1659,7 +1742,7 @@ CpuImcResult run_probe1_cpu_imc(const EnvHygiene & env, int warmup, int trials, 
             for (int t = 0; t < trials; ++t) {
                 samples.push_back(run_chase_once(p, stride_cl, hops, static_cast<uint32_t>((t * 4099) % n_nodes)));
             }
-            munmap(raw, map_bytes);
+            free_anon_pages(raw, map_bytes);
             return compute_stats(std::move(samples));
         };
 
@@ -1837,9 +1920,9 @@ CpuImcResult run_probe1_cpu_imc(const EnvHygiene & env, int warmup, int trials, 
         if (bw_16k > 1e-6 && bw_64 > 1e-6) res.row_miss_ratio = bw_64 / bw_16k;
     }
 
-    std::free(a);
-    std::free(b);
-    std::free(c);
+    free_aligned(a);
+    free_aligned(b);
+    free_aligned(c);
 
     // 1e. Closed-loop loaded IMC latency sweep + 1f. 64 MiB verified-THP DRAMA row-conflict delta
     res.loaded_latency = run_probe1e_loaded_latency(env, nproc, avail_ram, quick);
@@ -2458,8 +2541,8 @@ bool run_probe2_pcie(const GpuInfo & gpu, int warmup, int trials, bool quick, do
         if (d_b) cudaFree(d_b);
         if (h_pin_a) cudaFreeHost(h_pin_a);
         if (h_pin_b) cudaFreeHost(h_pin_b);
-        std::free(h_pag_a);
-        std::free(h_pag_b);
+        free_aligned(h_pag_a);
+        free_aligned(h_pag_b);
     };
 
     if (!h_pag_a || !h_pag_b) {
@@ -2600,7 +2683,7 @@ bool run_probe3_contention(
         if (s1) cudaStreamDestroy(s1);
         if (d_dma) cudaFree(d_dma);
         if (h_dma) cudaFreeHost(h_dma);
-        std::free(cpu_buf);
+        free_aligned(cpu_buf);
     };
 
     if (!cpu_buf ||
@@ -2870,7 +2953,7 @@ bool run_probe3_overlap_tensor(
         if (d_d2h) cudaFree(d_d2h);
         if (h_h2d) cudaFreeHost(h_h2d);
         if (h_d2h) cudaFreeHost(h_d2h);
-        std::free(cpu_buf);
+        free_aligned(cpu_buf);
     };
 
     if (!cpu_buf ||
@@ -4404,7 +4487,7 @@ int run_thermal_load_mode(const std::string & mode, double duration_sec, double 
         b = static_cast<double *>(alloc_aligned(64, n_elem * sizeof(double)));
         c = static_cast<double *>(alloc_aligned(64, n_elem * sizeof(double)));
         if (!a || !b || !c) {
-            std::free(a); std::free(b); std::free(c);
+            free_aligned(a); free_aligned(b); free_aligned(c);
             return 1;
         }
         for (size_t i = 0; i < n_elem; ++i) { a[i] = 1.0; b[i] = 2.0; c[i] = 0.5; }
@@ -4513,7 +4596,7 @@ int run_thermal_load_mode(const std::string & mode, double duration_sec, double 
     }
     if (gpu_active) gpu_gbps = (elapsed > 1e-6) ? (static_cast<double>(gpu_bytes_moved) / 1e9 / elapsed) : 0.0;
 
-    std::free(a); std::free(b); std::free(c);
+    free_aligned(a); free_aligned(b); free_aligned(c);
 #ifndef ORION_HW_PROBE_CPU_ONLY
     if (d_src) cudaFree(d_src);
     if (d_dst) cudaFree(d_dst);

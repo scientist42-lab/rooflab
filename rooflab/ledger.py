@@ -100,7 +100,7 @@ def compute_entry_hash(record: dict[str, Any]) -> str:
 
 
 def check_invariants(record: dict[str, Any], *, require_exempt_reason: bool = False) -> list[str]:
-    """Validate Orion / multi-hardware hard invariants on a single ledger record."""
+    """Validate rooflab multi-hardware hard invariants on a single ledger record."""
     if not isinstance(record, dict):
         return [f"Ledger entry must be a JSON object (got {type(record).__name__})"]
 
@@ -250,63 +250,72 @@ def append_entry(path: str | Path, entry: LedgerEntry, enforce_invariants: bool 
                 pass
         raise
 
-    with f:
-        if fcntl is not None:
-            fcntl.flock(f.fileno(), fcntl.LOCK_EX)
-        try:
-            f.seek(0)
-            raw_text = f.read()
-            existing: list[dict[str, Any]] = []
-            for lineno, line in enumerate(raw_text.splitlines(), start=1):
-                s = line.strip()
-                if not s:
-                    continue
-                obj = json.loads(s)
-                if not isinstance(obj, dict) or "entry_hash" not in obj:
-                    raise ValueError(
-                        f"Corrupt ledger line {lineno}: expected JSON object with 'entry_hash'"
-                    )
-                existing.append(obj)
-
-            rec = dict(rec_preview)
-            rec["seq"] = len(existing)
-            if existing:
-                last = existing[-1]
-                if not isinstance(last, dict) or "entry_hash" not in last:
-                    raise ValueError("Corrupt ledger tail entry: missing 'entry_hash'")
-                rec["prev_hash"] = last["entry_hash"]
-            else:
-                rec["prev_hash"] = GENESIS_HASH
-            if not enforce_invariants:
-                rec["metadata"]["enforcement_bypassed"] = True
-
-            if enforce_invariants:
-                errs = check_invariants(rec, require_exempt_reason=True)
-                if errs:
-                    raise ValueError("Invariant check failed: " + "; ".join(errs))
-
-            rec["entry_hash"] = compute_entry_hash(rec)
-            payload = json.dumps(rec, ensure_ascii=False, allow_nan=False) + "\n"
-            if raw_text and not raw_text.endswith("\n"):
-                payload = "\n" + payload
-            f.seek(0, os.SEEK_END)
-            f.write(payload)
-            f.flush()
-            os.fsync(f.fileno())
-            return rec
-        except Exception:
-            if created_here:
-                try:
-                    fd_stat = os.fstat(f.fileno())
-                    p_stat = os.lstat(str(p))
-                    if fd_stat.st_size == 0 and p_stat.st_ino == fd_stat.st_ino and p_stat.st_dev == fd_stat.st_dev:
-                        p.unlink()
-                except OSError:
-                    pass
-            raise
-        finally:
+    unlink_after_close = False
+    try:
+        with f:
             if fcntl is not None:
-                fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+                fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+            try:
+                f.seek(0)
+                raw_text = f.read()
+                existing: list[dict[str, Any]] = []
+                for lineno, line in enumerate(raw_text.splitlines(), start=1):
+                    s = line.strip()
+                    if not s:
+                        continue
+                    obj = json.loads(s)
+                    if not isinstance(obj, dict) or "entry_hash" not in obj:
+                        raise ValueError(
+                            f"Corrupt ledger line {lineno}: expected JSON object with 'entry_hash'"
+                        )
+                    existing.append(obj)
+
+                rec = dict(rec_preview)
+                rec["seq"] = len(existing)
+                if existing:
+                    last = existing[-1]
+                    if not isinstance(last, dict) or "entry_hash" not in last:
+                        raise ValueError("Corrupt ledger tail entry: missing 'entry_hash'")
+                    rec["prev_hash"] = last["entry_hash"]
+                else:
+                    rec["prev_hash"] = GENESIS_HASH
+                if not enforce_invariants:
+                    rec["metadata"]["enforcement_bypassed"] = True
+
+                if enforce_invariants:
+                    errs = check_invariants(rec, require_exempt_reason=True)
+                    if errs:
+                        raise ValueError("Invariant check failed: " + "; ".join(errs))
+
+                rec["entry_hash"] = compute_entry_hash(rec)
+                payload = json.dumps(rec, ensure_ascii=False, allow_nan=False) + "\n"
+                if raw_text and not raw_text.endswith("\n"):
+                    payload = "\n" + payload
+                f.seek(0, os.SEEK_END)
+                f.write(payload)
+                f.flush()
+                os.fsync(f.fileno())
+                return rec
+            except Exception:
+                if created_here:
+                    try:
+                        fd_stat = os.fstat(f.fileno())
+                        p_stat = os.lstat(str(p))
+                        if fd_stat.st_size == 0 and p_stat.st_ino == fd_stat.st_ino and p_stat.st_dev == fd_stat.st_dev:
+                            unlink_after_close = True
+                    except OSError:
+                        pass
+                raise
+            finally:
+                if fcntl is not None:
+                    fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+    finally:
+        if unlink_after_close:
+            try:
+                if p.exists() and not p.is_symlink() and p.lstat().st_size == 0:
+                    p.unlink()
+            except OSError:
+                pass
 
 
 def verify_ledger(

@@ -9,7 +9,7 @@ on-policy domain drafter LoRA training):
   - long_rag: Context-grounded Q&A over repeated technical facts (tests KV + prefix reuse).
 
 Also includes a pure-stdlib HTTP client (`urllib.request`) for collecting on-policy
-`p_target` self-distillation JSONL from any OpenAI-compatible endpoint (e.g. Orion :8081,
+`p_target` self-distillation JSONL from any OpenAI-compatible endpoint (e.g. local :8081,
 RTX 3090, or Strix Halo) once idle, ready for 10 MiB Drafter-LoRA fine-tuning.
 """
 

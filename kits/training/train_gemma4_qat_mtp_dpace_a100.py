@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """
-Workstation Orion Wave 5 - Gemma-4 QAT-MTP On-Policy Distillation (GKD + AngelSpec D-PACE) on A100.
+rooflab - Gemma-4 QAT-MTP On-Policy Distillation (GKD + AngelSpec D-PACE) on A100.
 
 Eliminates BOTH Wave-4 MTP failure modes discovered empirically in #376 and #394:
   1. Zero-Overfit Data Scale: mixes 4,000+ diverse multi-domain prompts (`de_diverse`, `en_chat`,
-     `code_diverse`, `json_tools`) with Orion's 480 trajectories and optional on-policy GKD
+     `code_diverse`, `json_tools`) with 480 local trajectories and optional on-policy GKD
      teacher rollouts (never supervising CE on off-policy human text).
   2. Strict QAT-Only Provenance Guard: enforces `check_drafter_provenance()` (bit-aligned with
      `rooflab/wsp_inspect.py`, read-only mmap F32 norm/bias comparison `cos >= 0.995` and
@@ -21,7 +21,7 @@ Eliminates BOTH Wave-4 MTP failure modes discovered empirically in #376 and #394
 
 Exports lossless F32 LoRA delta `.npz` (~1.2-8 MiB, strictly < 40 MiB Colab archive cap) bound by
 SHA-256 to the exact QAT parent GGUF, plus built-in offline `--apply-lora-npz` mode that verifies
-parent provenance and writes a zero-overhead merged Q4_0 GGUF v3 on local Orion disk.
+parent provenance and writes a zero-overhead merged Q4_0 GGUF v3 on local workstation disk.
 
 Offline pure-CPU self-test (zero GPU, zero network):
   python3 train_gemma4_qat_mtp_dpace_a100.py --self-test
@@ -2006,7 +2006,7 @@ def render_markdown_report(summary: Dict[str, Any]) -> str:
     gate = summary.get("ood_domain_gate") or {}
     tr = summary.get("training") or {}
     lines = [
-        f"# Workstation Orion Wave 5 - Gemma-4 QAT-MTP GKD + D-PACE Report (`{summary.get('target')}`)",
+        f"# rooflab - Gemma-4 QAT-MTP GKD + D-PACE Report (`{summary.get('target')}`)",
         "",
         f"- QAT Base Guard: `verified={prov.get('verified')}` (`{prov.get('filename', '')}`, `token_embd={prov.get('token_embd_dtype', '')}`, `sha256={str(prov.get('sha256', ''))[:16]}...`)",
         f"- Loss Objective: GKD + AngelSpec D-PACE (`dpace_rho={tr.get('dpace_rho', 0.5)}`, LoRA `r={tr.get('lora_rank', 16)}`)",
@@ -2195,7 +2195,7 @@ def run_self_test() -> int:
         n_phys = normalize_hf_chat_record({"message_1": "Derive Maxwell's wave equation.", "message_2": "Taking the curl of Faraday's law yields the electromagnetic wave equation."}, "physics_math", "stem_science")
         n_bio = normalize_hf_chat_record({"question": "What drives ATP synthase?", "correct_answer": "Proton motive force", "support": "The electrochemical proton gradient across the inner mitochondrial membrane drives ATP synthesis."}, "biology_life", "stem_science")
         n_cs = normalize_hf_chat_record({"query": "Prove Dijkstra's algorithm complexity.", "answer": "With a binary heap, Dijkstra runs in O((V + E) log V) time for non-negative edge weights."}, "cs_code", "code_refactor")
-        n_rag = normalize_hf_chat_record({"contexts": ["Section 1: Orion uses 4 GiB VRAM."], "question": "How much VRAM does Orion have?", "answers": ["Workstation Orion has 4 GiB of GDDR5 VRAM on the Quadro P2000."]}, "long_ctx_rag", "long_ctx_rag")
+        n_rag = normalize_hf_chat_record({"contexts": ["Section 1: ThinkPad P52 uses 4 GiB VRAM."], "question": "How much VRAM does ThinkPad P52 have?", "answers": ["ThinkPad P52 has 4 GiB of GDDR5 VRAM on the Quadro P1000."]}, "long_ctx_rag", "long_ctx_rag")
         assert n_phys is not None and n_bio is not None and n_cs is not None and n_rag is not None
         assert n_phys["_eval_domain"] == "stem_science" and n_rag["_eval_domain"] == "long_ctx_rag"
 
@@ -2313,7 +2313,7 @@ def run_self_test() -> int:
 
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(
-        description="Workstation Orion Wave 5: Gemma-4 QAT-MTP GKD + AngelSpec D-PACE Trainer & Merger."
+        description="rooflab: Gemma-4 QAT-MTP GKD + AngelSpec D-PACE Trainer & Merger."
     )
     ap.add_argument("--self-test", action="store_true", help="Run pure-CPU offline verification suite and exit.")
     ap.add_argument("--apply-lora-npz", action="store_true", help="Merge exported F32 LoRA .npz into verified QAT GGUF offline.")

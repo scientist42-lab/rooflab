@@ -1,6 +1,6 @@
 # The 6-Stage Physical System Model & X-Ray (`rooflab v0.4`)
 
-> Return to [How `rooflab` Works](HOW_IT_WORKS.md) | View [System Model v3.2](SYSTEM_MODEL_V3_2.md) | Read [ThinkPad P52 Case Study](ORION_P52_CASE_STUDY.md) | Explore [Hardware Field Guides](HARDWARE_GUIDES.md)
+> Return to [How `rooflab` Works](HOW_IT_WORKS.md) | View [System Model v3.2](SYSTEM_MODEL_V3_2.md) | Read [ThinkPad P52 Case Study](THINKPAD_P52_CASE_STUDY.md) | Explore [Hardware Field Guides](HARDWARE_GUIDES.md)
 
 A single `tokens/s` benchmark number is a black box. Two configurations can both print `28.8 tok/s` while sitting on completely different physical walls: one bottlenecked by DDR4 routed-expert traffic on CPU, another stalled on an uncoalesced `MMQ` GPU tile or 192 unfused router kernels, and a third silently losing half its speed to an overflowing KV cache or CUDA-Graph skip cliff.
 

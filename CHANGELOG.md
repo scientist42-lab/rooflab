@@ -111,7 +111,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Added
 - **Collision-Free 6-Stage Physical System Stack (`Stage 1/6 -> Stage 6/6`):** Implemented `rooflab/layer_model.py`, `rooflab explain`, `rooflab xray` (standalone dark HTML+SVG export), and [docs/LAYER_MODEL.md](docs/LAYER_MODEL.md) with `MB/tok` bus traffic breakdown, Ideal-vs-Real kernel tax, `kv_crossover_ctx` phase transition solver, and live `ORION_LAYER_PROFILE=1` CUDA-event residual attribution.
 - **Realtime Physical Limits Monitor (`rooflab live` / `--web`):** Zero-dependency 72-column ANSI TUI and single-file `127.0.0.1` SSE web dashboard reading unprivileged Linux `ctypes` `perf_event_open(2)` (`uncore_imc`), Intel `RAPL` W/J, `NVML` VRAM/PCIe/throttling, and `VmSwap` alarms (`--demo` works offline with zero GPUs).
-- **Lossless Speculative Drafter Catalog & Training Kits:** Added [docs/DRAFTERS.md](docs/DRAFTERS.md) (`Scientist42/chandra-ocr-2-mmflash-dpace` `E[tau]=5.0041`, `Scientist42/gemma-4-26B-A4B-it-mtp-dpace-Q4_0-GGUF` `E[tau]=2.8455`), sanitized training scripts in [kits/training/](kits/training/), and 6-model gap analysis figure (`fig9_orion_6model_gap_analysis`).
+- **Lossless Speculative Drafter Catalog & Training Kits:** Added [docs/DRAFTERS.md](docs/DRAFTERS.md) (`Scientist42/chandra-ocr-2-mmflash-dpace` `E[tau]=5.0041`, `Scientist42/gemma-4-26B-A4B-it-mtp-dpace-Q4_0-GGUF` `E[tau]=2.8455`), sanitized training scripts in [kits/training/](kits/training/), and 6-model gap analysis figure (`fig9_p52_6model_gap_analysis`).
 - **ThinkPad P52 Slices `M6..M8` & Ledger `#87..#91`:** Added Slices `M6`, `M6b`, `M7 v2`, and `M8` to standalone `patches/01..06`, bringing the SHA-256 hash-chained ledger in [ledger/LEDGER.md](ledger/LEDGER.md) to **`92` entries (`#0..#91`, head `d10456075a`)**.
 
 ---
@@ -134,7 +134,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Added
 - **Brand & Zero-Dependency CLI (`rooflab`):** Introduced the standalone zero-dependency `rooflab` CLI and Python package.
 - **Cross-Hardware Optimization & Multi-Engine Layer:** Added `rooflab fit` (with remote `hf://` GGUF/`safetensors`/MLA/VLM sizing), `rooflab doctor`, `rooflab probe` (`--list-engines` + Tier-B engine-native bandwidth/quant probe), `rooflab autopilot` across `llamacpp`, `vLLM`, `SGLang`, `Ollama`, `MLX`, and `openai-http`, `rooflab bench-api` (`--cache-mode cold|warm`), `rooflab compare`, and pure-SVG `rooflab card` (`880x440`).
-- **Cross-Hardware Playbooks & Case Study Documentation:** Published [docs/HOW_IT_WORKS.md](docs/HOW_IT_WORKS.md), [docs/HARDWARE_GUIDES.md](docs/HARDWARE_GUIDES.md), [docs/CLI_REFERENCE.md](docs/CLI_REFERENCE.md), and [docs/ORION_P52_CASE_STUDY.md](docs/ORION_P52_CASE_STUDY.md), plus [configs/rtx-3090/](configs/rtx-3090/) and [configs/strix-halo-128g/](configs/strix-halo-128g/).
+- **Cross-Hardware Playbooks & Case Study Documentation:** Published [docs/HOW_IT_WORKS.md](docs/HOW_IT_WORKS.md), [docs/HARDWARE_GUIDES.md](docs/HARDWARE_GUIDES.md), [docs/CLI_REFERENCE.md](docs/CLI_REFERENCE.md), and [docs/THINKPAD_P52_CASE_STUDY.md](docs/THINKPAD_P52_CASE_STUDY.md), plus [configs/rtx-3090/](configs/rtx-3090/) and [configs/strix-halo-128g/](configs/strix-halo-128g/).
 
 ---
 

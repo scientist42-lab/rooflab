@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Workstation Orion Wave 5 - Session E2 v2: Chandra-OCR-2 Drop-In Stock-MTP Upgrade
+rooflab - Session E2 v2: Chandra-OCR-2 Drop-In Stock-MTP Upgrade
 (Zero-Init Residual LoRA + MMFlash Nov-2026 Visual-Dependence KL Weighting + EAGLE-3 + Feature Alignment).
 
 Target hardware:

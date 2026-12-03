@@ -39,7 +39,7 @@ The falsification campaign succeeded in both directions: it **verified** the cor
 
 ## 2. Experimental Hardware Matrix & Artifact Provenance
 
-### 2.1 Measured Layer-0 Silicon Profiles (`orion-hw-probe`)
+### 2.1 Measured Layer-0 Silicon Profiles (`rooflab hw-probe`)
 
 | Platform | GPU / Arch | VRAM (MiB) | CPUs | GPU Read (GB/s) | CPU Read (GB/s) | PCIe `alpha` (us) | PCIe `beta` (GB/s) | `k_cpu_dma` | `k_dma_cpu` |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |

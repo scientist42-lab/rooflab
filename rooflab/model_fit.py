@@ -1,7 +1,7 @@
 """Physics-Powered Model Fit Matrix (`rooflab fit`).
 
 Pure Python stdlib module combining llmfit-style catalog/directory scanning with
-Orion's Von-Neumann Layer-0/1 physics (`dag_solver.predict_hybrid_step`).
+rooflab's Von-Neumann Layer-0/1 physics (`dag_solver.predict_hybrid_step`).
 
 Evaluates local GGUF models (via `optimize.read_gguf_model_geometry`, with a
 pure-stdlib GGUF v2/v3 fallback when optional dependencies are unavailable) or

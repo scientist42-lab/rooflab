@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Workstation Orion Wave 5 - Session E1 v3b: Chandra-OCR-2 MMFlash v3b Block-Diffusion Drafter
+rooflab - Session E1 v3b: Chandra-OCR-2 MMFlash v3b Block-Diffusion Drafter
 (Warm-Start + Zero-Init Residual LoRA r=32/B=0 + Left-Padded Batched On-Policy Extraction +
 100% Fast Real Public OCR Streaming + MMFlash Visual-Dependence KL + 75/25 B16/B8).
 

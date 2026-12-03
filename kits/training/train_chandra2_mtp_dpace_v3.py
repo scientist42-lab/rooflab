@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Workstation Orion Wave 5 - Session E2 v3: Chandra-OCR-2 Drop-In Stock-MTP v3
+rooflab - Session E2 v3: Chandra-OCR-2 Drop-In Stock-MTP v3
 (100% Real Public OCR Mix + Left-Padded Batched On-Policy Extraction + Zero-Init LoRA r=32/B=0 +
 MMFlash Visual-Dependence KL + EAGLE-3 K=1..5 Rollout + Hidden-State Feature Alignment).
 

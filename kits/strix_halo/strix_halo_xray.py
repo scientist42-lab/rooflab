@@ -15,7 +15,6 @@ import json
 import math
 import os
 import re
-import resource
 import shutil
 import statistics
 import struct
@@ -26,6 +25,12 @@ import threading
 import time
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
+
+try:
+    import resource as _resource
+except ImportError:
+    _resource = None
+resource: Any = _resource
 
 
 def _ensure_repo_on_syspath() -> Path:
@@ -103,6 +108,8 @@ CmdRunner = Callable[[Sequence[str], int], tuple[int, str, str]]
 
 def disable_core_dumps() -> None:
     """Disable POSIX core dumps cleanly for privacy and safety."""
+    if resource is None:
+        return
     try:
         resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     except (ValueError, OSError, AttributeError):

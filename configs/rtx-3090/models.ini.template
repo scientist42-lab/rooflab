@@ -77,7 +77,7 @@ cache-type-v = f16
 parallel = 4
 
 [qwen35-122b-hybrid]
-# Models > 24 GiB reuse the Orion Hybrid MoE Cache (17 GiB hot cache in GDDR6X + DDR4 spill)
+# Models > 24 GiB reuse the rooflab Hybrid MoE Cache (17 GiB hot cache in GDDR6X + DDR4 spill)
 model = /path/to/Qwen3.5-122B-A10B-Q4_K_M.gguf
 n-gpu-layers = 99
 override-tensor = \.ffn_.*_exps=CPU

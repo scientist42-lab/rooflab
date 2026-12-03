@@ -3093,7 +3093,7 @@ def _ensure_secure_cache_dir(cdir: Path) -> Path:
         raise PermissionError(f"Cache path is not a regular directory: {cdir}")
     if hasattr(os, "getuid") and st.st_uid != os.getuid():
         raise PermissionError(f"Cache directory {cdir} is not owned by uid={os.getuid()}")
-    if (st.st_mode & 0o022) != 0:
+    if os.name != "nt" and (st.st_mode & 0o022) != 0:
         raise PermissionError(f"Cache directory {cdir} has insecure group/world write permissions: {oct(st.st_mode)}")
     if not existed:
         try:

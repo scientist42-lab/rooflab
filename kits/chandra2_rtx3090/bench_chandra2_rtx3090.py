@@ -587,7 +587,10 @@ def _send_ocr_stream_request(
                     include_stream_options=False,
                     allow_insecure_http=allow_insecure_http,
                 )
-            err_body = exc.read().decode("utf-8", errors="replace")[:500]
+            try:
+                err_body = exc.read().decode("utf-8", errors="replace")[:500]
+            except OSError:
+                err_body = str(exc.reason or "")
         finally:
             try:
                 exc.close()

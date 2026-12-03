@@ -87,19 +87,20 @@ PYTHONPATH=. \
   python3 -m rooflab stats wait-cool --max-temp 80 --max-wait 30
 ```
 Before spending 15-20 minutes on E2E server A/B benchmarks, verify isolated kernel wins first:
-- **CUDA kernels:** Run `orion_cuda_lab/tools/ptx_gate.py` (`0 B` `.local` spill, target occupancy/regs) + isolated micro-benchmark in `orion_cuda_lab/runner/` (`t_ci95_low > 0` above noise).
+- **CUDA kernels:** Run `rooflab cuda-bench sass-audit` (`0 B` `.local` spill, target occupancy/regs) + isolated micro-benchmark via `rooflab cuda-bench` (`t_ci95_low > 0` above noise).
 - **CPU kernels:** Run `PYTHONPATH=. python3 -m rooflab perf run -- <microbench>` to catch low IPC, cache-miss/false-sharing spikes, or 45 W PL1 throttling early.
 
 ## Step 3: Statistical Uncertainty & Adaptive Alternating A/B + Parity Gate
 
-Every optimization MUST carry a runtime kill-switch env var during verification, pass `./orion_opt/ab_gate.py` (or alternating server suite), AND pipe all paired OFF/ON arrays through `rooflab` uncertainty analysis:
+Every optimization MUST carry a runtime kill-switch env var during verification, pass `rooflab gate` (or alternating server suite), AND pipe all paired OFF/ON arrays through `rooflab` uncertainty analysis:
 
 ```bash
 ulimit -c 0
-python3 ./orion_opt/ab_gate.py \
-  --name "<Slice Name>" \
-  --off-env "<KILL_SWITCH>=1" \
-  --pairs 3 --tokens 128
+python3 -m rooflab gate \
+  --binary ./llama.cpp/build/bin/llama-bench \
+  --kill-switch "<KILL_SWITCH>=1" \
+  --cmd "./llama.cpp/build/bin/llama-bench -m <model.gguf> -n 128" \
+  --pairs 3 --check-parity --md
 
 PYTHONPATH=. \
   python3 -m rooflab stats ab --off "<v1,v2,v3>" --on "<v1,v2,v3>" --md

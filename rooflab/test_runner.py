@@ -960,4 +960,10 @@ def run_oneshot_gate(
 
 
 def split_shell_cmd(cmd_str: str) -> list[str]:
+    if os.name == "nt":
+        parts = shlex.split(cmd_str, posix=False)
+        return [
+            p[1:-1] if len(p) >= 2 and p[0] == p[-1] and p[0] in ("'", '"') else p
+            for p in parts
+        ]
     return shlex.split(cmd_str)

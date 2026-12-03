@@ -34,7 +34,7 @@ Role-based navigation across all **rooflab** guides, architecture decision recor
 2. [decisions/ADR-006-lossless-speculative-decoding-and-dynk-policy.md](decisions/ADR-006-lossless-speculative-decoding-and-dynk-policy.md) -- Empirical `ORION_SPEC_CONF_DYNK=0` vs adaptive DynK findings, static LoRA merge advantage, and 10-domain OOD gate discipline.
 3. [SYSTEM_MODEL_V3.md](SYSTEM_MODEL_V3.md) & [SYSTEM_MODEL_V3_2.md](SYSTEM_MODEL_V3_2.md) -- First-principles analytical roofline, instruction roofline, and coupled Von-Neumann equations.
 4. [STAGE2A_FALSIFICATION_REPORT.md](STAGE2A_FALSIFICATION_REPORT.md) -- Cross-GPU (`sm_61`, `sm_75`, `sm_89`) empirical falsification over `1.19M` MoE tokens.
-5. [ThinkPad P52 Case Study](ORION_P52_CASE_STUDY.md) -- Complete ThinkPad P52 (`4 GiB` Quadro P1000) + Slice `M6..M9` case study and `300 DPI` figures.
+5. [ThinkPad P52 Case Study](THINKPAD_P52_CASE_STUDY.md) -- Complete ThinkPad P52 (`4 GiB` Quadro P1000) + Slice `M6..M9` case study and `300 DPI` figures.
 6. [PAPER_RESEARCH_2026_EN.md](PAPER_RESEARCH_2026_EN.md) -- 2024-2026 inference systems literature survey.
 7. [UNIVERSAL_V4_BLUEPRINT.md](UNIVERSAL_V4_BLUEPRINT.md), [HYDROGEN_V4_BLUEPRINT.md](HYDROGEN_V4_BLUEPRINT.md), & [OPUS55_VS_HYDROGEN_DELTA.md](OPUS55_VS_HYDROGEN_DELTA.md) -- Universal v4.0 engineering blueprints and delta analyses.
 
@@ -66,7 +66,7 @@ Role-based navigation across all **rooflab** guides, architecture decision recor
 | [CPU_AND_LAUNCH_GUIDE.md](CPU_AND_LAUNCH_GUIDE.md) | Playbook | AVX2/Zen CPU kernels (`02_cpu_avx2_kernels.patch`) and launch readiness |
 | [OCR_PIPELINE.md](OCR_PIPELINE.md) | Playbook | Multimodal/OCR serving optimization and `0.0%` CER parity gating |
 | [DRAFTERS.md](DRAFTERS.md) | Research | Lossless speculative drafters, OOD gates, and training kits |
-| [ThinkPad P52 Case Study](ORION_P52_CASE_STUDY.md) | Case Study | 2018 4 GiB ThinkPad P52 + Slice `M6..M9` full evidence |
+| [ThinkPad P52 Case Study](THINKPAD_P52_CASE_STUDY.md) | Case Study | 2018 4 GiB ThinkPad P52 + Slice `M6..M9` full evidence |
 | [MODEL_PROBLEMS_AND_IMPROVEMENTS.md](MODEL_PROBLEMS_AND_IMPROVEMENTS.md) | Analysis | Per-model bottleneck diagnostics across 6 production models |
 | [STAGE2A_FALSIFICATION_REPORT.md](STAGE2A_FALSIFICATION_REPORT.md) | Research | 3-GPU empirical falsification across `1.19M` MoE tokens |
 | [SYSTEM_MODEL_V3.md](SYSTEM_MODEL_V3.md) | Specification | First-principles v3.0 system performance model |

@@ -232,7 +232,8 @@ class TestP1SecurityPrivacyAndHardening(unittest.TestCase):
             os.chmod(real_dir, 0o777)
             validated = _validate_cache_dir(real_dir)
             self.assertEqual(validated, real_dir)
-            self.assertEqual(stat.S_IMODE(os.lstat(real_dir).st_mode) & 0o022, 0)
+            if os.name != "nt":
+                self.assertEqual(stat.S_IMODE(os.lstat(real_dir).st_mode) & 0o022, 0)
 
             sym_dir = td_p / "sym_cache"
             sym_dir.symlink_to(real_dir)
@@ -248,7 +249,8 @@ class TestP1SecurityPrivacyAndHardening(unittest.TestCase):
                 src_hash = hashlib.sha256(src.read_bytes()).hexdigest()
                 sig = f"{src_hash}|/usr/bin/g++|cpu_only"
                 bkey = hashlib.sha256(sig.encode("utf-8")).hexdigest()[:16]
-                target_bin = real_dir / f"orion_hw_probe_cpu_only_{bkey}"
+                exe_suf = ".exe" if os.name == "nt" else ""
+                target_bin = real_dir / f"orion_hw_probe_cpu_only_{bkey}{exe_suf}"
                 target_bin.symlink_to(src)
                 with self.assertRaises(OSError):
                     compile_hw_probe(cpu_only=True, cache_dir=real_dir, source_path=src)
@@ -261,6 +263,12 @@ class TestP1SecurityPrivacyAndHardening(unittest.TestCase):
                 self.end_headers()
 
             def do_POST(self) -> None:
+                try:
+                    clen = int(self.headers.get("Content-Length") or "0")
+                except ValueError:
+                    clen = 0
+                if clen > 0:
+                    self.rfile.read(clen)
                 self.do_GET()
 
             def log_message(self, format: str, *args: object) -> None:

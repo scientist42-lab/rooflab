@@ -306,7 +306,8 @@ def compile_hw_probe(
         sig_str = f"{src_hash}|{compiler}|cpu_only"
 
     bin_key = hashlib.sha256(sig_str.encode("utf-8")).hexdigest()[:16]
-    bin_path = cdir / f"orion_hw_probe_{mode_tag}_{bin_key}"
+    exe_suf = ".exe" if os.name == "nt" else ""
+    bin_path = cdir / f"orion_hw_probe_{mode_tag}_{bin_key}{exe_suf}"
     if bin_path.is_symlink():
         raise OSError(f"Refusing symlinked probe binary path: {bin_path}")
 
@@ -321,7 +322,7 @@ def compile_hw_probe(
             "compile_s": 0.0,
         }
 
-    fd, tmp_name = tempfile.mkstemp(dir=str(cdir), prefix=f".{bin_path.name}.tmp.")
+    fd, tmp_name = tempfile.mkstemp(dir=str(cdir), prefix=f".{bin_path.name}.tmp.", suffix=exe_suf)
     os.close(fd)
     tmp_bin = Path(tmp_name)
     if use_cuda:

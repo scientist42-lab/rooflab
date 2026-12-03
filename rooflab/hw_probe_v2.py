@@ -1037,6 +1037,7 @@ OMP_BARRIER_PROBE_CPP = r'''// Orion Layer-0 v3.4 Micro-Probe 1: CPU OpenMP / Th
 // Build: g++ -O3 -std=c++17 -fopenmp omp_barrier_probe.cpp -o omp_barrier_probe
 // Fallback (no OpenMP): g++ -O3 -std=c++17 -pthread omp_barrier_probe.cpp -o omp_barrier_probe
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
@@ -1047,9 +1048,14 @@ OMP_BARRIER_PROBE_CPP = r'''// Orion Layer-0 v3.4 Micro-Probe 1: CPU OpenMP / Th
 #endif
 
 static inline double now_us() {
+#if !defined(_WIN32) && defined(CLOCK_MONOTONIC_RAW)
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC_RAW, &ts);
     return (double)ts.tv_sec * 1e6 + (double)ts.tv_nsec * 1e-3;
+#else
+    auto now = std::chrono::steady_clock::now().time_since_epoch();
+    return (double)std::chrono::duration_cast<std::chrono::nanoseconds>(now).count() * 1e-3;
+#endif
 }
 
 int main(int argc, char** argv) {
@@ -1253,7 +1259,7 @@ def _run_native_omp_barrier_probe(
             raise PermissionError(f"Cache path is not a regular directory: {cdir}")
         if hasattr(os, "getuid") and st.st_uid != os.getuid():
             raise PermissionError(f"Cache directory {cdir} is not owned by uid={os.getuid()}")
-        if (st.st_mode & 0o022) != 0:
+        if os.name != "nt" and (st.st_mode & 0o022) != 0:
             raise PermissionError(f"Cache directory {cdir} has insecure group/world write permissions: {oct(st.st_mode)}")
         if not existed:
             try:
@@ -1283,8 +1289,9 @@ def _run_native_omp_barrier_probe(
             work_dir = Path(tmp_ctx.name)
 
     try:
-        bin_omp = work_dir / f"omp_barrier_probe_omp_{key}"
-        bin_pth = work_dir / f"omp_barrier_probe_pth_{key}"
+        exe_suf = ".exe" if os.name == "nt" else ""
+        bin_omp = work_dir / f"omp_barrier_probe_omp_{key}{exe_suf}"
+        bin_pth = work_dir / f"omp_barrier_probe_pth_{key}{exe_suf}"
         src_file = work_dir / f"omp_barrier_probe_{src_hash}.cpp"
         if bin_omp.is_symlink() or bin_pth.is_symlink() or src_file.is_symlink():
             raise PermissionError(f"Refusing to execute or overwrite symlink in cache directory: {work_dir}")
@@ -1305,7 +1312,8 @@ def _run_native_omp_barrier_probe(
                 except Exception:
                     tmp_src.unlink(missing_ok=True)
                     raise
-            bfd, tmp_out_s = _tempfile.mkstemp(dir=str(work_dir), prefix=f".omp_barrier_{os.getpid()}_", suffix=".tmp")
+            tmp_suf = ".exe" if os.name == "nt" else ".tmp"
+            bfd, tmp_out_s = _tempfile.mkstemp(dir=str(work_dir), prefix=f".omp_barrier_{os.getpid()}_", suffix=tmp_suf)
             os.close(bfd)
             tmp_out = Path(tmp_out_s)
             compile_env = dict(os.environ)
@@ -1330,7 +1338,7 @@ def _run_native_omp_barrier_probe(
                 if bin_pth.is_file() and os.access(bin_pth, os.X_OK):
                     chosen_bin = bin_pth
                 else:
-                    pfd, tmp_out2_s = _tempfile.mkstemp(dir=str(work_dir), prefix=f".omp_barrier_{os.getpid()}_", suffix=".tmp")
+                    pfd, tmp_out2_s = _tempfile.mkstemp(dir=str(work_dir), prefix=f".omp_barrier_{os.getpid()}_", suffix=tmp_suf)
                     os.close(pfd)
                     tmp_out = Path(tmp_out2_s)
                     res_pth = _subprocess.run(

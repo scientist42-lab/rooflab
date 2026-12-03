@@ -1,12 +1,12 @@
 # `rooflab` Rollback, Kill-Switch & Release Verification Runbook
 
-> **Scope & Operational Contract:** Implements the pre-launch and post-launch release discipline for **rooflab** and its `llama.cpp` CUDA/speculative patchset (`patches/ 00..20`, `rooflab v0.5.0`), aligned with [CONSTRAINTS.md](../CONSTRAINTS.md), [ADR-001](decisions/ADR-001-zero-quality-loss-invariant.md), [ADR-006](decisions/ADR-006-lossless-speculative-decoding-and-dynk-policy.md), and [ADR-008](decisions/ADR-008-kill-switches-and-counterbalanced-gating.md). Every optimization ships with a zero-recompile compiled C++ runtime `ORION_DISABLE_*` kill-switch (`< 60 s` mitigation; the `ORION_*` prefix is the compiled C++ environment-variable namespace in the CUDA patchset) and a clean reverse-patch path (`< 5 min` `git apply -R`).
+> **Scope & Operational Contract:** Implements the pre-launch and post-launch release discipline for **rooflab** and its `llama.cpp` CUDA/speculative patchset (`patches/ 00..26`, `rooflab v0.6.0`), aligned with [CONSTRAINTS.md](../CONSTRAINTS.md), [ADR-001](decisions/ADR-001-zero-quality-loss-invariant.md), [ADR-006](decisions/ADR-006-lossless-speculative-decoding-and-dynk-policy.md), and [ADR-008](decisions/ADR-008-kill-switches-and-counterbalanced-gating.md). Every optimization ships with a zero-recompile compiled C++ runtime `ORION_DISABLE_*` kill-switch (`< 60 s` mitigation; the `ORION_*` prefix is the compiled C++ environment-variable namespace in the CUDA patchset) and a clean reverse-patch path (`< 5 min` `git apply -R`).
 
 > **Model Provenance Notice:** Throughout this runbook, `Qwen/Qwen3.8-27B` (`Qwen3.8-27B-UD-Q4_K_XL`) and `Qwen/Qwen3.6-35B-A3B` (`Qwen3.6-35B-A3B-UD-IQ4_XS`) are official Alibaba Qwen releases, whereas `empero-ai/Qwen3.8-35B-A3B-Distill` (`Qwen3.8-35B-A3B-IQ3_M`, community SFT/distillation on `Qwen/Qwen3.6-35B-A3B`) and `empero-ai/Qwen3.8-4B-Distill` (`Qwen3.8-4B-Q4_K_M`, community distillation into `Qwen3.5-4B`) are community post-trained distillations, NOT official Alibaba Qwen releases.
 
 ---
 
-## 1. Complete Feature-Flag Kill-Switch Matrix (`00..20`)
+## 1. Complete Feature-Flag Kill-Switch Matrix (`00..26`)
 
 All compiled C++ `ORION_DISABLE_*` flags default to **`0` (optimization enabled)** unless explicitly marked otherwise below. Setting any flag to `1` immediately bypasses that optimization path at process start with **zero recompilation** (`< 60 s` rollback).
 
@@ -52,9 +52,23 @@ All compiled C++ `ORION_DISABLE_*` flags default to **`0` (optimization enabled)
 | `19b` (`19b_wave5_cpasync_lop3_soa128_q40_verify.patch`) | `ORION_DISABLE_SOA128_VERIFY_W5` | `0` | `Q4_0` `SoA-128` verify (`Gemma-4-26B`, `LFM2.5-24B`, `Gemma-4-E2B/E4B`) | `ORION_DISABLE_SOA128_VERIFY_W5=1` |
 | `20` (`20_wave5_lfm25_q8_e2b_e4b_occupancy.patch`) | `ORION_DISABLE_W5_P20` | `0` | `LFM2.5-24B` `Q8_0`, `Gemma-4-E2B`, `Gemma-4-E4B` occupancy & RoPE/FA fusion | `ORION_DISABLE_W5_P20=1` |
 
+### 1.3b `rooflab v0.6.0` Feature Flags (`22..26` + Reverted `21`)
+
+| Patch ID & File | Kill-Switch(es) | Default | Affected Models | `< 1 min` Rollback Env |
+| :--- | :--- | :---: | :--- | :--- |
+| `21` (`21_lfm25_400plus_megakernel`, **REVERTED - Honest Negative Proof**) | None shipped | **Not landed (`git apply -R` reverted)** | Passed `5`-arch `0`-spill `ptxas` and `6/6` exact parity, yet regressed `-1.23%` on `LFM2.5-24B` `Q8_0` KV inside the 38-layer CUDA Graph (`391.04 -> 386.23 t/s`, `5/6` slower); cleanly reverted and excluded from `patches/` | Already reverted (`0` active footprint) |
+| `22` (`22_qwen_gdn_sublayer_f16state.patch`) | `ORION_DISABLE_GDN_W6`, `ORION_GDN_STATE_F16`, `ORION_DISABLE_GDN_STATE_F16` | `ORION_DISABLE_GDN_W6=0`; `ORION_GDN_STATE_F16=0` (lossless `F32` state default) | `Qwen/Qwen3.8-27B`, `Qwen/Qwen3.6-35B-A3B`, `empero-ai/Qwen3.8-35B-A3B-Distill`, `empero-ai/Qwen3.8-4B-Distill` | `ORION_DISABLE_GDN_W6=1 ORION_DISABLE_GDN_STATE_F16=1` |
+| `22b` (`22b_soa32_qwen_triple_and_grouped_verify.patch`) | `ORION_DISABLE_SOA32_W6` | `0` | `IQ4_XS` / `Q6_K` `SoA-32` + grouped `MUL_MAT_ID` verify (`Qwen/Qwen3.6-35B-A3B`, `empero-ai/Qwen3.8-35B-A3B-Distill`) | `ORION_DISABLE_SOA32_W6=1` |
+| `23` (`23_inkling_loop_megakernel.patch`) | `ORION_DISABLE_INKLING_W6` (master), `ORION_DISABLE_INKLING_W6_{CTRL_SOA,FA_WO,ROUTER_TOPK,FUSIONS}` | `0` | `Inkling-2-Mini` 48L looped MoE | `ORION_DISABLE_INKLING_W6=1` |
+| `24` (`24_gemma4_e2b_e4b_persistent_mega.patch`) | `ORION_DISABLE_G4_PLE_W6` | `0` | `Gemma-4-E2B`, `Gemma-4-E4B`, `Gemma-4-26B` (`Q8_0` KV) | `ORION_DISABLE_G4_PLE_W6=1` |
+| `25a` (`25a_spec_labd_lookup_fusion.patch`) | `ORION_DISABLE_W6_LABD`, `ORION_DISABLE_DFLASH2_TREE` | `0` | Speculative presets (`LABD` lookup+draft fusion, `DFlash2` tree verify) | `ORION_DISABLE_W6_LABD=1 ORION_DISABLE_DFLASH2_TREE=1` |
+| `25b` (`25b_mtp_draft_vocab_d2t.patch`) | `ORION_DISABLE_MTP_DRAFT_VOCAB`, `ORION_MTP_DRAFT_VOCAB_GGUF` | Opt-in via `ORION_MTP_DRAFT_VOCAB_GGUF`; kill-switch `0` | `MTP` draft-vocab `d2t` sidecar (`Qwen/Qwen3.8-27B`, `empero-ai/Qwen3.8-35B-A3B-Distill`) | `ORION_DISABLE_MTP_DRAFT_VOCAB=1` |
+| `25c` (`25c_direct_q8_mq_fattn_verify.patch`) | `ORION_DISABLE_Q8_MQ_FATTN` | `0` | Direct `Q8_0` KV multi-query FlashAttention verify (`B=4..16`, `Gemma-4-26B`, `Qwen/Qwen3.8-27B`) | `ORION_DISABLE_Q8_MQ_FATTN=1` |
+| `26` (`26_gpu_stochastic_sampler_1warp.patch`) | `ORION_DISABLE_W6_GPU_SAMPLER` | `0` | 1-warp GPU-resident stochastic sampler (`temp`, `top_k`, `top_p`, `min_p`, all `-bs` models) | `ORION_DISABLE_W6_GPU_SAMPLER=1` |
+
 ### 1.4 One-Shot `< 60 s` Emergency Stock-Equivalence Rollback Command
 
-To bypass ALL custom CUDA, SoA, super-fusion, and speculative paths immediately without rebuilding `llama-server`:
+To bypass ALL custom CUDA, SoA, super-fusion, speculative, and GPU-sampler paths immediately without rebuilding `llama-server`:
 
 ```bash
 env \
@@ -71,6 +85,10 @@ env \
   ORION_DISABLE_INKLING_W5=1 ORION_DISABLE_QWEN_W5_P18=1 \
   ORION_DISABLE_MTP_GPU_LOOP=1 ORION_DISABLE_SAM_TREE=1 \
   ORION_DISABLE_SOA128_VERIFY_W5=1 ORION_DISABLE_W5_P20=1 \
+  ORION_DISABLE_GDN_W6=1 ORION_DISABLE_GDN_STATE_F16=1 ORION_DISABLE_SOA32_W6=1 \
+  ORION_DISABLE_INKLING_W6=1 ORION_DISABLE_G4_PLE_W6=1 \
+  ORION_DISABLE_W6_LABD=1 ORION_DISABLE_DFLASH2_TREE=1 \
+  ORION_DISABLE_MTP_DRAFT_VOCAB=1 ORION_DISABLE_Q8_MQ_FATTN=1 ORION_DISABLE_W6_GPU_SAMPLER=1 \
   GGML_VK_VISIBLE_DEVICES="" \
   ./build-sm86/bin/llama-server -dev CUDA0 -sm none -devd CUDA0 -m <model.gguf> --no-backend-sampling
 ```
@@ -106,7 +124,7 @@ When a kill-switch isolates a regression to a specific patch, revert cleanly in 
 # 1. Dry-run reverse check first (zero workspace mutation; exit 0 required)
 git -C /path/to/llama.cpp apply -R --check --whitespace=error patches/<target_patch>.patch
 
-# 2. Apply reverse patch (for multi-patch rollback, pop top-down: 20 -> 19b -> 19a -> 18 -> 17 -> 16 -> 15b -> 15 -> 14 -> 13)
+# 2. Apply reverse patch (for multi-patch rollback, pop top-down: 26 -> 25c -> 25b -> 25a -> 24 -> 23 -> 22b -> 22 -> 20 -> 19b -> 18 -> 17 -> 16 -> 15b -> 15 -> 14 -> 13)
 git -C /path/to/llama.cpp apply -R patches/<target_patch>.patch
 
 # 3. Fast incremental rebuild (~25-45 s via ccache + mold + NVCC --threads 0)

@@ -85,6 +85,7 @@ class TestPerfGateV2(unittest.TestCase):
             self.assertEqual(read_proc_vmstat(Path(td) / "missing_vmstat"), {})
             self.assertEqual(diff_vmstat({}, after), {})
 
+    @unittest.skipIf(os.name == "nt", "Linux sysfs RAPL path with colon and POSIX geteuid")
     def test_rapl_permission_denied_and_wraparound(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             rapl_dir = Path(td) / "intel-rapl:0"

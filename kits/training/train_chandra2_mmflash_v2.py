@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Workstation Orion Wave 5 - Session E1 v2: Chandra-OCR-2 MMFlash v2 Block-Diffusion Drafter
+rooflab - Session E1 v2: Chandra-OCR-2 MMFlash v2 Block-Diffusion Drafter
 (Warm-Start from Scientist42/chandra-ocr-2-mmflash-dpace + MMFlash Nov-2026 Visual-Dependence
 KL Weighting + Dual Block-Size {8, 16} Training + v1 KL-Anchor + AngelSpec D-PACE).
 

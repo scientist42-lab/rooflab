@@ -106,12 +106,12 @@ sysctl iogpu.wired_limit_mb
 
 ## 4. Low-VRAM Hybrid Laptops (`4-8 GiB`, e.g. ThinkPad P52)
 
-Running 24B-35B sparse MoEs (`15-20 GiB`) and 128K contexts on a `4 GiB` `Quadro P1000` (`sm_61`) or `6-8 GiB` mobile GPU without OOM or swap thrashing relies on four verified rules from the [ThinkPad P52 Case Study](ORION_P52_CASE_STUDY.md):
+Running 24B-35B sparse MoEs (`15-20 GiB`) and 128K contexts on a `4 GiB` `Quadro P1000` (`sm_61`) or `6-8 GiB` mobile GPU without OOM or swap thrashing relies on four verified rules from the [ThinkPad P52 Case Study](THINKPAD_P52_CASE_STUDY.md):
 
 1. **Tune `--moe-cache-mib` to Stay Below Desktop Graph Cliffs:** Keep shared layers, attention, KV cache, and drafter weights on GPU, offload routed MoE experts (`-ot \.ffn_.*_exps=CPU`), and budget `--moe-cache-mib` dynamically with active desktop reserve (e.g. `672 MiB` for `Qwen3.6-35B-16K`, `912 MiB` for `Qwen3.6-128K` with `MIN_FREE=72`, `1,008 MiB` for `Gemma-4-26B`, `1,720 MiB` for `LFM2.5-24B`, `1,856 MiB` for `Inkling-2-Mini`). Always verify with `rooflab autopilot --profile p52`.
 2. **Set `ORION_W3_GRAPH_MIN_FREE_MIB=72`:** Upstream/default `144 MiB` free-VRAM graph guards disable CUDA Graph replay on 4 GiB GPUs as soon as desktop compositors or long contexts consume ~70-120 MiB. Setting `ORION_W3_GRAPH_MIN_FREE_MIB=72` reclaims `~64 MiB` of usable MoE cache while keeping `skip_low_vram == 0`.
 3. **Enforce `VmSwap == 0 kB` (Keep `mmap`, Cap `--cache-ram`):**
-   - Never use `--load-mode none` on 32 GiB hybrid CUDA laptops: Coffee Lake hardware PMU profiling (`Hebel 1`, `#71`) proved `dTLB` walks take `< 1%` of cycles while `--load-mode none` forces `cudaHostAlloc` pinned driver pages, causing `9.68x` slower cold loads and `-18.44%` slower decode (`0/4` wins). Keep `mmap` + `POSIX_FADV_DONTNEED`.
+   - Never use `--load-mode none` on 32 GiB hybrid CUDA laptops: Coffee Lake hardware PMU profiling (`Lever 1`, `#71`) proved `dTLB` walks take `< 1%` of cycles while `--load-mode none` forces `cudaHostAlloc` pinned driver pages, causing `9.68x` slower cold loads and `-18.44%` slower decode (`0/4` wins). Keep `mmap` + `POSIX_FADV_DONTNEED`.
    - On `32 GiB` RAM hosts loading `19.5 GiB` `mmap` models, cap `--cache-ram 512` (instead of `4096 MiB`) to eliminate page-cache reclaim stalls (`majflt 1677.8 -> 0.0`, `VmSwap = 0 kB`).
    - Run `ulimit -c 0` and verify `rooflab doctor` reports `0` swap before long A/B gates.
 4. **Enable Law-5 Dynamic `K*(H_sem)` & Multi-Column `Q4_0 MMVQ` (`Slice M6`):**

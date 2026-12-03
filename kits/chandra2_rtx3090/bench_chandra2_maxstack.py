@@ -141,26 +141,26 @@ DEMO_DOMAIN_TEXTS: list[dict[str, Any]] = [
         "page_idx": 0,
         "domain": "de_docs",
         "text": (
-            "# Quartalsbericht Werkstoffpruefung (Seite 1)\n"
-            "<table><tr><th>Pruefung</th><th>Wert</th><th>Status</th></tr>"
-            "<tr><td>Zugfestigkeit</td><td>482 MPa</td><td>OK</td></tr></table>\n"
-            "Abweichung innerhalb der Toleranz $\\Delta \\sigma \\le 1.5\\%$."
+            "# Quarterly Materials Testing Report (Page 1)\n"
+            "<table><tr><th>Test</th><th>Value</th><th>Status</th></tr>"
+            "<tr><td>Tensile Strength</td><td>482 MPa</td><td>OK</td></tr></table>\n"
+            "Deviation within tolerance $\\Delta \\sigma \\le 1.5\\%$."
         ),
     },
     {
         "page_idx": 1,
         "domain": "math_latex",
         "text": (
-            "# Asymptotische Roofline-Analyse (Seite 2)\n"
+            "# Asymptotic Roofline Analysis (Page 2)\n"
             "$$T_{\\text{step}}(B) = T_{\\text{base}} + \\sum_{k=1}^{B} \\alpha_k \\Delta t_k$$\n"
-            "Inline Grenze: $E[\\tau] = 5.0041$ bei $B = 16$."
+            "Inline bound: $E[\\tau] = 5.0041$ at $B = 16$."
         ),
     },
     {
         "page_idx": 2,
         "domain": "tables_html",
         "text": (
-            "# Pipeline Durchsatz-Matrix (Seite 3)\n"
+            "# Pipeline Throughput Matrix (Page 3)\n"
             "| Stage | TTFT (ms) | Pages/min | CER |\n"
             "| --- | --- | --- | --- |\n"
             "| Stock BF16 | 320.0 | 7.40 | 0.00% |\n"
@@ -171,9 +171,9 @@ DEMO_DOMAIN_TEXTS: list[dict[str, Any]] = [
         "page_idx": 3,
         "domain": "handwriting_forms",
         "text": (
-            "# Laborprotokoll Handschrift (Seite 4)\n"
-            "Datum: 2026-11-29 | Probe: C-3090-R86 | Freigabe: erteilt.\n"
-            "Messwert korrigiert: $U_{\\text{eff}} = 0.875\\,\\text{V}$."
+            "# Lab Notes Handwriting (Page 4)\n"
+            "Date: 2026-11-29 | Sample: C-3090-R86 | Approval: granted.\n"
+            "Corrected measurement: $U_{\\text{eff}} = 0.875\\,\\text{V}$."
         ),
     },
     {
@@ -678,7 +678,7 @@ def _make_mock_vision_handler(
                     break
             txt = page_texts[p_idx]
             if corrupt:
-                txt = txt.replace("MHz", "BAD").replace("Quartalsbericht", "FEHLER")
+                txt = txt.replace("MHz", "BAD").replace("Quarterly", "CORRUPT")
 
             n = len(txt)
             step = max(1, n // 6)

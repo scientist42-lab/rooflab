@@ -26,7 +26,7 @@ This report synthesizes and reconciles a 5-track literature survey of 2024-2026 
 
 | Subsystem | Exact Hardware Specification | Measured Roofline / Ceiling | Hard Operational Invariant / State |
 |---|---|---|---|
-| **System / Power** | Lenovo ThinkPad P52, loopback-only (`127.0.0.1`) | AC boost rule (`99-orion-ac-power.rules`); `orion-ai-boost: off` (`45 W` PL1), `on` gives `48 W` PL1 / `60 W` PL2 (`+2.9..6%`, user-only) | **No `sudo`** invoked by any agent; `ulimit -c 0`; port `11434` closed; never call `llm-ctl.sh restart` |
+| **System / Power** | Lenovo ThinkPad P52, loopback-only (`127.0.0.1`) | AC boost udev rule (`99-ac-power.rules`); TDP boost `off` (`45 W` PL1), `on` gives `48 W` PL1 / `60 W` PL2 (`+2.9..6%`, user-only) | **No `sudo`** invoked by any agent; `ulimit -c 0`; port `11434` closed; never call `llm-ctl.sh restart` |
 | **CPU (ALU / SIMD)** | Intel Core i7-8850H (6C/12T Coffee Lake-H, `AVX2 + FMA3 + F16C`; **no AVX-512, no AMX**) | `744.2 GFLOPS` FP32 peak; undervolt `-99.61 mV` core / `-75.20 mV` cache+iGPU | `threads = 6` for MoE decode (`B <= 8`), `threads-batch = 12` for `B > 8` prefill (`R5a`); `GGML_OPENMP=ON` |
 | **CPU Caches & RAM** | `192 KiB` L1d, `1.5 MiB` L2, `9 MiB` shared L3; `31,836 MiB` (`32 GiB`) DDR4-2666 | **L3 Read: `190.78 GB/s`**; **DDR4 6T Read: `36.71 GB/s`** (`36.12..36.71 GB/s`), Copy `21.69 GB/s` | **`worker_vmswap = 0 kB`** (`Delta-Swap <= 0 MiB`); THP `madvise` |
 | **Discrete GPU (dGPU)** | NVIDIA Quadro P1000 Mobile (`GP107GLM`, `sm_61` Pascal, 4 SMs / 512 cores @ `1518 MHz`, `512 KiB` L2) | **`1,554 GFLOPS` FP32**, **`~6.2 TOPS` INT8 `__dp4a`**, `65,536` regs/SM, `48 KiB` SMEM/SM; **NO Tensor Cores**, **`1/64` FP16**, **`1/4` `F2F.F32.F16`** | `0 B` `.local` spill, `<= 64` regs/thread for `>= 50%` occupancy; VBIOS locked `[0, 0]` |
@@ -41,7 +41,7 @@ This report synthesizes and reconciles a 5-track literature survey of 2024-2026 
 
 ### 2.1 Installed Model Families & Drafters (6 Families, 23 Active Presets)
 
-All specifications and measurements below are reconciled from `./inference/models.ini`, `./docs/model-overview.html`, `legacy/orion_cuda_lab/runs.jsonl`, and `explorer_baseline/handoff.md`.
+All specifications and measurements below are reconciled from `./inference/models.ini`, `./docs/model-overview.html`, `legacy/cuda_lab/runs.jsonl`, and `explorer_baseline/handoff.md`.
 
 | Model Family & Active GGUF | Quant | Context & KV Cache | Active / Total Params & Architecture | Offload / VRAM / RAM | Baseline vs Current Measured tok/s | Remaining Bottleneck |
 |---|---|---|---|---|---|---|
@@ -86,7 +86,7 @@ Verified directly by `inspector_local/handoff.md` and read-only `git -C ./llama.
 6. **`gemma4` `attn_soft_cap == false` & `kv_shared` `cache_prompt` Compatibility (Refuting Track 3 Premises):** `src/models/gemma4.cpp:27, 504-507` sets `f_final_logit_softcapping = 30.0` (post-`lm_head` only), **not** `attn_soft_cap` (`false` in `FLASH_ATTN_EXT`); `DKQ=512` falls back to `fattn-tile` solely because `fattn.cu:709` caps `fattn-vec` at `Q->ne[0] <= 256`. Also, `gemma4` `kv_shared` (`map_layer_ids`) does not break `cache_prompt`; SWA reuse is governed by `--ctx-checkpoints` / `--swa-full` (`server-slot-sched.cpp:13-58`).
 7. **`ClassLRU` `3x` `layer_weight` & `GDN`/`ShortConv` Fusions:** `src/llama-moe-cache.cpp:657-693, 813-814` already applies `3x` `layer_weight` for `Inkling-2-Mini` and 10-class exponential CRF decay. `ggml_cuda_try_gdn_cache_fusion` (`ggml-cuda.cu:3935-3994`), `SSM_CONV+Bias+SiLU` (`ssm-conv.cu:5-190`), and Inkling-2 `K4a` channels-major ShortConv (`ssm-conv.cu:210-357`) are already live.
 
-#### C. Items Already Covered in `orion-lossless-roadmap.md` (Shipped vs. Open)
+#### C. Items Already Covered in `lossless-roadmap.md` (Shipped vs. Open)
 
 | Roadmap Item | Post-V8 Status |
 |---|---|
@@ -126,7 +126,7 @@ Verified directly by `inspector_local/handoff.md` and read-only `git -C ./llama.
 
 ## 3. Ranked Implementation-Ready Optimization Backlog (STRICTLY 0% LOSSLESS - Default Presets)
 
-Every candidate below is **strictly 0% lossless** (bit-exact or exact target sampling distribution, training-free) and **non-duplicate** against `V1..V8`, upstream `b12631`, and the Disproven Ledger. Where a candidate supplies the concrete 2024-2026 algorithm for an open item in `orion-lossless-roadmap.md`, it is explicitly cross-referenced.
+Every candidate below is **strictly 0% lossless** (bit-exact or exact target sampling distribution, training-free) and **non-duplicate** against `V1..V8`, upstream `b12631`, and the Disproven Ledger. Where a candidate supplies the concrete 2024-2026 algorithm for an open item in `lossless-roadmap.md`, it is explicitly cross-referenced.
 
 ### Rank 1 (Slice Candidate `W1`): `need_n_rs_seq()` N-Gram Rollback + `ReplaySSM` / `EvSpark` Ring-Buffer State Recovery
 
@@ -137,7 +137,7 @@ Every candidate below is **strictly 0% lossless** (bit-exact or exact target sam
 - **Expected Impact & Implementation Path:** `+8%..25%` on code/edit N-Gram presets (`lfm3`, `lfm24b`, `qwen36-35b`).
   1. Update `common/common.h:420-431` (`need_n_rs_seq()`) to return `1u` (or `n_max + 1` bounded ring slots) for `COMMON_SPECULATIVE_TYPE_NGRAM_*` and `DRAFT_SIMPLE`.
   2. In `src/llama-memory-recurrent.cpp` and `src/models/delta-net-base.cpp`, replace multi-slot GDN state matrix snapshots during linear-chain verify with a `ReplaySSM` input ring buffer + single base checkpoint `S_0` (replaying only accepted `tau <= gamma` steps on commit).
-  3. **Gate:** `orion-ab-gate` bit-exact parity + `test-backend-ops` + 3-pair A/B on code/prose prompts (`VRAM < 3,900 MiB`, `swap = 0`).
+  3. **Gate:** `rooflab-ab-gate` bit-exact parity + `test-backend-ops` + 3-pair A/B on code/prose prompts (`VRAM < 3,900 MiB`, `swap = 0`).
 
 ### Rank 2 (Slice Candidate `W2`): MoE-Routing-Aware Verification Gating & Truncation (`Cascade` + `EVICT` + `S2-MoE`) + Generalized `AdaptiveSD`
 
@@ -170,18 +170,18 @@ Every candidate below is **strictly 0% lossless** (bit-exact or exact target sam
 - **Expected Impact & Implementation Path:** `+2%..6%` decode tok/s on tight-cache presets (`gemma4-26b-mtp` `mc=1100`, `qwen36-dflash` `mc=510`, `inkling2` `blk.20..23`).
   1. In `src/llama-moe-cache.cpp:274-370` (`plan()`), add a `S3-FIFO` small probe / ghost ring or 4-bit `W-TinyLFU` Count-Min Sketch (`reset` every `W` accesses) so an expert miss is only queued for `J1` async H2D upload if its frequency `>= victim_freq` (or is in the ghost queue), routing one-hit misses to CPU (`cpu_share`).
   2. Weight `Inkling-2` `blk.20..23` (`Q5_K`/`Q8_0` heavier DDR4 cost) proportionally by expert byte size / DDR4 stall cost.
-  3. **Gate:** Bit-exact parity (cache placement does not alter compute) + `orion-ab-gate` multi-turn + coding workload A/B.
+  3. **Gate:** Bit-exact parity (cache placement does not alter compute) + `rooflab-ab-gate` multi-turn + coding workload A/B.
 
 ### Rank 5 (Slice Candidate `W5`): BPE-Closure-Safe Multilingual/German `d2t` Shortlist + Fused Exact Sampling (`FlashSampling` + `Qrita`)
 
 - **Live-Verified Primary Sources:** `FR-Spec` (`arXiv:2502.14856`, ACL 2025); `Curse of Multilinguality in SD` (`arXiv:2605.30580`, 2026); `FlashSampling` (`arXiv:2603.15854`, Mar 2026); `Qrita` (**corrected ID `arXiv:2602.01518`**, Feb 2026); `BADC` (`arXiv:2611.04042`, Nov 2026); `llama.cpp` `d2t` (`dflash.cpp:100-106`, `dspark.cpp:443-459`).
 - **Target Model(s):** `Gemma-4-E2B` (`262K` vocab), `Gemma-4-26B-A4B` + `MTP` (`262K` vocab), `Qwen3.6-35B` + `DFlash2` (`151K` vocab), `LFM3`/`LFM2.5` + `DSpark` (`65K` vocab).
-- **Deduplication Status vs V8 & Roadmap:** New beyond V8 and `orion-lossless-roadmap.md` (`inspector_local` confirmed `d2t` scattering exists in `dflash.cpp`/`dspark.cpp`/`eagle3.cpp`, **but** no German/BPE-safe shortlist generator or fused sampling kernel exists). Strictly distinguishes from rejected naive ID-prefix `FR-Spec`/`VocabTrim`.
+- **Deduplication Status vs V8 & Roadmap:** New beyond V8 and `lossless-roadmap.md` (`inspector_local` confirmed `d2t` scattering exists in `dflash.cpp`/`dspark.cpp`/`eagle3.cpp`, **but** no German/BPE-safe shortlist generator or fused sampling kernel exists). Strictly distinguishes from rejected naive ID-prefix `FR-Spec`/`VocabTrim`.
 - **ThinkPad P52 Roofline & Hardware Feasibility:** On `Gemma-4-26B` (`262,144` vocab), draft `lm_head` and `[B, 262144]` logit materialization burn `~1..4 MiB` per batch and `~82.39 GB/s` GDDR5 reads. A `d2t` draft shortlist of `16K..24K` tokens cuts draft `lm_head` GDDR5 traffic by **`~10x..16x`**, while full-vocab target verification guarantees **0% output distribution loss**. Including `(1) all 256 UTF-8 byte-fallback tokens + (2) balanced DE+EN+Code top tokens + (3) full BPE merge-closure + (4) prompt token union` eliminates German umlaut/compound OOV. On the target side, `Qrita` (`arXiv:2602.01518`) + `FlashSampling` (`arXiv:2603.15854`) eliminate full-vocabulary sorting and `[B, 262144]` VRAM allocations via FP32 tile-wise Gumbel-max / sigma-truncated pivot selection on `sm_61`.
 - **Expected Impact & Implementation Path:** `+1.5%..5%` on `Gemma-4-26B-MTP` / `Qwen3.6-DFlash2` (and unlocks fast `77M` `Gemma-4-E2B` MTP) with `0%` German regression.
   1. Build offline script generating GGUF `d2t` index maps with mandatory 256 UTF-8 bytes + DE/EN/Code Zipfian closure (`16K..24K` draft rows).
   2. Implement `sm_61` FP32/warp-shuffle `Qrita` pivot top-k/top-p sampler (`ggml-cuda` / `llama-sampling.cpp`) verified by `BADC` differential distribution testing.
-  3. **Gate:** `BADC` exact-distribution differential check + German (`Umlaute`/compounds), English, and Python prompts + `orion-ab-gate`.
+  3. **Gate:** `BADC` exact-distribution differential check + German (umlauts/compounds), English, and Python prompts + `rooflab-ab-gate`.
 
 ### Rank 6 (Slice Candidate `W6`): Multi-Stage Model-Free + Neural Speculative Cascade (`SAM-Decoding` / `SuffixDecoding` / `Token Recycling` -> Neural Drafter)
 
@@ -197,17 +197,17 @@ Every candidate below is **strictly 0% lossless** (bit-exact or exact target sam
 
 - **Live-Verified Primary Sources:** `LoopSpec` (`arXiv:2609.17184`, `https://github.com/kaist-flexml-lab/loopspec`, Sep 2026); `LoopCache` (`arXiv:2611.24301`, Nov 2026); `LoopFill` (`arXiv:2611.19649`, Nov 2026).
 - **Target Model(s):** `Inkling-2-Mini` (`UD-Q4_K_M` & `UD-IQ4_XS`, 3x looped MoE layers `6..17`).
-- **Deduplication Status vs V8 & Roadmap:** **100% NEW** beyond V8 and `orion-lossless-roadmap.md`. Distinct from disproven `V4a` (`last_loop` lossy KV overwrite, `+10.63%` PPL) and `V4b` (`LoopCD-Hidden` early exit, `+0.53..1.46%` PPL) because `LoopSpec`/`LoopCache`/`LoopFill` execute **exact 3-loop verification** on all accepted tokens (`0%` quality loss) while amortizing DDR4 MoE weight reads (`~1.71 GB/tok`) across `K` tokens.
+- **Deduplication Status vs V8 & Roadmap:** **100% NEW** beyond V8 and `lossless-roadmap.md`. Distinct from disproven `V4a` (`last_loop` lossy KV overwrite, `+10.63%` PPL) and `V4b` (`LoopCD-Hidden` early exit, `+0.53..1.46%` PPL) because `LoopSpec`/`LoopCache`/`LoopFill` execute **exact 3-loop verification** on all accepted tokens (`0%` quality loss) while amortizing DDR4 MoE weight reads (`~1.71 GB/tok`) across `K` tokens.
 - **ThinkPad P52 Roofline & Hardware Feasibility:** `Inkling-2-Mini` runs layers `6..17` three times per token (`36` logical MoE steps). Using Loop-1 hidden states (+ `LoopFill` suffix integration) to draft `K` tokens with zero extra GGUF weights (`0 MiB` drafter VRAM, freeing `215 MiB` vs `DSpark` for MoE cache!) and verifying all `K` tokens in parallel through Loops 2 and 3 loads each physical looped expert from `36.71 GB/s` DDR4 at most once per union instead of `3*K` times. `LoopCache` cyclic scheduling prevents `per_loop` KV cache thrashing inside `< 3,900 MiB` VRAM.
 - **Expected Impact & Implementation Path:** Potential `1.2x..1.6x` decode (`12.07 -> ~15..19 t/s` lossless) on `Inkling-2-Mini` without any external drafter VRAM penalty.
   1. Prototype in `src/models/inkling2-loop.cpp` + `common/speculative.cpp`: run Loop 1 on 1 token to emit shallow `lm_head` draft + `LoopFill` suffix check, then run Loops 2..3 across the `K`-token batch with `EVICT` truncation (`K <= 3..4`) and `LoopCache` cyclic rollback.
-  2. **Gate:** `100%` greedy parity (must pass exact 3-loop verification) + `orion-ab-gate` on `128k-solo` and `16K` context (`VRAM < 3,900 MiB`, `swap = 0`).
+  2. **Gate:** `100%` greedy parity (must pass exact 3-loop verification) + `rooflab-ab-gate` on `128k-solo` and `16K` context (`VRAM < 3,900 MiB`, `swap = 0`).
 
 ### Rank 8 (Slice Candidate `W8`): Async GPU-Drafter / CPU-Target Verification Pipeline (`PipeSpec` + `SSD/Saguaro`)
 
 - **Live-Verified Primary Sources:** `PipeSpec` (`arXiv:2505.01572`, May 2025); `Speculative Speculative Decoding (SSD / Saguaro)` (`arXiv:2603.03251`, ICLR 2026); `SwiftSpec` (`arXiv:2506.11309`); `ASPIRE` (`arXiv:2609.17943`).
 - **Target Model(s):** `LFM2.5-24B + DSpark`, `Gemma-4-26B + MTP`, `Qwen3.6-35B + DFlash2`, `Inkling-2-Mini + DSpark`.
-- **Deduplication Status vs V8 & Roadmap:** **100% NEW** beyond V8 and `orion-lossless-roadmap.md`. `inspector_local` confirmed `tools/server/server-context.cpp:3881-3885` calls `common_speculative_draft(spec.get())` synchronously before target `llama_decode`.
+- **Deduplication Status vs V8 & Roadmap:** **100% NEW** beyond V8 and `lossless-roadmap.md`. `inspector_local` confirmed `tools/server/server-context.cpp:3881-3885` calls `common_speculative_draft(spec.get())` synchronously before target `llama_decode`.
 - **ThinkPad P52 Roofline & Hardware Feasibility:** P1000 runs `DSpark` / `DFlash2` / `MTP` in `~1..4 ms`, while CPU MoE verification over `36.71 GB/s` DDR4 takes `~30..90 ms` during which P1000 sits largely idle. Pre-computing speculative draft `N+1` on P1000 (`cudaStreamNonBlocking` / separate worker) for top-1/top-2 likely outcomes (full-accept and `tau=1` fallback) hides draft latency completely without extra DDR4 traffic.
 - **Expected Impact & Implementation Path:** `-1.5..4.0 ms/step` (`+4%..10%` on `lfm24b-dflash`, `gemma4-26b-mtp`, `qwen36-35b-dflash`).
   1. Decouple `common_speculative_draft()` in `tools/server/server-context.cpp:3881-3885` using `Saguaro` top-2 outcome pre-drafting (`ctx_dft` on CUDA0 async while target CPU MoE `mul_mat_id` executes).
@@ -215,7 +215,7 @@ Every candidate below is **strictly 0% lossless** (bit-exact or exact target sam
 
 ### Rank 9 (Slice Candidate `W9`): Generalized AVX2 `Q8_0` GQA All-Heads Split-KV & Tiled Prefill FA for `D=256` (`qwen36-35b-128k`)
 
-- **Live-Verified Primary Sources:** `orion-lossless-roadmap.md` (Rank 5); `vLLM` V1 Hybrid KV Cache Manager; `Flash-Decoding` (Stanford CRFM, 2023).
+- **Live-Verified Primary Sources:** `lossless-roadmap.md` (Rank 5); `vLLM` V1 Hybrid KV Cache Manager; `Flash-Decoding` (Stanford CRFM, 2023).
 - **Target Model(s):** `Qwen3.6-35B-A3B` `128K` (`qwen36-35b-128k`, 10 Full GQA `D=256`, `8:1` GQA, DDR4 `Q8_0` KV).
 - **Deduplication Status vs V8 & Roadmap:** Directly implements **Roadmap Rank 5** (`inspector_local` confirmed `fattn-vec` `parallel_blocks` Split-KV exists only on CUDA; CPU `allheads_avx2` `K3a` is specialized for `Inkling-2` `D=128` Rel-Bias and absent for non-RelBias `D=256` `8:1` GQA).
 - **ThinkPad P52 Roofline & Hardware Feasibility:** At `32K..128K` context on `qwen36-35b-128k`, `10` Global `D=256` layers in DDR4 (`36.71 GB/s`) cost `~68..272 ms/tok` under scalar/unfused CPU attention. Sharing 8 Q heads per loaded `Q8_0` KV head across 6 AVX2 threads + `vLLM`-style page-aligned hybrid KV slabs cuts DDR4 KV reads up to `8x` (`~2x` at `32K`, `~4x+` at `128K`).
@@ -225,7 +225,7 @@ Every candidate below is **strictly 0% lossless** (bit-exact or exact target sam
 
 ### Rank 10 (Slice Candidate `W10`): `sm_61` FP32 WY Chunked `fused_gdn_ch` Prefill + `LFM` `6->1` ShortConv + `DFlash2`/`DSpark` Graph Fusions
 
-- **Live-Verified Primary Sources:** `Gated Delta Networks` (`arXiv:2412.06464`, ICLR 2025, WY chunking); `ggml-org/llama.cpp` PR `#19504` (`gated_delta_net.cu:398`) & PR `#14620` (`src/models/lfm-base.cpp:21-66`); `arXiv:2511.23404` (*LFM2 Technical Report*); `orion-lossless-roadmap.md` (Rank 7).
+- **Live-Verified Primary Sources:** `Gated Delta Networks` (`arXiv:2412.06464`, ICLR 2025, WY chunking); `ggml-org/llama.cpp` PR `#19504` (`gated_delta_net.cu:398`) & PR `#14620` (`src/models/lfm-base.cpp:21-66`); `arXiv:2511.23404` (*LFM2 Technical Report*); `lossless-roadmap.md` (Rank 7).
 - **Target Model(s):** `Qwen3.6-35B-A3B` (`30x` GDN), `LFM3-1.7B` (`13x` ShortConv), `LFM2.5-24B-A2B` (`30x` ShortConv), `LFM3`/`LFM2.5-DSpark`, `Qwen3.6-DFlash2`.
 - **Deduplication Status vs V8 & Roadmap:** Completes open **Roadmap Rank 7** + `inspector_local` verified Track 5 gaps. Excludes already-shipped `ggml_cuda_try_gdn_cache_fusion`, `SSM_CONV+Bias+SiLU`, `K4a` Inkling-2 ShortConv, and reverted `V3a` (`DFlash2` view-offset Row-0 skip).
 - **ThinkPad P52 Roofline & Hardware Feasibility:**
@@ -251,7 +251,7 @@ Every candidate below is **strictly 0% lossless** (bit-exact or exact target sam
 
 - **Live-Verified Primary Sources:** `GAAC` (`arXiv:2610.38210`, Oct 2026); `ZipFusion` (`arXiv:2610.33719`, Oct 2026); `AdaCode` (**corrected Anthology ID `https://aclanthology.org/2026.emnlp-main.269/`**, EMNLP 2026 pp. 6112-6130); `SplitZip` (`arXiv:2605.01708`, May 2026); `Marconi` (`arXiv:2411.19379`, MLSys 2025).
 - **Target Model(s):** `Gemma-4-E2B` (`128K` `f16/f16` KV), `LFM3-1.7B` (`160K`), `Qwen3.6-35B` (`128K`), `Inkling-2-Mini` (`128K`/`256K` Global DDR4 KV).
-- **Deduplication Status vs V8 & Roadmap:** **100% NEW** beyond V8 and `orion-lossless-roadmap.md`.
+- **Deduplication Status vs V8 & Roadmap:** **100% NEW** beyond V8 and `lossless-roadmap.md`.
 - **ThinkPad P52 Roofline & Hardware Feasibility:** While BF16 yields `~1.41x` exponent compression (`GAAC`/`AdaCode`), F16 (5-bit exponent) yields **`~1.15x..1.22x` bit-exact lossless KV reduction**, and `sm_61` lacks BF16 hardware (`1/64` FP16). On **CPU-offloaded `kv_base`** (`36.71 GB/s` DDR4) and **PCIe KV transfer** (`13.03 GB/s`), an AVX2 integer bit-shift `GAAC`/`SplitZip` codec packs/unpacks F16 exponents into FP32/F16 registers without touching FP16 vector ALU, saving `~15%..22%` DDR4/PCIe bytes bit-exactly. Separately, `Marconi` (`arXiv:2411.19379`) reuse-aware recurrent state checkpointing solves exact multi-turn prefix caching for `Qwen3.6` GDN and `LFM` ShortConv without blowing VRAM.
 - **Expected Impact & Implementation Path:** `15%..22%` lossless KV bandwidth/capacity relief on `Gemma-4-E2B` (`128K`) / `Inkling-2` (`256K` DDR4) and multi-turn TTFT elimination via `Marconi` checkpoints (`llama-memory-hybrid-iswa.cpp` / `server-slot-sched.cpp`).
   1. Benchmark F16 exponent entropy on real `Gemma-4-E2B` / `Inkling-2` KV dumps first; only implement AVX2/CUDA F16 bit-packing if empirical ratio `>= 1.15x` and decode overhead `<` bandwidth saved.
@@ -259,9 +259,9 @@ Every candidate below is **strictly 0% lossless** (bit-exact or exact target sam
 
 ### Rank 13 (Slice Candidate `W13`): Remaining Open Roadmap Kernel & Config Quick-Wins (`models.ini` Bugfix, `77M` MTP, `RoPE+SET_ROWS`, `MMQ` Cliffs, `--cache-type-k-swa`)
 
-- **Live-Verified Primary Sources:** `orion-lossless-roadmap.md` (Ranks 6, 9, Quality #1/#2); `arXiv:2607.02770` (*Gemma 4 Technical Report*); `llama.cpp` Issue `#31514` (`--cache-type-k-swa`).
+- **Live-Verified Primary Sources:** `lossless-roadmap.md` (Ranks 6, 9, Quality #1/#2); `arXiv:2607.02770` (*Gemma 4 Technical Report*); `llama.cpp` Issue `#31514` (`--cache-type-k-swa`).
 - **Target Model(s):** `Inkling-2-Mini` (`models.ini` fix), `Gemma-4-E2B` (`77M` MTP + `MMQ`), `LFM3` (`MMQ` + `RoPE`), `Gemma-4-26B` (`RoPE+SET_ROWS`), `LFM2.5` (`MMQ` + `MagicDec` draft-KV).
-- **Deduplication Status vs V8 & Roadmap:** Explicitly preserves the still-open items from `orion-lossless-roadmap.md` that have not yet shipped in Phase V (`V5c`/`V5d`/`V8`) and adds `#31514` (`--cache-type-k-swa`, confirmed absent by `inspector_local`).
+- **Deduplication Status vs V8 & Roadmap:** Explicitly preserves the still-open items from `lossless-roadmap.md` that have not yet shipped in Phase V (`V5c`/`V5d`/`V8`) and adds `#31514` (`--cache-type-k-swa`, confirmed absent by `inspector_local`).
 - **Expected Impact & Implementation Path:**
   1. **Immediate `0 MiB` Config Fix:** Remove `reasoning-budget=8` from all `inkling2-*` presets in `./inference/models.ini`, apply official `Qwen3.6`/`LFM` samplers, add `--cache-type-k-swa` (`#31514` pattern).
   2. **`77M` `gemma-4-E2B-it-assistant` MTP Drafter:** Fits easily inside `Gemma-4-E2B`'s `> 1.6 GiB` free VRAM (`~2.42 -> 2.68 GiB` total), projecting `55..75 t/s` lossless (`arXiv:2607.02770`).

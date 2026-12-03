@@ -81,7 +81,7 @@ As soon as batch size `B` grows -- during prompt prefill (`pp512`), multi-user c
 
 ## Further Reading
 
-- [Case Study: 2018 4 GiB ThinkPad P52 Campaign](ORION_P52_CASE_STUDY.md) -- Full ThinkPad P52 + Slice `M6` empirical proof (`87` ledger runs, `6` production models, `5` publication figures).
+- [Case Study: 2018 4 GiB ThinkPad P52 Campaign](THINKPAD_P52_CASE_STUDY.md) -- Full ThinkPad P52 + Slice `M6` empirical proof (`87` ledger runs, `6` production models, `5` publication figures).
 - [Hardware Field Guides](HARDWARE_GUIDES.md) -- Copy-paste playbooks for AMD Strix Halo, NVIDIA RTX 3090, Apple Silicon, and 4-8 GiB hybrid laptops.
 - [CLI Reference](CLI_REFERENCE.md) -- Every command and flag in `rooflab`.
 - [System Model v3](SYSTEM_MODEL_V3.md) & [v3.2 Instruction Roofline](SYSTEM_MODEL_V3_2.md) -- Formal equations and hold-out validation.

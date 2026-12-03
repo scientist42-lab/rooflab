@@ -292,6 +292,8 @@ class TestDoctor(unittest.TestCase):
             "device_index": 0,
             "pstate": 0,
             "pstate_label": "P0",
+            "mem_clock_mhz": 7000.0,
+            "max_mem_clock_mhz": 7000.0,
             "memory_temp_c": None,
             "bar1_total_mib": 8192.0,
             "rebar_enabled": True,
@@ -299,6 +301,7 @@ class TestDoctor(unittest.TestCase):
         with (
             mock.patch("rooflab.doctor.detect_host_hardware", return_value=fake_host) as m_det,
             mock.patch("rooflab.doctor.probe_nvml_device_telemetry", return_value=fake_nvml) as m_nvml,
+            mock.patch("rooflab.doctor._query_nvidia_smi_extra", return_value={}),
         ):
             rep = run_doctor()
         m_det.assert_called_once()
@@ -1127,7 +1130,7 @@ class TestHardeningRegressionsAndParity(unittest.TestCase):
         pyproject_txt = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
         m_ver = re.search(r'^version\s*=\s*"([^"]+)"', pyproject_txt, re.M)
         self.assertIsNotNone(m_ver)
-        expected_ver = "0.4.1"
+        expected_ver = "0.6.0"
         self.assertEqual(m_ver.group(1), expected_ver)
         self.assertEqual(rooflab.__version__, expected_ver)
 
@@ -1147,11 +1150,11 @@ class TestHardeningRegressionsAndParity(unittest.TestCase):
             "        p.parse_args(['--version'])\n"
             "    except SystemExit as exc:\n"
             "        assert exc.code == 0\n"
-            "assert '0.4.1' in buf_ver.getvalue(), buf_ver.getvalue()\n"
+            "assert '0.6.0' in buf_ver.getvalue(), buf_ver.getvalue()\n"
             "buf_eng = io.StringIO()\n"
             "with redirect_stdout(buf_eng):\n"
             "    assert main(['probe', '--list-engines']) == 0\n"
-            "assert 'v0.4.1' in buf_eng.getvalue(), buf_eng.getvalue()\n"
+            "assert 'v0.6.0' in buf_eng.getvalue(), buf_eng.getvalue()\n"
             "for args in (\n"
             "    ['stats', 'ab', '--off', '10,10.1,10.2', '--on', '11,11.1,11.2'],\n"
             "    ['stats', 'aa', '--values', '24.0,24.1,23.9,24.05'],\n"

@@ -690,7 +690,7 @@ def detect_architecture_pitfalls(
     total_bytes: int,
     tensors: list[TensorInfo],
 ) -> list[PitfallFlag]:
-    """Flag known Orion / RTX 3090 / Strix Halo kernel and compression pitfalls."""
+    """Flag known ThinkPad P52 / RTX 3090 / Strix Halo kernel and compression pitfalls."""
     flags: list[PitfallFlag] = []
 
     dkq = arch_summary.get("key_length") or 0

@@ -14,15 +14,17 @@ Design Standard:
 
 Outputs (300 DPI optimized PNG with zero text metadata chunks + vector SVG):
   0. fig0_wave_evolution_decode_and_prefill.{png,svg}
-  S. orion_wave5_terminal_scorecard.png (dark GitHub-style audited scorecard)
-  1. fig1_orion_architecture_and_throughput.{png,svg}
+  S. p52_phase5_terminal_scorecard.png (dark GitHub-style audited scorecard)
+  E. p52_campaign_evolution_terminal.png (dark GitHub-style evolution card)
+  1. fig1_architecture_and_throughput.{png,svg}
   2. fig2_system_model_v33_physics_and_validation.{png,svg}
   3. fig3_moe_cache_and_speculation_economics.{png,svg}
   4. fig4_long_context_and_hardware_tradeoffs.{png,svg}
+  9. fig9_p52_6model_gap_analysis.{png,svg}
 
 Runs 100% offline out-of-the-box from frozen verified benchmark snapshots and
 live rooflab physics modules, and optionally auto-ingests live JSONs from
---data-dir (or ORION_DATA_DIR) when present:
+--data-dir (or ROOFLAB_DATA_DIR) when present:
   - w5_11_longctx_fa_ab.json
   - w5_11v2_longctx_splitkv_ab.json
   - w5_12_e2b_longctx_fa_ab.json
@@ -46,7 +48,7 @@ import warnings
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-os.environ.setdefault("MPLCONFIGDIR", os.path.join(tempfile.gettempdir(), "mpl_orion_pub"))
+os.environ.setdefault("MPLCONFIGDIR", os.path.join(tempfile.gettempdir(), "mpl_rooflab_pub"))
 
 import matplotlib  # noqa: E402
 
@@ -79,7 +81,7 @@ GRAY_PALE = "#E5E7EB"   # Softest baseline fill
 GRID_COL = "#E5E7EB"    # Subtle horizontal gridlines
 
 # Okabe-Ito colorblind-safe focal accents (used strictly to spotlight key messages)
-FOCAL_BLUE = "#0072B2"  # Primary spotlight: live verified Orion data / wins
+FOCAL_BLUE = "#0072B2"  # Primary spotlight: live verified rooflab data / wins
 FOCAL_TEAL = "#009E73"  # Secondary spotlight: Pareto winner / passed gate
 ALERT_RED = "#D55E00"   # Alert spotlight: bottlenecks / reverted / rejected
 MUTED_AMBER = "#B45309" # Sparing contrast only where 6 models coexist in Fig 4
@@ -532,7 +534,7 @@ def _parse_l3_showdown(l3_json: Mapping[str, Any] | None) -> list[dict[str, Any]
         },
         {
             "key": "class_lru_w4",
-            "label": "Orion Cache (Ours)",
+            "label": "rooflab Cache (Ours)",
             "mixed": 51.7,
             "decode": 53.7,
             "note": "Best 10% decode & -69..-79% PCIe",
@@ -1115,8 +1117,8 @@ def build_terminal_scorecard(out_dir: Path, ext: Mapping[str, Any]) -> dict[str,
     col_rule = "#3b434f"
     lines: list[list[tuple[str, str, bool]]] = [
         [
-            ("ORION WAVE-5 AUDITED SUMMARY CARD  ", c_prompt, True),
-            ("(rendered from ledger #0..#71 & Wave-5 JSONs; not live shell output)", c_muted, False),
+            ("ROOFLAB THINKPAD P52 AUDITED SUMMARY CARD  ", c_prompt, True),
+            ("(rendered from ledger #0..#71 & Phase-5 JSONs; not live shell output)", c_muted, False),
         ],
         [
             ("HARDWARE  : ", c_cyan, True),
@@ -1202,27 +1204,27 @@ def build_terminal_scorecard(out_dir: Path, ext: Mapping[str, Any]) -> dict[str,
         ],
         [],
         [
-            ("WAVE-5 A/B AUDIT, LEDGER & VERIFICATION GATES  ", c_cyan, True),
-            ("(ledger/orion_runs.chained.jsonl + ledger/HEAD)", c_muted, False),
+            ("PHASE-5 A/B AUDIT, LEDGER & VERIFICATION GATES  ", c_cyan, True),
+            ("(ledger/LEDGER.md + ledger/HEAD)", c_muted, False),
         ],
         [
-            ("WAVE-5 A/B: ", c_cyan, True),
+            ("PHASE-5 A/B: ", c_cyan, True),
             ("4 KEPT     ", c_green, True),
             ("W5-1E-v2 (+10.3% LFM3 / +10.8% Qwen3.6; 13/15 bit-exact, C1 fixed) | W5-9 (+7.2%, 43.7x verify)", c_text, False),
         ],
         [
-            (" " * 23, c_text, False),
+            (" " * 24, c_text, False),
             ("W5-12 (+4.0% @ 124K E2B) | W5-11v2 (+35.2% @ 32K Qwen3.6 / +10.9% @ 64K Inkling-2)", c_text, False),
         ],
         [
-            (" " * 12, c_text, False),
+            (" " * 13, c_text, False),
             ("7 REVERTED ", c_coral, True),
             ("W5-2, W5-6A, W5-7A, W5-8, W5-10, W5-11, W5-14 (verify 2.66x, E2E +1.1% CI [-0.9,+3.1])", c_text, False),
         ],
         [
-            (" " * 12, c_text, False),
+            (" " * 13, c_text, False),
             ("FALSIFIED  ", c_amber, True),
-            ("W5-13 (hot 1164..2372 ms, +34.7% mean; tb=10 N=2 exp.) | Hebel 1 (dTLB <1%, non-mmap -18.4%)", c_muted, False),
+            ("W5-13 (hot 1164..2372 ms, +34.7% mean; tb=10 N=2 exp.) | Lever 1 (dTLB <1%, non-mmap -18.4%)", c_muted, False),
         ],
         [
             ("-" * 124, col_rule, False),
@@ -1287,7 +1289,7 @@ def build_terminal_scorecard(out_dir: Path, ext: Mapping[str, Any]) -> dict[str,
     draw.rounded_rectangle([x0, y0, x1, y1], radius=rad, outline=col_border, width=scale)
     draw.line([(x0, y0 + bar_h), (x1, y0 + bar_h)], fill=col_border, width=scale)
 
-    title_txt = "ORION WAVE-5 AUDITED SUMMARY CARD  |  ThinkPad P52 (i7-8850H 6C/12T + Quadro P1000 4 GiB sm_61)"
+    title_txt = "ROOFLAB THINKPAD P52 AUDITED SUMMARY CARD  |  ThinkPad P52 (i7-8850H 6C/12T + Quadro P1000 4 GiB sm_61)"
     draw.text((x0 + pad_x, y0 + 10 * scale), title_txt, font=font_bar, fill=c_bar_txt)
     btn_txt = "_  []  x"
     btn_w = draw.textlength(btn_txt, font=font_bar_btn)
@@ -1307,14 +1309,14 @@ def build_terminal_scorecard(out_dir: Path, ext: Mapping[str, Any]) -> dict[str,
         cur_y += line_h
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    png_path = out_dir / "orion_wave5_terminal_scorecard.png"
+    png_path = out_dir / "p52_phase5_terminal_scorecard.png"
     img.save(png_path, format="PNG", optimize=True, pnginfo=PngImagePlugin.PngInfo())
     rem_chunks = strip_png_text_chunks(png_path)
     if rem_chunks != 0:
         raise RuntimeError(f"Expected 0 PNG text chunks in {png_path}, found {rem_chunks}")
 
     return {
-        "stem": "orion_wave5_terminal_scorecard",
+        "stem": "p52_phase5_terminal_scorecard",
         "png_path": str(png_path),
         "png_bytes": png_path.stat().st_size,
         "png_size": [img_w, img_h],
@@ -1410,7 +1412,7 @@ def build_evolution_terminal_card(out_dir: Path, ext: Mapping[str, Any]) -> dict
 
     lines: list[list[tuple[str, str, bool]]] = [
         [
-            ("ORION WAVE 0 -> WAVE 5 EVOLUTION CARD  ", c_prompt, True),
+            ("ROOFLAB PHASE 0 -> PHASE 5 EVOLUTION CARD  ", c_prompt, True),
             ("(complete Decode + Prefill progression; ledger #0..#71, not live shell)", c_muted, False),
         ],
         [
@@ -1420,7 +1422,7 @@ def build_evolution_terminal_card(out_dir: Path, ext: Mapping[str, Any]) -> dict
         [],
         [
             ("1. DECODE EVOLUTION (Greedy T=0, tok/s)  ", c_green, True),
-            ("Share bar = [Baseline gray | Orion speedup green] of final Wave-5 speed", c_muted, False),
+            ("Share bar = [Baseline gray | rooflab speedup green] of final Phase-5 speed", c_muted, False),
         ],
         [
             (
@@ -1461,7 +1463,7 @@ def build_evolution_terminal_card(out_dir: Path, ext: Mapping[str, Any]) -> dict
             [],
             [
                 ("2. PREFILL EVOLUTION (1K Prompt pp1K, tok/s)  ", c_cyan, True),
-                ("MoE prefill leaps 3.0x-8.0x in Wave 1, refined through Wave 5", c_muted, False),
+                ("MoE prefill leaps 3.0x-8.0x in Phase 1, refined through Phase 5", c_muted, False),
             ],
             [
                 (
@@ -1501,11 +1503,11 @@ def build_evolution_terminal_card(out_dir: Path, ext: Mapping[str, Any]) -> dict
     lines.extend(
         [
             [
-                ("* Short-prompt Wave-5 tb 12->10 sweep also boosted Inkling-2 L=64/128 prefill +19.6%/+18.0% (eliminating SMT straggler)", c_muted, False),
+                ("* Short-prompt Phase-5 tb 12->10 sweep also boosted Inkling-2 L=64/128 prefill +19.6%/+18.0% (eliminating SMT straggler)", c_muted, False),
             ],
             [],
             [
-                ("3. WAVE-BY-WAVE ENGINEERING MILESTONES  ", c_prompt, True),
+                ("3. PHASE-BY-PHASE ENGINEERING MILESTONES  ", c_prompt, True),
                 ("(Bit-exact / KLD <= 0.0061 on kept runs | < 3.9 GiB VRAM | 0 kB Swap)", c_muted, False),
             ],
             [("-" * 124, col_rule, False)],
@@ -1536,7 +1538,7 @@ def build_evolution_terminal_card(out_dir: Path, ext: Mapping[str, Any]) -> dict
             [
                 ("        ", c_text, False),
                 ("| HONEST REJECTIONS: ", c_coral, True),
-                ("7 Reverted (W5-2, 6A, 7A, 8, 10, 11, 14) + 2 Falsified (W5-13 hot-T2, Hebel 1 hugepages <1% dTLB)", c_muted, False),
+                ("7 Reverted (W5-2, 6A, 7A, 8, 10, 11, 14) + 2 Falsified (W5-13 hot-T2, Lever 1 hugepages <1% dTLB)", c_muted, False),
             ],
             [("-" * 124, col_rule, False)],
             [
@@ -1581,7 +1583,7 @@ def build_evolution_terminal_card(out_dir: Path, ext: Mapping[str, Any]) -> dict
     draw.rounded_rectangle([x0, y0, x1, y1], radius=rad, outline=col_border, width=scale)
     draw.line([(x0, y0 + bar_h), (x1, y0 + bar_h)], fill=col_border, width=scale)
 
-    title_txt = "ORION CAMPAIGN EVOLUTION (WAVE 0 -> WAVE 5)  |  Decode & Prefill Progression (ThinkPad P52)"
+    title_txt = "ROOFLAB CAMPAIGN EVOLUTION (PHASE 0 -> PHASE 5)  |  Decode & Prefill Progression (ThinkPad P52)"
     draw.text((x0 + pad_x, y0 + 10 * scale), title_txt, font=font_bar, fill=c_bar_txt)
     btn_txt = "_  []  x"
     btn_w = draw.textlength(btn_txt, font=font_bar_btn)
@@ -1600,14 +1602,14 @@ def build_evolution_terminal_card(out_dir: Path, ext: Mapping[str, Any]) -> dict
         cur_y += line_h
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    png_path = out_dir / "orion_wave_evolution_terminal.png"
+    png_path = out_dir / "p52_campaign_evolution_terminal.png"
     img.save(png_path, format="PNG", optimize=True, pnginfo=PngImagePlugin.PngInfo())
     rem_chunks = strip_png_text_chunks(png_path)
     if rem_chunks != 0:
         raise RuntimeError(f"Expected 0 PNG text chunks in {png_path}, found {rem_chunks}")
 
     return {
-        "stem": "orion_wave_evolution_terminal",
+        "stem": "p52_campaign_evolution_terminal",
         "png_path": str(png_path),
         "png_bytes": png_path.stat().st_size,
         "png_size": [img_w, img_h],
@@ -1734,7 +1736,7 @@ def build_figure_1(out_dir: Path, ext: Mapping[str, Any]) -> dict[str, Any]:
     # Wire 2a: H2D Upload (Focal Teal solid)
     draw_arrow(ax_a, (69.3, 74.5), (92.3, 74.5), color=FOCAL_TEAL, lw=1.7, style="-|>", zorder=5)
     ax_a.text(80.8, 77.6, "3. Hot Cache Upload: 12.8 GB/s", ha="center", va="bottom", fontsize=7.2, fontweight="bold", color=FOCAL_TEAL)
-    ax_a.text(80.8, 71.0, "Orion cache cuts PCIe traffic by 69-79%", ha="center", va="top", fontsize=6.7, color=INK_SUB)
+    ax_a.text(80.8, 71.0, "rooflab cache cuts PCIe traffic by 69-79%", ha="center", va="top", fontsize=6.7, color=INK_SUB)
 
     # Wire 2b: D2H Router Sync (Alert Vermilion dashed)
     draw_arrow(ax_a, (92.3, 52.0), (69.3, 52.0), color=ALERT_RED, lw=1.2, style="-|>", ls="--", zorder=5)
@@ -1833,7 +1835,7 @@ def build_figure_1(out_dir: Path, ext: Mapping[str, Any]) -> dict[str, Any]:
 
     vram_slots = [
         (62.5, 12.6, "Attention + Shared", "Always on GPU", GRAY_MID),
-        (47.6, 13.0, "Hot-Expert Cache", "0.7-2.0 GiB (Orion)", FOCAL_TEAL),
+        (47.6, 13.0, "Hot-Expert Cache", "0.7-2.0 GiB (rooflab)", FOCAL_TEAL),
         (32.7, 13.0, "Dense / Local KV", "16K-160K context", GRAY_MID),
         (17.8, 13.0, "Speculative Drafter", "56-633 MiB small head", FOCAL_BLUE),
     ]
@@ -2119,7 +2121,7 @@ def build_figure_1(out_dir: Path, ext: Mapping[str, Any]) -> dict[str, Any]:
         linespacing=1.28,
     )
 
-    return save_pub_figure(fig, out_dir, "fig1_orion_architecture_and_throughput")
+    return save_pub_figure(fig, out_dir, "fig1_architecture_and_throughput")
 
 
 # =============================================================================
@@ -2558,7 +2560,7 @@ def build_figure_3(out_dir: Path, ext: Mapping[str, Any]) -> dict[str, Any]:
         label="Mixed workload",
         zorder=3,
     )
-    # Rougier Rule 6: Neutral Gray for ordinary policies, Focal Blue for Orion Winner, Alert Vermilion for failures
+    # Rougier Rule 6: Neutral Gray for ordinary policies, Focal Blue for rooflab Winner, Alert Vermilion for failures
     dec_colors = [
         ALERT_RED if r["status"] in ("alert", "collapse") else (FOCAL_BLUE if r["status"] == "focal" else GRAY_MID)
         for r in l3_rows
@@ -3212,6 +3214,361 @@ def build_figure_4(out_dir: Path, ext: Mapping[str, Any]) -> dict[str, Any]:
 
 
 # =============================================================================
+# 6B. FIGURE 9: THINKPAD P52 6-MODEL LATENCY, BANDWIDTH & GAP ANALYSIS (100% EN)
+# =============================================================================
+def build_figure_9(out_dir: Path, ext: Mapping[str, Any]) -> dict[str, Any]:
+    """Render 100% English post-Phase-6B 6-model ThinkPad P52 gap analysis figure."""
+    _ = ext
+    fig = plt.figure(figsize=(16.6, 10.8), dpi=300)
+    fig.patch.set_facecolor("#FFFFFF")
+
+    fig.text(
+        0.042,
+        0.968,
+        "ThinkPad P52 (4 GiB Quadro P1000): 6-Model Latency & Bandwidth Gap Analysis",
+        ha="left",
+        va="top",
+        fontsize=15.0,
+        fontweight="bold",
+        color=INK,
+    )
+    fig.text(
+        0.042,
+        0.934,
+        "Measured post-Phase-6B bare-metal data (Quadro P1000 4 GiB @ 88.1 GB/s GDDR5 | i7-8850H @ 30.4 GB/s DDR4 | PCIe 3.0 @ 12.8 GB/s)",
+        ha="left",
+        va="top",
+        fontsize=9.2,
+        color=INK_SUB,
+    )
+
+    gs = gridspec.GridSpec(
+        2,
+        2,
+        figure=fig,
+        left=0.125,
+        right=0.975,
+        top=0.865,
+        bottom=0.095,
+        hspace=0.40,
+        wspace=0.44,
+    )
+
+    # -------------------------------------------------------------------------
+    # PANEL a: Verify-Step Latency Split (ms/step)
+    # -------------------------------------------------------------------------
+    ax_a = fig.add_subplot(gs[0, 0])
+    panel_title(ax_a, "a", "Verify-Step Latency Split (ms/step): Memory vs. Compute vs. Sync", pad=10.0)
+
+    models_a = [
+        "Gemma-4-E2B",
+        "LFM3-1.7B",
+        "Inkling-2-Mini",
+        "Gemma-4-26B",
+        "LFM2.5-24B",
+        "Qwen3.6-35B",
+    ]
+    cpu_moe = np.array([0.0, 0.0, 50.0, 56.0, 65.5, 76.0])
+    gpu_work = np.array([40.6, 78.6, 18.0, 32.0, 23.0, 39.0])
+    pcie_sync = np.array([0.0, 0.0, 11.8, 4.1, 4.3, 4.5])
+    host_dft = np.array([4.2, 2.8, 3.0, 2.0, 2.3, 2.6])
+    tot_ms = cpu_moe + gpu_work + pcie_sync + host_dft
+
+    ya = np.arange(len(models_a))
+    bh = 0.58
+    ax_a.barh(ya, cpu_moe, height=bh, color="#CBD5E1", edgecolor="#4B5563", lw=0.70, hatch="...", label="CPU-MoE (DDR4 Wall)", zorder=3)
+    ax_a.barh(ya, gpu_work, left=cpu_moe, height=bh, color=FOCAL_BLUE, edgecolor=INK, lw=0.70, label="GPU Work (GDDR5 / LSU)", zorder=3)
+    ax_a.barh(ya, pcie_sync, left=cpu_moe + gpu_work, height=bh, color=ALERT_RED, edgecolor=INK, lw=0.70, hatch="///", label="PCIe Sync (copy_inp/wgt)", zorder=3)
+    ax_a.barh(ya, host_dft, left=cpu_moe + gpu_work + pcie_sync, height=bh, color="#475569", edgecolor=INK, lw=0.70, label="Host / Draft Overhead", zorder=3)
+
+    notes_a = [
+        ("45 ms  (91% GPU)", INK, False),
+        ("81 ms  (97% GPU, Q8_0)", INK, False),
+        ("83 ms  (14.3% PCIe Sync!)", ALERT_RED, True),
+        ("94 ms  (60% DDR4 miss)", INK, False),
+        ("95 ms  (69% DDR4 miss)", INK, False),
+        ("122 ms (62% DDR4 miss)", INK, True),
+    ]
+    for i, (txt, col, bold) in enumerate(notes_a):
+        ax_a.text(
+            tot_ms[i] + 2.5,
+            ya[i],
+            txt,
+            va="center",
+            ha="left",
+            fontsize=8.0,
+            fontweight="bold" if bold else "normal",
+            color=col,
+        )
+
+    ax_a.set_yticks(ya)
+    ax_a.set_yticklabels(models_a, fontsize=8.8, fontweight="bold", color=INK)
+    ax_a.set_xlim(0, 178)
+    ax_a.set_xticks([0, 20, 40, 60, 80, 100, 120, 140, 160])
+    ax_a.set_xlabel("Measured latency per verify step (ms, lower = faster)", fontsize=8.8)
+    ax_a.grid(axis="x", color=GRID_COL, lw=LW_HAIR, linestyle=":")
+    ax_a.set_axisbelow(True)
+    despine(ax_a)
+    ax_a.legend(
+        loc="lower right",
+        bbox_to_anchor=(1.00, 0.01),
+        fontsize=7.6,
+        frameon=True,
+        facecolor="#FFFFFF",
+        edgecolor=GRAY_LIGHT,
+        framealpha=0.95,
+    )
+
+    # -------------------------------------------------------------------------
+    # PANEL b: Unclaimed GPU Bandwidth vs. 88.1 GB/s P1000 Ceiling
+    # -------------------------------------------------------------------------
+    ax_b = fig.add_subplot(gs[0, 1])
+    panel_title(ax_b, "b", "Unclaimed GPU Bandwidth (sm_61 LSU / Tail-Wave Gap vs. 88.1 GB/s)", pad=10.0)
+
+    bw_models = [
+        "Gemma-4-26B\n(Q/K/V Proj.)",
+        "Gemma-4-E2B\n(FFN + Qcur)",
+        "LFM3-1.7B\n(Q8_0 MMVQ)",
+        "LFM2.5-24B\n(GPU share)",
+        "Inkling-2-Mini\n(GPU share)",
+        "Qwen3.6-35B\n(GPU share)",
+    ]
+    bw_used = np.array([32.6, 33.6, 36.8, 45.3, 53.9, 59.7])
+    bw_limit = 88.1
+    bw_gap = bw_limit - bw_used
+    bw_cols = [ALERT_RED, ALERT_RED, ALERT_RED, "#E69F00", FOCAL_BLUE, FOCAL_BLUE]
+
+    yb = np.arange(len(bw_models))
+    bh_b = 0.58
+    ax_b.barh(yb, bw_used, height=bh_b, color=bw_cols, edgecolor=INK, lw=0.70, label="Used GDDR5 Bandwidth", zorder=3)
+    ax_b.barh(
+        yb,
+        bw_gap,
+        left=bw_used,
+        height=bh_b,
+        color="#FDE8DC",
+        edgecolor="#E2A88B",
+        lw=0.70,
+        hatch="xx",
+        label="Unused Headroom (LSU / Tail-Wave)",
+        zorder=3,
+    )
+    ax_b.axvline(bw_limit, color=INK, lw=1.35, ls="--", zorder=4)
+    ax_b.text(bw_limit + 1.4, 5.15, "P1000 Limit\n88.1 GB/s", ha="left", va="center", fontsize=8.0, fontweight="bold", color=INK)
+
+    for i in range(len(bw_models)):
+        pct = int(round(100.0 * bw_used[i] / bw_limit))
+        ax_b.text(
+            bw_used[i] * 0.5,
+            yb[i],
+            f"{bw_used[i]:.1f} GB/s ({pct}%)",
+            va="center",
+            ha="center",
+            fontsize=7.9,
+            fontweight="bold",
+            color="#FFFFFF",
+            zorder=5,
+        )
+        gap_int = int(round(bw_gap[i]))
+        ax_b.text(
+            bw_used[i] + bw_gap[i] * 0.5,
+            yb[i],
+            f"-{gap_int} GB/s",
+            va="center",
+            ha="center",
+            fontsize=7.8,
+            fontweight="bold",
+            color="#B45309",
+            zorder=5,
+        )
+
+    ax_b.set_yticks(yb)
+    ax_b.set_yticklabels(bw_models, fontsize=8.3, fontweight="bold", color=INK)
+    ax_b.set_xlim(0, 108)
+    ax_b.set_ylim(-0.95, 5.65)
+    ax_b.set_xticks([0, 20, 40, 60, 80, 100])
+    ax_b.set_xlabel("Effective GPU memory bandwidth (GB/s)", fontsize=8.8)
+    ax_b.grid(axis="x", color=GRID_COL, lw=LW_HAIR, linestyle=":")
+    ax_b.set_axisbelow(True)
+    despine(ax_b)
+    ax_b.legend(
+        loc="lower center",
+        bbox_to_anchor=(0.45, 0.01),
+        ncol=2,
+        fontsize=7.6,
+        frameon=True,
+        facecolor="#FFFFFF",
+        edgecolor=GRAY_LIGHT,
+        framealpha=0.95,
+    )
+
+    # -------------------------------------------------------------------------
+    # PANEL c: Drafter Acceptance by Domain (%) Heatmap
+    # -------------------------------------------------------------------------
+    ax_c = fig.add_subplot(gs[1, 0])
+    panel_title(ax_c, "c", "Drafter Acceptance by Domain (%) - Speculative Headroom", pad=10.0)
+
+    hm_rows = [
+        "Gemma-4-26B\n(MTP)",
+        "Qwen3.6-35B\n(DFlash2)",
+        "Gemma-4-E2B\n(MTP)",
+        "LFM2.5-24B\n(DSpark)",
+        "LFM3-1.7B\n(DSpark)",
+        "Inkling-2\n(No Neural)",
+    ]
+    hm_cols = ["JSON / Agent", "Code Refactor", "DE Prose", "Mean"]
+    hm_data = np.array(
+        [
+            [90.2, 78.8, 70.5, 79.8],
+            [85.8, 75.9, 65.1, 75.6],
+            [77.1, 66.0, 72.6, 71.9],
+            [70.7, 57.5, 56.6, 61.6],
+            [79.0, 68.0, 25.0, 57.3],
+            [0.0, 0.0, 0.0, 0.0],
+        ],
+        dtype=float,
+    )
+    im = ax_c.imshow(hm_data, cmap="RdYlBu", vmin=0.0, vmax=95.0, aspect="auto")
+
+    # Crisp white cell gridlines
+    for r in range(hm_data.shape[0] + 1):
+        ax_c.axhline(r - 0.5, color="#FFFFFF", lw=1.8)
+    for c in range(hm_data.shape[1] + 1):
+        ax_c.axvline(c - 0.5, color="#FFFFFF", lw=1.8)
+
+    highlight_cells = {(1, 2), (2, 1), (3, 1), (3, 2), (4, 2)}
+    for r in range(hm_data.shape[0]):
+        for c in range(hm_data.shape[1]):
+            val = hm_data[r, c]
+            if r == 5:
+                txt = "DFly Lever!" if c == 3 else "0% (N-Gram)"
+                ax_c.text(c, r, txt, ha="center", va="center", fontsize=8.1, fontweight="bold", color="#FFFFFF")
+            else:
+                suffix = " (!)" if (r, c) in highlight_cells else ""
+                txt = f"{val:.1f}%{suffix}"
+                is_dark = val >= 78.0 or val <= 26.0
+                txt_col = "#FFFFFF" if is_dark else INK
+                is_bold = (c == 3) or ((r, c) in highlight_cells)
+                ax_c.text(c, r, txt, ha="center", va="center", fontsize=8.2, fontweight="bold" if is_bold else "normal", color=txt_col)
+
+    ax_c.set_xticks(np.arange(len(hm_cols)))
+    ax_c.set_xticklabels(hm_cols, fontsize=8.5, fontweight="bold", color=INK)
+    ax_c.set_yticks(np.arange(len(hm_rows)))
+    ax_c.set_yticklabels(hm_rows, fontsize=8.3, fontweight="bold", color=INK)
+    for sp in ax_c.spines.values():
+        sp.set_visible(False)
+
+    cbar = fig.colorbar(im, ax=ax_c, fraction=0.038, pad=0.03)
+    cbar.set_label("Acceptance rate (%)", fontsize=8.5, color=INK)
+    cbar.ax.tick_params(labelsize=8.0, colors=INK_MID)
+    cbar.outline.set_edgecolor(GRAY_LIGHT)
+
+    # -------------------------------------------------------------------------
+    # PANEL d: Open Engineering Levers (% Gain Potential)
+    # -------------------------------------------------------------------------
+    ax_d = fig.add_subplot(gs[1, 1])
+    panel_title(ax_d, "d", "Open Levers (% Gain Potential): Lossless on P52 vs. Tradeoff", pad=10.0)
+
+    lev_models = [
+        "Gemma-4-26B:\nFused QKV sm_61",
+        "Qwen3.6-35B:\nDE-LoRA / Top-P 0.92*",
+        "Gemma-4-E2B:\nCode-LoRA + Split-K",
+        "LFM2.5-24B:\nD-PACE / W14 LoRA",
+        "Inkling-2-Mini:\n34 MiB 0-KV DFly + Sync",
+        "LFM3-1.7B:\nQ6_K/Q4_K* + DE-LoRA",
+    ]
+    lev_lossless = np.array([4.0, 9.0, 12.5, 14.0, 35.0, 8.5])
+    lev_tradeoff = np.array([0.0, 5.6, 0.0, 0.0, 0.0, 40.0])
+    lev_tot = lev_lossless + lev_tradeoff
+    lev_notes = [
+        ("+3..5% (QKV Fusion)", INK, False),
+        ("+8..12% DE | +5.6% Top-P*", INK, False),
+        ("+10..15% Code / Split-K", INK, False),
+        ("+10..18% Code & DE", INK, False),
+        ("+25..45% (#1 lossless ROI!)", FOCAL_TEAL, True),
+        ("+8.5% DE | +35..45% at Q4_K_M*", INK, True),
+    ]
+
+    yd = np.arange(len(lev_models))
+    bh_d = 0.56
+    ax_d.barh(
+        yd,
+        lev_lossless,
+        height=bh_d,
+        color=FOCAL_TEAL,
+        edgecolor=INK,
+        lw=0.70,
+        label="100% lossless on P52 (Drafter / Kernel)",
+        zorder=3,
+    )
+    ax_d.barh(
+        yd,
+        lev_tradeoff,
+        left=lev_lossless,
+        height=bh_d,
+        color="#E69F00",
+        edgecolor=INK,
+        lw=0.70,
+        hatch="///",
+        label="*With minor quality tradeoff (Quant / Top-P)",
+        zorder=3,
+    )
+    for i, (txt, col, bold) in enumerate(lev_notes):
+        ax_d.text(
+            lev_tot[i] + 1.4,
+            yd[i],
+            txt,
+            va="center",
+            ha="left",
+            fontsize=8.0,
+            fontweight="bold" if bold else "normal",
+            color=col,
+        )
+
+    ax_d.set_yticks(yd)
+    ax_d.set_yticklabels(lev_models, fontsize=8.1, fontweight="bold", color=INK)
+    ax_d.set_xlim(0, 82)
+    ax_d.set_xticks([0, 10, 20, 30, 40, 50, 60, 70, 80])
+    ax_d.set_xlabel("Realistic remaining gain potential on ThinkPad P52 (%)", fontsize=8.8)
+    ax_d.grid(axis="x", color=GRID_COL, lw=LW_HAIR, linestyle=":")
+    ax_d.set_axisbelow(True)
+    despine(ax_d)
+    ax_d.legend(
+        loc="lower right",
+        bbox_to_anchor=(1.00, 0.01),
+        fontsize=7.6,
+        frameon=True,
+        facecolor="#FFFFFF",
+        edgecolor=GRAY_LIGHT,
+        framealpha=0.95,
+    )
+
+    # Bottom takeaway footer (100% English, zero em/en-dashes)
+    fig.text(
+        0.042,
+        0.042,
+        "Takeaway: On ThinkPad P52, the 56-76 ms CPU-MoE bars (Panel a) are hard 4 GiB VRAM / 30.4 GB/s DDR4 hardware walls -> reducible to 0 ms only on Strix Halo (215 GB/s UMA) & RTX 3090 (936 GB/s).",
+        ha="left",
+        va="top",
+        fontsize=8.0,
+        style="italic",
+        color=INK_SUB,
+    )
+    fig.text(
+        0.042,
+        0.023,
+        "Remaining lossless P52 levers: (1) Inkling-2 0-KV DFly drafter (+25..45%), (2) W14 domain drafter LoRAs for weak domains (Panel c), (3) sm_61 Fused QKV / Split-K MMVQ (Panel b).",
+        ha="left",
+        va="top",
+        fontsize=8.0,
+        style="italic",
+        color=INK_SUB,
+    )
+
+    return save_pub_figure(fig, out_dir, "fig9_p52_6model_gap_analysis")
+
+
+# =============================================================================
 # 7. PLAIN-ENGLISH SELF-EXPLANATORY CAPTIONS (Rougier Rule 4)
 # =============================================================================
 def build_publication_captions(has_live_ladder: bool = True) -> str:
@@ -3237,7 +3594,7 @@ def build_publication_captions(has_live_ladder: bool = True) -> str:
             "(d) Live bare-metal prompt prefill speed across context tiers (1K vs. 4K vs. 16K vs. preset max context 31K-131K, log scale) from "
             "the complete 6-model context ladder audit.",
             "",
-            "## Figure 1 (`fig1_orion_architecture_and_throughput.png`)",
+            "## Figure 1 (`fig1_architecture_and_throughput.png`)",
             "**Takeaway / How to read this figure:** Modern 24B-35B Mixture-of-Experts (MoE) AI models run 1.36x to 2.40x faster on a "
             "2018 4 GiB laptop under verified parity (bit-exact or KLD <= 0.0061 on kept runs) by keeping hot layers and small drafters on "
             "the fast 88.1 GB/s GPU, streaming cold experts from 30.4 GB/s system RAM, and balancing long-context attention across all 6 CPU cores. "
@@ -3250,10 +3607,10 @@ def build_publication_captions(has_live_ladder: bool = True) -> str:
             "(c) Symmetric 1-row-per-slice Wave-5 A/B forest plot with 95% Student-t CIs at each slice's primary ledger target preset: "
             "4 shipped wins in blue (+35.2% Qwen3.6-128K 32K 6-core split-KV, +10.3% LFM3 GPU occupancy, +7.2% LFM3 fast penalty sampler, "
             "+4.0% E2B 124.5K GPU attention) alongside all 7 reverted Wave-5 A/B slices in vermilion (including W5-14 AVX2 softmax +1.12% CI [-0.88, +3.12]; "
-            "reconciled with ledger #60..#70; 0-LOC falsifications W5-13 & Hebel 1 #71 tracked separately). "
+            "reconciled with ledger #60..#70; 0-LOC falsifications W5-13 & Lever 1 #71 tracked separately). "
             "(d) Per-model step latency split (CPU wait, GPU work, PCIe sync, host/draft) paired with verified peak GPU VRAM (<= 3,880 MiB "
             "on 3-domain A/B, <= 3,898 MiB across 128K ladders; 0 kB swap on KEPT runs; desktop sweep excursion 3,910 MiB fixed via "
-            "qwen36 moe-cache-mib 710 -> 672, and desktop tb_sweep/Hebel-1 excursions disclosed in ledger).",
+            "qwen36 moe-cache-mib 710 -> 672, and desktop tb_sweep/Lever-1 excursions disclosed in ledger).",
             "",
             "## Figure 2 (`fig2_system_model_v33_physics_and_validation.png`)",
             "**Takeaway / How to read this figure:** Instead of guessing optimizations by trial and error, a 6-layer first-principles "
@@ -3277,7 +3634,7 @@ def build_publication_captions(has_live_ladder: bool = True) -> str:
             "adapters boost speculation with frozen base weights, and a strict quality gate rejects any change exceeding 0.01 KL divergence. "
             "(a) Head-to-head comparison of 6 GPU expert cache policies (post-C4 exact replay) at a tight 10% VRAM budget across 4 MoE models: "
             "Least-Stale fails (12.1%), SIEVE collapses by -22.8 pp vs. plain LRU during layer-by-layer decode loops (26.9% vs. 49.7%), and our "
-            "Orion cache delivers the highest 10% decode hit rate (53.7% vs. 53.1% fixed S3-FIFO) while cutting PCIe uploads by 68.5% to 79.3% "
+            "rooflab cache delivers the highest 10% decode hit rate (53.7% vs. 53.1% fixed S3-FIFO) while cutting PCIe uploads by 68.5% to 79.3% "
             "(71.8% theoretical oracle ceiling; fixed S3-FIFO leads cold-start mixed_general 56.2% vs. 51.7% at 3.2x-4.8x more PCIe traffic). "
             "(b) Measured miss-rate curves across 1.19 million routing tokens proving the old textbook formula overpredicts misses by 13-23 pp "
             "and showing Qwen3.6-35B has the strongest hot-expert reuse. "
@@ -3320,14 +3677,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--data-dir",
         type=Path,
-        default=Path(os.environ["ORION_DATA_DIR"]) if os.environ.get("ORION_DATA_DIR") else None,
-        help="Optional directory with live Wave-5 JSONs (w5_11_longctx_fa_ab.json, opus_audit_context_ladder.json, etc.).",
+        default=Path(os.environ["ROOFLAB_DATA_DIR"]) if os.environ.get("ROOFLAB_DATA_DIR") else None,
+        help="Optional directory with live Phase-5 JSONs (w5_11_longctx_fa_ab.json, opus_audit_context_ladder.json, etc.).",
     )
     parser.add_argument(
         "--only",
         type=str,
-        default="fig0,fig1,fig2,fig3,fig4,scorecard,evolution",
-        help="Comma-separated subset to render: fig0,fig1,fig2,fig3,fig4,scorecard,evolution.",
+        default="fig0,fig1,fig2,fig3,fig4,fig9,scorecard,evolution",
+        help="Comma-separated subset to render: fig0,fig1,fig2,fig3,fig4,fig9,scorecard,evolution.",
     )
     parser.add_argument(
         "--captions-out",
@@ -3347,6 +3704,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         ("fig2", build_figure_2),
         ("fig3", build_figure_3),
         ("fig4", build_figure_4),
+        ("fig9", build_figure_9),
         ("scorecard", build_terminal_scorecard),
         ("evolution", build_evolution_terminal_card),
     ]

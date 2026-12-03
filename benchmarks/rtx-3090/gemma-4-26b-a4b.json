@@ -1350,7 +1350,7 @@
       "A100_40GB_80GB_sm_80_Ampere": "Architecture compatible once cc check allows sm_80 (instead of strict sm_86 == 860); fits Gemma-4-26B + MTP with huge KV headroom.",
       "H100_80GB_sm_90_Hopper": "Compatible once cc check allows >= sm_80; note Hopper has native dp4a + 3.35 TB/s HBM3.",
       "T4_16GB_sm_75_Turing": "Incompatible for full-GPU Gemma-4-26B (13.26 GiB weights + ~1.5 GiB compute/KV + 241 MiB MTP tight/OOM in 15 GiB T4) and lacks Ampere sm_80/86 assumptions unless rebuilt for sm_75.",
-      "out_of_box_without_recompile": "Runtime CLI flags (--spec-type ngram-suffix,draft-mtp --spec-draft-n-max 6 -fa on -ctk f16 -ctv f16) work out of the box on Colab once built with Orion patches."
+      "out_of_box_without_recompile": "Runtime CLI flags (--spec-type ngram-suffix,draft-mtp --spec-draft-n-max 6 -fa on -ctk f16 -ctv f16) work out of the box on Colab once built with rooflab patches."
     }
   }
 }

@@ -19,12 +19,12 @@ We aim to acknowledge reports within **72 hours** and coordinate remediation bef
 
 ## Supported Versions
 
-Security fixes are applied to the latest `0.4.x` release line on `main`:
+Security fixes are applied to the latest `0.6.x` release line on `main`:
 
 | Version | Supported |
 | :--- | :--- |
-| `0.4.x` (`main`) | Yes |
-| `< 0.4.0` | Upgrade to latest `0.4.x` |
+| `0.6.x` (`main`) | Yes |
+| `< 0.6.0` | Upgrade to latest `0.6.x` |
 
 ---
 

@@ -85,7 +85,7 @@ Legend: `++` strong, `+` present, `o` partial/unclear, `-` absent. Competitor ce
 | T6 | Parity semantics | Lab claims "100% BIT_EXACT"; audit shows 3/6 models are not self-deterministic | **Determinism is measured, not assumed.** Every quality gate starts with a same-binary A/A run. If it is self-deterministic, require BIT_EXACT. If not, use a statistical gate (KLD <= threshold on a fixed eval set, plus token-agreement CI). The A/A result is a `MEAS` fact per (host, engine build, model, sampler). |
 | T7 | Safety | Lab: 3,900 MiB as project law; audit C2: gate breaches were recorded but did not void the trial | Per-host `safety.toml`. A gate breach **voids the trial**: no delta, ranking or claim may be derived from it, and the event stream marks it `VOID`. The VRAM watcher polls at >= 2 Hz and records transient peaks (prefill bursts). |
 | T8 | Registry | T2: community registry + warm start; T3: phase 2, opt-in | Local profile cache in v4.0. Community registry only after a written privacy design, opt-in, signed, no names/paths/serials. Never a default upload. |
-| T9 | Repo shape | T3: split tool vs campaign | Agreed. `rooflab` (tool, stdlib core) and `orion-campaign` (figures, patches, ledger, kits). The campaign repo keeps the integrity gates (patch apply-check, figure-reads-JSON). |
+| T9 | Repo shape | T3: split tool vs campaign | Agreed. `rooflab` (tool, stdlib core) and `rooflab-campaign` (figures, patches, ledger, kits). The campaign repo keeps the integrity gates (patch apply-check, figure-reads-JSON). |
 
 ### 2.2 Layering (one diagram, one rule)
 

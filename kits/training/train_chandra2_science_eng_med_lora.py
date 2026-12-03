@@ -1832,11 +1832,11 @@ def run_self_test() -> int:
 
     # 1. Exact pure-text CER, LaTeX match, Table match & ug vs mg clinical unit safety
     ref_med = (
-        "# Entlassungsbericht PAT-SYNTH-0042\n"
-        "Medikation: L-Thyroxin 75 ug 1-0-0-0; Metoprololsuccinat 47,5 mg 1-0-1-0.\n"
-        "Formel: $GFR = 141 \\times (S_{cr}/0.9)^{-0.411}$\n\n"
-        "| Parameter | Wert | Referenz |\n| --- | --- | --- |\n"
-        "| Hb | 13,4 g/dL | 12,0-16,0 |\n| TSH | 2,14 mIU/L | 0,27-4,20 |\n"
+        "# Discharge Summary PAT-SYNTH-0042\n"
+        "Medication: Levothyroxine 75 ug 1-0-0-0; Metoprolol succinate 47.5 mg 1-0-1-0.\n"
+        "Formula: $GFR = 141 \\times (S_{cr}/0.9)^{-0.411}$\n\n"
+        "| Parameter | Value | Reference |\n| --- | --- | --- |\n"
+        "| Hb | 13.4 g/dL | 12.0-16.0 |\n| TSH | 2.14 mIU/L | 0.27-4.20 |\n"
     )
     assert compute_cer(ref_med, ref_med) == 0.0
     assert compute_latex_match(ref_med, ref_med) == 1.0
@@ -1844,12 +1844,12 @@ def run_self_test() -> int:
     assert compute_clinical_unit_safety(ref_med, ref_med) == 1.0
     # Verify fair HTML-vs-Markdown parity (Chandra-OCR-2 native HTML layout output vs Markdown GT)
     html_pred = (
-        '<div data-bbox="[10,10,500,80]"><h1>Entlassungsbericht PAT-SYNTH-0042</h1></div>'
-        '<div data-bbox="[10,90,500,150]">Medikation: L-Thyroxin 75 \\mu g 1-0-0-0; Metoprololsuccinat 47,5 mg 1-0-1-0.</div>'
-        '<div data-bbox="[10,160,500,220]">Formel: <math>GFR = 141 \\times (S_{cr}/0.9)^{-0.411}</math></div>'
-        '<table><tr><th>Parameter</th><th>Wert</th><th>Referenz</th></tr>'
-        '<tr><td>Hb</td><td>13,4 g/dL</td><td>12,0-16,0</td></tr>'
-        '<tr><td>TSH</td><td>2,14 mIU/L</td><td>0,27-4,20</td></tr></table>'
+        '<div data-bbox="[10,10,500,80]"><h1>Discharge Summary PAT-SYNTH-0042</h1></div>'
+        '<div data-bbox="[10,90,500,150]">Medication: Levothyroxine 75 \\mu g 1-0-0-0; Metoprolol succinate 47.5 mg 1-0-1-0.</div>'
+        '<div data-bbox="[10,160,500,220]">Formula: <math>GFR = 141 \\times (S_{cr}/0.9)^{-0.411}</math></div>'
+        '<table><tr><th>Parameter</th><th>Value</th><th>Reference</th></tr>'
+        '<tr><td>Hb</td><td>13.4 g/dL</td><td>12.0-16.0</td></tr>'
+        '<tr><td>TSH</td><td>2.14 mIU/L</td><td>0.27-4.20</td></tr></table>'
     )
     assert compute_cer(html_pred, ref_med) < 0.05, f"HTML layout tags leaked into CER: {compute_cer(html_pred, ref_med)}"
     assert compute_latex_match(html_pred, ref_med) == 1.0

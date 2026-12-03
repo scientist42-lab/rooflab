@@ -641,7 +641,7 @@ class TestB6AuditScriptsHardening(unittest.TestCase):
             joined = "\n".join(findings)
             self.assertIn("PNG[zTXt]", joined)
             self.assertIn("PNG_TRAILING_DATA", joined)
-            self.assertIn("nested/privacy_audit.py", joined)
+            self.assertIn("nested/privacy_audit.py", joined.replace("\\", "/"))
             self.assertIn("ROOT_UNIX_PATH", joined)
             self.assertIn("WINDOWS_USER_PATH", joined)
             self.assertIn("PRIVATE_KEY_HEADER", joined)

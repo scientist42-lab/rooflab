@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import random
 import struct
 import sys
@@ -513,6 +514,10 @@ class TestOrionOptLab(unittest.TestCase):
         heavy = {"MUL_MAT", "MUL_MAT_ID", "FLASH_ATTN_EXT"}
         for s in shards:
             self.assertEqual(len(heavy.intersection(s)), 1)
+
+        if os.name == "nt":
+            # Subprocess execution of POSIX #!/usr/bin/env python3 mock binaries is POSIX-only.
+            return
 
         # 2) Mock test-backend-ops verifying crash isolation across parallel CPU shards
         with tempfile.TemporaryDirectory() as td:

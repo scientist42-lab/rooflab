@@ -2,7 +2,7 @@
 
 Run via either `rooflab <command>` (after `pip install -e .`) or zero-install `python3 -m rooflab <command>`. All core sizing, planning, fitting, probing, statistics, and ledger commands run in pure Python `>= 3.10` standard library with **zero `numpy` requirement**.
 
-> Return to [README.md](../README.md) | [How `rooflab` Works](HOW_IT_WORKS.md) | [OCR Pipeline Guide](OCR_PIPELINE.md) | [Hardware Playbooks](HARDWARE_GUIDES.md) | [ThinkPad P52 Case Study](ORION_P52_CASE_STUDY.md)
+> Return to [README.md](../README.md) | [How `rooflab` Works](HOW_IT_WORKS.md) | [OCR Pipeline Guide](OCR_PIPELINE.md) | [Hardware Playbooks](HARDWARE_GUIDES.md) | [ThinkPad P52 Case Study](THINKPAD_P52_CASE_STUDY.md)
 
 ---
 

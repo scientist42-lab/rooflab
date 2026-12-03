@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Workstation Orion Wave 5 - Session E1: Chandra-OCR-2 MMFlash Block-Diffusion D-PACE Trainer.
+rooflab - Session E1: Chandra-OCR-2 MMFlash Block-Diffusion D-PACE Trainer.
 
 Target hardware:
   - Training: Colab A100-40/80GB or L4-24GB (budget guard: ~15-25 CU, <= 45 min wall-clock).

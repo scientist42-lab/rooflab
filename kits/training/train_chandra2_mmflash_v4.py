@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Workstation Orion Wave 5 - Session E1 v4: Chandra-OCR-2 MMFlash v4 Endboss Block-Diffusion Drafter
+rooflab - Session E1 v4: Chandra-OCR-2 MMFlash v4 Block-Diffusion Drafter
 (Warm-Start from Scientist42/chandra-ocr-2-mmflash-dpace-v3 + 2,400 Real Public OCR Mix +
 Batched On-Policy 256-Tok Extraction + 2-Stage Anti-Forgetting Training: Stage-1 Zero-Init LoRA r=64
 -> IEEE FP32 Merge -> Stage-2 Full-Weight Cosine + Step-0 v3 KL-Anchor + EMA decay=0.995).

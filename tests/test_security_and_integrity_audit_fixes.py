@@ -223,11 +223,12 @@ class TestSecurityAndHardeningFixes(unittest.TestCase):
                 with self.assertRaises(PermissionError):
                     cuda_microbench.run_layer_probe(arch="sm_86", cache_dir=sym_c)
 
-                bad_mode_dir = td_p / "world_writable"
-                bad_mode_dir.mkdir(mode=0o777)
-                bad_mode_dir.chmod(0o777)
-                with self.assertRaises(PermissionError):
-                    cuda_microbench.run_layer_probe(arch="sm_86", cache_dir=bad_mode_dir)
+                if os.name != "nt":
+                    bad_mode_dir = td_p / "world_writable"
+                    bad_mode_dir.mkdir(mode=0o777)
+                    bad_mode_dir.chmod(0o777)
+                    with self.assertRaises(PermissionError):
+                        cuda_microbench.run_layer_probe(arch="sm_86", cache_dir=bad_mode_dir)
 
                 # Non-zero ptxas stack frame must flip ptxas_zero_spills to False
                 ptxas_stack_stderr = (
@@ -259,7 +260,8 @@ class TestSecurityAndHardeningFixes(unittest.TestCase):
                 self.assertFalse(rep["ptxas_zero_spills"])
                 default_cuda_cache = xdg_dir / "rooflab" / "cuda_cache"
                 self.assertTrue(default_cuda_cache.is_dir())
-                self.assertEqual(stat.S_IMODE(default_cuda_cache.stat().st_mode), 0o700)
+                if os.name != "nt":
+                    self.assertEqual(stat.S_IMODE(default_cuda_cache.stat().st_mode), 0o700)
 
     def test_omp_barrier_probe_rejects_symlink_and_bad_permissions(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -271,11 +273,12 @@ class TestSecurityAndHardeningFixes(unittest.TestCase):
             with mock.patch("rooflab.hw_probe_v2._find_omp_cxx", return_value="/usr/bin/g++"):
                 with self.assertRaises(PermissionError):
                     hw_probe_v2._run_native_omp_barrier_probe(4, 5, 10, cache_dir=sym_c)
-                bad_dir = td_p / "bad_omp_mode"
-                bad_dir.mkdir(mode=0o777)
-                bad_dir.chmod(0o777)
-                with self.assertRaises(PermissionError):
-                    hw_probe_v2._run_native_omp_barrier_probe(4, 5, 10, cache_dir=bad_dir)
+                if os.name != "nt":
+                    bad_dir = td_p / "bad_omp_mode"
+                    bad_dir.mkdir(mode=0o777)
+                    bad_dir.chmod(0o777)
+                    with self.assertRaises(PermissionError):
+                        hw_probe_v2._run_native_omp_barrier_probe(4, 5, 10, cache_dir=bad_dir)
 
     def test_imatrix_symlink_traversal_gguf_caps_and_ld_library_path(self) -> None:
         mod = _load_imatrix_module()
@@ -435,7 +438,10 @@ class TestSecurityAndHardeningFixes(unittest.TestCase):
         notices = (REPO_ROOT / "THIRD_PARTY_NOTICES.md").read_text(encoding="utf-8")
         self.assertIn("The ggml authors", notices)
         self.assertIn("NVIDIA", notices)
-        self.assertIn("THIRD_PARTY_NOTICES.md", (REPO_ROOT / "LICENSE").read_text(encoding="utf-8"))
+        license_txt = (REPO_ROOT / "LICENSE").read_text(encoding="utf-8")
+        self.assertTrue(license_txt.startswith("MIT License\n"))
+        self.assertTrue(license_txt.rstrip().endswith("SOFTWARE."))
+        self.assertIn("THIRD_PARTY_NOTICES.md", (REPO_ROOT / "README.md").read_text(encoding="utf-8"))
         self.assertIn("THIRD_PARTY_NOTICES.md", (REPO_ROOT / "patches" / "MANIFEST.md").read_text(encoding="utf-8"))
         self.assertIn("Gemma Terms of Use", (REPO_ROOT / "docs" / "DRAFTERS.md").read_text(encoding="utf-8"))
 
@@ -462,14 +468,16 @@ class TestScientificAndIntegrityFixesV43(unittest.TestCase):
         try:
             u_fast = f"http://127.0.0.1:{srv_fast.server_address[1]}/v1"
             u_slow = f"http://127.0.0.1:{srv_slow.server_address[1]}/v1"
-            rep = run_engine_compare(
-                [
-                    {"engine": "llamacpp", "url": u_fast, "rounds": 1, "warmup": 0, "max_tokens": 6, "outputs": ["ok"]},
-                    {"engine": "vllm", "url": u_slow, "rounds": 1, "warmup": 0, "max_tokens": 6, "outputs": ["ok"]},
-                ],
-                baseline_engine="llamacpp",
-                runner_fn=None,
-            )
+            with mock.patch("rooflab.engine_compare.TelemetrySampler") as m_ts:
+                m_ts.return_value.__enter__.return_value.samples = []
+                rep = run_engine_compare(
+                    [
+                        {"engine": "llamacpp", "url": u_fast, "rounds": 1, "warmup": 0, "max_tokens": 6, "outputs": ["ok"]},
+                        {"engine": "vllm", "url": u_slow, "rounds": 1, "warmup": 0, "max_tokens": 6, "outputs": ["ok"]},
+                    ],
+                    baseline_engine="llamacpp",
+                    runner_fn=None,
+                )
             self.assertFalse(rep["void"])
             self.assertEqual(rep["winner"], "llamacpp")
             by_eng = {e["engine"]: e for e in rep["engines"]}
@@ -1126,7 +1134,21 @@ class TestScientificAndIntegrityFixesV43(unittest.TestCase):
         self.assertNotIn("\u2014", runbook)
         self.assertNotIn("\u2013", runbook)
         self.assertNotIn("Run" + "Pod", runbook)
-        for sw in ("ORION_DISABLE_G4_W5", "ORION_DISABLE_INKLING_W5", "ORION_DISABLE_QWEN_W5_P18", "ORION_DISABLE_SOA128_VERIFY_W5", "ORION_DISABLE_W5_P20"):
+        for sw in (
+            "ORION_DISABLE_G4_W5",
+            "ORION_DISABLE_INKLING_W5",
+            "ORION_DISABLE_QWEN_W5_P18",
+            "ORION_DISABLE_SOA128_VERIFY_W5",
+            "ORION_DISABLE_W5_P20",
+            "ORION_DISABLE_GDN_W6",
+            "ORION_DISABLE_SOA32_W6",
+            "ORION_DISABLE_INKLING_W6",
+            "ORION_DISABLE_G4_PLE_W6",
+            "ORION_DISABLE_W6_LABD",
+            "ORION_DISABLE_MTP_DRAFT_VOCAB",
+            "ORION_DISABLE_Q8_MQ_FATTN",
+            "ORION_DISABLE_W6_GPU_SAMPLER",
+        ):
             self.assertIn(sw, runbook)
         for fname in (
             "16_wave5_g4_26b_sm120_fix_report.json",

@@ -14,7 +14,7 @@ multi-slice optimization campaigns on `./llama.cpp`.
 
 ## Autonomous Single-Slice Protocol
 
-Read `./inference/CONSTRAINTS.md` and `./orion_opt/program.md` first.
+Read `CONSTRAINTS.md` and `program.md` first.
 Then repeat strictly ONE hypothesis per cycle:
 
 1. **PRE-AUDIT & NOISE FLOOR:** Before a multi-slice campaign, run `rooflab inspect <model.gguf>` (Weight-Space-READ: entropy, outliers, MoE fan-out, pitfalls) and `rooflab stats aa` (6..8 identical warmed runs) to calibrate the exact host noise floor (`sigma_AA`, `MDE_95%`).
