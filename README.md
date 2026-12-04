@@ -133,6 +133,32 @@ rooflab ocr-bench --url http://127.0.0.1:8000/v1 --concurrency 1,2,4 --prefetch 
 
 ---
 
+## Quickstart: Build the Patched `llama.cpp` CUDA Kernels
+
+Apply and compile the verified `rooflab v0.6.0` CUDA, speculative decoding, and 1-warp GPU sampler patchset (`0` register spills across `sm_80/86/89/90/120`) onto upstream `ggml-org/llama.cpp` in 4 copy-paste commands:
+
+```bash
+# 1. Clone upstream llama.cpp at the exact tested base commit (tag b12631)
+git clone https://github.com/ggml-org/llama.cpp && git -C llama.cpp checkout e300919cc704ddde3a8a8346a8714f57eeeee71b
+
+# 2. Apply the verified v0.6.0 cumulative patchset (strict --whitespace=error check)
+bash scripts/apply_patches.sh ./llama.cpp
+
+# 3. Build llama-server, llama-cli, and llama-bench (auto-detects GPU arch via nvidia-smi, or set CUDA_ARCH=86)
+bash scripts/build_cuda.sh ./llama.cpp
+
+# 4. Launch llama-server (replace build-sm86 with your detected build-sm<arch> directory)
+ORION_DISABLE_R2_SM86=1 ./llama.cpp/build-sm86/bin/llama-server \
+  -m /path/to/model.gguf -ngl 99 -fa on -c 16384 -b 1024 -ub 1024 \
+  --cache-type-k q8_0 --cache-type-v q8_0 --backend-sampling \
+  --host 127.0.0.1 --port 8080
+```
+
+- **Per-Model Launch Presets:** Copy-pasteable `llama-server` commands for Gemma-4, Qwen3.x, LFM2.5, and Inkling-2-Mini live in [docs/RTX3090_PRESETS.md](docs/RTX3090_PRESETS.md) (RTX 3090 dedicated builder: [configs/rtx-3090/build_rtx3090.sh](configs/rtx-3090/build_rtx3090.sh)).
+- **Zero-Rebuild Kill-Switches & Clean Rollback:** Every optimization can be toggled at runtime via `ORION_DISABLE_*` environment flags documented in [patches/MANIFEST.md](patches/MANIFEST.md) and [docs/ROLLBACK_AND_RELEASE_RUNBOOK.md](docs/ROLLBACK_AND_RELEASE_RUNBOOK.md). Verify before applying with `bash scripts/apply_patches.sh --check ./llama.cpp`, or cleanly restore stock upstream `llama.cpp` with `bash scripts/apply_patches.sh --reverse ./llama.cpp` (`git apply -R`).
+
+---
+
 ## Why `rooflab`?
 
 | Capability | `rooflab` | `llmfit` | `rigtune` | `GuideLLM` |

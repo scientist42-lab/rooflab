@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.6.1] - 2026-12-04
+
+### Added
+- **4-Command Copy-Paste `llama.cpp` CUDA Quickstart & Reproducible Patch/Build Tooling (No New Kernel Features Beyond `v0.6.0`):**
+  - Added [patches/rooflab_v060_cumulative.patch](patches/rooflab_v060_cumulative.patch) (`149` files, `5,669,877` B) pinned to exact upstream `ggml-org/llama.cpp` base commit `e300919cc704ddde3a8a8346a8714f57eeeee71b` (`b12631`), verified clean under `git apply --check --whitespace=error` and `git apply -R --check` while preserving all `43` archival slice patches in `patches/` for per-slice auditing and surgical `git apply -R` bisection.
+  - Added [scripts/apply_patches.sh](scripts/apply_patches.sh) supporting idempotent forward apply, `--check` dry-run verification, and `--reverse` (`-R`) clean rollback to stock `llama.cpp`.
+  - Added [scripts/build_cuda.sh](scripts/build_cuda.sh) multi-architecture Ninja CUDA builder with `CUDA_ARCH` CLI/env support and automatic `nvidia-smi` compute-capability detection (`8.0->80`, `8.6->86`, `8.9->89`, `9.0->90`, `12.0->120`), optional `sccache`/`ccache` and `mold` detection via `command -v`, and `-DGGML_CUDA=ON -DGGML_CUDA_FA_ALL_QUANTS=ON -DGGML_CUDA_GRAPHS=ON` (keeping [configs/rtx-3090/build_rtx3090.sh](configs/rtx-3090/build_rtx3090.sh) intact and compatible).
+  - Added top-of-[README.md](README.md) **"Quickstart: Build the Patched `llama.cpp` CUDA Kernels"** 4-command guide and updated [patches/MANIFEST.md](patches/MANIFEST.md) with the exact 40-char upstream base SHA, cumulative patch SHA-256, and archival slice order.
+
+---
+
 ## [0.6.0] - 2026-12-03
 
 ### Added

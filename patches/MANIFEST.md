@@ -1,8 +1,26 @@
 # Exported Sanitized llama.cpp Patch Manifest
 
-- **Base Ref:** `HEAD`
-- **Patch Inventory:** `6` base buckets + `2` Upstream PRs + `4` Bundle E/F + `23` `v0.5.0` CUDA patchset increments (`00..20`) + `8` `v0.6.0` CUDA/Speculative/Sampler increments (`22, 22b, 23, 24, 25a, 25b, 25c, 26`) = **`43` total landed patches** (+ standalone `patches/build_d2t_sidecar.py` lossless draft-vocab builder; Patches `19A` and `21` cleanly reverted & documented below)
+- **Base Ref:** `e300919cc704ddde3a8a8346a8714f57eeeee71b` (upstream `ggml-org/llama.cpp`, tag `b12631`)
+- **One-Command Apply / Verify / Rollback:**
+  - Apply: `bash scripts/apply_patches.sh ./llama.cpp` (applies `rooflab_v060_cumulative.patch` with `git apply --whitespace=error`)
+  - Dry-run check: `bash scripts/apply_patches.sh --check ./llama.cpp`
+  - Clean rollback: `bash scripts/apply_patches.sh --reverse ./llama.cpp` (`git apply -R`)
+  - Multi-arch CUDA build: `bash scripts/build_cuda.sh ./llama.cpp` (auto-detects `CUDA_ARCH` from `nvidia-smi`, or pass `CUDA_ARCH=80|86|89|90|120`)
+- **Patch Inventory:** `1` verified cumulative patch (`rooflab_v060_cumulative.patch`, `149` files against `e300919cc704ddde3a8a8346a8714f57eeeee71b`) + `43` archival slice patches (`6` base buckets `01..06` + `2` Upstream PRs + `4` Bundle E/F + `23` `v0.5.0` CUDA increments `00..20` + `8` `v0.6.0` CUDA/Speculative/Sampler increments `22, 22b, 23, 24, 25a, 25b, 25c, 26`) + standalone `patches/build_d2t_sidecar.py` lossless draft-vocab builder (Patches `19A` and `21` cleanly reverted & documented below).
 - **Compiled C++ Runtime Kill-Switches:** `180+` (`ORION_DISABLE_*` verified across 5 NVIDIA architectures `sm_80/86/89/90/120` in [data/wave5_5arch_0spill_audit.json](../data/wave5_5arch_0spill_audit.json) and [data/v060_final_rtx3090_cumulative_report.json](../data/v060_final_rtx3090_cumulative_report.json)). Note: the `ORION_*` environment variable prefix is the compiled C++ runtime flag namespace inside the `llama.cpp` CUDA patchset and is preserved unchanged for ABI/script compatibility.
+
+## Recommended Cumulative Patch (Single-Pass Clean Apply on `e300919cc704ddde3a8a8346a8714f57eeeee71b`)
+
+The 6 base buckets (`01..06`) were exported prior to the intermediate Bundles A-D bridge (`gemma4-mega.{cu,cuh}`, default `-bs` GPU argmax in `argmax.cu`/`top-k.cu`/`llama-bench.cpp`, `subwarp16`/`moe_reduce8`, and speculative SLO v3), and `upstream_pr1`/`upstream_pr2` were already folded into `01..06`. External users should therefore apply **`rooflab_v060_cumulative.patch`** via `bash scripts/apply_patches.sh ./llama.cpp`, while all `43` archival slice patches below remain preserved for per-slice code review, provenance verification, and surgical `git apply -R` bisection on top of an applied `v0.6.0` tree.
+
+| Patch File | Files | Size (B) | SHA-256 | Scope / Verification |
+|---|---:|---:|---|---|
+| `rooflab_v060_cumulative.patch` | 149 | 5669877 | `0df716f93827b1630c14081fc2ba10cd24dcab96881552d10817e6eef71d5d1a` | Complete `v0.6.0` stack against `e300919cc704ddde3a8a8346a8714f57eeeee71b`; `git apply --check --whitespace=error` PASS, `git apply -R --check` PASS, and all `35/35` incremental patches (`bundle_e..26`) reverse cleanly atop the applied tree |
+
+**Exact Archival Stack Order (for `git apply -R` Slice Bisection atop `rooflab_v060_cumulative.patch`):**
+`01..06` -> intermediate Bundles A-D -> `bundle_e_q4k_d512.patch` -> `bundle_f_01..03` -> `bundle_g_00..04` -> `bundle_h_06` -> `bundle_h_06b` -> `wave2_07` -> `wave3_05` -> `wave4b_08` -> `wave4a_09` -> `wave4c_10` -> `wave4d_11` -> `wave4e_12` -> `wave5_13` -> `wave5_14` -> `wave5_15` -> `wave5_15b` -> `wave5_19b` -> `wave5_18` -> `wave5_20` -> `wave5_16` -> `wave5_17` -> `22` -> `22b` -> `23` -> `24` -> `25a` -> `25b` -> `25c` -> `26`.
+
+## Archival Base Buckets (`01..06`)
 
 | Patch File | Files | Size (B) | Kill-Switches |
 |---|---:|---:|---|

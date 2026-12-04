@@ -7,7 +7,7 @@ authors:
 repository-code: "https://github.com/scientist42-lab/rooflab"
 url: "https://github.com/scientist42-lab/rooflab"
 license: MIT
-version: 0.6.0
+version: 0.6.1
 abstract: >-
   rooflab is a zero-dependency hardware roofline, GGUF weight-space inspection,
   3-stage MoE-aware parity gating, paired AB/BA statistical certification, and

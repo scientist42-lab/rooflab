@@ -29,7 +29,7 @@ ORION_DISABLE_R2_SM86=1 ./build-sm86/bin/llama-server \
   -m /path/to/gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf \
   -ngl 99 -fa 1 -c 8192 -b 1024 -ub 1024 -t 6 \
   --cache-type-k f16 --cache-type-v f16 \
-  --backend-sampling -bs 1 --host 127.0.0.1 --port 8080
+  --backend-sampling --host 127.0.0.1 --port 8080
 ```
 
 - **Key Stack Active:** `-bs` GPU-Argmax + Patch `06b` (zero-unpack `SoA-128` `MMQ`/`mmq-few` + Stage-1 `V12` `30/30` `P0`/`P4` absorption) + Patch `07` (`<256>` fused `QKV_PREP` + short-ctx `F16` FlashAttention, `1,523/1,523` `0.00e+00` bit-exact) + `server` Lazy-Wake overlap.
@@ -44,7 +44,7 @@ ORION_DISABLE_R2_SM86=1 ./build-sm86/bin/llama-server \
   -m /path/to/gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf \
   -ngl 99 -fa 1 -c 16384 -b 1024 -ub 1024 -t 6 \
   --cache-type-k q8_0 --cache-type-v q8_0 \
-  --backend-sampling -bs 1 --host 127.0.0.1 --port 8080
+  --backend-sampling --host 127.0.0.1 --port 8080
 ```
 
 - **Verified Patch `08` `N=6 AB/BA STAT_WIN` (`data/wave4b_08_gate_summary.json`, `p_perm = 0.0312`, `VmSwap = 0`):**
@@ -64,7 +64,7 @@ ORION_DISABLE_R2_SM86=1 ORION_SPEC_CONF_DYNK=0 ./build-sm86/bin/llama-server \
   --cache-type-k q8_0 --cache-type-v q8_0 \
   --spec-type ngram-suffix,draft-dflash2 --draft-max 15 \
   --no-spec-draft-conf-dynk --spec-tree-nodes 0 \
-  --backend-sampling -bs 1 --host 127.0.0.1 --port 8080
+  --backend-sampling --host 127.0.0.1 --port 8080
 ```
 
 - **Verified Live `RTX 3090` & `RTX 4090` Speculative Policy (`data/rtx4090_spec_sweep_winners.json`, [ADR-006](decisions/ADR-006-lossless-speculative-decoding-and-dynk-policy.md)):** Keep **`ORION_SPEC_CONF_DYNK=0` / `--no-spec-draft-conf-dynk`** on discrete GPUs (`conf_dynk=ON` forces full-vocab `top_k_softmax` + D2H copy instead of 4-byte GPU argmax, costing `11%..75.5%` across 3/3 models). Keep `--spec-tree-nodes 0` for DFlash unless Patch `13` BFS canonicalization is active. On RTX 4090, `mtp_w5_k6_nodynk` led overall (`428.76` cold / `653.54` hot / `739.59` warm SAM / `519.98` `T=0.6`), ahead of tied `DFlash v3` (`407.58` mean) and `DFlash v4` (`400.65` mean / `379.39` harm / `605.0` hot) > `v2` (`380.87`) > `v1` (`358.77`). On RTX 3090, Patch `02` grouped verify lifted warmed server `DFlash F16` to **`318.05 t/s`** (`+89.3%` over Stock).
@@ -78,7 +78,7 @@ ORION_DISABLE_R2_SM86=1 ./build-sm86/bin/llama-server \
   -m /path/to/gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf \
   -ngl 99 -fa 1 -c 131072 -b 1024 -ub 1024 -t 6 \
   --cache-type-k q8_0 --cache-type-v q8_0 \
-  --backend-sampling -bs 1 --host 127.0.0.1 --port 8080
+  --backend-sampling --host 127.0.0.1 --port 8080
 ```
 
 - **Verified Long-Context `Q8_0` (`VmSwap = 0`, `0` OOM):** `32K` **`115.08` (Stock) -> `192.67 t/s` (Patch `08`: `+67.4%` vs Stock)**; `64K` `95.27 -> 158.56 t/s`; `128K` **`69.64 -> 120.37 t/s` (`+72.8%`, `16,142 MiB`)** (`data/w5_context_ladder.json`).
@@ -102,7 +102,7 @@ ORION_DISABLE_R2_SM86=1 ORION_SPEC_CONF_DYNK=0 ./build-sm86/bin/llama-server \
   --cache-type-k q8_0 --cache-type-v q8_0 \
   --spec-type ngram-suffix,draft-mtp --spec-draft-n-max 6 --spec-draft-p-min 0 \
   --no-spec-draft-conf-dynk \
-  --backend-sampling -bs 1 --host 127.0.0.1 --port 8080
+  --backend-sampling --host 127.0.0.1 --port 8080
 ```
 
 - **Note on `qwen38-35b-mtp-science-r32.lora.gguf`:** On live RTX 4090 sweeps (`data/rtx4090_spec_sweep_winners.json`), `ORION_SPEC_CONF_DYNK=0` beat `conf_dynk=ON` by `+53.9%` (`+142 t/s`), with stock `mtp_stock_k6_nodynk` reaching `405.78 t/s` cold (`1.30x`) / `713.92` warm SAM (`2.29x`) / `334.99` `T=0.6`. Adding runtime `--lora-draft qwen38-35b-mtp-science-r32.lora.gguf` lifts acceptance `+4.0pp` (`79.2%` vs `75.2%`) and warm SAM to `778.56 t/s` (`2.50x`), but pays a `~21 t/s` runtime LoRA matmul tax cold (`384.44 t/s`) until statically merged into NextN weights.
@@ -120,7 +120,7 @@ ORION_DISABLE_R2_SM86=1 ORION_SPEC_CONF_DYNK=0 ./build-sm86/bin/llama-server \
   --cache-type-k q8_0 --cache-type-v q8_0 \
   --spec-type ngram-suffix,draft-mtp --spec-draft-n-max 6 --spec-draft-p-min 0 \
   --no-spec-draft-conf-dynk \
-  --backend-sampling -bs 1 --host 127.0.0.1 --port 8080
+  --backend-sampling --host 127.0.0.1 --port 8080
 ```
 
 - **Verified Plain `tg128`:** **`41.70` (Stock) -> `44.99` (`05`) -> `46.38 t/s` (`88.2%` STREAM)**; `pp512 1,524 t/s`. On live RTX 4090 sweeps (`data/rtx4090_spec_sweep_winners.json`), `mtp_stock_k6_nodynk` reached `107.55 t/s` cold (`2.12x`) / `153.27` hot (`3.03x`), beating `conf_dynk=ON` by `+75.5%` and crushing external NVIDIA `0.8B` draft (`69.73 t/s`, `1.38x`) by `+54.2%` with `-400 MiB` VRAM; runtime `--lora-draft qwen38-27b-mtp-v3-r32.lora.gguf` raised acceptance `+5.0pp` (`54.0%` vs `49.0%`) at `101.50 t/s` (`~6 t/s` runtime LoRA tax until statically merged).
@@ -136,7 +136,7 @@ ORION_DISABLE_R2_SM86=1 ./build-sm86/bin/llama-server \
   -m /path/to/gemma-4-E4B-it-UD-Q4_K_XL.gguf \
   -ngl 99 -fa 1 -c 32768 -b 1024 -ub 1024 -t 6 \
   --cache-type-k q8_0 --cache-type-v q8_0 \
-  --backend-sampling -bs 1 --host 127.0.0.1 --port 8080
+  --backend-sampling --host 127.0.0.1 --port 8080
 ```
 
 - **Verified RTX 3090 `t/s` (`VmSwap = 0`):**
@@ -150,7 +150,7 @@ ORION_DISABLE_R2_SM86=1 ./build-sm86/bin/llama-server \
   -m /path/to/chandra-ocr-2-Q8_0.gguf \
   -ngl 99 -fa 1 -c 16384 -b 1024 -ub 512 -t 6 \
   --cache-type-k q8_0 --cache-type-v q8_0 \
-  --backend-sampling -bs 1 --host 127.0.0.1 --port 8080
+  --backend-sampling --host 127.0.0.1 --port 8080
 ```
 
 - **Verified Patch `08` (`data/wave4b_08_gate_summary.json`, `832/832` bit-exact `max_lp_diff = 0.00e+00`, `0/0` graph reallocs):** Live `pp1024` **`6,730` (Stock) -> `7,927.55 t/s` (`+17.8%` vs Stock; `N=6 AB/BA 7,704.10 -> 7,850.78 t/s +1.90%`)**, `pp2048 7,473.42 -> 7,720.36 t/s` (`+3.30%`), `tg128 152.81 t/s` (`+13.0%` vs Stock `135.2`).
@@ -166,7 +166,7 @@ ORION_DISABLE_R2_SM86=1 ./build-sm86/bin/llama-server \
   -m /path/to/Inkling-2-Mini-UD-IQ4_XS.gguf \
   -ngl 99 -fa 1 -c 32768 -b 1024 -ub 1024 -t 6 \
   --cache-type-k q8_0 --cache-type-v q8_0 \
-  --backend-sampling -bs 1 --host 127.0.0.1 --port 8080
+  --backend-sampling --host 127.0.0.1 --port 8080
 ```
 
 - **Verified Stage-1 `ABBA` & Live Sanity (`VmSwap = 0`, `0` NaNs, `8/8` exact determinism):**
