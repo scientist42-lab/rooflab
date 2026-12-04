@@ -143,9 +143,20 @@ class TestStrixHaloKit(unittest.TestCase):
             self.assertEqual(sampler.source, "rapl_energy_uj")
             sampler.start()
             try:
-                time.sleep(0.08)
-                energy_file.write_text("15000000\n", encoding="utf-8")
-                time.sleep(0.08)
+                # Wait deterministically for the sampler thread to finish its initial
+                # baseline read and record at least one sample before updating energy_uj.
+                deadline = time.monotonic() + 3.0
+                while len(sampler.samples_w) < 1 and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertGreaterEqual(len(sampler.samples_w), 1)
+
+                tmp_energy = rapl / "energy_uj.tmp"
+                tmp_energy.write_text("15000000\n", encoding="utf-8")
+                os.replace(tmp_energy, energy_file)
+
+                deadline = time.monotonic() + 3.0
+                while not any(w > 0.0 for w in list(sampler.samples_w)) and time.monotonic() < deadline:
+                    time.sleep(0.01)
             finally:
                 res = sampler.stop()
             self.assertGreaterEqual(res["n_samples"], 1)
