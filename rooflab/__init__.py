@@ -5,13 +5,14 @@ from __future__ import annotations
 from importlib import import_module
 from typing import Any
 
-__version__ = "0.6.1"
+__version__ = "0.6.2"
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "aggregate_engine_reports": (".engine_compare", "aggregate_engine_reports"),
     "analyze_gguf_entropy": (".model_fit", "analyze_gguf_entropy"),
     "analyze_layer_xray": (".layer_model", "analyze_layer_xray"),
     "append_calibration_entry": (".falsification_ledger", "append_calibration_entry"),
+    "build_turnkey_plan": (".turnkey", "build_turnkey_plan"),
     "check_known_falsifications": (".falsification_ledger", "check_known_falsifications"),
     "compare_runs": (".compare", "compare_runs"),
     "compare_to_json": (".compare", "compare_to_json"),
@@ -24,8 +25,10 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "doctor_to_json": (".doctor", "doctor_to_json"),
     "engine_compare_to_json": (".engine_compare", "engine_compare_to_json"),
     "evaluate_three_stage_parity": (".parity_gate", "evaluate_three_stage_parity"),
+    "execute_turnkey_plan": (".turnkey", "execute_turnkey_plan"),
     "explain_preset": (".layer_model", "explain_preset"),
     "get_engine_adapter": (".engine_adapters", "get_engine_adapter"),
+    "inspect_gguf_turnkey": (".turnkey", "inspect_gguf_turnkey"),
     "inspect_remote_hf_gguf": (".model_fit", "inspect_remote_hf_gguf"),
     "inspect_remote_hf_model": (".model_fit", "inspect_remote_hf_model"),
     "inspect_remote_hf_safetensors": (".model_fit", "inspect_remote_hf_safetensors"),
@@ -50,6 +53,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "render_svg_card": (".card", "render_svg_card"),
     "render_tier_b_ascii": (".tier_b_probe", "render_tier_b_ascii"),
     "render_tui_frame": (".live_monitor", "render_tui_frame"),
+    "render_turnkey_plan": (".turnkey", "render_turnkey_plan"),
     "render_xray_html": (".layer_model", "render_xray_html"),
     "render_xray_terminal": (".layer_model", "render_xray_terminal"),
     "run_api_bench": (".api_bench", "run_api_bench"),
@@ -65,6 +69,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "run_tier_b_probe": (".tier_b_probe", "run_tier_b_probe"),
     "solve_coupled_optimum": (".optimize", "solve_coupled_optimum"),
     "summarize_calibration_ledger": (".falsification_ledger", "summarize_calibration_ledger"),
+    "turnkey_plan_to_json": (".turnkey", "turnkey_plan_to_json"),
     "write_discover_json": (".discover", "write_discover_json"),
     "write_svg_card": (".card", "write_svg_card"),
     "xray_to_json": (".layer_model", "xray_to_json"),
@@ -76,6 +81,7 @@ __all__ = [
     "analyze_gguf_entropy",
     "analyze_layer_xray",
     "append_calibration_entry",
+    "build_turnkey_plan",
     "check_known_falsifications",
     "compare_runs",
     "compare_to_json",
@@ -88,8 +94,10 @@ __all__ = [
     "doctor_to_json",
     "engine_compare_to_json",
     "evaluate_three_stage_parity",
+    "execute_turnkey_plan",
     "explain_preset",
     "get_engine_adapter",
+    "inspect_gguf_turnkey",
     "inspect_remote_hf_gguf",
     "inspect_remote_hf_model",
     "inspect_remote_hf_safetensors",
@@ -114,6 +122,7 @@ __all__ = [
     "render_svg_card",
     "render_tier_b_ascii",
     "render_tui_frame",
+    "render_turnkey_plan",
     "render_xray_html",
     "render_xray_terminal",
     "run_api_bench",
@@ -129,6 +138,7 @@ __all__ = [
     "run_tier_b_probe",
     "solve_coupled_optimum",
     "summarize_calibration_ledger",
+    "turnkey_plan_to_json",
     "write_discover_json",
     "write_svg_card",
     "xray_to_json",

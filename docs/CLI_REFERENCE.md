@@ -8,6 +8,27 @@ Run via either `rooflab <command>` (after `pip install -e .`) or zero-install `p
 
 ## Primary Cross-Hardware Workflow Commands
 
+### `cmd` & `run` -- Turnkey GGUF Launch Generator & Safe Runner (Stock & Patched `llama.cpp`)
+Reads any local GGUF v2/v3 header in `< 0.1s` (`0 MiB` VRAM, pure stdlib `struct`), detects host GPU/VRAM/architecture, detects Lazy-PLE (`per_layer_token_embd.weight`) and 1L-MTP (`blk.40.*` / `qwen4exp` / `nextn_predict_layers`) models, warns on NVIDIA P2 memory clock clamp or VRAM overflow, and emits an immediately copy-pasteable `llama-server` command with a 1-line rationale per flag.
+
+```bash
+rooflab cmd /path/to/model.gguf
+rooflab run /path/to/model.gguf --ctx 16384 --port 8080 --dry-run
+rooflab run /path/to/model.gguf --bin ./llama-server --exec
+```
+
+- `model`: Path to local `.gguf` file (auto-discovers multi-shard `-00001-of-0000N.gguf` siblings).
+- `--bin PATH`: Path to `llama-server` binary (checked before execution when `--exec` is set).
+- `--ctx N`: Override context window length (default: auto-selected within VRAM and native context limits).
+- `--host HOST`, `--port PORT`: Server bind host and port (defaults: `127.0.0.1`, `8080`).
+- `--profile PROFILE`: Target hardware profile (`auto`, `rtx3090`, `rtx4090`, `rtx5090`, `sm_90`, `p52`, `strix-halo`, `apple`, `cpu`, or silicon JSON path; default: `auto`).
+- `--kv-dtype {q8_0,f16,q4_0}`: KV cache dtype (default: `q8_0`).
+- `--dry-run`: Print command and rationale without executing (safe default on both `cmd` and `run`).
+- `--exec`: Execute `llama-server` via `subprocess` after verifying `--bin` exists.
+- `--json`: Print strict finite JSON launch plan (`allow_nan=False`).
+
+---
+
 ### `fit` -- Physics-Powered Model Fit Matrix (Local GGUFs, Remote `hf://`, or Catalog)
 Evaluates placement (`FULL_GPU`, `FULL_UMA`, `HYBRID_MOE_CACHE`, `CPU_ONLY`, `OOM`), max safe context, predicted `pp512` and `tg` t/s, `% of Silicon Ceiling`, and recommended engine launch hints.
 

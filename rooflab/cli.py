@@ -2476,6 +2476,41 @@ def cmd_calibration(args: argparse.Namespace) -> int:
     return 2
 
 
+def cmd_turnkey(args: argparse.Namespace) -> int:
+    from .turnkey import (
+        build_turnkey_plan,
+        execute_turnkey_plan,
+        render_turnkey_plan,
+        turnkey_plan_to_json,
+    )
+
+    is_run = getattr(args, "cmd", "") == "run"
+    will_exec = bool(getattr(args, "exec_cmd", False)) and not bool(getattr(args, "dry_run", False))
+    plan = build_turnkey_plan(
+        args.model,
+        bin_path=getattr(args, "bin_path", None),
+        ctx=getattr(args, "ctx", None),
+        port=int(getattr(args, "port", 8080)),
+        host=str(getattr(args, "host", "127.0.0.1")),
+        profile=str(getattr(args, "profile", "auto")),
+        kv_dtype=str(getattr(args, "kv_dtype", "q8_0")),
+    )
+    if getattr(args, "json", False):
+        print(turnkey_plan_to_json(plan))
+    else:
+        print(
+            render_turnkey_plan(
+                plan,
+                is_run=is_run,
+                will_exec=will_exec,
+                version=__version__,
+            )
+        )
+    if will_exec:
+        return execute_turnkey_plan(plan, exec_cmd=True)
+    return 0
+
+
 def _resolve_prog_name() -> str:
     """Resolve CLI program name cleanly to 'rooflab'."""
     return "rooflab"
@@ -3457,6 +3492,31 @@ def build_parser() -> argparse.ArgumentParser:
     prep.add_argument("--json", action="store_true", help="Print combined strict finite JSON report")
     prep.add_argument("--out", default=None, help="Optional path to save combined JSON report")
     prep.set_defaults(func=cmd_report)
+
+    def _add_turnkey_args(tp: argparse.ArgumentParser) -> None:
+        tp.add_argument("model", help="Path to local .gguf model file")
+        tp.add_argument("--bin", dest="bin_path", default=None, help="Path to llama-server binary (default: auto-detect)")
+        tp.add_argument("--ctx", type=int, default=None, help="Override context window length (default: auto VRAM-safe)")
+        tp.add_argument("--host", default="127.0.0.1", help="Bind host for llama-server (default: 127.0.0.1)")
+        tp.add_argument("--port", type=int, default=8080, help="Bind port for llama-server (default: 8080)")
+        tp.add_argument("--profile", default="auto", help="Hardware profile or silicon JSON (default: auto)")
+        tp.add_argument("--kv-dtype", choices=["q8_0", "f16", "q4_0"], default="q8_0", help="KV cache dtype (default: q8_0)")
+        tp.add_argument("--dry-run", action="store_true", default=False, help="Print command and rationale only without executing")
+        tp.add_argument("--exec", dest="exec_cmd", action="store_true", default=False, help="Execute llama-server via subprocess after checking --bin")
+        tp.add_argument("--json", action="store_true", default=False, help="Print strict finite JSON launch plan to stdout")
+        tp.set_defaults(func=cmd_turnkey)
+
+    pcmd = sub.add_parser(
+        "cmd",
+        help="Inspect a GGUF header (<0.1s, 0 MiB VRAM) and emit an optimized llama-server command",
+    )
+    _add_turnkey_args(pcmd)
+
+    prun = sub.add_parser(
+        "run",
+        help="Generate (dry-run default) or launch (--exec) an optimized llama-server for a GGUF model",
+    )
+    _add_turnkey_args(prun)
 
     return p
 

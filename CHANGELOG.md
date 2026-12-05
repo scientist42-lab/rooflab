@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.6.2] - 2026-12-04
+
+### Added
+- **Turnkey Zero-Alloc GGUF Launch CLI (`rooflab cmd` & `rooflab run`, Pure Stdlib, Stock & Patched `llama.cpp` Compatible):**
+  - Added [rooflab/turnkey.py](rooflab/turnkey.py) and wired `rooflab cmd <model.gguf>` and `rooflab run <model.gguf>` into [rooflab/cli.py](rooflab/cli.py) and [rooflab/__init__.py](rooflab/__init__.py) with `--ctx`, `--port`, `--host`, `--bin`, `--profile`, `--kv-dtype`, `--dry-run`, `--exec`, and `--json`.
+  - Reads local GGUF v2/v3 headers in `< 0.1s` (`0 MiB` VRAM, pure stdlib `struct`), reuses `rooflab.roofline_probe` and `rooflab.model_fit` hardware detection, detects Lazy-PLE tensors (`per_layer_token_embd.weight` -> `--lazy-mode auto`) and inline 1L-MTP models (`blk.40.*` / `qwen4exp` / `nextn_predict_layers` -> `--spec-draft-n-max 1`), emits `ORION_DISABLE_R2_SM86=1` specifically on `sm_86`, warns on NVIDIA P2 memory clock clamp or VRAM overflow (partial offload / hybrid MoE `-ot`), and prints a 1-line rationale per flag.
+  - `rooflab run` safely defaults to dry-run and verifies `--bin` existence before launching `subprocess` when `--exec` is passed.
+  - Added zero-GPU, zero-`numpy` unit test coverage in [tests/test_turnkey_cmd_run.py](tests/test_turnkey_cmd_run.py) and updated [docs/CLI_REFERENCE.md](docs/CLI_REFERENCE.md).
+- **Turnkey `README.md` Redesign & PyPI Packaging Audit (Same Verified `v0.6.0` 0-Spill Kernel Baseline):**
+  - Redesigned [README.md](README.md) above the fold with the immediate RTX 3090 speedup chart, preserved NVML energy and official-vs-`empero-ai` model provenance disclosures, 30-second prebuilt Linux CUDA (`sm_80..120`) binary quickstart, 4-command build-from-source block, and Python CLI quickstart while organizing deep case studies and atlas prose into compact tables and collapsible `<details>` sections.
+  - Completed PEP 621 PyPI metadata audit in [pyproject.toml](pyproject.toml) (`version = "0.6.2"`, `authors`, `classifiers`, zero core `dependencies`, offline wheel/sdist build verification) and aligned [rooflab/__init__.py](rooflab/__init__.py) and [CITATION.cff](CITATION.cff).
+
+---
+
 ## [0.6.1] - 2026-12-04
 
 ### Added

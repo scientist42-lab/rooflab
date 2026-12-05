@@ -4,11 +4,14 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rooflab"
-version = "0.6.1"
-description = "rooflab: Cross-hardware roofline-driven local LLM optimization lab, zero-alloc GGUF inspector, paired statistical A/B gate, DoE tuner, and hash-chained experiment ledger."
+version = "0.6.2"
+description = "rooflab: Cross-hardware roofline-driven local LLM optimization lab, turnkey GGUF launcher, zero-alloc GGUF inspector, paired statistical A/B gate, DoE tuner, and hash-chained experiment ledger."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
+authors = [
+    { name = "scientist42-lab", email = "scientist42-lab@users.noreply.github.com" },
+]
 keywords = [
     "llm",
     "inference",
@@ -35,6 +38,7 @@ classifiers = [
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
     "Topic :: System :: Benchmark",
     "Topic :: System :: Hardware",
