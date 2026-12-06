@@ -243,6 +243,9 @@ class FitModelSpec:
     loop_end: int = 0
     loop_extra_shared_mib: float = 0.0
     loop_extra_expert_mib: float = 0.0
+    kv_elems_swa_per_layer_per_token: int = 0
+    n_kv_shared_layers: int = 0
+    n_swa_shared_layers: int = 0
 
     @property
     def n_experts(self) -> int:
@@ -303,14 +306,28 @@ class FitModelSpec:
     def active_weight_mib(self) -> float:
         return self.active_shared_weight_mib + self.lm_head_mib + self.active_expert_weight_mib
 
+    def _kv_class_elems(self, ctx_len: int, n_layers: int, n_swa_layers: int) -> int:
+        """K+V elements spanned by n_layers attention layers (n_swa_layers of them sliding-window)."""
+        n_swa = max(0, min(n_layers, n_swa_layers))
+        n_glob = max(0, n_layers - n_swa)
+        swa_toks = min(ctx_len, self.sliding_window) if self.sliding_window > 0 else ctx_len
+        glob_elems = self.kv_elems_per_layer_per_token
+        swa_elems = self.kv_elems_swa_per_layer_per_token or glob_elems
+        return n_swa * swa_toks * swa_elems + n_glob * ctx_len * glob_elems
+
+    def estimate_kv_shared_read_mib(self, ctx_len: int, kv_dtype: str = "q8_0") -> float:
+        """Per-token K+V bytes re-read by layers that reuse an earlier layer's cache (no extra VRAM)."""
+        if ctx_len <= 0 or self.n_kv_shared_layers <= 0:
+            return 0.0
+        bpe = KV_BPE.get(kv_dtype.lower(), KV_BPE["q8_0"])
+        tot_elems = self._kv_class_elems(ctx_len, self.n_kv_shared_layers, self.n_swa_shared_layers)
+        return round((float(tot_elems) * bpe) / (1024.0 * 1024.0), 2)
+
     def estimate_kv_mib(self, ctx_len: int, kv_dtype: str = "q8_0") -> float:
         if ctx_len <= 0 or self.n_kv_layers <= 0:
             return 0.0
         bpe = KV_BPE.get(kv_dtype.lower(), KV_BPE["q8_0"])
-        n_swa = max(0, min(self.n_kv_layers, self.n_swa_layers))
-        n_glob = max(0, self.n_kv_layers - n_swa)
-        swa_toks = min(ctx_len, self.sliding_window) if self.sliding_window > 0 else ctx_len
-        tot_elems = (n_swa * swa_toks + n_glob * ctx_len) * self.kv_elems_per_layer_per_token
+        tot_elems = self._kv_class_elems(ctx_len, self.n_kv_layers, self.n_swa_layers)
         return round((float(tot_elems) * bpe) / (1024.0 * 1024.0), 2)
 
 
@@ -631,10 +648,13 @@ REFERENCE_FIT_CATALOG: tuple[FitModelSpec, ...] = (
         tied_embeddings=True,
         architecture="gemma4",
         n_layers=35,
-        n_kv_layers=20,
-        n_swa_layers=16,
-        sliding_window=1024,
+        n_kv_layers=15,
+        n_swa_layers=12,
+        sliding_window=512,
         kv_elems_per_layer_per_token=1024,
+        kv_elems_swa_per_layer_per_token=512,
+        n_kv_shared_layers=20,
+        n_swa_shared_layers=16,
         d_model=1536,
         native_ctx=131072,
     ),
@@ -745,7 +765,8 @@ REFERENCE_FIT_CATALOG: tuple[FitModelSpec, ...] = (
         n_kv_layers=30,
         n_swa_layers=25,
         sliding_window=1024,
-        kv_elems_per_layer_per_token=1024,
+        kv_elems_per_layer_per_token=2048,
+        kv_elems_swa_per_layer_per_token=4096,
         d_model=2816,
         native_ctx=131072,
         mrc_gamma=0.319,
@@ -1449,6 +1470,99 @@ def _parse_single_gguf_raw(path: Path) -> dict[str, Any]:
     return parsed
 
 
+def _gguf_kv_layout(
+    meta: dict[str, Any],
+    arch: str,
+    *,
+    n_backbone_layers: int,
+    loop_count: int,
+    loop_start: int,
+    loop_end: int,
+    rec_flags: Sequence[bool] | None,
+    swa: int,
+    h_kv: int,
+    dk_full: int,
+    dv_full: int,
+) -> dict[str, int] | None:
+    """Exact per-layer K+V cache layout from GGUF metadata (mirrors llama.cpp llama_hparams / llama_kv_cache).
+
+    llama.cpp stores n_head_kv(il) * (n_embd_head_k(il) + n_embd_head_v(il)) elements per cached token for
+    every layer that owns a cache. Sliding-window layers use attention.key_length_swa / value_length_swa,
+    layers whose head_count_kv entry is 0 are recurrent (LFM2 shortconv) and own no cache, and the trailing
+    attention.shared_kv_layers layers reuse an earlier layer's cache (Gemma-4 E2B / E4B). Returns None when
+    the file carries none of that per-layer metadata, or when the attention / sliding-window layer set is
+    only known heuristically, so the caller keeps its single-geometry estimate unchanged.
+    """
+    n = int(n_backbone_layers)
+    if n <= 0:
+        return None
+
+    def _pos_int(key: str) -> int:
+        val = meta.get(f"{arch}.attention.{key}")
+        return int(val) if isinstance(val, int) and not isinstance(val, bool) and val > 0 else 0
+
+    hkv_raw = meta.get(f"{arch}.attention.head_count_kv")
+    hkv_list = [int(x or 0) for x in hkv_raw[:n]] if isinstance(hkv_raw, list) and len(hkv_raw) >= n else None
+    swa_pat = meta.get(f"{arch}.attention.sliding_window_pattern")
+    swa_flags = (
+        [bool(x) for x in swa_pat[:n]] if (swa > 0 and isinstance(swa_pat, list) and len(swa_pat) >= n) else None
+    )
+    kl_swa = _pos_int("key_length_swa")
+    vl_swa = _pos_int("value_length_swa")
+    shared = _pos_int("shared_kv_layers")
+    if not 0 < shared <= n - 2:  # llama.cpp requires at least two cache-owning layers
+        shared = 0
+    if hkv_list is None and swa_flags is None and kl_swa <= 0 and vl_swa <= 0 and shared <= 0:
+        return None
+    if swa > 0 and swa_flags is None:
+        return None
+    if hkv_list is not None and any(h <= 0 for h in hkv_list):
+        attn = [h > 0 for h in hkv_list]  # llama.cpp LFM2: is_recr(il) == (n_head_kv(il) == 0)
+        if rec_flags is not None:
+            attn = [a and not bool(r) for a, r in zip(attn, rec_flags)]
+    elif rec_flags is not None:
+        attn = [not bool(r) for r in rec_flags]
+    else:
+        return None
+
+    dk_swa = kl_swa if kl_swa > 0 else dk_full
+    dv_swa = vl_swa if vl_swa > 0 else dv_full
+    n_own = n - shared
+    n_kv = n_swa = n_rec = n_sh = n_sh_swa = 0
+    el_glob = el_swa = 0
+    for il in range(n):
+        w = loop_count if (loop_count > 1 and loop_start <= il < loop_end) else 1
+        if not attn[il]:
+            n_rec += w
+            continue
+        is_swa = swa_flags is not None and swa_flags[il]
+        if il >= n_own:
+            n_sh += w
+            n_sh_swa += w if is_swa else 0
+            continue
+        hk = hkv_list[il] if hkv_list is not None else h_kv
+        n_kv += w
+        if is_swa:
+            n_swa += w
+            el_swa += w * hk * (dk_swa + dv_swa)
+        else:
+            el_glob += w * hk * (dk_full + dv_full)
+    if n_kv <= 0:
+        return None
+    n_glob = n_kv - n_swa
+    e_swa = (el_swa + n_swa // 2) // n_swa if n_swa > 0 else 0
+    e_glob = (el_glob + n_glob // 2) // n_glob if n_glob > 0 else e_swa
+    return dict(
+        n_kv=n_kv,
+        n_swa=n_swa,
+        n_recurrent=n_rec,
+        kv_elems=e_glob,
+        kv_elems_swa=0 if e_swa == e_glob else e_swa,
+        n_shared=n_sh,
+        n_swa_shared=n_sh_swa,
+    )
+
+
 def _build_fit_spec_from_parsed(
     parsed_shards: Sequence[dict[str, Any]],
     *,
@@ -1510,7 +1624,17 @@ def _build_fit_spec_from_parsed(
     n_exp = _arch_int("expert_count", 0)
     k_act = _arch_int("expert_used_count", 0)
     h_kv = max(1, _arch_int("attention.head_count_kv", 4))
-    dkq = max(32, _arch_int("attention.key_length", 128))
+    # llama.cpp defaults the head dim to embedding_length / head_count when attention.key_length is absent
+    # (LFM2: 2048 / 32 = 64); the historical 128 is kept only when head_count is absent as well.
+    hq_raw = meta.get(f"{arch}.attention.head_count")
+    if isinstance(hq_raw, list):
+        hq_raw = hq_raw[0] if hq_raw else 0
+    h_q = int(hq_raw) if isinstance(hq_raw, int) and not isinstance(hq_raw, bool) else 0
+    key_len = _arch_int("attention.key_length", 0)
+    emb_len = _arch_int("embedding_length", 0)
+    if key_len <= 0 and h_q > 0 and emb_len >= h_q:
+        key_len = emb_len // h_q
+    dkq = max(32, key_len if key_len > 0 else 128)
     dv = _arch_int("attention.value_length", 0) or dkq
     swa = _arch_int("attention.sliding_window", 0)
     d_model = max(256, _arch_int("embedding_length", 2048))
@@ -1683,6 +1807,30 @@ def _build_fit_spec_from_parsed(
     else:
         n_kv = max(1, n_layers - int(round(n_layers * 0.75))) if is_q35 else n_layers
         n_swa = int(round(n_kv * (5.0 / 6.0))) if (swa > 0 and n_kv >= 6) else 0
+
+    # Exact per-layer K+V layout (per-layer head_count_kv, SWA head dims, shared-KV layers) when the GGUF carries it
+    kv_layout = None if is_mla else _gguf_kv_layout(
+        meta,
+        arch,
+        n_backbone_layers=n_layers,
+        loop_count=loop_count,
+        loop_start=loop_start,
+        loop_end=loop_end,
+        rec_flags=None if is_q35 else [False] * n_layers,
+        swa=swa,
+        h_kv=h_kv,
+        dk_full=dkq,
+        dv_full=dv,
+    )
+    kv_elems_swa = n_kv_shared = n_swa_shared = 0
+    if kv_layout is not None:
+        n_kv = kv_layout["n_kv"]
+        n_swa = kv_layout["n_swa"]
+        kv_elems = kv_layout["kv_elems"]
+        kv_elems_swa = kv_layout["kv_elems_swa"]
+        n_kv_shared = kv_layout["n_shared"]
+        n_swa_shared = kv_layout["n_swa_shared"]
+
     if total_params > 0:
         params_b = round(total_params / 1e9, 2)
     else:
@@ -1731,6 +1879,9 @@ def _build_fit_spec_from_parsed(
         loop_end=loop_end,
         loop_extra_shared_mib=round(loop_extra_shared_mib, 2),
         loop_extra_expert_mib=round(loop_extra_exp_mib, 2),
+        kv_elems_swa_per_layer_per_token=kv_elems_swa,
+        n_kv_shared_layers=n_kv_shared,
+        n_swa_shared_layers=n_swa_shared,
     )
 
 
@@ -2910,7 +3061,9 @@ def evaluate_model_fit(
     n_exec_layers = max(1, model.n_logical_layers)
     active_shared_b = (model.active_shared_weight_mib + model.lm_head_mib) * mib_to_b
     active_exp_b = model.active_expert_weight_mib * mib_to_b
-    kv_eval_b = model.estimate_kv_mib(min(max_ctx, 2048), kv_dtype) * mib_to_b
+    kv_eval_ctx = min(max_ctx, 2048)
+    kv_eval_mib = model.estimate_kv_mib(kv_eval_ctx, kv_dtype) + model.estimate_kv_shared_read_mib(kv_eval_ctx, kv_dtype)
+    kv_eval_b = kv_eval_mib * mib_to_b
     free_vram_after = max(0.0, hardware.vram_usable_mib - est_primary_mib) if not is_cpu_only else None
 
     if placement in ("FULL_GPU", "FULL_UMA"):

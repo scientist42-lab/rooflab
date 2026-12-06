@@ -18,6 +18,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Redesigned [README.md](README.md) above the fold with the immediate RTX 3090 speedup chart, preserved NVML energy and official-vs-`empero-ai` model provenance disclosures, 30-second prebuilt Linux CUDA (`sm_80..120`) binary quickstart, 4-command build-from-source block, and Python CLI quickstart while organizing deep case studies and atlas prose into compact tables and collapsible `<details>` sections.
   - Completed PEP 621 PyPI metadata audit in [pyproject.toml](pyproject.toml) (`version = "0.6.2"`, `authors`, `classifiers`, zero core `dependencies`, offline wheel/sdist build verification) and aligned [rooflab/__init__.py](rooflab/__init__.py) and [CITATION.cff](CITATION.cff).
 
+### Fixed
+- **Exact Per-Layer KV Cache Layout in `rooflab fit` & `rooflab cmd`/`run` ([rooflab/model_fit.py](rooflab/model_fit.py), [tests/test_kv_layout_exact.py](tests/test_kv_layout_exact.py)):**
+  - Parses per-layer `attention.head_count_kv` arrays, sliding-window head dimensions (`attention.key_length_swa` / `value_length_swa`), `attention.sliding_window_pattern`, `attention.shared_kv_layers`, and `llama.cpp`'s `embedding_length / head_count` head-dim fallback when `attention.key_length` is absent.
+  - Eliminates multi-fold KV VRAM over-counting on hybrid SWA / shared-KV / shortconv GGUFs (`Gemma-4-26B-A4B` & `MedGemma-2-26B-A4B` 32K `q8_0`: `1,572.50 -> 446.25 MiB`, `LFM2.5-24B`: `680.00 -> 340.00 MiB`, `Gemma-4-E2B`: `219.41 -> 105.19 MiB`, `Gemma-4-E4B` & `MedGemma-2-E4B`: `513.19 -> 282.62 MiB`), accounts for shared-KV re-read bandwidth in `evaluate_model_fit`, and keeps standard Llama / Qwen estimates bit-identical.
+
 ---
 
 ## [0.6.1] - 2026-12-04
