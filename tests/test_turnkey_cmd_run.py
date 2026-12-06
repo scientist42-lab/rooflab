@@ -310,6 +310,7 @@ class TestTurnkeyCmdAndRun(unittest.TestCase):
             cmd_runner=_make_nvidia_smi_runner(gpu_name="NVIDIA GeForce RTX 3090", compute_cap="8.6"),
             which_fn=which_nvidia,
             nvml_probe_fn=lambda _idx: {},
+            system_name="Linux",
         )
         plan_auto_89 = build_turnkey_plan(
             model_path,
@@ -317,6 +318,7 @@ class TestTurnkeyCmdAndRun(unittest.TestCase):
             cmd_runner=_make_nvidia_smi_runner(gpu_name="NVIDIA GeForce RTX 4090", compute_cap="8.9"),
             which_fn=which_nvidia,
             nvml_probe_fn=lambda _idx: {},
+            system_name="Linux",
         )
         plan_auto_90 = build_turnkey_plan(
             model_path,
@@ -329,6 +331,7 @@ class TestTurnkeyCmdAndRun(unittest.TestCase):
             ),
             which_fn=which_nvidia,
             nvml_probe_fn=lambda _idx: {},
+            system_name="Linux",
         )
 
         self.assertEqual(plan_auto_86.gpu_arch, "sm_86")
@@ -410,6 +413,7 @@ class TestTurnkeyCmdAndRun(unittest.TestCase):
             ),
             which_fn=which_nvidia,
             nvml_probe_fn=lambda _idx: {},
+            system_name="Linux",
         )
         self.assertTrue(plan_p2.p2_clamped)
         p2_warns = [w for w in plan_p2.warnings if w.code == "P2_CLOCK_CLAMP"]
@@ -428,6 +432,7 @@ class TestTurnkeyCmdAndRun(unittest.TestCase):
             ),
             which_fn=which_nvidia,
             nvml_probe_fn=lambda _idx: {},
+            system_name="Linux",
         )
         self.assertFalse(plan_p0.p2_clamped)
         self.assertNotIn("P2_CLOCK_CLAMP", [w.code for w in plan_p0.warnings])

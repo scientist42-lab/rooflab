@@ -254,6 +254,7 @@ def _resolve_turnkey_hardware(
     cmd_runner: Callable[..., Any] | None = None,
     which_fn: Callable[[str], str | None] | None = None,
     nvml_probe_fn: Callable[[int], Mapping[str, Any] | None] | None = None,
+    system_name: str | None = None,
 ) -> tuple[FitHardwareEnvelope, str]:
     """Resolve hardware profile cleanly, reusing roofline_probe + model_fit helpers."""
     if isinstance(profile, FitHardwareEnvelope):
@@ -266,6 +267,7 @@ def _resolve_turnkey_hardware(
             cmd_runner=cmd_runner,
             which_fn=which_fn,
             nvml_probe_fn=nvml_probe_fn,
+            system_name=system_name,
         )
         env = envelope_from_detected(det)
         return env, _extract_gpu_arch(env, detected=det)
@@ -466,6 +468,7 @@ def build_turnkey_plan(
     cmd_runner: Callable[..., Any] | None = None,
     which_fn: Callable[[str], str | None] | None = None,
     nvml_probe_fn: Callable[[int], Mapping[str, Any] | None] | None = None,
+    system_name: str | None = None,
 ) -> TurnkeyPlan:
     """Inspect a GGUF header + target hardware and construct a turnkey launch plan."""
     if ctx is not None and int(ctx) < 256:
@@ -482,6 +485,7 @@ def build_turnkey_plan(
         cmd_runner=cmd_runner,
         which_fn=which_fn,
         nvml_probe_fn=nvml_probe_fn,
+        system_name=system_name,
     )
     fit = evaluate_model_fit(spec, env, kv_dtype=kv_norm)
 
