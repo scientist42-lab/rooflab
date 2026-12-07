@@ -69,7 +69,7 @@ See [docs/RTX3090_PRESETS.md](docs/RTX3090_PRESETS.md) for per-model presets and
 | Hardware / Backend | What Works Today | Custom Kernels |
 | :--- | :--- | :--- |
 | **NVIDIA (CUDA)** | Full CLI (`doctor`, `fit`, `probe`, `bench-api`, `live`, `ocr-bench`) across `sm_61` to `sm_120` | Shipped (`0`-spill `llama.cpp` kernels + prebuilt Linux binary `sm_80..120`) |
-| **AMD (ROCm HIP & Vulkan RADV)** | Full CLI + `ttm.pages_limit`/`--no-mmap` checks + [Strix Halo Day-1 X-Ray Kit](kits/strix_halo/README.md) (paired Vulkan vs ROCm `AB/BA`, `hwmon` `J/tok`, AMDGCN `VGPR`/`SGPR` spill audit) | In progress (Strix Halo `gfx1151` & ROCm) |
+| **AMD (ROCm HIP & Vulkan RADV)** | Full CLI + AMD SMU/DF telemetry + `ttm.pages_limit`/`--no-mmap` checks + [Strix Halo Day-1 X-Ray Kit](kits/strix_halo/README.md) (paired Vulkan vs ROCm `AB/BA`, `hwmon` `J/tok`, AMDGCN `VGPR`/`SGPR` spill audit) | [Strix Halo `gfx1151` Audit](STRIX_HALO_AUDIT_REPORT.md) (`5` verified Vulkan/ROCm/spec patches in `results/phase3..6/patches/`, `+11.7%..+21.9%` vs Stock) |
 | **Apple Silicon (Metal / MLX)** | Full CLI (`iogpu.wired_limit_mb` checks, `fit`, `bench-api` across `MLX`, `llama.cpp`, `Ollama`; [docs/HARDWARE_GUIDES.md](docs/HARDWARE_GUIDES.md)) | Uses stock `MLX` / `llama.cpp` Metal |
 | **x86 AVX2 / AMD Zen CPU + Hybrid** | Full CLI (`perf_event_open` DDR4 BW + RAPL `live` monitor, hybrid offload `fit`) | Shipped (`02_cpu_avx2_kernels.patch`, [docs/CPU_AND_LAUNCH_GUIDE.md](docs/CPU_AND_LAUNCH_GUIDE.md)) |
 
@@ -105,6 +105,7 @@ Across 4 NVIDIA GPUs (plain `Gemma-4-26B` `UD-Q4_K_XL`): RTX 5090 `269 -> 454 to
 
 ## Documentation
 
+- [STRIX_HALO_AUDIT_REPORT.md](STRIX_HALO_AUDIT_REPORT.md) - AMD Strix Halo (`gfx1151`, 128 GiB UMA) Layer-0 telemetry, Vulkan vs ROCm audit, and Phase 0-6 verified benchmarks
 - [docs/BENCHMARKS.md](docs/BENCHMARKS.md) - Full 9-model, 4-GPU, 11-GPU atlas, `vLLM` comparison, parity proofs, and methodology
 - [docs/CLI_REFERENCE.md](docs/CLI_REFERENCE.md) - Full CLI reference (`cmd`, `run`, `fit`, `doctor`, `probe`, `live`, `xray`, `stats ab`, `bench-api`)
 - [docs/RTX3090_PRESETS.md](docs/RTX3090_PRESETS.md) - Ready-to-run `llama-server` presets & pre-flight checks

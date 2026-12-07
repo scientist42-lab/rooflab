@@ -73,6 +73,23 @@ Measured across 11 GPUs / 7 NVIDIA generations ([BUNDLES_E_F_AND_ATLAS_V3.md](BU
 
 ---
 
+## AMD Strix Halo (`gfx1151`, 128 GiB LPDDR5X-8000 UMA) Verified Matrix
+
+Measured on Bosgame M5 (`Sixunited AXB35-02`, BIOS `1.07`, Ryzen AI Max+ 395 / Radeon 8060S, `237.46 GB/s` peak DRAM read via HIP STREAM, `32 MiB MALL`, `VmSwap = 0 kB`, counterbalanced `N=6 AB/BA`, `3/3 EXACT_MATCH` greedy parity). Full Layer-0 telemetry, `amd_df` / SMU `gpu_metrics_v3_0` probes, and Phase 0-6 patches live in [STRIX_HALO_AUDIT_REPORT.md](../STRIX_HALO_AUDIT_REPORT.md) and [profiles/strix_halo_v2.json](../profiles/strix_halo_v2.json).
+
+![AMD Strix Halo APU Architecture](../assets/figures/fig_strix_halo_apu_architecture.png)
+
+| Model (Official Weights) | Plain `B=1` (`llama-server`) | Speculative Mode | Stock Spec (`t/s`) | `rooflab` Spec (`t/s`) | vs Stock Spec | Energy (`J/tok`) | Stat Gate |
+| :--- | ---: | :--- | ---: | ---: | ---: | ---: | :--- |
+| **`Gemma-4-26B-A4B-IT`** (`UD-Q4_K_XL`) | `73.84` (`1.275 J/tok`) | `MTP K=3` (`Q4_0` Draft) | `96.63` | **`107.93`** | **`+11.70%`** | `1.139 -> 1.024` | `6/6`, `p=0.0312` |
+| **`Qwen/Qwen3.6-35B-A3B`** (`UD-IQ4_XS`) | `57.93` (`1.682 J/tok`) | `MTP K=3` (`B1 + iq3_xxs`) | `81.81` | **`99.73`** | **`+21.90%`** | `1.286 -> 1.274` | `6/6`, `p=0.0312` |
+| **`Qwen/Qwen3.8-27B`** (`UD-Q4_K_XL`) | `12.15` (`8.560 J/tok`) | `DFlash2 K=6` (`B1 + A2b + iq3_xxs`) | `30.78` | **`35.52`** | **`+15.39%`** | `4.044 -> 4.024` | `5/6`, `p=0.0625` |
+
+- **ROCm HIP `P2d` (`MMVQ_PARAMETERS_RDNA3_5`, [0002-hip-mmvq-rdna3_5-parameters.patch](../results/phase3/patches/0002-hip-mmvq-rdna3_5-parameters.patch)):** `3,869/3,869` ops pass; `Qwen3.8-27B + DFlash2 K=6` improves `29.27 -> 31.66 t/s` (`+8.19%`, `p=0.0312`, `amd_df` `141.99 -> 154.02 GB/s`, `4.79 -> 4.45 J/tok`).
+- **Vulkan RADV Phase 4-6 (`0003`..`0005` in `results/phase4..6/patches/`):** `rm_int_n=2` for `B=5..8`, zero-copy `GATED_DELTA_NET_CPY` elision (`2.02 GiB` snapshot copy removed per `Qwen3.8` verify step, `CPY 7,618 -> 175 us`), and draft-only `output_draft.weight` (`iq3_xxs`) + `DFlash2` pos-0 skip.
+
+---
+
 ## ThinkPad P52 Case Study, RTX 3090 Slice R1 & `Chandra-OCR-2` Pareto
 
 ![Figure 1: Running 35B AI Models on a 2018 4 GiB Laptop](../assets/figures/fig1_architecture_and_throughput.png)
