@@ -10,7 +10,7 @@
 
 `rooflab` is an engine-agnostic hardware-roofline CLI and benchmarking toolkit for local LLMs (`llama.cpp`, `vLLM`, `SGLang`, `Ollama`, `MLX`, and any OpenAI-compatible HTTP server), paired with an optional 0-spill CUDA kernel patchset for `llama.cpp`.
 
-It started as an experiment to model where every microsecond actually goes during LLM inference (VRAM/RAM weight reads, KV cache, launch overhead, host sync) instead of guessing from GPU spec sheets. The CLI works across NVIDIA, AMD UMA (Strix Halo), Apple Silicon, and CPU setups, stays strictly measurement-driven, and keeps failed ideas documented next to the wins.
+It started as an experiment to model where every microsecond actually goes during LLM inference (VRAM/RAM weight reads, KV cache, launch overhead, host sync) instead of guessing from GPU spec sheets. The CLI and benchmarking tools work across NVIDIA CUDA, AMD ROCm / Vulkan (including Strix Halo UMA), Apple Silicon (Metal / MLX), and x86/ARM CPUs, stay strictly measurement-driven, and keep failed ideas documented next to the wins.
 
 ![RTX 3090 Stock llama.cpp vs rooflab v0.6.2 + Physical VRAM Ceilings](assets/figures/01_rtx3090_speedups_v062.png)
 
@@ -61,6 +61,17 @@ bash scripts/build_cuda.sh ./llama.cpp
 ```
 
 See [docs/RTX3090_PRESETS.md](docs/RTX3090_PRESETS.md) for per-model presets and [docs/ROLLBACK_AND_RELEASE_RUNBOOK.md](docs/ROLLBACK_AND_RELEASE_RUNBOOK.md) for runtime kill-switches and rollback.
+
+---
+
+## Hardware & Backend Support
+
+| Hardware / Backend | What Works Today | Custom Kernels |
+| :--- | :--- | :--- |
+| **NVIDIA (CUDA)** | Full CLI (`doctor`, `fit`, `probe`, `bench-api`, `live`, `ocr-bench`) across `sm_61` to `sm_120` | Shipped (`0`-spill `llama.cpp` kernels + prebuilt Linux binary `sm_80..120`) |
+| **AMD (ROCm HIP & Vulkan RADV)** | Full CLI + `ttm.pages_limit`/`--no-mmap` checks + [Strix Halo Day-1 X-Ray Kit](kits/strix_halo/README.md) (paired Vulkan vs ROCm `AB/BA`, `hwmon` `J/tok`, AMDGCN `VGPR`/`SGPR` spill audit) | In progress (Strix Halo `gfx1151` & ROCm) |
+| **Apple Silicon (Metal / MLX)** | Full CLI (`iogpu.wired_limit_mb` checks, `fit`, `bench-api` across `MLX`, `llama.cpp`, `Ollama`; [docs/HARDWARE_GUIDES.md](docs/HARDWARE_GUIDES.md)) | Uses stock `MLX` / `llama.cpp` Metal |
+| **x86 AVX2 / AMD Zen CPU + Hybrid** | Full CLI (`perf_event_open` DDR4 BW + RAPL `live` monitor, hybrid offload `fit`) | Shipped (`02_cpu_avx2_kernels.patch`, [docs/CPU_AND_LAUNCH_GUIDE.md](docs/CPU_AND_LAUNCH_GUIDE.md)) |
 
 ---
 
