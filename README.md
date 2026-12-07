@@ -8,9 +8,9 @@
 [![Release](https://img.shields.io/github/v/release/scientist42-lab/rooflab?style=flat-square)](https://github.com/scientist42-lab/rooflab/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-slate?style=flat-square)](LICENSE)
 
-`rooflab` is an engine-agnostic hardware-roofline CLI and benchmarking toolkit for local LLMs (`llama.cpp`, `vLLM`, `SGLang`, `Ollama`, `MLX`, and any OpenAI-compatible HTTP server), paired with an optional 0-spill CUDA kernel patchset for `llama.cpp`.
+`rooflab` is a zero-dependency hardware-roofline, telemetry, and statistical A/B benchmarking toolkit for GPU and CPU workloads, with its deepest built-in stack targeting LLM, VLM, and OCR inference across workstations, self-hosted servers, and cloud GPUs (`llama.cpp`, `vLLM`, `SGLang`, `Ollama`, `MLX`, and any OpenAI-compatible HTTP server), paired with an optional 0-spill CUDA kernel patchset for `llama.cpp`.
 
-It started as an experiment to model where every microsecond actually goes during LLM inference (VRAM/RAM weight reads, KV cache, launch overhead, host sync) instead of guessing from GPU spec sheets. The CLI and benchmarking tools work across NVIDIA CUDA, AMD ROCm / Vulkan (including Strix Halo UMA), Apple Silicon (Metal / MLX), and x86/ARM CPUs, stay strictly measurement-driven, and keep failed ideas documented next to the wins.
+The core tooling (`doctor`, `probe`, `cuda-bench layer-probe`, `sass-audit`, `stats ab`, `ledger`) works for any GPU or CPU performance workload (inference, training, diffusion, or custom kernels) to measure where time and energy actually go instead of guessing from spec sheets. It runs across NVIDIA CUDA, AMD ROCm / Vulkan (including Strix Halo UMA), Apple Silicon (Metal / MLX), and x86/ARM CPUs, stays strictly measurement-driven, and keeps failed ideas documented next to the wins.
 
 ![RTX 3090 Stock llama.cpp vs rooflab v0.6.2 + Physical VRAM Ceilings](assets/figures/01_rtx3090_speedups_v062.png)
 
