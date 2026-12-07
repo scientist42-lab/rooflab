@@ -7,10 +7,11 @@ Role-based navigation across all **rooflab** guides, architecture decision recor
 ## Reading Paths by Role
 
 ### 1. New Users (2-Minute Quickstart)
-1. [README.md](../README.md) -- 3-command zero-GPU instant demo, capability matrix, and benchmark highlights.
-2. [HOW_IT_WORKS.md](HOW_IT_WORKS.md) -- 2-minute overview of the Logistics + Timing + Workbench physics engine.
-3. [CLI_REFERENCE.md](CLI_REFERENCE.md) -- Complete CLI subcommand and flag reference (`fit`, `doctor`, `discover`, `probe`, `autopilot`, `bench-api`, `ocr-bench`, `live`, `explain`, `xray`, `compare`, `card`, `stats`, `ledger`).
-4. [PYTHON_API.md](PYTHON_API.md) -- Verified public Python API reference for all `60` exports in `rooflab/__init__.py` with runnable stdlib examples.
+1. [README.md](../README.md) -- Quickstart, core benchmark table, and honest caveats.
+2. [BENCHMARKS.md](BENCHMARKS.md) -- Full 9-model, 4-GPU, 11-GPU atlas, `vLLM` comparison, parity proofs, and methodology.
+3. [HOW_IT_WORKS.md](HOW_IT_WORKS.md) -- 2-minute overview of the Logistics + Timing + Workbench physics engine.
+4. [CLI_REFERENCE.md](CLI_REFERENCE.md) -- Complete CLI subcommand and flag reference (`cmd`, `run`, `fit`, `doctor`, `discover`, `probe`, `autopilot`, `bench-api`, `ocr-bench`, `live`, `explain`, `xray`, `compare`, `card`, `stats`, `ledger`).
+5. [PYTHON_API.md](PYTHON_API.md) -- Verified public Python API reference for all `60` exports in `rooflab/__init__.py` with runnable stdlib examples.
 
 ### 2. Hardware Operators (RTX 3090 / 4090 / 5090, Strix Halo, Apple Metal, Laptops)
 1. [RTX3090_PRESETS.md](RTX3090_PRESETS.md) -- Copy-pasteable `llama-server` commands for RTX 3090 (`Gemma-4-26B F16/Q8_0/128K`, `Qwen3.8-35B/27B MTP`, `Gemma-4-E2B/E4B`, `Chandra-OCR-2`, `Inkling-2-Mini`) + P0/TDP hygiene + runtime kill-switches.
@@ -36,15 +37,12 @@ Role-based navigation across all **rooflab** guides, architecture decision recor
 4. [STAGE2A_FALSIFICATION_REPORT.md](STAGE2A_FALSIFICATION_REPORT.md) -- Cross-GPU (`sm_61`, `sm_75`, `sm_89`) empirical falsification over `1.19M` MoE tokens.
 5. [ThinkPad P52 Case Study](THINKPAD_P52_CASE_STUDY.md) -- Complete ThinkPad P52 (`4 GiB` Quadro P1000) + Slice `M6..M9` case study and `300 DPI` figures.
 6. [PAPER_RESEARCH_2026_EN.md](PAPER_RESEARCH_2026_EN.md) -- 2024-2026 inference systems literature survey.
-7. [UNIVERSAL_V4_BLUEPRINT.md](UNIVERSAL_V4_BLUEPRINT.md), [HYDROGEN_V4_BLUEPRINT.md](HYDROGEN_V4_BLUEPRINT.md), & [OPUS55_VS_HYDROGEN_DELTA.md](OPUS55_VS_HYDROGEN_DELTA.md) -- Universal v4.0 engineering blueprints and delta analyses.
 
-### 5. AI Agents & Repository Contributors
-1. [../AGENTS.md](../AGENTS.md) -- Fast orientation: repo layout, zero-dep stdlib contract, ADR rules, silicon/privacy gotchas, and exact verification commands.
-2. [../CONSTRAINTS.md](../CONSTRAINTS.md) -- Hard blocking quality, safety, privacy, and ledger invariants.
-3. [../CONTRIBUTING.md](../CONTRIBUTING.md) -- Zero-`numpy` contribution rules and CI verification checklist.
-4. [../SECURITY.md](../SECURITY.md) -- SSRF/header/GGUF parser threat model and vulnerability disclosure policy.
-5. [../CHANGELOG.md](../CHANGELOG.md) -- Keep-a-Changelog release history (`[Unreleased]` and `0.1.0..0.4.1`).
-6. [../ledger/LEDGER.md](../ledger/LEDGER.md) -- Tamper-evident SHA-256 hash-chained experiment ledger (`#0..#91`, pinned [../ledger/HEAD](../ledger/HEAD)).
+### 5. Repository Contributors
+1. [../CONTRIBUTING.md](../CONTRIBUTING.md) -- Zero-`numpy` contribution rules and CI verification checklist.
+2. [../SECURITY.md](../SECURITY.md) -- SSRF/header/GGUF parser threat model and vulnerability disclosure policy.
+3. [../CHANGELOG.md](../CHANGELOG.md) -- Keep-a-Changelog release history.
+4. [../ledger/LEDGER.md](../ledger/LEDGER.md) -- Tamper-evident SHA-256 hash-chained experiment ledger (`#0..#91`, pinned [../ledger/HEAD](../ledger/HEAD)).
 
 ---
 
@@ -53,6 +51,7 @@ Role-based navigation across all **rooflab** guides, architecture decision recor
 | Document | Category | Summary |
 | :--- | :--- | :--- |
 | [INDEX.md](INDEX.md) | Hub | Role-based documentation map (this file) |
+| [BENCHMARKS.md](BENCHMARKS.md) | Benchmarks | Full 9-model, 4-GPU, 11-GPU atlas, `vLLM` comparison, and parity proofs |
 | [PYTHON_API.md](PYTHON_API.md) | Reference | Verified signatures, invariants, and runnable examples for all `60` `rooflab` exports |
 | [CLI_REFERENCE.md](CLI_REFERENCE.md) | Reference | Complete CLI command and flag reference |
 | [decisions/README.md](decisions/README.md) | Architecture | Index of `ADR-001` through `ADR-008` and ADR lifecycle rules |
@@ -71,8 +70,5 @@ Role-based navigation across all **rooflab** guides, architecture decision recor
 | [STAGE2A_FALSIFICATION_REPORT.md](STAGE2A_FALSIFICATION_REPORT.md) | Research | 3-GPU empirical falsification across `1.19M` MoE tokens |
 | [SYSTEM_MODEL_V3.md](SYSTEM_MODEL_V3.md) | Specification | First-principles v3.0 system performance model |
 | [SYSTEM_MODEL_V3_2.md](SYSTEM_MODEL_V3_2.md) | Specification | v3.2 instruction roofline and coupled latency extensions |
-| [UNIVERSAL_V4_BLUEPRINT.md](UNIVERSAL_V4_BLUEPRINT.md) | Blueprint | Universal v4.0 cross-hardware framework blueprint |
-| [HYDROGEN_V4_BLUEPRINT.md](HYDROGEN_V4_BLUEPRINT.md) | Blueprint | Hydrogen v4.0 multi-agent optimization blueprint |
-| [OPUS55_VS_HYDROGEN_DELTA.md](OPUS55_VS_HYDROGEN_DELTA.md) | Analysis | Architectural comparison between Opus55 and Hydrogen workflows |
 | [UPSTREAM_PR_PROPOSALS.md](UPSTREAM_PR_PROPOSALS.md) | Engineering | Clean-room upstream `llama.cpp` PR specifications |
 | [PAPER_RESEARCH_2026_EN.md](PAPER_RESEARCH_2026_EN.md) | Literature | 2024-2026 local LLM inference literature review |

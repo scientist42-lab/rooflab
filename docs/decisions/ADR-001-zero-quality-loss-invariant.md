@@ -2,7 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-12-02
-- **Related:** [CONSTRAINTS.md](../../CONSTRAINTS.md), [BUNDLES_E_F_AND_ATLAS_V3.md](../BUNDLES_E_F_AND_ATLAS_V3.md), [DRAFTERS.md](../DRAFTERS.md)
+- **Related:** [BUNDLES_E_F_AND_ATLAS_V3.md](../BUNDLES_E_F_AND_ATLAS_V3.md), [DRAFTERS.md](../DRAFTERS.md)
 
 ## Context
 

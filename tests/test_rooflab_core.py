@@ -876,7 +876,7 @@ class TestOrionOptLab(unittest.TestCase):
 
     def test_wave2_manifest_and_repo_zero_dashes(self) -> None:
         root = Path(__file__).resolve().parent.parent
-        wave_path = root / "waves" / "wave2_w_phase.json"
+        wave_path = root / "data" / "wave2_w_phase.json"
         wave = json.loads(wave_path.read_text(encoding="utf-8"))
         self.assertIn(wave["status"], ("QUEUED_WAITING_FOR_LOCK", "COMPLETED_P52_VERIFIED", "COMPLETED"))
         slice_ids = [s["slice_id"] for s in wave["slices"]]

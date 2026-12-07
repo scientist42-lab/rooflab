@@ -222,6 +222,5 @@ Clean, PII-free, kill-switch-gated patch buckets exported directly against upstr
   - [MODEL_PROBLEMS_AND_IMPROVEMENTS.md](MODEL_PROBLEMS_AND_IMPROVEMENTS.md): Per-model bottleneck diagnosis across all 6 production presets.
   - [HARDWARE_TUNING_METHODOLOGY.md](HARDWARE_TUNING_METHODOLOGY.md): Portable Linux hardware & OS tuning playbook (`I2C SPD`, `NVML`, `MSR 0x194`, iGPU desktop offload, `dTLB` PMU auditing).
   - [UPSTREAM_PR_PROPOSALS.md](UPSTREAM_PR_PROPOSALS.md): Clean-room upstream `ggml-org/llama.cpp` PR proposals.
-  - [UNIVERSAL_V4_BLUEPRINT.md](UNIVERSAL_V4_BLUEPRINT.md), [HYDROGEN_V4_BLUEPRINT.md](HYDROGEN_V4_BLUEPRINT.md), & [OPUS55_VS_HYDROGEN_DELTA.md](OPUS55_VS_HYDROGEN_DELTA.md): v4.0 cross-hardware & multi-engine architecture blueprints.
   - [PAPER_RESEARCH_2026_EN.md](PAPER_RESEARCH_2026_EN.md), [BUNDLES_E_F_AND_ATLAS_V3.md](BUNDLES_E_F_AND_ATLAS_V3.md), & [RTX3090_PRESETS.md](RTX3090_PRESETS.md): 2024-2026 literature survey, CUDA engineering atlas, and RTX 3090 operational presets.
-  - [waves/wave2_w_phase.json](../waves/wave2_w_phase.json), [skills/](../skills/), and [scripts/privacy_audit.py](../scripts/privacy_audit.py).
+  - [scripts/privacy_audit.py](../scripts/privacy_audit.py): Automated pre-push privacy and integrity checker.

@@ -2,7 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-12-02
-- **Related:** [CONSTRAINTS.md](../../CONSTRAINTS.md), [MANIFEST.md](../../patches/MANIFEST.md), [ADR-001](ADR-001-zero-quality-loss-invariant.md), [ADR-002](ADR-002-empirical-four-layer-probing-and-telemetry.md)
+- **Related:** [MANIFEST.md](../../patches/MANIFEST.md), [ADR-001](ADR-001-zero-quality-loss-invariant.md), [ADR-002](ADR-002-empirical-four-layer-probing-and-telemetry.md)
 
 ## Context
 
