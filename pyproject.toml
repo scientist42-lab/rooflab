@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "rooflab"
 version = "0.6.2"
-description = "rooflab: Cross-hardware roofline-driven local LLM optimization lab, turnkey GGUF launcher, zero-alloc GGUF inspector, paired statistical A/B gate, DoE tuner, and hash-chained experiment ledger."
+description = "rooflab: Zero-dependency hardware-roofline, telemetry, spill-audit, and statistical A/B benchmarking toolkit for GPU/CPU workloads (with full LLM/VLM/OCR inference support)."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }

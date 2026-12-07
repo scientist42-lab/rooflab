@@ -23,23 +23,46 @@ The core tooling (`doctor`, `probe`, `cuda-bench layer-probe`, `sass-audit`, `st
 Works across `llama.cpp`, `vLLM`, `SGLang`, `Ollama`, `MLX`, and any OpenAI-compatible endpoint (`pip install -e .` installs no third-party packages).
 
 ```bash
-pip install -e .
+pip install git+https://github.com/scientist42-lab/rooflab.git
+# or from a local clone: pip install -e .
 
-# Scan for hardware and OS traps (NVIDIA P2 clamp, AMD TTM, Apple wired limit, swap)
+# 1. Any GPU/CPU workload: scan OS and hardware traps (P2 clamp, PCIe, ReBAR, AMD TTM, swap)
 rooflab doctor
 
-# Size models against your hardware (auto-detected silicon or remote hf:// URIs for any engine)
+# 2. Any GPU/CPU workload: probe host silicon and run counterbalanced A/B statistics
+rooflab probe --detect-only
+rooflab stats ab --off 100.1,99.8,100.4,100.0,99.9,100.2 --on 114.2,113.8,114.5,114.1,113.9,114.3 --orders AB,BA,AB,BA,AB,BA --md
+
+# 3. Any inference engine (llama.cpp, vLLM, SGLang, Ollama, MLX): fit and API benchmark
 rooflab fit --profile auto
 rooflab fit --hf hf://Qwen/Qwen3-32B --profile rtx3090 --engine vllm
-
-# Benchmark any live OpenAI-compatible server (vLLM, SGLang, Ollama, MLX, llama-server)
 rooflab bench-api --url http://127.0.0.1:8000/v1 --concurrency 1,2,4 --cache-mode cold --out api_run.json
 
-# Inspect a local GGUF (<0.1s, 0 MiB VRAM) and emit tuned llama-server flags (incl. Qwen4 Lazy-PLE + K=1 fix)
+# 4. Local GGUF inspection (<0.1s, 0 MiB VRAM) and realtime physical limits view (--web for browser UI)
 rooflab cmd /path/to/model.gguf
-
-# Realtime physical limits view (add --web for a local browser dashboard)
 rooflab live --demo --once
+```
+
+Example terminal output (`rooflab live --demo --once --no-color`):
+
+```text
+╭──────────────────────────────────────────────────────────────────────╮
+│ ROOFLAB LIVE [DEMO] | llamacpp | gemma4-26b-a4b-q4km-mtp | t=0s      │
+├──────────────────────────────────────────────────────────────────────┤
+│ [Stage 1] Hardware Roofs | 71C 29.2W [RAPL] [OK]                     │
+│  VRAM [█████░░░]   62% | PCIe [█░░░░░░░]   18% 2.35G [NVML]          │
+│  DDR4 [███████░]   89% [IMC] 32.7/36.7G | GPU: 74% CPU: 82%          │
+│ [Stage 2] Memory Layout                                              │
+│  VRAM 3680/4031M (91%) | KV 34% | MoE Hit 87.0% | Swap: 0kB OK       │
+│ [Stage 3] Block Workload (MB/tok & Ideal -> Real ms)                 │
+│  3a MoE CPU [████░░░]   658MB/t | 17.9->20.1ms (58%) [MODELED]       │
+│  3b Attn+KV [█░░░░░░]   372MB/t |  4.5-> 7.3ms (21%) [MODELED]       │
+│ [Stage 6] Measured Reality & Residual                                │
+│  28.8/33.4 t/s (86.2%) | PP 148 | ITL 34.7/37.1/38.6ms | 1.01J/t     │
+├──────────────────────────────────────────────────────────────────────┤
+│ BOTTLENECK [DDR4_MOE_LIMIT]: Host DDR4 bandwidth near limit (89.0%   │
+│                              util, 28.8/33.4 t/s)                    │
+╰──────────────────────────────────────────────────────────────────────╯
 ```
 
 ### 2. Optional `llama.cpp` CUDA kernel stack (Linux `sm_80` to `sm_120`)
@@ -91,6 +114,8 @@ Same native GGUFs, `Q8_0` KV cache, flash attention on, 0 swap, counterbalanced 
 | `Qwen4-35B-A3B` *(stock + CLI)* | `v0.6.2` CLI `K=1` (`350 W`) | `128.3` | **`147.1`** | `1.15x` | `332.5` (`39%` plain) | `-11.6%` |
 
 Across 4 NVIDIA GPUs (plain `Gemma-4-26B` `UD-Q4_K_XL`): RTX 5090 `269 -> 454 tok/s`, RTX 4090 `195 -> 317 tok/s`, RTX 3090 `159 -> 279 tok/s`, NVIDIA L4 `80 -> 101 tok/s`. Full 9-model, 4-GPU, 11-GPU atlas, `vLLM` vs `llama.cpp` 3-way comparison, and `vLLM` OCR Pareto sweeps live in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+
+**AMD Strix Halo (`gfx1151`, 128 GiB LPDDR5X-8000 UMA):** Measured `237.5 GB/s` DRAM read (`92.8%` of `256 GB/s`) via native AMD SMU/DF telemetry and HIP Layer-0 probes; `5` verified Vulkan/ROCm/speculative patches lift `Qwen3.6-35B` (`MTP K=3`) `+21.9%` (`99.7 tok/s`), `Qwen3.8-27B` (`DFlash2 K=6`) `+15.4%` (`35.5 tok/s`), and `Gemma-4-26B` (`MTP K=3`) `+11.7%` (`107.9 tok/s`) over stock (`0%` quality loss, `3/3` exact parity). See [STRIX_HALO_AUDIT_REPORT.md](STRIX_HALO_AUDIT_REPORT.md) and the [APU Architecture Diagram](assets/figures/fig_strix_halo_apu_architecture.png).
 
 ---
 

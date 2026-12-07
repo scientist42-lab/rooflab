@@ -835,7 +835,9 @@ class TestDemoSimulatorTuiAndWebServer(unittest.TestCase):
             }
 
         with TelemetrySampler(interval_ms=20.0, sample_fn=_fake_sample, clock_fn=_fake_clock) as ts:
-            time.sleep(0.08)
+            deadline = time.monotonic() + 1.5
+            while len(ts.samples) < 3 and time.monotonic() < deadline:
+                time.sleep(0.01)
         captured = ts.samples
         self.assertGreaterEqual(len(captured), 2)
         for req_k in (

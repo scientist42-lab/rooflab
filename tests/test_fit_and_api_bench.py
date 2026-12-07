@@ -2399,7 +2399,7 @@ class TestHardeningRegressions(unittest.TestCase):
                 self.end_headers()
                 self.wfile.write(part_a)
                 self.wfile.flush()
-                time.sleep(0.025)
+                time.sleep(0.060)
                 self.wfile.write(part_b)
                 self.wfile.flush()
 
