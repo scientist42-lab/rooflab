@@ -94,8 +94,75 @@
 #endif
 
 #ifndef ORION_HW_PROBE_CPU_ONLY
+#if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
+#include <hip/hip_runtime.h>
+#include <hip/hip_fp16.h>
+#define cudaError_t hipError_t
+#define cudaSuccess hipSuccess
+#define cudaErrorNotReady hipErrorNotReady
+#define cudaGetErrorString hipGetErrorString
+#define cudaGetDeviceCount hipGetDeviceCount
+#define cudaSetDevice hipSetDevice
+#define cudaSetDeviceFlags hipSetDeviceFlags
+#define cudaDeviceScheduleBlockingSync hipDeviceScheduleBlockingSync
+#define cudaDeviceProp hipDeviceProp_t
+#define cudaGetDeviceProperties hipGetDeviceProperties
+#define cudaDeviceGetAttribute hipDeviceGetAttribute
+#define cudaDevAttrClockRate hipDeviceAttributeClockRate
+#define cudaDevAttrMemoryClockRate hipDeviceAttributeMemoryClockRate
+#define cudaDevAttrGlobalMemoryBusWidth hipDeviceAttributeMemoryBusWidth
+#define cudaDevAttrL2CacheSize hipDeviceAttributeL2CacheSize
+#define cudaDevAttrMaxSharedMemoryPerMultiprocessor hipDeviceAttributeMaxSharedMemoryPerMultiprocessor
+#define cudaDevAttrIntegrated hipDeviceAttributeIntegrated
+#define cudaDevAttrCanMapHostMemory hipDeviceAttributeCanMapHostMemory
+#define cudaDevAttrPciDomainId hipDeviceAttributePciDomainId
+#define cudaDevAttrPciBusId hipDeviceAttributePciBusId
+#define cudaDevAttrPciDeviceId hipDeviceAttributePciDeviceId
+#define cudaMemGetInfo hipMemGetInfo
+#define cudaMalloc hipMalloc
+#define cudaFree hipFree
+#define cudaMallocHost(p, sz) hipHostMalloc((p), (sz))
+#define cudaHostAlloc hipHostMalloc
+#define cudaHostAllocMapped hipHostMallocMapped
+#define cudaFreeHost hipHostFree
+#define cudaHostGetDevicePointer hipHostGetDevicePointer
+#define cudaMemset hipMemset
+#define cudaMemsetAsync hipMemsetAsync
+#define cudaMemcpy hipMemcpy
+#define cudaMemcpyAsync hipMemcpyAsync
+#define cudaMemcpyHostToDevice hipMemcpyHostToDevice
+#define cudaMemcpyDeviceToHost hipMemcpyDeviceToHost
+#define cudaDeviceSynchronize hipDeviceSynchronize
+#define cudaStream_t hipStream_t
+#define cudaStreamNonBlocking hipStreamNonBlocking
+#define cudaStreamCreateWithFlags hipStreamCreateWithFlags
+#define cudaStreamDestroy hipStreamDestroy
+#define cudaStreamSynchronize hipStreamSynchronize
+#define cudaStreamBeginCapture hipStreamBeginCapture
+#define cudaStreamEndCapture hipStreamEndCapture
+#define cudaStreamCaptureModeGlobal hipStreamCaptureModeGlobal
+#define cudaStreamWaitEvent hipStreamWaitEvent
+#define cudaEvent_t hipEvent_t
+#define cudaEventDisableTiming hipEventDisableTiming
+#define cudaEventCreate hipEventCreate
+#define cudaEventCreateWithFlags hipEventCreateWithFlags
+#define cudaEventDestroy hipEventDestroy
+#define cudaEventRecord hipEventRecord
+#define cudaEventSynchronize hipEventSynchronize
+#define cudaEventQuery hipEventQuery
+#define cudaEventElapsedTime hipEventElapsedTime
+#define cudaGraph_t hipGraph_t
+#define cudaGraphExec_t hipGraphExec_t
+#define cudaGraphInstantiate hipGraphInstantiate
+#define cudaGraphInstantiateWithFlags hipGraphInstantiateWithFlags
+#define cudaGraphLaunch hipGraphLaunch
+#define cudaGraphExecDestroy hipGraphExecDestroy
+#define cudaGraphDestroy hipGraphDestroy
+__constant__ uint64_t d_orion_hip_wall_clock_khz = 100000ULL;
+#else
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#endif
 #endif
 
 namespace {
@@ -849,7 +916,8 @@ void run_pmu_canary_group(
     const uint8_t * canary_buf,
     size_t canary_n_nodes,
     std::vector<PmuEventReport> & reports_out,
-    bool & any_rdpmc_out
+    bool & any_rdpmc_out,
+    bool standalone_only = false
 ) {
     if (specs.empty()) return;
     long psize = sysconf(_SC_PAGESIZE);
@@ -865,14 +933,15 @@ void run_pmu_canary_group(
         attr.type = specs[i].type;
         attr.config = specs[i].config;
         attr.config1 = specs[i].config1;
-        attr.disabled = (leader_fd < 0) ? 1 : 0;
-        attr.pinned = (leader_fd < 0) ? 1 : 0;
+        attr.disabled = (standalone_only || leader_fd < 0) ? 1 : 0;
+        attr.pinned = (!standalone_only && leader_fd < 0) ? 1 : 0;
         attr.exclude_kernel = 1;
         attr.exclude_hv = 1;
         attr.read_format = PERF_FORMAT_TOTAL_TIME_ENABLED | PERF_FORMAT_TOTAL_TIME_RUNNING;
 
-        long fd = sys_perf_event_open(&attr, 0, -1, leader_fd, PERF_FLAG_FD_CLOEXEC);
-        if (fd < 0 && leader_fd >= 0) {
+        int grp = standalone_only ? -1 : leader_fd;
+        long fd = sys_perf_event_open(&attr, 0, -1, grp, PERF_FLAG_FD_CLOEXEC);
+        if (fd < 0 && grp >= 0) {
             // Retry standalone if group rejected (e.g. VM PMU quirks)
             attr.disabled = 1;
             attr.pinned = 0;
@@ -883,7 +952,7 @@ void run_pmu_canary_group(
             continue;
         }
         ctrs[i].fd = static_cast<int>(fd);
-        if (leader_fd < 0) leader_fd = ctrs[i].fd;
+        if (!standalone_only && leader_fd < 0) leader_fd = ctrs[i].fd;
 #if defined(__x86_64__)
         void * mp = mmap(nullptr, mlen, PROT_READ, MAP_SHARED, ctrs[i].fd, 0);
         if (mp != MAP_FAILED) {
@@ -968,12 +1037,15 @@ bool parse_pmu_event_config(const std::string & spec, uint64_t & cfg_out) {
         if (tok.rfind("event=", 0) == 0) {
             ev = std::strtoull(tok.c_str() + 6, nullptr, 0);
             got_ev = true;
+        } else if (tok.rfind("csource=", 0) == 0) {
+            ev = std::strtoull(tok.c_str() + 8, nullptr, 0);
+            got_ev = true;
         } else if (tok.rfind("umask=", 0) == 0) {
             um = std::strtoull(tok.c_str() + 6, nullptr, 0);
         }
     }
     if (!got_ev) return false;
-    cfg_out = (ev & 0xffULL) | ((um & 0xffULL) << 8);
+    cfg_out = (ev & 0xffULL) | ((um & 0xffULL) << 8) | (((ev >> 8) & 0xfULL) << 32);
     return true;
 }
 
@@ -986,6 +1058,10 @@ void probe_tier_b_uncore(const uint8_t * canary_buf, size_t canary_bytes, CpuPmu
         {"uncore_imc", {"data_reads", "data_writes", "ia_requests", "io_requests", "gt_requests"}},
         {"uncore_imc_0", {"cas_count_read", "cas_count_write"}},
         {"power", {"energy-pkg", "energy-ram", "energy-cores", "energy-gpu"}},
+        {"power_core", {"energy-core"}},
+        {"msr", {"aperf", "mperf", "tsc", "irperf"}},
+        {"amd_l3", {"l3_lookup_state", "l3_comb_clstr_state"}},
+        {"amd_iommu_0", {"mem_trans_total", "mem_iommu_tlb_pte_hit", "mem_iommu_tlb_pte_mis", "page_tbl_read_tot"}},
     };
 
     struct OpenUnc {
@@ -1111,8 +1187,33 @@ CpuPmuResult run_cpu_pmu_sidecar(const EnvHygiene & env, bool skip_pmu) {
         };
         run_pmu_canary_group(grp_a, cbuf, n_nodes, res.core_events, any_rdpmc);
         run_pmu_canary_group(grp_b, cbuf, n_nodes, res.core_events, any_rdpmc);
+    } else if (env.cpu_vendor == "AuthenticAMD") {
+        // Silicon-verified AMD Zen 5 (Family 0x1A) Core PMU groups (<=4 GP PMCs/group, rr=1.0 even with nmi_watchdog=1):
+        // Note: 0x0029 (um=0) is inactive on Zen 5; use 0xff43 (LS_DMND_FILLS_ANY) and 0x0129 (LS_RETIRED_LOADS).
+        std::vector<EventSpec> grp_amd_a = {
+            {"CPU_CYCLES", PERF_TYPE_HARDWARE, PERF_COUNT_HW_CPU_CYCLES, 0},
+            {"INSTRUCTIONS", PERF_TYPE_HARDWARE, PERF_COUNT_HW_INSTRUCTIONS, 0},
+            {"LS_DMND_FILLS_ANY", PERF_TYPE_RAW, 0xff43ULL, 0},
+            {"LS_L1_DTLB_MISS_L2_MISS", PERF_TYPE_RAW, 0xf045ULL, 0},
+            {"L2_CACHE_REQ_IC_DC_MISS", PERF_TYPE_RAW, 0x0964ULL, 0},
+        };
+        std::vector<EventSpec> grp_amd_b = {
+            {"CPU_CYCLES_B", PERF_TYPE_HARDWARE, PERF_COUNT_HW_CPU_CYCLES, 0},
+            {"LS_ANY_FILLS_L2", PERF_TYPE_RAW, 0x0144ULL, 0},
+            {"LS_ANY_FILLS_L3_CCX", PERF_TYPE_RAW, 0x0244ULL, 0},
+            {"LS_ANY_FILLS_DRAM_ALL", PERF_TYPE_RAW, 0x4844ULL, 0},
+        };
+        std::vector<EventSpec> grp_amd_c = {
+            {"CPU_CYCLES_C", PERF_TYPE_HARDWARE, PERF_COUNT_HW_CPU_CYCLES, 0},
+            {"EX_RET_OPS", PERF_TYPE_RAW, 0x00c1ULL, 0},
+            {"LS_RETIRED_LOADS", PERF_TYPE_RAW, 0x0129ULL, 0},
+            {"DE_NO_DISPATCH_BACKEND", PERF_TYPE_RAW, 0x100001ea0ULL, 0},
+        };
+        run_pmu_canary_group(grp_amd_a, cbuf, n_nodes, res.core_events, any_rdpmc, true);
+        run_pmu_canary_group(grp_amd_b, cbuf, n_nodes, res.core_events, any_rdpmc, true);
+        run_pmu_canary_group(grp_amd_c, cbuf, n_nodes, res.core_events, any_rdpmc, true);
     } else {
-        // Portable AMD / ARM64: only generic HW CPU_CYCLES (never REF_CPU_CYCLES on AMD!)
+        // Portable ARM64 / other: only generic HW CPU_CYCLES (never REF_CPU_CYCLES on AMD!)
         std::vector<EventSpec> grp_gen = {
             {"CPU_CYCLES", PERF_TYPE_HARDWARE, PERF_COUNT_HW_CPU_CYCLES, 0},
         };
@@ -2078,6 +2179,14 @@ OmpBarrierResult run_probe1b_omp_barrier(int n_threads, int n_samples, int iters
 
 #ifndef ORION_HW_PROBE_CPU_ONLY
 
+__device__ __forceinline__ float probe_shfl_down(float val, int offset) {
+#if defined(__HIP_PLATFORM_AMD__)
+    return __shfl_down(val, offset);
+#else
+    return __shfl_down_sync(0xFFFFFFFFu, val, offset);
+#endif
+}
+
 __global__ void empty_kernel() {}
 
 __global__ void gpu_read_f4_kernel(const float4 * __restrict__ src, size_t n, float * __restrict__ out) {
@@ -2089,7 +2198,7 @@ __global__ void gpu_read_f4_kernel(const float4 * __restrict__ src, size_t n, fl
         acc.x += v.x; acc.y += v.y; acc.z += v.z; acc.w += v.w;
     }
     float sum = acc.x + acc.y + acc.z + acc.w;
-    for (int off = 16; off > 0; off >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, off);
+    for (int off = 16; off > 0; off >>= 1) sum += probe_shfl_down(sum, off);
     if ((threadIdx.x & 31) == 0) out[idx >> 5] = sum;
 }
 
@@ -2126,7 +2235,7 @@ __global__ void gpu_strided_read_kernel(
         if (pos >= n_floats) pos -= n_floats;
     }
     float sum = acc;
-    for (int off = 16; off > 0; off >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, off);
+    for (int off = 16; off > 0; off >>= 1) sum += probe_shfl_down(sum, off);
     if ((threadIdx.x & 31) == 0) out[tid >> 5] = sum;
 }
 
@@ -2143,7 +2252,11 @@ __global__ void gpu_pointer_chase_kernel(
         for (int w = 0; w < 64; ++w) {
             idx = next_idx[static_cast<size_t>(idx) * stride_u32];
         }
+#if defined(__HIP_PLATFORM_AMD__)
+        uint64_t t0 = static_cast<uint64_t>(wall_clock64());
+#else
         unsigned long long t0 = clock64();
+#endif
         size_t blocks = hops / 8;
         for (size_t b = 0; b < blocks; ++b) {
             idx = next_idx[static_cast<size_t>(idx) * stride_u32];
@@ -2155,26 +2268,59 @@ __global__ void gpu_pointer_chase_kernel(
             idx = next_idx[static_cast<size_t>(idx) * stride_u32];
             idx = next_idx[static_cast<size_t>(idx) * stride_u32];
         }
+#if defined(__HIP_PLATFORM_AMD__)
+        uint64_t t1 = static_cast<uint64_t>(wall_clock64());
+        out_cycles[0] = (t1 >= t0) ? (t1 - t0) : 0ULL;
+#else
         unsigned long long t1 = clock64();
         out_cycles[0] = static_cast<uint64_t>(t1 - t0);
+#endif
         out_sink[0] = idx;
     }
 }
 
 __device__ __forceinline__ uint64_t read_globaltimer_ns() {
+#if defined(__HIP_PLATFORM_AMD__)
+    uint64_t ticks = static_cast<uint64_t>(wall_clock64());
+    uint64_t khz = d_orion_hip_wall_clock_khz > 0ULL ? d_orion_hip_wall_clock_khz : 100000ULL;
+    return (ticks * 1000000ULL) / khz;
+#else
     uint64_t t = 0;
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
     return t;
+#endif
 }
 
 __device__ __forceinline__ uint64_t ld_global_cv_u64(const volatile uint64_t * ptr) {
+#if defined(__HIP_PLATFORM_AMD__)
+    return __hip_atomic_load(const_cast<uint64_t *>(ptr), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+#else
     uint64_t val = 0;
     asm volatile("ld.global.cv.u64 %0, [%1];" : "=l"(val) : "l"(ptr) : "memory");
     return val;
+#endif
 }
 
 __device__ __forceinline__ void st_global_wt_u64(volatile uint64_t * ptr, uint64_t val) {
+#if defined(__HIP_PLATFORM_AMD__)
+    __hip_atomic_store(const_cast<uint64_t *>(ptr), val, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+#else
     asm volatile("st.global.wt.u64 [%0], %1;" : : "l"(ptr), "l"(val) : "memory");
+#endif
+}
+
+__global__ void gpu_clock64_rate_cal_kernel(uint64_t min_wall_ticks, uint64_t * __restrict__ out_ticks) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        uint64_t c0 = static_cast<uint64_t>(clock64());
+        uint64_t g0 = read_globaltimer_ns();
+        uint64_t g1 = g0;
+        while ((g1 - g0) < min_wall_ticks) {
+            g1 = read_globaltimer_ns();
+        }
+        uint64_t c1 = static_cast<uint64_t>(clock64());
+        out_ticks[0] = (c1 >= c0) ? (c1 - c0) : 0ULL;
+        out_ticks[1] = (g1 >= g0) ? (g1 - g0) : 0ULL;
+    }
 }
 
 __global__ void gpu_globaltimer_step_kernel(uint64_t * __restrict__ deltas, int max_deltas, uint64_t max_cycles) {
@@ -2234,10 +2380,12 @@ struct GpuInfo {
     bool available = false;
     std::string error;
     std::string name;
+    std::string arch;
     int cc_major = 0;
     int cc_minor = 0;
     int sm_count = 0;
     int clock_khz = 0;
+    double clock64_ghz = 0.0;
     int mem_clock_khz = 0;
     int mem_bus_width_bits = 0;
     int l2_cache_bytes = 0;
@@ -2439,6 +2587,16 @@ bool init_gpu_info(GpuInfo & info) {
     info.name = prop.name;
     info.cc_major = prop.major;
     info.cc_minor = prop.minor;
+#if defined(__HIP_PLATFORM_AMD__)
+    {
+        std::string gcn = prop.gcnArchName;
+        size_t colon = gcn.find(':');
+        info.arch = (colon != std::string::npos) ? gcn.substr(0, colon) : gcn;
+        if (info.arch.empty()) info.arch = "gfx_unknown";
+    }
+#else
+    info.arch = "sm_" + std::to_string(prop.major) + std::to_string(prop.minor);
+#endif
     info.sm_count = prop.multiProcessorCount;
 
     int val = 0;
@@ -2449,7 +2607,21 @@ bool init_gpu_info(GpuInfo & info) {
     if (cudaDeviceGetAttribute(&val, cudaDevAttrL2CacheSize, 0) == cudaSuccess) info.l2_cache_bytes = val;
     else info.l2_cache_bytes = prop.l2CacheSize;
     if (cudaDeviceGetAttribute(&val, cudaDevAttrMaxSharedMemoryPerMultiprocessor, 0) == cudaSuccess) info.smem_per_sm_bytes = val;
+#if defined(__HIP_PLATFORM_AMD__)
+    info.async_engine_count = prop.concurrentKernels ? 2 : 1;
+    info.clock64_ghz = 0.1000;
+    {
+        int wc_khz = 100000;
+        if (hipDeviceGetAttribute(&wc_khz, hipDeviceAttributeWallClockRate, 0) == hipSuccess && wc_khz > 0) {
+            uint64_t sym_khz = static_cast<uint64_t>(wc_khz);
+            info.clock64_ghz = static_cast<double>(wc_khz) / 1e6;
+            (void)hipMemcpyToSymbol(HIP_SYMBOL(d_orion_hip_wall_clock_khz), &sym_khz, sizeof(sym_khz));
+        }
+    }
+#else
     if (cudaDeviceGetAttribute(&val, cudaDevAttrAsyncEngineCount, 0) == cudaSuccess) info.async_engine_count = val;
+    info.clock64_ghz = std::max(0.05, static_cast<double>(info.clock_khz) / 1e6);
+#endif
     if (cudaDeviceGetAttribute(&val, cudaDevAttrIntegrated, 0) == cudaSuccess) info.integrated = (val != 0);
     if (cudaDeviceGetAttribute(&val, cudaDevAttrCanMapHostMemory, 0) == cudaSuccess) info.can_map_host_memory = (val != 0);
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 9000)
@@ -2467,10 +2639,14 @@ bool init_gpu_info(GpuInfo & info) {
     info.pcie_bdf = bdf_buf;
     info.total_vram_bytes = total_b;
     info.free_vram_bytes = free_b;
-    // Fixed 2.0x DDR multiplier on cudaDevAttrMemoryClockRate across GDDR5/GDDR6/GDDR6X/HBM2/3
+    // Discrete GDDR uses 2.0x DDR multiplier; unified LPDDR5X APUs report UCLK (~1000 MHz -> 8x MT/s = 8000 MT/s).
     if (info.mem_clock_khz > 0 && info.mem_bus_width_bits > 0) {
+        double mult = 2.0;
+#if defined(__HIP_PLATFORM_AMD__)
+        if (info.integrated && info.mem_clock_khz <= 1500000) mult = 8.0;
+#endif
         info.vram_theoretical_peak_gbps =
-            (static_cast<double>(info.mem_clock_khz) * 1e3 * 2.0 * (static_cast<double>(info.mem_bus_width_bits) / 8.0)) / 1e9;
+            (static_cast<double>(info.mem_clock_khz) * 1e3 * mult * (static_cast<double>(info.mem_bus_width_bits) / 8.0)) / 1e9;
     }
     return true;
 }
@@ -2660,7 +2836,7 @@ bool run_probe3_contention(
     out.cpu_threads = cpu_threads;
 
     size_t avail_ram = get_host_avail_ram_bytes();
-    size_t cpu_bytes = std::max<size_t>(16ULL << 20, (std::min<size_t>(128ULL << 20, avail_ram / 6) / 256ULL) * 256ULL);
+    size_t cpu_bytes = std::max<size_t>(16ULL << 20, (std::min<size_t>(256ULL << 20, avail_ram / 6) / 256ULL) * 256ULL);
     out.cpu_buf_bytes = cpu_bytes;
 
     size_t dma_bytes = std::min<size_t>(
@@ -2911,7 +3087,7 @@ bool run_probe3_overlap_tensor(
     OverlapTensorResult & out
 ) {
     size_t vram_budget = static_cast<size_t>(static_cast<double>(gpu.free_vram_bytes) * max_vram_frac);
-    size_t gpu_buf = std::min<size_t>(64ULL << 20, vram_budget / 4);
+    size_t gpu_buf = std::min<size_t>(128ULL << 20, vram_budget / 4);
     gpu_buf = (gpu_buf / (1024ULL * 1024ULL)) * (1024ULL * 1024ULL);
     size_t dma_buf = std::min<size_t>(16ULL << 20, vram_budget / 8);
     dma_buf = (dma_buf / 4096ULL) * 4096ULL;
@@ -2924,7 +3100,7 @@ bool run_probe3_overlap_tensor(
     if (nproc >= 2 && cpu_threads >= nproc) cpu_threads = nproc - 1;
     if (cpu_threads < 1) cpu_threads = 1;
     size_t avail_ram = get_host_avail_ram_bytes();
-    size_t cpu_bytes = std::max<size_t>(16ULL << 20, (std::min<size_t>(128ULL << 20, avail_ram / 6) / 256ULL) * 256ULL);
+    size_t cpu_bytes = std::max<size_t>(16ULL << 20, (std::min<size_t>(256ULL << 20, avail_ram / 6) / 256ULL) * 256ULL);
     size_t cpu_elems = (cpu_bytes / sizeof(double)) & ~31ULL;
 
     double * cpu_buf = static_cast<double *>(alloc_aligned(64, cpu_elems * sizeof(double)));
@@ -3257,7 +3433,8 @@ ClockAlignResult run_clock_align_mapped(const GpuInfo & gpu, bool quick) {
         out.reason = "alloc_deltas_failed";
         return out;
     }
-    uint64_t max_cyc = static_cast<uint64_t>(std::max(100000, gpu.clock_khz)) * 50ULL; // ~50 ms cap
+    const uint64_t timer_khz = static_cast<uint64_t>(std::max(10000.0, gpu.clock64_ghz * 1e6));
+    uint64_t max_cyc = timer_khz * 50ULL; // ~50 ms cap
     gpu_globaltimer_step_kernel<<<1, 1>>>(d_deltas, max_d, max_cyc);
     (void)cudaDeviceSynchronize();
     std::vector<uint64_t> h_deltas(static_cast<size_t>(max_d + 1), 0);
@@ -3298,7 +3475,8 @@ ClockAlignResult run_clock_align_mapped(const GpuInfo & gpu, bool quick) {
     h_mem[0] = 0ULL; // req_seq
     h_mem[8] = 0ULL; // resp_ts (separate 64 B cache line)
 
-    uint64_t spin_cap_cyc = static_cast<uint64_t>(std::max(100000, gpu.clock_khz)) * 200ULL; // ~200 ms GPU watchdog
+    const uint64_t timer_khz2 = static_cast<uint64_t>(std::max(10000.0, gpu.clock64_ghz * 1e6));
+    uint64_t spin_cap_cyc = timer_khz2 * 200ULL; // ~200 ms GPU watchdog
     gpu_clock_align_pingpong_kernel<<<1, 1, 0, s_cal>>>(d_mem, d_mem + 8, spin_cap_cyc);
 
     const int n_rounds = quick ? 200 : 1000;
@@ -3568,9 +3746,12 @@ bool run_probe5_gpu_mem(
 ) {
     size_t vram_budget = static_cast<size_t>(static_cast<double>(gpu.free_vram_bytes) * max_vram_frac);
     const size_t l2_bytes = (gpu.l2_cache_bytes > 0) ? static_cast<size_t>(gpu.l2_cache_bytes) : 0ULL;
+    // Integrated APUs with 32 MiB MALL (e.g. Strix Halo gfx1151) require >=128 MiB for true off-chip DRAM BW.
+    const bool has_apu_mall = (gpu.integrated && l2_bytes > 0 && l2_bytes <= (8ULL << 20) && gpu.arch.rfind("gfx", 0) == 0);
+    const size_t effective_llc_bytes = has_apu_mall ? std::max<size_t>(l2_bytes, 32ULL << 20) : l2_bytes;
     size_t target_max_buf = 256ULL << 20;
-    if (l2_bytes > 0) {
-        size_t need = l2_bytes * 8ULL;
+    if (effective_llc_bytes > 0) {
+        size_t need = effective_llc_bytes * 8ULL;
         while (target_max_buf < need && target_max_buf < (1024ULL << 20)) target_max_buf <<= 1;
     }
     size_t max_buf = std::min<size_t>(target_max_buf, vram_budget / 2);
@@ -3619,15 +3800,16 @@ bool run_probe5_gpu_mem(
 
     // 5a. Coalesced float4 read/write/copy BW: include 0.5*L2 (fixes P1000 512 KiB L2 null!)
     //     while retaining >= 4*L2 off-chip VRAM filter!
-    const size_t offchip_min_bytes = l2_bytes * 4ULL;
+    const size_t offchip_min_bytes = effective_llc_bytes * 4ULL;
     std::vector<size_t> bw_sizes;
     if (l2_bytes >= (128ULL << 10)) {
         size_t half_l2 = ((l2_bytes / 2ULL) / 16384ULL) * 16384ULL;
         if (half_l2 >= (64ULL << 10) && half_l2 <= max_buf) bw_sizes.push_back(half_l2);
     }
     for (size_t cand : {
-             1ULL << 20, 4ULL << 20, 16ULL << 20, 64ULL << 20,
-             128ULL << 20, 256ULL << 20, 512ULL << 20, 1024ULL << 20
+             256ULL << 10, 512ULL << 10,
+             1ULL << 20, 2ULL << 20, 4ULL << 20, 8ULL << 20, 16ULL << 20, 24ULL << 20, 32ULL << 20,
+             64ULL << 20, 128ULL << 20, 256ULL << 20, 512ULL << 20, 1024ULL << 20
          }) {
         if (cand <= max_buf) bw_sizes.push_back(cand);
     }
@@ -3735,17 +3917,18 @@ bool run_probe5_gpu_mem(
     // 5c. Single-warp L2-evicting pointer-chase latency ladder (16 KiB .. 64 MiB)
     //     Fixes T4/L4 hops=20,000 L2-residency bug via inter-trial >2*L2 L2-thrash +
     //     advancing start indices + bounded L2-evicting hops (capped <=262144 for <100ms runtime).
-    size_t max_chase = std::min<size_t>(64ULL << 20, max_buf);
+    size_t max_chase = std::min<size_t>(128ULL << 20, max_buf);
     const size_t gpu_cl_bytes = 128;
     const size_t gpu_cl_u32 = gpu_cl_bytes / sizeof(uint32_t);
-    const size_t thrash_bytes = std::min<size_t>(max_buf, std::max<size_t>(16ULL << 20, l2_bytes * 3ULL));
+    const size_t thrash_bytes = std::min<size_t>(max_buf, std::max<size_t>(16ULL << 20, effective_llc_bytes * 3ULL));
     const size_t thrash_f4 = thrash_bytes / sizeof(float4);
-    const double sm_clk_ghz = std::max(0.5, static_cast<double>(gpu.clock_khz) / 1e6);
+    const double sm_clk_ghz = (gpu.clock64_ghz > 0.01) ? gpu.clock64_ghz : std::max(0.5, static_cast<double>(gpu.clock_khz) / 1e6);
     std::vector<uint8_t> h_chase(max_chase, 0);
 
     for (size_t ws : {
              16ULL << 10, 32ULL << 10, 64ULL << 10, 128ULL << 10, 256ULL << 10, 512ULL << 10,
-             1ULL << 20, 2ULL << 20, 4ULL << 20, 8ULL << 20, 16ULL << 20, 32ULL << 20, 64ULL << 20
+             1ULL << 20, 2ULL << 20, 4ULL << 20, 8ULL << 20, 16ULL << 20, 24ULL << 20, 32ULL << 20,
+             48ULL << 20, 64ULL << 20, 128ULL << 20
          }) {
         if (ws > max_chase) continue;
         size_t n_nodes = ws / gpu_cl_bytes;
@@ -3757,7 +3940,7 @@ bool run_probe5_gpu_mem(
         size_t hops = 96000;
         if (exceeds_l2) {
             // Ensure unique lines visited exceeds >= 2*L2 while capping <= 262144 (<100 ms watchdog-safe)
-            size_t l2_evict_hops = std::max<size_t>(n_nodes, (l2_bytes * 2ULL) / gpu_cl_bytes);
+            size_t l2_evict_hops = std::max<size_t>(n_nodes, (effective_llc_bytes * 2ULL) / gpu_cl_bytes);
             hops = std::min<size_t>(262144ULL, std::max<size_t>(65536ULL, l2_evict_hops));
         } else if (ws >= (1ULL << 20)) {
             hops = 65536;
@@ -4031,6 +4214,21 @@ static constexpr int PROBE5B_QI8_0 = 8;
 __device__ __forceinline__ int probe5b_dp4a(int a, int b, int c) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
     return __dp4a(a, b, c);
+#elif defined(__HIP_PLATFORM_AMD__)
+#if defined(__GFX11__) || defined(__GFX12__)
+    return __builtin_amdgcn_sudot4(true, a, true, b, c, false);
+#elif defined(__gfx906__) || defined(__gfx908__) || defined(__gfx90a__) || defined(__gfx942__)
+    return __builtin_amdgcn_sdot4(a, b, c, false);
+#else
+    int sum = c;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        int8_t va = static_cast<int8_t>((a >> (8 * i)) & 0xFF);
+        int8_t vb = static_cast<int8_t>((b >> (8 * i)) & 0xFF);
+        sum += static_cast<int>(va) * static_cast<int>(vb);
+    }
+    return sum;
+#endif
 #else
     int sum = c;
     #pragma unroll
@@ -4102,7 +4300,7 @@ __global__ void probe5b_mmvq_q4_0_dp4a_kernel(
         acc += probe5b_half_to_float(wb->d) * (ds.x * static_cast<float>(sumi) - 8.0f * ds.y);
     }
     #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+    for (int off = 16; off > 0; off >>= 1) acc += probe_shfl_down(acc, off);
     if (lane == 0) y[row] = acc;
 }
 
@@ -4131,7 +4329,7 @@ __global__ void probe5b_mmvq_q8_0_dp4a_kernel(
         acc += probe5b_half_to_float(wb->d) * ds.x * static_cast<float>(sumi);
     }
     #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+    for (int off = 16; off > 0; off >>= 1) acc += probe_shfl_down(acc, off);
     if (lane == 0) y[row] = acc;
 }
 
@@ -4167,7 +4365,7 @@ __global__ void probe5b_mmvq_q4_k_dp4a_kernel(
              - probe5b_half_to_float(wb->dmin) * static_cast<float>(mv) * ds.y * 0.25f;
     }
     #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+    for (int off = 16; off > 0; off >>= 1) acc += probe_shfl_down(acc, off);
     if (lane == 0) y[row] = acc;
 }
 
@@ -4199,7 +4397,7 @@ __global__ void probe5b_mmvq_q6_k_dp4a_kernel(
         acc += probe5b_half_to_float(wb->d) * static_cast<float>(wb->scales[lane >> 1]) * ds.x * static_cast<float>(sumi);
     }
     #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+    for (int off = 16; off > 0; off >>= 1) acc += probe_shfl_down(acc, off);
     if (lane == 0) y[row] = acc;
 }
 
@@ -4330,8 +4528,9 @@ bool run_probe5b_eta_q_anchors(
     const GpuInfo & g, int warmup, int trials, bool quick, double max_vram_frac, EtaQAnchorResult & out
 ) {
     size_t budget_bytes = static_cast<size_t>(static_cast<double>(g.free_vram_bytes) * std::max(0.05, max_vram_frac));
+    const size_t min_llc_flush = (g.integrated && g.arch.rfind("gfx", 0) == 0) ? (96ULL << 20) : (32ULL << 20);
     size_t l2_2x = std::max<size_t>(4ULL << 20, static_cast<size_t>(std::max(1, g.l2_cache_bytes)) * 2ULL);
-    size_t l2_flush_bytes = std::max<size_t>(l2_2x, std::min<size_t>(32ULL << 20, budget_bytes / 4));
+    size_t l2_flush_bytes = std::max<size_t>(l2_2x, std::min<size_t>(min_llc_flush, budget_bytes / 3));
     if (l2_flush_bytes + (16ULL << 20) > budget_bytes) {
         l2_flush_bytes = l2_2x;
     }
@@ -4699,10 +4898,15 @@ int main(int argc, char ** argv) {
     OmpBarrierResult omp_res = run_probe1b_omp_barrier(omp_threads, trials, quick ? 50 : 120, warmup);
 
     bool cuda_compiled = false;
+    bool hip_compiled = false;
     bool gpu_available = false;
 
 #ifndef ORION_HW_PROBE_CPU_ONLY
+#if defined(__HIP_PLATFORM_AMD__)
+    hip_compiled = true;
+#else
     cuda_compiled = true;
+#endif
     GpuInfo gpu_info;
     PcieBusResult pcie_res;
     ContentionResult cont_res;
@@ -4734,6 +4938,8 @@ int main(int argc, char ** argv) {
     os << "{\"schema_version\":\"2.0.0\""
        << ",\"probe_binary\":\"orion_hw_probe\""
        << ",\"cuda_compiled\":" << (cuda_compiled ? "true" : "false")
+       << ",\"hip_compiled\":" << (hip_compiled ? "true" : "false")
+       << ",\"gpu_backend\":\"" << (hip_compiled ? "hip" : (cuda_compiled ? "cuda" : "cpu")) << "\""
        << ",\"gpu_available\":" << (gpu_available ? "true" : "false")
        << ",\"warmup\":" << warmup
        << ",\"trials\":" << trials
@@ -4905,11 +5111,12 @@ int main(int argc, char ** argv) {
     if (gpu_available) {
         os << ",\"gpu_device\":{"
            << "\"name\":\"" << json_escape(gpu_info.name) << "\""
-           << ",\"arch\":\"sm_" << gpu_info.cc_major << gpu_info.cc_minor << "\""
+           << ",\"arch\":\"" << json_escape(gpu_info.arch) << "\""
            << ",\"cc_major\":" << gpu_info.cc_major
            << ",\"cc_minor\":" << gpu_info.cc_minor
            << ",\"sm_count\":" << gpu_info.sm_count
            << ",\"clock_khz\":" << gpu_info.clock_khz
+           << ",\"clock64_ghz\":" << std::fixed << std::setprecision(4) << safe_num(gpu_info.clock64_ghz)
            << ",\"mem_clock_khz\":" << gpu_info.mem_clock_khz
            << ",\"mem_bus_width_bits\":" << gpu_info.mem_bus_width_bits
            << ",\"l2_cache_bytes\":" << gpu_info.l2_cache_bytes

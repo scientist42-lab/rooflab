@@ -703,8 +703,17 @@ def _check_amd_uma(
             )
         )
     elif pl_mib is not None and ram_total_mib > 0:
-        pct = 100.0 * float(pl_mib) / float(ram_total_mib)
-        measured = f"pages_limit={pl_mib} MiB ({pct:.1f}% of {ram_total_mib} MiB RAM){pool_note}"
+        vram_carveout_mib = sum(
+            max(0, int(_to_int(g.get("vram_total_mib")) or 0))
+            for g in amd_gpus
+        )
+        phys_uma_mib = ram_total_mib + vram_carveout_mib if (vram_carveout_mib > 0 and pl_mib > ram_total_mib) else ram_total_mib
+        pct = 100.0 * float(pl_mib) / float(phys_uma_mib)
+        os_pct = 100.0 * float(pl_mib) / float(ram_total_mib)
+        if phys_uma_mib > ram_total_mib:
+            measured = f"pages_limit={pl_mib} MiB ({pct:.1f}% of {phys_uma_mib} MiB phys UMA; {os_pct:.1f}% of {ram_total_mib} MiB OS RAM){pool_note}"
+        else:
+            measured = f"pages_limit={pl_mib} MiB ({pct:.1f}% of {ram_total_mib} MiB RAM){pool_note}"
         if pct < 50.0 or bool(ttm.get("below_half_ram")):
             checks.append(
                 _make_check(

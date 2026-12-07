@@ -179,6 +179,7 @@ class ModelInspectionReport:
     pitfalls: list[PitfallFlag]
     lossless_summary: dict[str, Any]
     tensor_audits: list[TensorAudit]
+    tensor_role_bytes: dict[str, int] | None = None
 
 
 def _read_exact(f: BinaryIO, n: int, *, total_len: int | None = None) -> bytes:
@@ -870,9 +871,42 @@ def inspect_gguf(
 
     dtype_breakdown: dict[str, int] = {}
     total_tensor_bytes = 0
+    n_blk_meta = int(arch_summary.get("block_count") or 0)
+    last_blk_prefix = f"blk.{n_blk_meta - 1}." if n_blk_meta > 0 else ""
+    last_blk_is_mtp = bool(
+        last_blk_prefix and any("nextn" in t.name or ".mtp." in t.name for t in tensors if t.name.startswith(last_blk_prefix))
+    )
+    token_embd_bytes = 0
+    output_bytes = 0
+    expert_bytes = 0
+    inactive_mtp_bytes = 0
+    shared_non_emb_bytes = 0
     for t in tensors:
         dtype_breakdown[t.ggml_type] = dtype_breakdown.get(t.ggml_type, 0) + t.n_bytes
         total_tensor_bytes += t.n_bytes
+        is_inactive_mtp = (
+            "nextn" in t.name
+            or ".mtp." in t.name
+            or (last_blk_is_mtp and t.name.startswith(last_blk_prefix))
+        )
+        if is_inactive_mtp:
+            inactive_mtp_bytes += t.n_bytes
+        elif t.name == "token_embd.weight":
+            token_embd_bytes += t.n_bytes
+        elif t.name == "output.weight":
+            output_bytes += t.n_bytes
+        elif "_exps." in t.name or ".exps." in t.name:
+            expert_bytes += t.n_bytes
+        else:
+            shared_non_emb_bytes += t.n_bytes
+
+    tensor_role_bytes = {
+        "token_embd_bytes": token_embd_bytes,
+        "output_bytes": output_bytes,
+        "expert_bytes": expert_bytes,
+        "inactive_mtp_bytes": inactive_mtp_bytes,
+        "shared_non_emb_bytes": shared_non_emb_bytes,
+    }
 
     n_exp = int(arch_summary.get("expert_count") or 0)
     k_act = int(arch_summary.get("expert_used_count") or 0)
@@ -944,6 +978,7 @@ def inspect_gguf(
             "per_dtype_avg_savings_pct": per_dtype_avg,
         },
         tensor_audits=audits,
+        tensor_role_bytes=tensor_role_bytes,
     )
 
 

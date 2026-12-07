@@ -1970,6 +1970,34 @@ def estimate_active_bytes_per_token(inspect_report: dict[str, Any]) -> dict[str,
     arch = inspect_report.get("arch_summary", {})
     n_exp = int(arch.get("expert_count") or 0)
     k_act = int(arch.get("expert_used_count") or 0)
+    roles = inspect_report.get("tensor_role_bytes")
+
+    if isinstance(roles, dict) and "shared_non_emb_bytes" in roles:
+        tok_b = int(roles.get("token_embd_bytes") or 0)
+        out_b = int(roles.get("output_bytes") or 0)
+        exp_b = int(roles.get("expert_bytes") or 0)
+        shared_b = int(roles.get("shared_non_emb_bytes") or 0)
+        # Tied models (output_bytes == 0) read token_embd.weight as lm_head; untied models read output.weight only.
+        lm_head_b = out_b if out_b > 0 else tok_b
+        if n_exp <= 1 or k_act <= 0:
+            active_bytes = float(shared_b + lm_head_b)
+            return {
+                "mode": "dense",
+                "exact_tensor_sum": True,
+                "total_weight_mib": round(total_bytes / (1024**2), 2),
+                "active_weight_mib": round(active_bytes / (1024**2), 2),
+                "active_fraction": round(active_bytes / max(1, total_bytes), 4),
+            }
+        active_bytes = float(shared_b + lm_head_b) + float(exp_b) * (k_act / float(n_exp))
+        return {
+            "mode": "sparse_moe",
+            "exact_tensor_sum": True,
+            "expert_count": n_exp,
+            "expert_used_count": k_act,
+            "total_weight_mib": round(total_bytes / (1024**2), 2),
+            "active_weight_mib": round(active_bytes / (1024**2), 2),
+            "active_fraction": round(active_bytes / max(1, total_bytes), 4),
+        }
 
     if n_exp <= 1 or k_act <= 0:
         return {
@@ -1979,7 +2007,7 @@ def estimate_active_bytes_per_token(inspect_report: dict[str, Any]) -> dict[str,
             "active_fraction": 1.0,
         }
 
-    # Approximate shared non-expert fraction (~15% for typical sparse MoEs, refine if expert tensors present)
+    # Approximate shared non-expert fraction fallback when tensor_role_bytes is unavailable
     shared_frac = 0.15
     expert_frac = 1.0 - shared_frac
     active_frac = min(1.0, shared_frac + expert_frac * (k_act / float(n_exp)))

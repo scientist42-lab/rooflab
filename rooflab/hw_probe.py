@@ -79,12 +79,14 @@ __all__ = [
     "classify_nvml_throttle_window",
     "compile_hw_probe",
     "compute_pcie_wire_efficiency",
+    "detect_amd_gpu_arch",
     "detect_cache_knees",
     "detect_cuda_arch",
     "detect_host_silicon",
     "enforce_no_core_dumps",
     "evaluate_overlap_tensor",
     "find_cxx",
+    "find_hipcc",
     "find_nvcc",
     "fit_cooldown_single_exp",
     "fit_eta_q_anchors",
@@ -196,6 +198,59 @@ def find_cxx() -> str | None:
     return None
 
 
+def find_hipcc() -> str | None:
+    env_hip = (os.environ.get("ROOFLAB_HIPCC", "") or os.environ.get("ORION_HIPCC", "")).strip()
+    if env_hip:
+        if Path(env_hip).is_file():
+            return env_hip
+        resolved = shutil.which(env_hip)
+        if resolved:
+            return resolved
+    found = shutil.which("hipcc")
+    if found:
+        return found
+    for cand in ("/opt/rocm/bin/hipcc", "/usr/bin/hipcc"):
+        if Path(cand).is_file():
+            return cand
+    return None
+
+
+def detect_amd_gpu_arch() -> str | None:
+    """Detect local AMD ROCm GPU ISA target (e.g. 'gfx1151') from KFD topology or rocminfo."""
+    kfd_nodes = Path("/sys/class/kfd/kfd/topology/nodes")
+    if kfd_nodes.is_dir():
+        for prop_file in sorted(kfd_nodes.glob("*/properties")):
+            try:
+                for line in prop_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    if line.startswith("gfx_target_version"):
+                        ver = int(line.split()[-1])
+                        if ver > 0:
+                            major = ver // 10000
+                            minor = (ver // 100) % 100
+                            stepping = ver % 100
+                            return f"gfx{major}{minor:x}{stepping:x}"
+            except (OSError, ValueError):
+                pass
+    for rocminfo_bin in (shutil.which("rocminfo"), "/opt/rocm/bin/rocminfo"):
+        if rocminfo_bin and Path(rocminfo_bin).is_file():
+            try:
+                res = subprocess.run(
+                    [rocminfo_bin],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                    check=False,
+                )
+                if res.returncode == 0:
+                    m = re.search(r"\b(gfx\d+[a-z0-9]*)\b", res.stdout)
+                    if m:
+                        return m.group(1)
+            except Exception:
+                pass
+    return None
+
+
 def _first_visible_cuda_selector() -> str | None:
     """Return the first GPU selector from CUDA_VISIBLE_DEVICES when explicitly pinned."""
     raw = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
@@ -289,14 +344,32 @@ def compile_hw_probe(
     cdir = _validate_cache_dir(Path(cache_dir) if cache_dir is not None else _default_cache_dir())
 
     nvcc_bin = None if cpu_only else find_nvcc()
-    detected_arch = None if cpu_only else (normalize_cuda_arch(arch) or detect_cuda_arch())
-    use_cuda = (not cpu_only) and (nvcc_bin is not None) and (detected_arch is not None)
+    raw_arch = (arch or "").strip()
+    is_explicit_hip_arch = raw_arch.lower().startswith("gfx")
+    detected_arch = (
+        None
+        if (cpu_only or is_explicit_hip_arch)
+        else (normalize_cuda_arch(arch) or detect_cuda_arch())
+    )
+    use_cuda = (not cpu_only) and (not is_explicit_hip_arch) and (nvcc_bin is not None) and (detected_arch is not None)
+
+    hipcc_bin = None if (cpu_only or use_cuda) else find_hipcc()
+    detected_hip_arch = (
+        None
+        if (cpu_only or use_cuda)
+        else (raw_arch.lower() if is_explicit_hip_arch else detect_amd_gpu_arch())
+    )
+    use_hip = (not cpu_only) and (not use_cuda) and (hipcc_bin is not None) and (detected_hip_arch is not None)
 
     ccbin = os.environ.get("ORION_CCBIN", "").strip() or None
     if use_cuda:
         compiler = str(nvcc_bin)
         mode_tag = f"cuda_{detected_arch}"
         sig_str = f"{src_hash}|{compiler}|{ccbin or ''}|{detected_arch}|cuda"
+    elif use_hip:
+        compiler = str(hipcc_bin)
+        mode_tag = f"hip_{detected_hip_arch}"
+        sig_str = f"{src_hash}|{compiler}|{detected_hip_arch}|hip"
     else:
         cxx = find_cxx()
         if not cxx:
@@ -314,8 +387,8 @@ def compile_hw_probe(
     if bin_path.is_file() and os.access(bin_path, os.X_OK) and not force_rebuild:
         return {
             "binary": str(bin_path),
-            "mode": "cuda" if use_cuda else "cpu_only",
-            "arch": detected_arch if use_cuda else "cpu",
+            "mode": "cuda" if use_cuda else ("hip" if use_hip else "cpu_only"),
+            "arch": detected_arch if use_cuda else (detected_hip_arch if use_hip else "cpu"),
             "compiler": compiler,
             "source_sha256": src_hash,
             "cache_hit": True,
@@ -337,6 +410,15 @@ def compile_hw_probe(
         if ccbin:
             cmd_omp.extend(["-ccbin", ccbin])
             cmd_no_omp.extend(["-ccbin", ccbin])
+    elif use_hip:
+        cmd_omp = [
+            compiler, "-x", "hip", f"--offload-arch={detected_hip_arch}",
+            "-std=c++17", "-O3", "-fopenmp", "-pthread", str(src), "-o", str(tmp_bin),
+        ]
+        cmd_no_omp = [
+            compiler, "-x", "hip", f"--offload-arch={detected_hip_arch}",
+            "-std=c++17", "-O3", "-pthread", str(src), "-o", str(tmp_bin),
+        ]
     else:
         cmd_omp = [
             compiler, "-std=c++17", "-O3", "-fopenmp", "-pthread",
@@ -395,8 +477,8 @@ def compile_hw_probe(
         raise
     return {
         "binary": str(bin_path),
-        "mode": "cuda" if use_cuda else "cpu_only",
-        "arch": detected_arch if use_cuda else "cpu",
+        "mode": "cuda" if use_cuda else ("hip" if use_hip else "cpu_only"),
+        "arch": detected_arch if use_cuda else (detected_hip_arch if use_hip else "cpu"),
         "compiler": compiler,
         "openmp_enabled": openmp_enabled,
         "source_sha256": src_hash,
@@ -801,8 +883,14 @@ def fit_silicon_parameters(raw: dict[str, Any]) -> dict[str, Any]:
     p5 = raw.get("probe5_gpu_mem_controller")
     if isinstance(p5, dict) and p5.get("ok"):
         l2_bytes = max(0, int(gdev.get("l2_cache_bytes") or 0))
-        offchip_min = 4 * l2_bytes
         cbw_rows = [r for r in (p5.get("coalesced_bw") or []) if isinstance(r, dict)]
+        max_cbw_sz = max((int(r.get("size_bytes", 0)) for r in cbw_rows), default=0)
+        is_apu_mall = (
+            bool(gdev.get("integrated"))
+            and str(gdev.get("arch") or "").startswith("gfx")
+            and max_cbw_sz >= (128 << 20)
+        )
+        offchip_min = max(4 * l2_bytes, 128 << 20) if is_apu_mall else 4 * l2_bytes
         offchip_rows = [r for r in cbw_rows if int(r.get("size_bytes", 0)) >= offchip_min]
         if not offchip_rows and cbw_rows:
             offchip_rows = [max(cbw_rows, key=lambda r: int(r.get("size_bytes", 0)))]

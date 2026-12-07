@@ -1140,6 +1140,10 @@ class PerfEventOpenCollector:
                 pkg_ok = self._open_pmu_event(rapl_dir, ("energy-pkg",), "rapl_pkg", "energy-pkg")
                 ram_ok = self._open_pmu_event(rapl_dir, ("energy-ram",), "rapl_ram", "energy-ram")
                 self.rapl_available = self.rapl_available or pkg_ok or ram_ok
+            core_pwr_dir = self.sys_pmu_root / "power_core"
+            if core_pwr_dir.is_dir():
+                core_ok = self._open_pmu_event(core_pwr_dir, ("energy-core",), "rapl_core", "energy-core")
+                self.rapl_available = self.rapl_available or core_ok
 
         return self.imc_available or self.rapl_available
 
@@ -1208,8 +1212,10 @@ class PerfEventOpenCollector:
         saw_imc_write = False
         rapl_pkg_j = 0.0
         rapl_ram_j = 0.0
+        rapl_core_j = 0.0
         saw_pkg = False
         saw_ram = False
+        saw_core = False
 
         for h in self._handles:
             cur = self._read_u64(h.fd)
@@ -1230,6 +1236,9 @@ class PerfEventOpenCollector:
             elif h.kind == "rapl_ram":
                 rapl_ram_j += float(delta) * h.scale * _joules_multiplier_for_unit(h.unit)
                 saw_ram = True
+            elif h.kind == "rapl_core":
+                rapl_core_j += float(delta) * h.scale * _joules_multiplier_for_unit(h.unit)
+                saw_core = True
 
         cycles = counters.get("cycles:u")
         insns = counters.get("instructions:u")
@@ -1251,6 +1260,7 @@ class PerfEventOpenCollector:
         )
         pkg_w = round(rapl_pkg_j / dt_s, 2) if saw_pkg else None
         ram_w = round(rapl_ram_j / dt_s, 2) if saw_ram else None
+        core_w = round(rapl_core_j / dt_s, 2) if saw_core else None
 
         return {
             "available": bool(self._handles),
@@ -1267,8 +1277,10 @@ class PerfEventOpenCollector:
             "ddr4_total_gbps": ddr4_tot,
             "rapl_avg_watts": pkg_w,
             "rapl_dram_watts": ram_w,
+            "rapl_core_watts": core_w,
             "pkg_w": pkg_w,
             "ram_w": ram_w,
+            "core_w": core_w,
         }
 
     def close(self) -> None:

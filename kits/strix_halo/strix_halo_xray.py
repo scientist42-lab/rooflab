@@ -206,10 +206,17 @@ def sanitize_svg_text(svg_path: Path) -> None:
 def default_cmd_runner(argv: Sequence[str], timeout_sec: int = 120) -> tuple[int, str, str]:
     """Execute a subprocess safely without shell=True."""
     try:
+        env = os.environ.copy()
+        env.pop("DISPLAY", None)
+        env.pop("WAYLAND_DISPLAY", None)
+        radeon_icd = Path("/usr/share/vulkan/icd.d/radeon_icd.json")
+        if radeon_icd.exists() and "VK_ICD_FILENAMES" not in env:
+            env["VK_ICD_FILENAMES"] = str(radeon_icd)
         proc = subprocess.run(
             list(argv),
             capture_output=True,
             text=True,
+            env=env,
             timeout=max(1, int(timeout_sec)),
             check=False,
         )
@@ -353,7 +360,25 @@ class PowerSampler:
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self.samples_w: list[float] = []
+        self.active_samples_w: list[float] = []
         self.source: str = str(self.sensors["active_mode"])
+        self._busy_paths: list[Path] = []
+        drm_root = sys_root / "class" / "drm"
+        if drm_root.exists():
+            for card in sorted(drm_root.glob("card[0-9]*")):
+                if "-" not in card.name and _read_text_if_exists(card / "device" / "vendor") == "0x1002":
+                    bp = card / "device" / "gpu_busy_percent"
+                    if bp.exists():
+                        self._busy_paths.append(bp)
+
+    def _is_gpu_busy(self) -> bool:
+        if not self._busy_paths:
+            return False
+        for bp in self._busy_paths:
+            pct = _read_int_if_exists(bp)
+            if pct is not None and pct >= 50:
+                return True
+        return False
 
     def _read_instant_watts(self) -> float | None:
         total_w = 0.0
@@ -392,6 +417,8 @@ class PowerSampler:
                 w = self._read_instant_watts()
                 if w is not None and math.isfinite(w):
                     self.samples_w.append(w)
+                    if self._is_gpu_busy():
+                        self.active_samples_w.append(w)
             elif self.source in ("hwmon_energy_uj", "rapl_energy_uj") and energy_entries:
                 now_ts = time.monotonic()
                 cur_energy = self._read_energy_uj(energy_entries)
@@ -409,6 +436,8 @@ class PowerSampler:
                             watts = (float(delta_uj) / 1_000_000.0) / dt
                             if math.isfinite(watts):
                                 self.samples_w.append(watts)
+                                if self._is_gpu_busy():
+                                    self.active_samples_w.append(watts)
                 prev_energy = cur_energy
                 prev_ts = now_ts
 
@@ -433,13 +462,22 @@ class PowerSampler:
             return {
                 "source": self.source,
                 "n_samples": 0,
+                "n_active_samples": 0,
                 "mean_watts": None,
+                "active_mean_watts": None,
                 "peak_watts": None,
             }
+        active_mean = (
+            round(float(statistics.fmean(self.active_samples_w)), 2)
+            if len(self.active_samples_w) >= 2
+            else None
+        )
         return {
             "source": self.source,
             "n_samples": len(self.samples_w),
+            "n_active_samples": len(self.active_samples_w),
             "mean_watts": round(float(statistics.fmean(self.samples_w)), 2),
+            "active_mean_watts": active_mean,
             "peak_watts": round(float(max(self.samples_w)), 2),
         }
 
@@ -797,6 +835,23 @@ def extract_prompt_latency_ms(rows: Sequence[Mapping[str, Any]]) -> float:
     raise ValueError(f"Missing valid prompt latency in llama-bench row: {chosen!r}")
 
 
+_NO_MMAP_FLAG_CACHE: dict[str, list[str]] = {}
+
+
+def _detect_no_mmap_flags(bin_path: str) -> list[str]:
+    key = str(bin_path)
+    if key in _NO_MMAP_FLAG_CACHE:
+        return list(_NO_MMAP_FLAG_CACHE[key])
+    flags = ["-mmp", "0"]
+    if Path(key).is_file():
+        rc, out, err = default_cmd_runner([key, "--help"], 5)
+        help_txt = (out + "\n" + err) if rc == 0 else ""
+        if "--load-mode" in help_txt or "-lm," in help_txt:
+            flags = ["-lm", "none"]
+    _NO_MMAP_FLAG_CACHE[key] = flags
+    return list(flags)
+
+
 def build_llama_bench_cmd(
     bin_path: str,
     model_path: str,
@@ -826,7 +881,7 @@ def build_llama_bench_cmd(
         "json",
     ]
     if no_mmap:
-        argv.extend(["-mmp", "0"])
+        argv.extend(_detect_no_mmap_flags(bin_path))
     if flash_attn:
         argv.extend(["-fa", "1"])
     if kv_type and kv_type.lower() != "f16":
@@ -1075,7 +1130,7 @@ def run_benchmark(
                 cmd_runner=cmd_runner,
             )
             tok_s = round(extract_decode_tok_s(rows), 4)
-            mean_w = pwr["mean_watts"]
+            mean_w = pwr.get("active_mean_watts") if pwr.get("active_mean_watts") is not None else pwr["mean_watts"]
             if pwr["source"] != "unavailable":
                 power_source = str(pwr["source"])
             j_per_tok, tok_per_j = _compute_efficiency(tok_s, mean_w)

@@ -45,6 +45,8 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
+from .amd_gpu_metrics import AmdGpuMetricsSampler
+
 DEFAULT_ENDPOINT_URL: str = "http://127.0.0.1:8081"
 DEFAULT_WEB_HOST: str = "127.0.0.1"
 DEFAULT_WEB_PORT: int = 8765
@@ -834,6 +836,10 @@ def parse_throttle_reasons(raw: str | int) -> tuple[bool, str]:
             "hw slowdown",
             "power_brake",
             "power brake",
+            "thm_core",
+            "thm_gfx",
+            "thm_soc",
+            "prochot",
         )
     )
     return throttled, cleaned
@@ -2585,6 +2591,12 @@ class LiveTelemetryCollector:
                 self._nvml = nv
                 self._owns_nvml = True
 
+        self._amd_gpu: AmdGpuMetricsSampler | None = None
+        if self._nvml is None and gpu_sampler is None:
+            cand_amd = AmdGpuMetricsSampler()
+            if cand_amd.available:
+                self._amd_gpu = cand_amd
+
     def close(self) -> None:
         if self._owns_pmu and self._pmu is not None:
             self._pmu.close()
@@ -2625,13 +2637,15 @@ class LiveTelemetryCollector:
         elapsed_s = round(max(0.0, now_mono - self._start_mono), 2)
         dt_s = (now_mono - self._prev_mono) if self._prev_mono is not None else None
 
-        # 1. Hardware probes (NVML / nvidia-smi, Linux PMU IMC+RAPL, /proc host)
+        # 1. Hardware probes (NVML / nvidia-smi / AMD gpu_metrics_v3_0, Linux PMU IMC+RAPL, /proc host)
         if self._gpu_sampler is not None:
             gpu = self._gpu_sampler()
         elif self._nvml is not None:
             gpu = self._nvml.sample(fallback_smi=True, timeout=self.timeout_s)
         else:
             gpu = sample_nvidia_gpu(self.gpu_index, timeout=self.timeout_s)
+            if not gpu.get("available") and self._amd_gpu is not None:
+                gpu = self._amd_gpu.sample()
 
         pmu = self._pmu.sample() if self._pmu is not None else {}
 
@@ -4261,6 +4275,7 @@ class TelemetrySampler:
         self._cmd_runner = cmd_runner
         self._max_samples = max(16, int(max_samples))
         self._nvml: NvmlSampler | None = None
+        self._amd_gpu: AmdGpuMetricsSampler | None = None
         self._lock = threading.Lock()
         self._stop_ev = threading.Event()
         self._thread: threading.Thread | None = None
@@ -4302,6 +4317,8 @@ class TelemetrySampler:
                         cmd_runner=self._cmd_runner,
                         enable_nvml_pcie=False,
                     )
+                if not raw.get("available") and self._amd_gpu is not None and self._amd_gpu.available:
+                    raw = self._amd_gpu.sample()
 
         proc_sw = raw.get("process_vm_swap_kb")
         host_used = raw.get("host_swap_used_kb")
@@ -4363,6 +4380,21 @@ class TelemetrySampler:
             "host_swap_used_kb": int(host_used) if host_used is not None else None,
             "host_swap_delta_kb": int(host_delta) if host_delta is not None else None,
         }
+        for amd_key in (
+            "socket_power_w",
+            "apu_power_w",
+            "gfx_power_w",
+            "all_core_power_w",
+            "fclk_mhz",
+            "socclk_mhz",
+            "dram_read_gbps",
+            "dram_write_gbps",
+            "dram_total_gbps",
+            "gfx_activity_pct",
+            "throttle_delta",
+        ):
+            if raw.get(amd_key) is not None:
+                sample[amd_key] = raw.get(amd_key)
         return sample
 
     def record_once(self) -> dict[str, Any]:
@@ -4397,6 +4429,10 @@ class TelemetrySampler:
                 cmd_runner=self._cmd_runner,
             )
             self._nvml.open()
+            if not self._nvml.available and self._cmd_runner is None and self._lib_loader is None:
+                cand_amd = AmdGpuMetricsSampler()
+                if cand_amd.available:
+                    self._amd_gpu = cand_amd
         self.record_once()
         self._thread = threading.Thread(target=self._worker_loop, name="orion-telemetry", daemon=True)
         self._thread.start()
