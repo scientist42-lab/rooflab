@@ -151,8 +151,9 @@ python3 -B scripts/repo_integrity_check.py .
 python3 -B scripts/privacy_audit.py .
 ```
 
-## License, Contributing & Support
+## Feedback, Contributing & License
 
-- **License:** MIT License. See [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+- **Feedback & Feature Requests:** Feedback, corrections, real hardware measurements, and improvement ideas are always welcome. Feel free to open an [issue](https://github.com/scientist42-lab/rooflab/issues) or reach out via [@scientist42lab](https://x.com/scientist42lab) if a roofline looks off or you want support for another GPU, engine, or workload.
 - **Contributing & Security:** See [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), or open a [Bug Report](.github/ISSUE_TEMPLATE/bug_report.yml) / [Hardware Profile Request](.github/ISSUE_TEMPLATE/hardware_profile.yml).
-- **Support Open Compute:** [ko-fi.com/scientist42](https://ko-fi.com/scientist42) or [@scientist42lab](https://x.com/scientist42lab).
+- **License:** MIT License. See [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+- **Support Open Compute:** [ko-fi.com/scientist42](https://ko-fi.com/scientist42).
