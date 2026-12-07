@@ -8,9 +8,9 @@
 [![Release](https://img.shields.io/github/v/release/scientist42-lab/rooflab?style=flat-square)](https://github.com/scientist42-lab/rooflab/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-slate?style=flat-square)](LICENSE)
 
-`rooflab` is a hardware-roofline CLI and custom 0-spill CUDA kernel patchset for `llama.cpp`.
+`rooflab` is an engine-agnostic hardware-roofline CLI and benchmarking toolkit for local LLMs (`llama.cpp`, `vLLM`, `SGLang`, `Ollama`, `MLX`, and any OpenAI-compatible HTTP server), paired with an optional 0-spill CUDA kernel patchset for `llama.cpp`.
 
-It started as an experiment to model where every microsecond goes during local LLM generation (VRAM weight reads, KV cache, CUDA Graph launch overhead) instead of guessing from GPU spec sheets. It is a work in progress, everything is measurement-driven, and failed ideas stay documented next to the wins.
+It started as an experiment to model where every microsecond actually goes during LLM inference (VRAM/RAM weight reads, KV cache, launch overhead, host sync) instead of guessing from GPU spec sheets. The CLI works across NVIDIA, AMD UMA (Strix Halo), Apple Silicon, and CPU setups, stays strictly measurement-driven, and keeps failed ideas documented next to the wins.
 
 ![RTX 3090 Stock llama.cpp vs rooflab v0.6.2 + Physical VRAM Ceilings](assets/figures/01_rtx3090_speedups_v062.png)
 
@@ -18,19 +18,33 @@ It started as an experiment to model where every microsecond goes during local L
 
 ## Quickstart
 
-### 1. Python CLI (works with stock `llama.cpp`, zero dependencies)
+### 1. Engine-agnostic Python CLI (zero dependencies, Python 3.10+)
 
-Requires Python 3.10+. Reads any local GGUF header in under 0.1s (0 MiB VRAM), checks your GPU's real limits, and prints tuned `llama-server` flags (including Lazy-PLE and the `K=1` MTP fix for `Qwen4-35B-A3B`).
+Works across `llama.cpp`, `vLLM`, `SGLang`, `Ollama`, `MLX`, and any OpenAI-compatible endpoint (`pip install -e .` installs no third-party packages).
 
 ```bash
 pip install -e .
+
+# Scan for hardware and OS traps (NVIDIA P2 clamp, AMD TTM, Apple wired limit, swap)
 rooflab doctor
+
+# Size models against your hardware (auto-detected silicon or remote hf:// URIs for any engine)
+rooflab fit --profile auto
+rooflab fit --hf hf://Qwen/Qwen3-32B --profile rtx3090 --engine vllm
+
+# Benchmark any live OpenAI-compatible server (vLLM, SGLang, Ollama, MLX, llama-server)
+rooflab bench-api --url http://127.0.0.1:8000/v1 --concurrency 1,2,4 --cache-mode cold --out api_run.json
+
+# Inspect a local GGUF (<0.1s, 0 MiB VRAM) and emit tuned llama-server flags (incl. Qwen4 Lazy-PLE + K=1 fix)
 rooflab cmd /path/to/model.gguf
+
+# Realtime physical limits view (add --web for a local browser dashboard)
+rooflab live --demo --once
 ```
 
-### 2. Prebuilt Linux CUDA binary (`sm_80` to `sm_120`)
+### 2. Optional `llama.cpp` CUDA kernel stack (Linux `sm_80` to `sm_120`)
 
-Includes the verified 0-spill CUDA kernels for RTX 3000/4000/5000, L4, A100, and H100. Same native GGUF files, no re-quantizing, 0% quality loss.
+On top of the engine-agnostic CLI, `rooflab` ships verified 0-spill CUDA kernels for RTX 3000/4000/5000, L4, A100, and H100 as a prebuilt Linux binary or a 4-command source build. Same native GGUFs, no re-quantizing, 0% quality loss.
 
 ```bash
 curl -fsSL -O https://github.com/scientist42-lab/rooflab/releases/download/v0.6.2/rooflab-llamacpp-v0.6.2-linux-x86_64-cuda-sm80-120.tar.gz
@@ -38,7 +52,7 @@ tar -xzf rooflab-llamacpp-v0.6.2-linux-x86_64-cuda-sm80-120.tar.gz && cd rooflab
 rooflab run /path/to/model.gguf --bin ./llama-server --exec
 ```
 
-### 3. Build from source (4 commands)
+Build from source instead:
 
 ```bash
 git clone https://github.com/ggml-org/llama.cpp && git -C llama.cpp checkout e300919cc704ddde3a8a8346a8714f57eeeee71b
@@ -50,7 +64,7 @@ See [docs/RTX3090_PRESETS.md](docs/RTX3090_PRESETS.md) for per-model presets and
 
 ---
 
-## Verified Benchmarks (1x RTX 3090, 300 W cap)
+## Reference Benchmarks (1x RTX 3090, 300 W cap)
 
 Same native GGUFs, `Q8_0` KV cache, flash attention on, 0 swap, counterbalanced `N=6 AB/BA` (`p <= 0.0312`), 0 register spills across `sm_80/86/89/90/120`. Physical roof = measured `884.1 GB/s` RTX 3090 STREAM / active GGUF weight bytes per token.
 
@@ -65,7 +79,7 @@ Same native GGUFs, `Q8_0` KV cache, flash attention on, 0 swap, counterbalanced 
 | `Qwen3.8-27B` | Plain / `MTP K=6` | `41.4` / `73.8` | **`46.3`** / **`100.5`** | `1.12x` / `1.36x` | `52.5` (`88%`) | `-11.1%` / `-26.7%` |
 | `Qwen4-35B-A3B` *(stock + CLI)* | `v0.6.2` CLI `K=1` (`350 W`) | `128.3` | **`147.1`** | `1.15x` | `332.5` (`39%` plain) | `-11.6%` |
 
-Across 4 NVIDIA GPUs (plain `Gemma-4-26B` `UD-Q4_K_XL`): RTX 5090 `269 -> 454 tok/s`, RTX 4090 `195 -> 317 tok/s`, RTX 3090 `159 -> 279 tok/s`, NVIDIA L4 `80 -> 101 tok/s`. Full 9-model, 4-GPU, 11-GPU atlas, and `vLLM` comparison details live in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+Across 4 NVIDIA GPUs (plain `Gemma-4-26B` `UD-Q4_K_XL`): RTX 5090 `269 -> 454 tok/s`, RTX 4090 `195 -> 317 tok/s`, RTX 3090 `159 -> 279 tok/s`, NVIDIA L4 `80 -> 101 tok/s`. Full 9-model, 4-GPU, 11-GPU atlas, `vLLM` vs `llama.cpp` 3-way comparison, and `vLLM` OCR Pareto sweeps live in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ---
 
