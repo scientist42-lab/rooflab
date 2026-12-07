@@ -96,6 +96,7 @@ Across 4 NVIDIA GPUs (plain `Gemma-4-26B` `UD-Q4_K_XL`): RTX 5090 `269 -> 454 to
 
 ## Honest Caveats & What Did Not Work
 
+- **Ceilings evolve with better measurements, but physical limits are real:** `rooflab`'s rooflines and cost models are continuously refined as we measure more deeply and learn more about each GPU and model architecture (for example, separating read-only vs read+write bandwidth, active P2 clock clamping, looped passes, and KV/launch floors). Revising an estimated limit when measurements reveal missing terms does not mean hardware has no limits: every device still has hard physical bandwidth, clock, and latency ceilings for plain single-token decode.
 - **Power numbers are GPU board only (NVML):** They cover GPU + VRAM + VRMs and exclude roughly 40 to 80 W of host CPU, RAM, and PSU wall power. Main RTX 3090 runs used a 300 W cap; long-context runs (`158.6 tok/s` at 64K / `120.4 tok/s` at 128K on Gemma-4-26B in `16.1 GiB` VRAM) used 350 W stock TDP.
 - **Long-context speculative crossover:** Past roughly 28K context on Gemma-4-26B, speculative MTP drops below plain decode because the drafter reads too much KV cache (even though acceptance stays at `3.20` at 55.8K). Use plain decode for long context right now.
 - **Failed experiments stay on record:** See [patches/MANIFEST.md](patches/MANIFEST.md) and `rooflab falsifications` for reverted paths (for example, a monolithic LFM2.5 megakernel that regressed `-1.23%` inside CUDA Graph, and exact Cauchy-Schwarz `lm_head` pruning that skipped `< 1.6%` of rows on real Gemma-4 hidden states).
