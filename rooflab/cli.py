@@ -2060,7 +2060,10 @@ def cmd_layer_xray(args: argparse.Namespace) -> int:
 
                 spec = inspect_remote_hf_model(ms)
                 model_d = asdict(spec)
+                model_d["name"] = spec.model_name
+                model_d["is_moe"] = bool(spec.is_sparse_moe)
                 model_d["is_sparse_moe"] = bool(spec.is_sparse_moe)
+                model_d["lm_head_mib"] = float(spec.lm_head_mib)
                 model_d["embed_lm_head_mib"] = (
                     float(spec.lm_head_mib)
                     if spec.tied_embeddings
@@ -2072,31 +2075,20 @@ def cmd_layer_xray(args: argparse.Namespace) -> int:
                 mp = Path(ms)
                 if not mp.is_file():
                     raise FileNotFoundError(f"Model GGUF not found: {ms}")
-                from .optimize import read_gguf_model_geometry
+                from .model_fit import load_gguf_fit_spec
 
-                geom = read_gguf_model_geometry(mp, ctx_override=ctx_len)
-                wl = geom.workload
-                model_d = {
-                    "name": wl.model_name,
-                    "n_layers": wl.n_layers,
-                    "n_embd": wl.d_model,
-                    "n_head": max(1, wl.d_model // 128),
-                    "kv_elems_per_layer_per_token": wl.kv_elems_per_layer_per_token,
-                    "n_expert": wl.expert_count,
-                    "n_expert_used": wl.experts_active,
-                    "is_moe": wl.is_sparse_moe,
-                    "n_ssm_layers": wl.n_recurrent_layers,
-                    "n_kv_layers": wl.n_kv_layers,
-                    "n_swa_layers": wl.n_swa_layers,
-                    "sliding_window": wl.sliding_window,
-                    "quant": wl.weight_dtype,
-                    "context_len": int(ctx_len) if ctx_len is not None else int(wl.ctx_size),
-                    "total_weight_mib": wl.total_weight_mib,
-                    "shared_weight_mib": wl.shared_weight_mib,
-                    "expert_weight_mib": wl.expert_weight_mib,
-                    "embed_lm_head_mib": wl.token_embd_mib,
-                    "mrc_gamma": wl.routing_correlation_gamma,
-                }
+                spec = load_gguf_fit_spec(mp)
+                model_d = asdict(spec)
+                model_d["name"] = spec.model_name
+                model_d["is_moe"] = bool(spec.is_sparse_moe)
+                model_d["is_sparse_moe"] = bool(spec.is_sparse_moe)
+                model_d["lm_head_mib"] = float(spec.lm_head_mib)
+                model_d["embed_lm_head_mib"] = (
+                    float(spec.lm_head_mib)
+                    if spec.tied_embeddings
+                    else (float(spec.token_embd_mib) + float(spec.lm_head_mib))
+                )
+                model_d["context_len"] = int(ctx_len) if ctx_len is not None else min(32768, int(spec.native_ctx or 8192))
                 preset_id = mp.name
             if ngl_ovr is not None:
                 model_d["ngl"] = max(0, int(ngl_ovr))

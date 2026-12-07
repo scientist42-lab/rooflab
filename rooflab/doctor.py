@@ -295,6 +295,42 @@ _NVIDIA_REF_PEAK_BW_GBPS: tuple[tuple[str, float], ...] = (
 )
 
 
+_NVIDIA_VRAM_TEMP_CAPABLE_TOKENS: tuple[str, ...] = (
+    "rtx 3070 ti",
+    "rtx 3080",
+    "rtx 3090",
+    "rtx 4070",
+    "rtx 4080",
+    "rtx 4090",
+    "rtx 5070",
+    "rtx 5080",
+    "rtx 5090",
+    "rtx 6000",
+    "rtx a6000",
+    "l40",
+    "a100",
+    "a800",
+    "h100",
+    "h200",
+    "b100",
+    "b200",
+)
+
+
+def _gpu_likely_has_vram_temp_sensor(gpu_info: Mapping[str, Any]) -> bool:
+    """Return True if the NVIDIA GPU architecture or SKU class exposes GDDR6X/GDDR7/HBM Field 82 temp."""
+    cc_maj = _to_int(gpu_info.get("cc_major"))
+    if cc_maj is not None and cc_maj >= 8:
+        return True
+    arch_s = str(gpu_info.get("arch") or "").lower()
+    if arch_s.startswith("sm_"):
+        arch_digits = "".join(ch for ch in arch_s[3:] if ch.isdigit())
+        if len(arch_digits) >= 2 and int(arch_digits[:-1]) >= 8:
+            return True
+    name_low = str(gpu_info.get("name") or "").lower()
+    return any(tok in name_low for tok in _NVIDIA_VRAM_TEMP_CAPABLE_TOKENS)
+
+
 def _estimate_nvidia_peak_bw_gbps(gpu_info: Mapping[str, Any]) -> float | None:
     """Estimate peak VRAM bandwidth (GB/s) from telemetry fields, bus width, or SKU name."""
     for key in (
@@ -1030,11 +1066,18 @@ def _check_nvidia_gpus(
             checks.append(
                 _make_check(
                     f"{pfx}_p2_clamp",
-                    status="PASS",
+                    status="UNKNOWN",
                     category="nvidia_gpu",
                     title=f"{tag} P2 memory clock clamp",
-                    measured=f"{ps_lbl} (idle/low-power){clk_note}",
-                    detail="GPU is idle in low-power P-state; verify clocks.mem == clocks.max.mem (P0 vs P2) under active CUDA load.",
+                    measured=f"{ps_lbl} (idle/low-power, unverified){clk_note}",
+                    detail=(
+                        "GPU was sampled idle in a low-power P-state; P0 vs P2 memory clock clamp "
+                        "cannot be certified without active CUDA load."
+                    ),
+                    fix_cmd=(
+                        f"nvidia-smi -i {idx} --query-gpu=pstate,clocks.current.memory,clocks.max.memory "
+                        "--format=csv -l 1  # verify P0 vs P2 under active CUDA load"
+                    ),
                 )
             )
 
@@ -1085,14 +1128,27 @@ def _check_nvidia_gpus(
         # 2. GDDR6X memory junction temperature (NVML_FI_DEV_MEMORY_TEMP Field 82)
         mem_temp = _to_float(merged.get("memory_temp_c"))
         if mem_temp is None:
+            if _gpu_likely_has_vram_temp_sensor(merged):
+                temp_meas = "unavailable (NVML Field 82 probe failed or blocked by driver/permissions)"
+                temp_detail = (
+                    f"{gname} architecture/memory class supports NVML_FI_DEV_MEMORY_TEMP "
+                    f"(Field {NVML_FI_DEV_MEMORY_TEMP}); check libnvidia-ml access, container permissions, "
+                    "or driver version."
+                )
+            else:
+                temp_meas = "unavailable (not exposed on pre-Ampere/non-GDDR6X sensors)"
+                temp_detail = (
+                    f"NVML_FI_DEV_MEMORY_TEMP (Field {NVML_FI_DEV_MEMORY_TEMP}) is supported on "
+                    "Ampere+ GDDR6X/GDDR7/HBM GPUs such as RTX 3090."
+                )
             checks.append(
                 _make_check(
                     f"{pfx}_memory_temp",
                     status="UNKNOWN",
                     category="nvidia_gpu",
                     title=f"{tag} GDDR6X/VRAM temp (NVML Field {NVML_FI_DEV_MEMORY_TEMP})",
-                    measured="unavailable (not exposed on pre-Ampere/non-GDDR6X sensors)",
-                    detail="NVML_FI_DEV_MEMORY_TEMP (Field 82) is supported on GDDR6X/HBM GPUs such as RTX 3090.",
+                    measured=temp_meas,
+                    detail=temp_detail,
                 )
             )
         elif mem_temp >= 105.0:

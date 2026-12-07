@@ -436,13 +436,70 @@ def _extract_atlas_context(
     }
 
 
-def _extract_doctor_context(doctor_data: Mapping[str, Any] | None) -> dict[str, Any]:
+def _select_doctor_nvidia_gpu(
+    nv_devs: Sequence[Mapping[str, Any]],
+    *,
+    target_arch: str | None = None,
+    preferred_gpu_name: str | None = None,
+) -> tuple[int, Mapping[str, Any]]:
+    """Select the target NVIDIA GPU from doctor telemetry instead of blindly taking GPU0."""
+    arch_norm = str(target_arch or "").strip().lower()
+    pref_norm = str(preferred_gpu_name or "").strip().lower()
+
+    def _dev_arch(dev: Mapping[str, Any]) -> str:
+        a = str(dev.get("arch") or "").strip().lower()
+        if a:
+            return a
+        maj = _finite_int(dev.get("cc_major"))
+        mn = _finite_int(dev.get("cc_minor"))
+        if maj is not None and mn is not None:
+            return f"sm_{maj}{mn}"
+        return ""
+
+    if arch_norm:
+        for i, d in enumerate(nv_devs):
+            if isinstance(d, Mapping) and _dev_arch(d) == arch_norm:
+                idx = _finite_int(d.get("index"), i)
+                return (idx if idx is not None else i), d
+
+    if pref_norm:
+        for i, d in enumerate(nv_devs):
+            if isinstance(d, Mapping):
+                gn = str(d.get("name") or "").strip().lower()
+                if gn and (gn in pref_norm or pref_norm in gn):
+                    idx = _finite_int(d.get("index"), i)
+                    return (idx if idx is not None else i), d
+
+    best_pos = 0
+    best_vram = -1.0
+    for i, d in enumerate(nv_devs):
+        if not isinstance(d, Mapping):
+            continue
+        vram = _finite_float(d.get("vram_total_mib") or d.get("total_vram_mib"), 0.0) or 0.0
+        if vram > best_vram:
+            best_vram = vram
+            best_pos = i
+    sel = nv_devs[best_pos] if isinstance(nv_devs[best_pos], Mapping) else {}
+    idx = _finite_int(sel.get("index"), best_pos)
+    return (idx if idx is not None else best_pos), sel
+
+
+def _extract_doctor_context(
+    doctor_data: Mapping[str, Any] | None,
+    *,
+    target_arch: str | None = None,
+    preferred_gpu_name: str | None = None,
+) -> dict[str, Any]:
     """Extract NVML P2 clamp, sub-TDP cap, PCIe link downgrade, and swap state from `doctor --json`."""
     ctx: dict[str, Any] = {
         "available": doctor_data is not None,
         "overall_status": None,
         "gpu_names": [],
+        "selected_gpu_index": None,
+        "selected_gpu_name": None,
+        "pstate": None,
         "p2_clamped": None,
+        "p2_idle_unverified": False,
         "mem_clock_mhz": None,
         "max_mem_clock_mhz": None,
         "sub_tdp_power": None,
@@ -461,49 +518,88 @@ def _extract_doctor_context(doctor_data: Mapping[str, Any] | None) -> dict[str, 
     devs = doctor_data.get("devices") if isinstance(doctor_data.get("devices"), Mapping) else {}
     host_gpus = host_blk.get("gpus") if isinstance(host_blk.get("gpus"), list) else []
     dev_nv_gpus = devs.get("nvidia_gpus") if isinstance(devs.get("nvidia_gpus"), list) else []
-    nv_devs = host_gpus or dev_nv_gpus
-    if isinstance(nv_devs, list) and nv_devs:
-        d0 = nv_devs[0] if isinstance(nv_devs[0], Mapping) else {}
-        ctx["gpu_names"] = [str(d.get("name") or "") for d in nv_devs if isinstance(d, Mapping) and d.get("name")]
-        mem_c = _finite_float(d0.get("mem_clock_mhz"))
-        max_c = _finite_float(d0.get("max_mem_clock_mhz"))
-        ps = _finite_int(d0.get("pstate"))
+    nv_devs = [
+        d
+        for d in (dev_nv_gpus or host_gpus)
+        if isinstance(d, Mapping)
+        and (
+            dev_nv_gpus
+            or str(d.get("vendor") or "nvidia").strip().lower() == "nvidia"
+            or "nvidia" in str(d.get("name") or "").lower()
+            or "geforce" in str(d.get("name") or "").lower()
+            or "quadro" in str(d.get("name") or "").lower()
+            or "rtx" in str(d.get("name") or "").lower()
+        )
+    ]
+    sel_idx: int | None = None
+    if nv_devs:
+        sel_idx, d_sel = _select_doctor_nvidia_gpu(
+            nv_devs,
+            target_arch=target_arch,
+            preferred_gpu_name=preferred_gpu_name,
+        )
+        ctx["gpu_names"] = [str(d.get("name") or "") for d in nv_devs if d.get("name")]
+        ctx["selected_gpu_index"] = sel_idx
+        ctx["selected_gpu_name"] = str(d_sel.get("name") or "") or None
+        mem_c = _finite_float(d_sel.get("mem_clock_mhz"))
+        max_c = _finite_float(d_sel.get("max_mem_clock_mhz"))
+        ps = _finite_int(d_sel.get("pstate"))
+        ctx["pstate"] = ps
         ctx["mem_clock_mhz"] = mem_c
         ctx["max_mem_clock_mhz"] = max_c
-        if mem_c is not None and max_c is not None and max_c > 0.0:
+        is_idle_pstate = (ps is not None and ps >= 3) or (
+            ps is None
+            and mem_c is not None
+            and max_c is not None
+            and max_c > 0.0
+            and mem_c < (0.75 * max_c)
+        )
+        if is_idle_pstate:
+            ctx["p2_clamped"] = None
+            ctx["p2_idle_unverified"] = True
+        elif mem_c is not None and max_c is not None and max_c > 0.0:
             active_clamped = (0.75 * max_c) <= mem_c < (0.99 * max_c) and (ps is None or ps <= 2)
             ctx["p2_clamped"] = bool(ps == 2 or active_clamped)
         elif ps == 2:
             ctx["p2_clamped"] = True
 
-        plim = _finite_float(d0.get("power_limit_w"))
-        dlim = _finite_float(d0.get("default_power_limit_w") or d0.get("power_default_limit_w"))
+        plim = _finite_float(d_sel.get("power_limit_w"))
+        dlim = _finite_float(d_sel.get("default_power_limit_w") or d_sel.get("power_default_limit_w"))
         ctx["power_limit_w"] = plim
         ctx["default_power_limit_w"] = dlim
         if plim is not None and dlim is not None and dlim > 0.0:
             ctx["sub_tdp_power"] = plim < (0.97 * dlim)
 
-        w_cur = _finite_int(d0.get("pcie_link_width"))
-        w_max = _finite_int(d0.get("pcie_link_width_max"))
+        w_cur = _finite_int(d_sel.get("pcie_link_width") or d_sel.get("pcie_width"))
+        w_max = _finite_int(d_sel.get("pcie_link_width_max") or d_sel.get("pcie_width_max"))
         ctx["pcie_width"] = w_cur
         ctx["pcie_width_max"] = w_max
         if w_cur is not None and w_max is not None:
             ctx["pcie_downgraded"] = w_cur < w_max
 
+    sel_pfx = f"nvidia_gpu{sel_idx}_" if (sel_idx is not None and len(nv_devs) > 1) else None
     for chk in doctor_data.get("checks") or []:
         if not isinstance(chk, Mapping):
             continue
         cid = str(chk.get("id") or "")
         st = str(chk.get("status") or "").upper()
-        if cid.endswith("_p2_clamp") and st in ("WARN", "FAIL"):
-            ctx["p2_clamped"] = True
-        elif cid.endswith("_p2_clamp") and st == "PASS" and ctx["p2_clamped"] is None:
-            ctx["p2_clamped"] = False
-        if cid.endswith("_power_limit") and st in ("WARN", "FAIL"):
-            ctx["sub_tdp_power"] = True
-        elif cid.endswith("_power_limit") and st == "PASS" and ctx["sub_tdp_power"] is None:
-            ctx["sub_tdp_power"] = False
-        if cid.endswith("_pcie_link") and st in ("WARN", "FAIL"):
+        meas_low = str(chk.get("measured") or "").lower()
+        gpu_check_matches = (sel_pfx is None) or cid.startswith(sel_pfx) or (not cid.startswith("nvidia_gpu"))
+        if gpu_check_matches and cid.endswith("_p2_clamp"):
+            if st in ("WARN", "FAIL"):
+                ctx["p2_clamped"] = True
+                ctx["p2_idle_unverified"] = False
+            elif "idle" in meas_low or "unverified" in meas_low:
+                if ctx["p2_clamped"] is None:
+                    ctx["p2_idle_unverified"] = True
+            elif st == "PASS" and ctx["p2_clamped"] is None:
+                ctx["p2_clamped"] = False
+        if gpu_check_matches and cid.endswith("_power_limit"):
+            if st in ("WARN", "FAIL"):
+                ctx["sub_tdp_power"] = True
+            elif st == "PASS" and ctx["sub_tdp_power"] is None:
+                ctx["sub_tdp_power"] = False
+        if gpu_check_matches and cid.endswith("_pcie_link") and st in ("WARN", "FAIL"):
             ctx["pcie_downgraded"] = True
         if cid == "host_swap_used" and st in ("WARN", "FAIL"):
             meas_s = str(chk.get("measured") or "")
@@ -1309,19 +1405,38 @@ def _audit_layer3_memory_quant_lmhead(
 
     # 3a. P2 Memory-Clock Clamp & Sub-TDP Power Cap
     doc_p2 = doctor.get("p2_clamped")
+    doc_idle = bool(doctor.get("p2_idle_unverified"))
     doc_subtdp = doctor.get("sub_tdp_power")
-    mem_c = _finite_float(doctor.get("mem_clock_mhz")) or _finite_float(atlas.get("clk_mem_min_mhz"))
-    max_c = _finite_float(doctor.get("max_mem_clock_mhz")) or _finite_float(atlas.get("clk_mem_max_mhz"))
+    doc_mem_c = _finite_float(doctor.get("mem_clock_mhz"))
+    doc_max_c = _finite_float(doctor.get("max_mem_clock_mhz"))
+    atlas_mem_c = _finite_float(atlas.get("clk_mem_min_mhz"))
+    atlas_max_c = _finite_float(atlas.get("clk_mem_max_mhz"))
+    mem_c = doc_mem_c if (doc_mem_c is not None and not doc_idle) else (atlas_mem_c or doc_mem_c)
+    max_c = doc_max_c if (doc_max_c is not None and not doc_idle) else (atlas_max_c or doc_max_c)
     plim = _finite_float(doctor.get("power_limit_w"))
     dlim = _finite_float(doctor.get("default_power_limit_w"))
-    atlas_p2 = (mem_c is not None and max_c is not None and max_c > 0.0 and mem_c < 0.99 * max_c)
-    p2_active = doc_p2 if doc_p2 is not None else atlas_p2
+    atlas_active_p2 = (
+        atlas_mem_c is not None
+        and atlas_max_c is not None
+        and atlas_max_c > 0.0
+        and (0.75 * atlas_max_c) <= atlas_mem_c < (0.99 * atlas_max_c)
+    )
+    atlas_p0_verified = (
+        atlas_mem_c is not None
+        and atlas_max_c is not None
+        and atlas_max_c > 0.0
+        and atlas_mem_c >= (0.99 * atlas_max_c)
+    )
+    p2_active = doc_p2 if doc_p2 is not None else atlas_active_p2
     sub_tdp = bool(doc_subtdp)
 
     ev_clk = {
+        "selected_gpu_name": doctor.get("selected_gpu_name"),
+        "pstate": doctor.get("pstate"),
         "mem_clock_mhz": mem_c,
         "max_mem_clock_mhz": max_c,
         "p2_clamped": bool(p2_active),
+        "p2_idle_unverified": bool(doc_idle and not atlas_p0_verified and not p2_active),
         "power_limit_w": plim,
         "default_power_limit_w": dlim,
         "sub_tdp_power": sub_tdp,
@@ -1344,7 +1459,27 @@ def _audit_layer3_memory_quant_lmhead(
                 blocker_key="p2_clamp",
             )
         )
-    elif doctor.get("available") or (mem_c is not None and max_c is not None):
+    elif doc_idle and not atlas_p0_verified:
+        opps.append(
+            _make_opportunity(
+                opp_id="L3_p2_clock_and_power",
+                layer=3,
+                title="NVML P2 Memory-Clock & Sub-TDP Power Hygiene (Idle Sample Unverified)",
+                status="PROBE_REQUIRED",
+                est_savings_us=0.0,
+                baseline_us=baseline_us,
+                stop_threshold="STOP when active-load clocks.mem >= 0.99 * clocks.max.mem and power >= 0.97 * default.",
+                action=(
+                    "GPU was sampled idle in a low-power P-state; verify P0 vs P2 memory clock under "
+                    "active CUDA load via `nvidia-smi --query-gpu=pstate,clocks.current.memory,clocks.max.memory "
+                    "--format=csv -l 1` or `rooflab cuda-bench layer-probe`."
+                ),
+                evidence=ev_clk,
+            )
+        )
+    elif (doc_p2 is False) or atlas_p0_verified or (
+        mem_c is not None and max_c is not None and max_c > 0.0 and mem_c >= 0.99 * max_c
+    ):
         opps.append(
             _make_opportunity(
                 opp_id="L3_p2_clock_and_power",
@@ -1375,7 +1510,7 @@ def _audit_layer3_memory_quant_lmhead(
                 est_savings_us=0.0,
                 baseline_us=baseline_us,
                 stop_threshold="STOP if clocks.mem >= 0.99 * max and power >= 0.97 * default.",
-                action="Run `rooflab doctor --json` to capture live memory clocks and board TDP limits.",
+                action="Run `rooflab doctor --json` under active load to capture live memory clocks and board TDP limits.",
                 evidence=ev_clk,
             )
         )
@@ -2183,7 +2318,6 @@ def run_discover(
 ) -> dict[str, Any]:
     """Run the 5-Layer Inside-Out Opportunity Scanner + NO-GO Post-Mortem Feedback Loop."""
     loaded_doctor = load_json_strict(doctor_path) if (doctor_path and doctor_data is None) else doctor_data
-    doctor_ctx = _extract_doctor_context(loaded_doctor)
 
     loaded_fit = load_json_strict(fit_path) if (fit_path and fit_data is None) else fit_data
     gguf_ctx = _extract_gguf_context(gguf_path) if gguf_path else None
@@ -2200,7 +2334,7 @@ def run_discover(
     elif loaded_atlas is None and DEFAULT_ATLAS_PATH.is_file():
         loaded_atlas = load_json_strict(DEFAULT_ATLAS_PATH)
 
-    pref_gpu = (doctor_ctx.get("gpu_names") or [None])[0] or (model_ctx.get("fit_hardware") or {}).get("name")
+    fit_hw_name = (model_ctx.get("fit_hardware") or {}).get("name")
     eff_arch = arch or (model_ctx.get("fit_hardware") or {}).get("profile_id")
     if eff_arch and not str(eff_arch).startswith("sm_"):
         if eff_arch == "rtx3090":
@@ -2209,6 +2343,16 @@ def run_discover(
             eff_arch = "sm_61"
         else:
             eff_arch = None
+    doctor_ctx = _extract_doctor_context(
+        loaded_doctor,
+        target_arch=eff_arch,
+        preferred_gpu_name=fit_hw_name,
+    )
+    pref_gpu = (
+        doctor_ctx.get("selected_gpu_name")
+        or (doctor_ctx.get("gpu_names") or [None])[0]
+        or fit_hw_name
+    )
     atlas_ctx = _extract_atlas_context(loaded_atlas, arch=eff_arch, preferred_gpu_name=pref_gpu)
 
     fit_hw = model_ctx.get("fit_hardware") or {}

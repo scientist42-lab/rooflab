@@ -290,6 +290,7 @@ class SiliconRoofs:
     runtime_overhead_mib: float = 340.0
     graph_vram_floor_mib: float = 72.0
     eta_anchors: dict[str, dict[str, float]] = field(default_factory=dict)
+    vram_rw_gbps: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return _sanitize_json_obj(self)
@@ -455,8 +456,31 @@ def _coerce_silicon_roofs_from_dict(
     vn_ram = vn_tiers.get("host_ram") if isinstance(vn_tiers.get("host_ram"), Mapping) else {}
     tier_b = raw.get("tier_b") if isinstance(raw.get("tier_b"), Mapping) else {}
     probe5 = raw.get("probe5_gpu_mem_controller") if isinstance(raw.get("probe5_gpu_mem_controller"), Mapping) else {}
+    probe_vec = raw.get("probe_vector") if isinstance(raw.get("probe_vector"), Mapping) else {}
+    gpu_raw_blk = raw.get("gpu") if isinstance(raw.get("gpu"), Mapping) else {}
+    probe_gpu = gpu_raw_blk if ("devices" not in gpu_raw_blk) else {}
+    atlas_entry: Mapping[str, Any] = {}
+    atlas_dev: Mapping[str, Any] = {}
+    atlas_arch_key = ""
+    if not probe_vec and isinstance(raw.get("summary"), Mapping):
+        sum_map = raw["summary"]
+        devs_map = gpu_raw_blk.get("devices") if isinstance(gpu_raw_blk.get("devices"), Mapping) else {}
+        ref_arch = str(raw.get("arch") or gpu_raw_blk.get("reference_arch") or "").strip()
+        if ref_arch and isinstance(sum_map.get(ref_arch), Mapping):
+            atlas_arch_key = ref_arch
+            atlas_entry = sum_map[ref_arch]
+            if isinstance(devs_map.get(ref_arch), Mapping):
+                atlas_dev = devs_map[ref_arch]
+        elif sum_map:
+            first_k = next(iter(sum_map.keys()))
+            if isinstance(sum_map.get(first_k), Mapping):
+                atlas_arch_key = str(first_k)
+                atlas_entry = sum_map[first_k]
+                if isinstance(devs_map.get(first_k), Mapping):
+                    atlas_dev = devs_map[first_k]
 
     f_gpu_bw, f_gpu_meas = _extract_fact_val(facts.get("gpu_mem_bw_gbps"))
+    f_gpu_rw_bw, _ = _extract_fact_val(facts.get("gpu_mem_rw_bw_gbps"))
     f_cpu_bw, f_cpu_meas = _extract_fact_val(facts.get("cpu_mem_bw_gbps"))
     f_vram_mib, f_vram_meas = _extract_fact_val(facts.get("gpu_vram_total_mib"))
     f_ram_mib, f_ram_meas = _extract_fact_val(facts.get("cpu_ram_total_mib"))
@@ -477,10 +501,21 @@ def _coerce_silicon_roofs_from_dict(
     gpu_name = str(
         flat.get("gpu_name")
         or gdev.get("name")
+        or probe_gpu.get("name")
+        or atlas_entry.get("gpu_name")
+        or atlas_dev.get("name")
         or vn_prof.get("name")
         or ("CPU-only" if gpu_avail is False else fallback.gpu_name)
     )
-    arch = str(flat.get("arch") or gdev.get("arch") or fallback.arch)
+    arch = str(
+        flat.get("arch")
+        or gdev.get("arch")
+        or probe_gpu.get("arch")
+        or atlas_entry.get("arch")
+        or atlas_dev.get("arch")
+        or atlas_arch_key
+        or fallback.arch
+    )
 
     vram_gib_direct = _first_present([flat.get("vram_gib")])
     if vram_gib_direct is not None:
@@ -492,6 +527,10 @@ def _coerce_silicon_roofs_from_dict(
             flat.get("total_vram_mib"),
             gdev.get("total_vram_mib"),
             gdev.get("vram_total_mib"),
+            probe_gpu.get("vram_total_mib"),
+            probe_gpu.get("total_vram_mib"),
+            atlas_dev.get("vram_total_mib"),
+            atlas_dev.get("total_vram_mib"),
             f_vram_mib,
             vn_vram.get("capacity_mib"),
         ])
@@ -525,6 +564,12 @@ def _coerce_silicon_roofs_from_dict(
         flat.get("vram_gbps"),
         flat.get("bw_gpu_gbps"),
         f_gpu_bw,
+        probe_vec.get("vram_stream_gbps"),
+        probe_vec.get("vram_stream_ldcg_gbps"),
+        probe_vec.get("vram_stream_ldg_gbps"),
+        atlas_entry.get("vram_stream_ldcg_gbps"),
+        atlas_entry.get("vram_stream_gbps"),
+        atlas_dev.get("vram_stream_gbps"),
         der_gmem.get("peak_read_gbps"),
         der_gmem.get("peak_copy_gbps"),
         vn_vram.get("measured_bw_gbs"),
@@ -535,6 +580,21 @@ def _coerce_silicon_roofs_from_dict(
         vram_gbps = 0.0
     elif vram_gbps is None:
         vram_gbps = fallback.vram_gbps
+
+    vram_rw_gbps = _first_present([
+        flat.get("vram_rw_gbps"),
+        flat.get("gdn_rw_gbps"),
+        flat.get("stream_rw_gbps"),
+        f_gpu_rw_bw,
+        probe_vec.get("vram_rw_gbps"),
+        probe_vec.get("gdn_rw_gbps"),
+        atlas_entry.get("vram_rw_gbps"),
+        atlas_entry.get("gdn_rw_gbps"),
+        der_gmem.get("peak_rw_gbps"),
+        der_gmem.get("peak_copy_gbps") if der_gmem.get("peak_read_gbps") else None,
+    ])
+    if vram_rw_gbps is not None and vram_rw_gbps <= 0.0:
+        vram_rw_gbps = None
 
     ram_gbps = _first_present([
         flat.get("ram_gbps"),
@@ -559,6 +619,8 @@ def _coerce_silicon_roofs_from_dict(
         pcie_h2d_gbps = _first_present([
             flat.get("pcie_h2d_gbps"),
             flat.get("beta_h2d_gbps"),
+            probe_vec.get("pcie_h2d_gbps"),
+            atlas_entry.get("pcie_h2d_gbps"),
             der_pcie.get("beta_gbps"),
             ((der_pcie.get("pinned") or {}).get("h2d") or {}).get("beta_gbps")
             if isinstance(der_pcie.get("pinned"), Mapping)
@@ -567,6 +629,8 @@ def _coerce_silicon_roofs_from_dict(
         pcie_d2h_gbps = _first_present([
             flat.get("pcie_d2h_gbps"),
             flat.get("beta_d2h_gbps"),
+            probe_vec.get("pcie_d2h_gbps"),
+            atlas_entry.get("pcie_d2h_gbps"),
             der_pcie.get("beta_d2h_gbps"),
             ((der_pcie.get("pinned") or {}).get("d2h") or {}).get("beta_gbps")
             if isinstance(der_pcie.get("pinned"), Mapping)
@@ -588,6 +652,8 @@ def _coerce_silicon_roofs_from_dict(
         flat.get("launch_floor_us"),
         flat.get("small_op_floor_us"),
         flat.get("t_launch_us"),
+        probe_vec.get("cuda_graph_us_per_node"),
+        atlas_entry.get("cuda_graph_us_per_node"),
         der_ctrl.get("small_op_floor_us"),
         der_ctrl.get("launch_bubble_us"),
         f_fa_floor * 0.05 if (f_fa_floor is not None and f_fa_floor > 0.0) else None,
@@ -626,6 +692,10 @@ def _coerce_silicon_roofs_from_dict(
     l2_bytes = _first_present([gdev.get("l2_cache_bytes")])
     gpu_l2_mib = _first_present([
         flat.get("gpu_l2_mib"),
+        probe_vec.get("l2_hw_mb"),
+        probe_gpu.get("l2_hw_mb"),
+        atlas_entry.get("l2_hw_mb"),
+        atlas_dev.get("l2_hw_mb"),
         (l2_bytes / _MIB) if l2_bytes is not None and l2_bytes > 0 else None,
     ])
     if gpu_l2_mib is None or gpu_l2_mib <= 0.0:
@@ -652,7 +722,7 @@ def _coerce_silicon_roofs_from_dict(
         is_measured = True
     elif f_gpu_meas or f_cpu_meas or f_vram_meas or f_ram_meas:
         is_measured = True
-    elif bool(probe5.get("measured")) or bool(raw.get("probe_binary")):
+    elif bool(probe5.get("measured")) or bool(raw.get("probe_binary")) or bool(probe_vec) or bool(atlas_entry):
         is_measured = True
     else:
         is_measured = False
@@ -712,6 +782,7 @@ def _coerce_silicon_roofs_from_dict(
         runtime_overhead_mib=max(0.0, float(overhead_mib or 340.0)),
         graph_vram_floor_mib=max(0.0, float(graph_floor or 0.0)),
         eta_anchors=eta_anchors,
+        vram_rw_gbps=float(vram_rw_gbps) if vram_rw_gbps is not None else fallback.vram_rw_gbps,
     )
 
 
@@ -793,6 +864,10 @@ class ModelSpec:
     expert_weight_mib_override: float | None = None
     embed_lm_head_mib_override: float | None = None
     vision_projector_mib: float = 0.0
+    loop_count: int = 1
+    loop_start: int = 0
+    loop_end: int = 0
+    lm_head_mib_override: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return _sanitize_json_obj(self)
@@ -863,19 +938,45 @@ def normalize_model_spec(spec: ModelSpec | Mapping[str, Any] | Any) -> ModelSpec
     if is_mla and kv_lora_rank <= 0:
         kv_lora_rank = 512
 
+    loop_count = max(1, int(_finite_float(d.get("loop_count"), 1)))
+    loop_start = max(0, int(_finite_float(d.get("loop_start"), 0)))
+    loop_end = max(0, int(_finite_float(d.get("loop_end"), 0)))
+    if loop_count > 1:
+        if not (0 <= loop_start < loop_end <= n_layers):
+            loop_start = 0
+            loop_end = n_layers
+        n_logical_layers = n_layers + (loop_count - 1) * (loop_end - loop_start)
+    else:
+        loop_start = 0
+        loop_end = 0
+        n_logical_layers = n_layers
+
     n_ssm_raw = d.get("n_ssm_layers")
+    if n_ssm_raw is None:
+        n_ssm_raw = d.get("n_recurrent_layers")
     if n_ssm_raw is not None:
         n_ssm_layers = max(0, min(n_layers, int(_finite_float(n_ssm_raw, 0))))
     elif d.get("n_kv_layers") is not None:
-        n_kv_l = max(0, min(n_layers, int(_finite_float(d.get("n_kv_layers"), n_layers))))
+        n_kv_raw = max(0, int(_finite_float(d.get("n_kv_layers"), n_logical_layers)))
+        if loop_count > 1 and n_logical_layers > n_layers and n_kv_raw > n_layers:
+            n_kv_l = max(0, min(n_layers, int(round(float(n_kv_raw) * float(n_layers) / float(n_logical_layers)))))
+        else:
+            n_kv_l = max(0, min(n_layers, n_kv_raw))
         n_ssm_layers = max(0, n_layers - n_kv_l)
     else:
         n_ssm_layers = 0
 
     n_ff_default = n_embd * 3 if not is_moe else max(512, n_embd // 2)
-    n_ff = max(64, int(_finite_float(d.get("n_ff") or d.get("intermediate_size"), n_ff_default)))
-    n_ff_shared = max(0, int(_finite_float(d.get("n_ff_shared"), 0)))
-    vocab_size = max(1000, int(_finite_float(d.get("vocab_size"), 128000)))
+    raw_ff = d.get("n_ff") or d.get("intermediate_size")
+    if raw_ff is None:
+        raw_ff = (d.get("expert_ff_dim") or d.get("dense_ff_dim")) if is_moe else d.get("dense_ff_dim")
+    n_ff = max(64, int(_finite_float(raw_ff, n_ff_default)))
+    raw_ff_shared = d.get("n_ff_shared")
+    if raw_ff_shared is None and is_moe:
+        raw_ff_shared = d.get("dense_ff_dim")
+    n_ff_shared = max(0, int(_finite_float(raw_ff_shared, 0)))
+    vocab_raw = _finite_float(d.get("vocab_size"), 0.0)
+    vocab_size = max(1000, int(vocab_raw)) if vocab_raw > 0 else 128000
 
     quant_name = _ascii_safe(d.get("quant") or "Q4_K").strip()
     bytes_pw = _resolve_bytes_per_weight(
@@ -893,7 +994,10 @@ def normalize_model_spec(spec: ModelSpec | Mapping[str, Any] | Any) -> ModelSpec
     kv_quant_bytes = _clamp(_finite_float(kv_q_raw, 1.0625), 0.25, 4.0) if kv_q_raw is not None else 1.0625
 
     context_len = max(1, int(_finite_float(d.get("context_len") or d.get("ctx_len"), 4096)))
-    n_swa_layers = max(0, min(n_layers - n_ssm_layers, int(_finite_float(d.get("n_swa_layers"), 0))))
+    n_swa_raw = max(0, int(_finite_float(d.get("n_swa_layers"), 0)))
+    if loop_count > 1 and n_logical_layers > n_layers and n_swa_raw > (n_layers - n_ssm_layers):
+        n_swa_raw = int(round(float(n_swa_raw) * float(n_layers) / float(n_logical_layers)))
+    n_swa_layers = max(0, min(n_layers - n_ssm_layers, n_swa_raw))
     sliding_window = max(0, int(_finite_float(d.get("sliding_window"), 0)))
     mrc_gamma = _clamp(_finite_float(d.get("mrc_gamma"), 0.31), 0.12, 0.85)
     zipf_alpha = _clamp(_finite_float(d.get("zipf_alpha"), 0.85), 0.0, 2.5)
@@ -906,12 +1010,22 @@ def normalize_model_spec(spec: ModelSpec | Mapping[str, Any] | Any) -> ModelSpec
     draft_cost_ms = _opt_float(d.get("draft_cost_ms"))
     draft_weight_mib = max(0.0, _finite_float(d.get("draft_weight_mib"), 0.0))
 
+    tied_emb = bool(d.get("tied_embeddings", False))
     tot_ovr = _opt_float(d.get("total_weight_mib"))
     sh_ovr = _opt_float(d.get("shared_weight_mib"))
     exp_ovr = _opt_float(d.get("expert_weight_mib"))
-    emb_ovr = _opt_float(
-        d.get("embed_lm_head_mib") if d.get("embed_lm_head_mib") is not None else d.get("token_embd_mib")
-    )
+    lm_head_ovr = _opt_float(d.get("lm_head_mib"))
+    if lm_head_ovr is not None and lm_head_ovr <= 0.0:
+        lm_head_ovr = None
+    emb_explicit = _opt_float(d.get("embed_lm_head_mib"))
+    if emb_explicit is not None:
+        emb_ovr = emb_explicit
+    else:
+        tok_emb = _opt_float(d.get("token_embd_mib"))
+        if lm_head_ovr is not None:
+            emb_ovr = max(lm_head_ovr, tok_emb or 0.0) if tied_emb else ((tok_emb or 0.0) + lm_head_ovr)
+        else:
+            emb_ovr = tok_emb
     vis_mib = max(0.0, _finite_float(d.get("vision_projector_mib"), 0.0))
 
     return ModelSpec(
@@ -941,7 +1055,7 @@ def normalize_model_spec(spec: ModelSpec | Mapping[str, Any] | Any) -> ModelSpec
         n_ff_shared=n_ff_shared,
         n_swa_layers=n_swa_layers,
         sliding_window=sliding_window,
-        tied_embeddings=bool(d.get("tied_embeddings", False)),
+        tied_embeddings=tied_emb,
         mrc_gamma=mrc_gamma,
         zipf_alpha=zipf_alpha,
         n_slots=n_slots,
@@ -955,6 +1069,10 @@ def normalize_model_spec(spec: ModelSpec | Mapping[str, Any] | Any) -> ModelSpec
         expert_weight_mib_override=exp_ovr,
         embed_lm_head_mib_override=emb_ovr,
         vision_projector_mib=vis_mib,
+        loop_count=loop_count,
+        loop_start=loop_start,
+        loop_end=loop_end,
+        lm_head_mib_override=lm_head_ovr,
     )
 
 
@@ -1025,6 +1143,15 @@ def _layer_kind_schedule(spec: ModelSpec) -> list[str]:
                 kinds[idx] = "swa_attn"
                 swa_left -= 1
     return kinds
+
+
+def _layer_pass_multiplier(spec: ModelSpec, layer_idx: int) -> int:
+    """Return how many times physical block `layer_idx` executes per token (looped transformers)."""
+    if spec.loop_count <= 1:
+        return 1
+    end = spec.loop_end if (0 <= spec.loop_start < spec.loop_end <= spec.n_layers) else spec.n_layers
+    start = spec.loop_start if (0 <= spec.loop_start < end) else 0
+    return spec.loop_count if (start <= layer_idx < end) else 1
 
 
 def _layer_kv_mib(spec: ModelSpec, layer_kind: str, context_len: int, *, n_slots: int = 1) -> float:
@@ -1181,7 +1308,10 @@ def compute_memory_map(
     embed_lm_mib, attn_mib, shared_ffn_mib, routed_mib = _estimate_weight_components_mib(spec)
     layer_shared_mib = attn_mib + shared_ffn_mib
     kinds = _layer_kind_schedule(spec)
-    layer_kv_list = [_layer_kv_mib(spec, k, spec.context_len, n_slots=slots) for k in kinds]
+    layer_kv_list = [
+        _layer_kv_mib(spec, k, spec.context_len, n_slots=slots) * float(_layer_pass_multiplier(spec, idx))
+        for idx, k in enumerate(kinds)
+    ]
 
     total_shared_mib = layer_shared_mib * spec.n_layers + embed_lm_mib + spec.vision_projector_mib
     total_routed_mib = routed_mib * spec.n_layers
@@ -1722,12 +1852,15 @@ def compute_token_latency(
     uma_scale = (1.0 / (1.0 + rf.uma_pool_alpha)) if (rf.is_unified_memory and gpu_active and cpu_active) else 1.0
 
     bw_gpu_raw = max(0.5, rf.vram_gbps * uma_scale) if gpu_active else max(0.5, rf.ram_gbps)
+    rw_base = rf.vram_rw_gbps if (rf.vram_rw_gbps is not None and rf.vram_rw_gbps > 0.0) else (rf.vram_gbps * 0.92)
+    bw_gpu_rw_raw = max(0.5, rw_base * uma_scale) if gpu_active else max(0.5, rf.ram_gbps)
     bw_cpu_raw = max(0.5, rf.ram_gbps * uma_scale)
 
     bw_gpu_dense = bw_gpu_raw * keff.gpu_dense_eta
     bw_gpu_kv = bw_gpu_raw * keff.gpu_kv_eta
     bw_gpu_moe = bw_gpu_raw * keff.gpu_moe_eta
     bw_gpu_ssm = bw_gpu_raw * keff.ssm_eta
+    bw_gpu_ssm_rw = bw_gpu_rw_raw * keff.ssm_eta
     bw_cpu_eff = bw_cpu_raw * keff.cpu_moe_eta
 
     embed_lm_mib, attn_mib, shared_ffn_mib, routed_mib = _estimate_weight_components_mib(spec)
@@ -1793,10 +1926,11 @@ def compute_token_latency(
 
         for lp in mmap.layers:
             is_gpu_layer = lp.placement != "CPU" and gpu_active
+            pass_mult = float(_layer_pass_multiplier(spec, lp.layer_idx))
             kv_bytes = lp.kv_cache_mib * _MIB * kv_verify_factor
-            attn_bytes = attn_mib * _MIB
-            shared_bytes = shared_ffn_mib * _MIB
-            active_routed_bytes = (lp.routed_expert_mib * _MIB) * exp_frac
+            attn_bytes = attn_mib * _MIB * pass_mult
+            shared_bytes = shared_ffn_mib * _MIB * pass_mult
+            active_routed_bytes = (lp.routed_expert_mib * _MIB) * exp_frac * pass_mult
 
             l_attn_kv_gpu = 0.0
             l_kv_read = 0.0
@@ -1809,9 +1943,9 @@ def compute_token_latency(
 
             if is_gpu_layer:
                 if lp.layer_kind == "ssm":
-                    ssm_state_bytes = float(spec.n_embd) * 64.0 * 4.0 * float(b_tot)
-                    l_ssm = (((attn_bytes + ssm_state_bytes) / 1e9) / bw_gpu_ssm) * 1e3
-                    ideal_ssm += (((attn_bytes + ssm_state_bytes) / 1e9) / bw_gpu_raw) * 1e3
+                    ssm_state_bytes = float(spec.n_embd) * 64.0 * 4.0 * float(b_tot) * pass_mult
+                    l_ssm = (((attn_bytes / 1e9) / bw_gpu_ssm) + ((ssm_state_bytes / 1e9) / bw_gpu_ssm_rw)) * 1e3
+                    ideal_ssm += (((attn_bytes / 1e9) / bw_gpu_raw) + ((ssm_state_bytes / 1e9) / bw_gpu_rw_raw)) * 1e3
                     bytes_ssm += attn_bytes + ssm_state_bytes
                     tot_no_cache_spill_ms += l_ssm
                     tot_weight_read += ((attn_bytes / 1e9) / bw_gpu_ssm) * 1e3
@@ -1860,7 +1994,7 @@ def compute_token_latency(
                         tot_no_cache_spill_ms += l_moe_gpu
                         tot_weight_read += l_moe_gpu
 
-                n_ops = 14 if spec.is_moe else 10
+                n_ops = int((14 if spec.is_moe else 10) * pass_mult)
                 l_launch = (float(n_ops) * eff_launch_us) / 1e3
             else:
                 l_kv_read = ((kv_bytes / 1e9) / bw_cpu_eff) * 1e3
@@ -1875,7 +2009,7 @@ def compute_token_latency(
                     bytes_moe_cpu += active_routed_bytes
                     tot_no_cache_spill_ms += l_moe_cpu * keff.cache_l3_eta
                     tot_weight_read += l_moe_cpu
-                l_launch = 0.045 if (spec.is_moe and active_routed_bytes > 0.0) else 0.020
+                l_launch = (0.045 if (spec.is_moe and active_routed_bytes > 0.0) else 0.020) * pass_mult
 
                 if gpu_active and not rf.is_unified_memory and rf.pcie_h2d_gbps > 0.0 and lp.layer_idx == mmap.ngl_effective:
                     act_bytes = float(b_tot) * float(spec.n_embd) * 4.0
@@ -1920,7 +2054,10 @@ def compute_token_latency(
                 )
             )
 
-        lm_head_bytes = (embed_lm_mib / (1.0 if spec.tied_embeddings else 2.0)) * _MIB
+        if spec.lm_head_mib_override is not None and spec.lm_head_mib_override > 0.0:
+            lm_head_bytes = spec.lm_head_mib_override * _MIB
+        else:
+            lm_head_bytes = (embed_lm_mib / (1.0 if spec.tied_embeddings else 2.0)) * _MIB
         if mmap.embed_lm_head_on_gpu and gpu_active:
             embed_lm_ms = ((lm_head_bytes / 1e9) / bw_gpu_dense) * 1e3
             ideal_embed_lm = ((lm_head_bytes / 1e9) / bw_gpu_raw) * 1e3
@@ -2146,9 +2283,10 @@ def compute_prefill_breakdown(
 
     embed_lm_mib, attn_mib, shared_ffn_mib, routed_mib = _estimate_weight_components_mib(ms)
     kinds = _layer_kind_schedule(ms)
-    n_global = sum(1 for k in kinds if k in ("attn", "mla_attn"))
-    n_swa = sum(1 for k in kinds if k == "swa_attn")
-    n_ssm = sum(1 for k in kinds if k == "ssm")
+    pass_mults = [float(_layer_pass_multiplier(ms, idx)) for idx in range(ms.n_layers)]
+    n_global = sum(pass_mults[idx] for idx, k in enumerate(kinds) if k in ("attn", "mla_attn"))
+    n_swa = sum(pass_mults[idx] for idx, k in enumerate(kinds) if k == "swa_attn")
+    n_ssm = sum(pass_mults[idx] for idx, k in enumerate(kinds) if k == "ssm")
 
     if ms.is_moe and ms.n_expert > 0 and ms.n_expert_used > 0:
         e_prefill = compute_expected_unique_experts(
@@ -2161,13 +2299,19 @@ def compute_prefill_breakdown(
     else:
         exp_read_frac = 0.0
 
-    gpu_weight_mib = (
-        mmap.ngl_effective * (attn_mib + shared_ffn_mib)
-        + (embed_lm_mib / (1.0 if ms.tied_embeddings else 2.0))
+    lm_head_read_mib = (
+        ms.lm_head_mib_override
+        if (ms.lm_head_mib_override is not None and ms.lm_head_mib_override > 0.0)
+        else (embed_lm_mib / (1.0 if ms.tied_embeddings else 2.0))
     )
-    cpu_weight_mib = max(0, ms.n_layers - mmap.ngl_effective) * (attn_mib + shared_ffn_mib)
+    gpu_pass_sum = sum(pass_mults[: mmap.ngl_effective])
+    cpu_pass_sum = sum(pass_mults[mmap.ngl_effective :])
+    tot_pass_sum = gpu_pass_sum + cpu_pass_sum
+
+    gpu_weight_mib = gpu_pass_sum * (attn_mib + shared_ffn_mib) + lm_head_read_mib
+    cpu_weight_mib = cpu_pass_sum * (attn_mib + shared_ffn_mib)
     if ms.is_moe:
-        routed_active_mib = float(ms.n_layers) * routed_mib * exp_read_frac
+        routed_active_mib = tot_pass_sum * routed_mib * exp_read_frac
         if mmap.placement_mode == "HYBRID_MOE_CACHE":
             gpu_weight_mib += routed_active_mib * mmap.moe_cache_hit_rate
             cpu_weight_mib += routed_active_mib * (1.0 - mmap.moe_cache_hit_rate)
@@ -2176,13 +2320,16 @@ def compute_prefill_breakdown(
         else:
             cpu_weight_mib += routed_active_mib
 
-    kv_write_mib = sum(_layer_kv_mib(ms, k, L, n_slots=slots) for k in kinds)
+    kv_write_mib = sum(
+        _layer_kv_mib(ms, k, L, n_slots=slots) * pass_mults[idx]
+        for idx, k in enumerate(kinds)
+    )
     total_bytes_mib = gpu_weight_mib + cpu_weight_mib + kv_write_mib
     total_bytes = total_bytes_mib * _MIB
 
-    active_per_tok_mib = ms.n_layers * (attn_mib + shared_ffn_mib)
+    active_per_tok_mib = tot_pass_sum * (attn_mib + shared_ffn_mib)
     if ms.is_moe and ms.n_expert > 0:
-        active_per_tok_mib += ms.n_layers * routed_mib * (float(ms.n_expert_used) / float(ms.n_expert))
+        active_per_tok_mib += tot_pass_sum * routed_mib * (float(ms.n_expert_used) / float(ms.n_expert))
     active_params = (active_per_tok_mib * _MIB) / max(0.15, ms.quant_bpw)
     linear_flops = 2.0 * float(L * slots) * active_params
 

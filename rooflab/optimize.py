@@ -261,8 +261,13 @@ def read_gguf_model_geometry(path: str | Path, *, ctx_override: int | None = Non
     exp_mib = exp_b / mib
     sh_mib = max(0.0, tot_mib - emb_mib - exp_mib)
     dom_dtype = max(dtype_bytes.items(), key=lambda kv: kv[1])[0] if dtype_bytes else "Q4_K"
-    is_q35 = "qwen35" in arch.lower()
-    n_rec = int(round(n_layers * 0.75)) if is_q35 else 0
+    arch_low = arch.lower()
+    hkv_list_raw = meta.get(f"{arch}.attention.head_count_kv")
+    if isinstance(hkv_list_raw, list) and len(hkv_list_raw) >= n_layers and any(int(h or 0) <= 0 for h in hkv_list_raw[:n_layers]):
+        n_rec = sum(1 for h in hkv_list_raw[:n_layers] if int(h or 0) <= 0)
+    else:
+        is_hybrid_rec = any(tok in arch_low for tok in ("qwen35", "lfm2", "mamba", "jamba", "nemotron_h"))
+        n_rec = int(round(n_layers * 0.75)) if is_hybrid_rec else 0
     n_kv = max(1, n_layers - n_rec)
     n_swa = int(round(n_kv * (5.0 / 6.0))) if (swa > 0 and n_kv >= 6) else 0
 

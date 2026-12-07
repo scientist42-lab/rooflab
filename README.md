@@ -77,7 +77,7 @@ See [docs/RTX3090_PRESETS.md](docs/RTX3090_PRESETS.md) for per-model presets and
 
 ## Reference Benchmarks (1x RTX 3090, 300 W cap)
 
-Same native GGUFs, `Q8_0` KV cache, flash attention on, 0 swap, counterbalanced `N=6 AB/BA` (`p <= 0.0312`), 0 register spills across `sm_80/86/89/90/120`. Physical roof = measured `884.1 GB/s` RTX 3090 STREAM / active GGUF weight bytes per token.
+Same native GGUFs, `Q8_0` KV cache, flash attention on, 0 swap, counterbalanced `N=6 AB/BA` (`p <= 0.0312`), 0 register spills across `sm_80/86/89/90/120`. The `Plain STREAM Roof` column is the ideal `0K`-context weight-read ceiling (`884.1 GB/s` measured P0 STREAM / active GGUF weight bytes per token); actual physical decode limits are slightly tighter once P2 memory-clock clamping (`9501` vs `9751 MHz`), read+write bandwidth (`~820 GB/s`), KV reads at `ctx > 0`, and kernel launch / flash-attention floors are included.
 
 | Model (Official Weights) | Mode | Stock `llama.cpp` | `rooflab` | Gain | Plain STREAM Roof | GPU Energy (`J/tok`) |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
