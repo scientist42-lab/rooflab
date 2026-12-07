@@ -48,6 +48,9 @@ rooflab probe --engine \
 - **32 MiB MALL Cache Knee:** Any microbenchmark with working set `< 32 MiB` measures MALL SRAM speed rather than true LPDDR5X-8000 bandwidth. `rooflab probe --engine` forces `test-backend-ops perf -o CPY` working sets `> 64 MiB` so `MEAS/B` reflects true `~215 GB/s` sustained memory bandwidth.
 - **`uma_pool_alpha` Shared-Bus Contention:** Because CPU cores and the 40-CU GPU share one 256-bit memory controller, splitting a model across CPU and GPU slows *both* sides down (`uma_pool_alpha` contention factor). Keep `-ngl 99` (`FULL_UMA`) whenever the model fits inside GTT/TTM limits.
 
+### Verified Strix Halo Audit & Patches
+- Full Layer-0 telemetry (`237.46 GB/s` HIP STREAM read peak via `__builtin_nontemporal_load`, `3.04x` `32 MiB MALL` cliff at `40 MiB`, native SMU `gpu_metrics_v3_0` + `amd_df` uncore BW), Vulkan RADV vs. ROCm HIP backend audits, and Phase 0-6 `N=6 AB/BA` speculative benchmarks (`Gemma-4-26B + MTP K=3 Q4_0`: `107.93 t/s` `+11.70%`; `Qwen3.6-35B + MTP K=3`: `99.73 t/s` `+21.90%`; `Qwen3.8-27B + DFlash2 K=6`: `35.52 t/s` `+15.39%` on Vulkan, `31.66 t/s` `+8.19%` with `ROCm HIP P2d`) live in [STRIX_HALO_AUDIT_REPORT.md](../STRIX_HALO_AUDIT_REPORT.md), [profiles/strix_halo_v2.json](../profiles/strix_halo_v2.json), and `results/phase3..6/patches/`.
+
 ---
 
 ## 2. NVIDIA RTX 3090 (`sm_86`, 24 GiB GDDR6X)
