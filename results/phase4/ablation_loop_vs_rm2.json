@@ -1,0 +1,26 @@
+{
+  "Qwen3.8-27B": {
+    "pp4": {
+      "rm2_only": 47.691,
+      "loop_rm2": 47.569,
+      "delta_pct": -0.26
+    },
+    "pp7": {
+      "rm2_only": 78.02,
+      "loop_rm2": 78.092,
+      "delta_pct": 0.09
+    },
+    "pp8": {
+      "rm2_only": 87.227,
+      "loop_rm2": 87.773,
+      "delta_pct": 0.63
+    }
+  },
+  "Gemma-4-26B": {
+    "pp4": {
+      "rm2_only": 184.764,
+      "loop_rm2": 184.204,
+      "delta_pct": -0.3
+    }
+  }
+}

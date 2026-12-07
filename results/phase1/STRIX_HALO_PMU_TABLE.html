@@ -1,0 +1,131 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AMD Strix Halo Live-Silicon PMU Reference Table</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #0f1419; --fg: #e6edf3; --card: #161b22; --border: #2d3640;
+    --head: #1f2630; --accent: #58a6ff; --code-bg: #212830;
+  }
+  @media (prefers-color-scheme: light) {
+    :root {
+      --bg: #f6f8fa; --fg: #1f2328; --card: #ffffff; --border: #d0d7de;
+      --head: #eaeef2; --accent: #0969da; --code-bg: #eff1f3;
+    }
+  }
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--fg); margin: 0 auto; max-width: 1480px; padding: 24px 28px 48px; line-height: 1.5; }
+  h1 { font-size: 1.7rem; margin: 0 0 12px; }
+  h2 { font-size: 1.25rem; margin: 26px 0 10px; border-bottom: 1px solid var(--border); padding-bottom: 6px; }
+  h3 { font-size: 1.05rem; margin: 18px 0 8px; }
+  ul { margin: 8px 0 14px; padding-left: 22px; }
+  li { margin: 4px 0; }
+  p { margin: 8px 0 12px; }
+  hr { border: 0; border-top: 1px solid var(--border); margin: 20px 0; }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  code { font-family: ui-monospace, "JetBrains Mono", Menlo, Consolas, monospace; font-size: 0.88em; background: var(--code-bg); padding: 1px 5px; border-radius: 4px; }
+  .table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 8px; background: var(--card); margin: 12px 0 18px; }
+  table { border-collapse: collapse; width: 100%; font-size: 0.87rem; }
+  th, td { padding: 8px 10px; border-bottom: 1px solid var(--border); border-right: 1px solid var(--border); text-align: left; vertical-align: top; }
+  th:last-child, td:last-child { border-right: none; }
+  tr:last-child td { border-bottom: none; }
+  thead th { position: sticky; top: 0; background: var(--head); font-weight: 600; white-space: nowrap; }
+  tbody tr:hover { background: rgba(127, 150, 180, 0.08); }
+  td { font-variant-numeric: tabular-nums; }
+</style>
+</head>
+<body>
+<h1>AMD Strix Halo Live-Silicon PMU Reference Table</h1>
+<ul>
+<li><strong>CPU:</strong> AMD RYZEN AI MAX+ 395 (<code>AuthenticAMD</code>, Zen 5 Family <code>0x1A</code> Model <code>0x70</code>, 16C/32T, 32 MiB L3)</li>
+<li><strong>GPU:</strong> AMD Radeon 8060S Graphics (<code>gfx1151</code>, RDNA 3.5, 40 CUs, wave32 native, ROCm 7.2.4 / HSA 1.18.0, Mesa RADV <code>26.2.2</code>)</li>
+<li><strong>Kernel &amp; PMU State:</strong> Linux <code>7.1.13-2-MANJARO</code> (<code>iommu=pt amdgpu.gttsize=126976 ttm.pages_limit=32505856 amdgpu.cwsr_enable=0</code>), <code>kernel.perf_event_paranoid = -1</code>, <code>nmi_watchdog = 1</code></li>
+<li><strong>Zen 5 Core PMU Architecture Rule:</strong> 6 Core GP PMCs total (<code>nmi_watchdog=1</code> reserves 1 PMC). Use at most <code>4</code> GP PMCs alongside <code>CPU_CYCLES</code> per run (<code>&lt;= 5</code> events total) with <code>standalone_only</code> (<code>group_fd = -1</code>, <code>pinned = 0</code>, matching <code>rooflab/csrc/orion_hw_probe.cu</code>), which achieves <code>running_ratio = 1.0</code> and <code>cap_user_rdpmc = true</code> with zero multiplexing.</li>
+<li><strong>Verification Artifacts:</strong> <a href="strix_halo_pmu_table.json"><code>strix_halo_pmu_table.json</code></a>, <a href="strix_halo_pmu_gaps.json"><code>strix_halo_pmu_gaps.json</code></a>, <a href="strix_halo_hw_probe_cpu.json"><code>strix_halo_hw_probe_cpu.json</code></a>, <a href="verify_zen5_pmu.py"><code>verify_zen5_pmu.py</code></a>, <a href="verify_pmu_gaps.py"><code>verify_pmu_gaps.py</code></a></li>
+</ul>
+<hr>
+<h2>Table 1: Zen 5 Core PMU Events (2,000,000 Fixed-Step Pointer-Chase Reads per Tier)</h2>
+<p>All 25 probes opened cleanly (<code>errno = 0</code>), ran unmultiplexed (<code>running_ratio = 1.0</code>), and exposed lockless <code>rdpmc</code> (<code>cap_user_rdpmc = true</code>).</p>
+<div class="table-wrap"><table><thead><tr><th>Group</th><th>Event Name</th><th><code>type</code> / <code>config_hex</code></th><th><code>L1D (16 KiB)</code></th><th><code>L2 (512 KiB)</code></th><th><code>L3 (16 MiB)</code></th><th><code>DRAM (128 MiB)</code></th><th><code>rr</code> / <code>rdpmc</code></th><th>Silicon Verdict &amp; Notes</th></tr></thead><tbody>
+<tr><td><code>grp_generic_a</code></td><td><code>CPU_CYCLES</code></td><td>HW <code>0x0</code></td><td>10,151,354</td><td>33,859,251</td><td>102,267,759</td><td>1,463,707,531</td><td><code>1.0</code> / <code>True</code></td><td>Core clocks scale cleanly (~5 -&gt; ~17 -&gt; ~51 -&gt; ~732 cyc/load)</td></tr>
+<tr><td><code>grp_generic_a</code></td><td><code>INSTRUCTIONS</code></td><td>HW <code>0x1</code></td><td>10,074,602</td><td>10,061,570</td><td>10,060,333</td><td>10,060,564</td><td><code>1.0</code> / <code>True</code></td><td>Constant ~5 insn/step across all 4 tiers</td></tr>
+<tr><td><code>grp_generic_a</code></td><td><code>CACHE_REFERENCES</code></td><td>HW <code>0x2</code></td><td>13,107</td><td>3,963,421</td><td>3,911,729</td><td>3,967,825</td><td><code>1.0</code> / <code>True</code></td><td>Maps to L1D misses (<code>0xff60</code>, ~2x 2M steps w/ L2 PF)</td></tr>
+<tr><td><code>grp_generic_a</code></td><td><code>CACHE_MISSES</code></td><td>HW <code>0x3</code></td><td>2,136</td><td>8,804</td><td>1,931,502</td><td>2,000,101</td><td><code>1.0</code> / <code>True</code></td><td>Maps to <code>0x964</code> (<code>L2_CACHE_REQ_IC_DC_MISS</code>: hits 2.0M in L3/DRAM)</td></tr>
+<tr><td><code>grp_generic_a</code></td><td><code>BRANCH_MISSES</code></td><td>HW <code>0x5</code></td><td>1,162</td><td>350</td><td>581</td><td>1,935</td><td><code>1.0</code> / <code>True</code></td><td>Deterministic loop branch stays near zero</td></tr>
+<tr><td><code>grp_zen5_a</code></td><td><code>CPU_CYCLES</code></td><td>HW <code>0x0</code></td><td>10,034,468</td><td>33,753,262</td><td>103,745,259</td><td>1,467,562,857</td><td><code>1.0</code> / <code>True</code></td><td>Group A baseline clock</td></tr>
+<tr><td><code>grp_zen5_a</code></td><td><code>LS_DMND_FILLS_ANY</code></td><td>RAW <code>0xff43</code></td><td>944</td><td>2,000,675</td><td>2,001,057</td><td>2,001,682</td><td><code>1.0</code> / <code>True</code></td><td>Exact 1.00 fill/step once working set &gt; L1D</td></tr>
+<tr><td><code>grp_zen5_a</code></td><td><code>LS_L1_DTLB_MISS_ALL</code></td><td>RAW <code>0xff45</code></td><td>385</td><td>510,397</td><td>212,938</td><td>55,300</td><td><code>1.0</code> / <code>True</code></td><td>L1 dTLB misses (default THP active; see Table 1B for 4K vs 2M)</td></tr>
+<tr><td><code>grp_zen5_a</code></td><td><code>LS_L1_DTLB_MISS_L2_MISS</code></td><td>RAW <code>0xf045</code></td><td>4</td><td>1</td><td>620</td><td>617</td><td><code>1.0</code> / <code>True</code></td><td>Page-table walks stay &lt; 0.04% with THP 2 MiB</td></tr>
+<tr><td><code>grp_zen5_a</code></td><td><code>L2_CACHE_REQ_IC_DC_MISS</code></td><td>RAW <code>0x964</code></td><td>415</td><td>5,277</td><td>1,933,360</td><td>1,999,490</td><td><code>1.0</code> / <code>True</code></td><td>Matches generic <code>CACHE_MISSES</code> (<code>L2</code> -&gt; <code>L3/DRAM</code>)</td></tr>
+<tr><td><code>grp_zen5_b</code></td><td><code>CPU_CYCLES</code></td><td>HW <code>0x0</code></td><td>10,094,719</td><td>33,802,731</td><td>102,737,030</td><td>1,461,027,398</td><td><code>1.0</code> / <code>True</code></td><td>Group B baseline clock</td></tr>
+<tr><td><code>grp_zen5_b</code></td><td><code>LS_ANY_FILLS_L2</code></td><td>RAW <code>0x144</code></td><td>805</td><td>1,995,104</td><td>71,157</td><td>7,379</td><td><code>1.0</code> / <code>True</code></td><td>Peaks cleanly at L2 tier (99.8% of 2M steps)</td></tr>
+<tr><td><code>grp_zen5_b</code></td><td><code>LS_ANY_FILLS_L3_CCX</code></td><td>RAW <code>0x244</code></td><td>993</td><td>5,694</td><td>1,929,752</td><td>142,546</td><td><code>1.0</code> / <code>True</code></td><td>Peaks cleanly at 16 MiB L3 tier (96.5% of 2M steps)</td></tr>
+<tr><td><code>grp_zen5_b</code></td><td><code>LS_ANY_FILLS_DRAM_NEAR</code></td><td>RAW <code>0x844</code></td><td>48</td><td>32</td><td>371</td><td>1,853,975</td><td><code>1.0</code> / <code>True</code></td><td>Peaks cleanly at 128 MiB DRAM tier (92.7% of 2M steps)</td></tr>
+<tr><td><code>grp_zen5_b</code></td><td><code>LS_ANY_FILLS_DRAM_ALL</code></td><td>RAW <code>0x4844</code></td><td>53</td><td>39</td><td>372</td><td>1,853,991</td><td><code>1.0</code> / <code>True</code></td><td>Matches <code>DRAM_NEAR</code> on single-CCX/single-socket APU</td></tr>
+<tr><td><code>grp_zen5_c</code></td><td><code>CPU_CYCLES</code></td><td>HW <code>0x0</code></td><td>10,045,955</td><td>33,919,853</td><td>102,490,784</td><td>1,454,761,117</td><td><code>1.0</code> / <code>True</code></td><td>Group C baseline clock</td></tr>
+<tr><td><code>grp_zen5_c</code></td><td><code>EX_RET_OPS</code></td><td>RAW <code>0xc1</code></td><td>8,058,228</td><td>8,061,949</td><td>8,077,975</td><td>8,248,029</td><td><code>1.0</code> / <code>True</code></td><td>Constant ~4.03 retired ops/step</td></tr>
+<tr><td><code>grp_zen5_c</code></td><td><code>STALLED_FE_SYSFS</code></td><td>RAW <code>0xa9</code></td><td>32,423</td><td>36,831</td><td>115,214</td><td>932,712</td><td><code>1.0</code> / <code>True</code></td><td>Sysfs <code>stalled-cycles-frontend</code> (<code>&lt; 0.1%</code> of DRAM cycles)</td></tr>
+<tr><td><code>grp_zen5_c</code></td><td><code>DE_NO_DISPATCH_BACKEND</code></td><td>RAW <code>0x100001ea0</code></td><td>71,009,537</td><td>260,375,967</td><td>785,879,516</td><td>11,612,974,584</td><td><code>1.0</code> / <code>True</code></td><td>Dispatch-slot backend stall (~8 slots * CPU cycles in chase)</td></tr>
+<tr><td><code>grp_zen5_c</code></td><td><code>L2_CACHE_REQ_DC_HIT</code></td><td>RAW <code>0x7064</code></td><td>804</td><td>1,992,923</td><td>70,419</td><td>5,542</td><td><code>1.0</code> / <code>True</code></td><td>Complementary L2 data hit counter (99.6% at 512 KiB)</td></tr>
+<tr><td><code>grp_zen5_d</code></td><td><code>LS_DISPATCH_LD_ST</code></td><td>RAW <code>0x729</code></td><td>2,025,785</td><td>2,026,713</td><td>2,045,244</td><td>2,137,235</td><td><code>1.0</code> / <code>True</code></td><td><code>umask=0x07</code> (LD+ST+OpSt); <code>0x0029</code> (<code>umask=0</code>) counts 0</td></tr>
+<tr><td><code>grp_zen5_d</code></td><td><code>LS_RETIRED_LOADS</code></td><td>RAW <code>0x129</code></td><td>2,021,179</td><td>2,021,550</td><td>2,037,913</td><td>2,091,347</td><td><code>1.0</code> / <code>True</code></td><td>Exact ~2.02M load dispatches</td></tr>
+<tr><td><code>grp_zen5_d</code></td><td><code>L2_PF_HIT_L2</code></td><td>RAW <code>0xff70</code></td><td>367</td><td>1,962,504</td><td>51,817</td><td>9,200</td><td><code>1.0</code> / <code>True</code></td><td>L2 hardware prefetcher hits in L2</td></tr>
+<tr><td><code>grp_zen5_d</code></td><td><code>L2_PF_HIT_L3</code></td><td>RAW <code>0xff71</code></td><td>310</td><td>3,215</td><td>1,853,767</td><td>120,711</td><td><code>1.0</code> / <code>True</code></td><td>L2 hardware prefetcher hits in L3</td></tr>
+<tr><td><code>grp_zen5_d</code></td><td><code>L2_PF_MISS_L2_L3</code></td><td>RAW <code>0xff72</code></td><td>43</td><td>31</td><td>199</td><td>1,827,408</td><td><code>1.0</code> / <code>True</code></td><td>L2 hardware prefetcher DRAM misses</td></tr>
+</tbody></table></div>
+<p><em>Note:</em> <code>orion_hw_probe</code> (<code>results/phase1/strix_halo_hw_probe_cpu.json</code>) verified all 13 integrated Zen 5 core events (<code>usable = true</code>, <code>running_ratio = 1.0</code>, <code>used_rdpmc = true</code>) at <code>perf_event_paranoid = -1</code>.</p>
+<h3>Table 1B: Controlled dTLB Page-Size Verification (<code>128 MiB</code> Buffer, 2,000,000 Steps, <code>rr = 1.0</code>)</h3>
+<div class="table-wrap"><table><thead><tr><th>Allocation Mode (<code>madvise</code>)</th><th><code>CPU_CYCLES</code></th><th><code>LS_L1_DTLB_MISS_ALL</code> (<code>0xff45</code>)</th><th><code>LS_L1_DTLB_MISS_L2_MISS</code> (<code>0xf045</code>)</th><th><code>LS_ANY_FILLS_DRAM_ALL</code> (<code>0x4844</code>)</th><th>Wall Time</th><th>Finding</th></tr></thead><tbody>
+<tr><td><code>4 KiB</code> (<code>MADV_NOHUGEPAGE</code>)</td><td>1,519,548,138</td><td>1,996,392 (<code>99.8%</code>)</td><td>1,759,428 (<code>88.0%</code>)</td><td>1,841,000</td><td><code>0.2987 s</code></td><td>Every step misses L1 dTLB and 88% trigger L2 page-table walks</td></tr>
+<tr><td><code>2 MiB</code> (<code>MADV_HUGEPAGE</code>)</td><td>1,420,031,659</td><td>22,108 (<code>1.1%</code>)</td><td>107 (<code>0.005%</code>)</td><td>1,808,042</td><td><code>0.2767 s</code></td><td><code>-7.4%</code> latency, <code>16,443x</code> fewer page walks</td></tr>
+</tbody></table></div>
+<hr>
+<h2>Table 2: System, Power, MSR, IOMMU, and IBS PMUs (<code>sysfs</code> + <code>perf_event_open</code>)</h2>
+<p>Under <code>perf_event_paranoid = 2</code> (Arch/Manjaro default), all <code>pid = -1</code> system PMUs returned <code>errno = 13</code> (<code>EACCES</code>). After <code>sysctl -w kernel.perf_event_paranoid=-1</code>, all exposed sysfs PMUs open, count, and deliver live samples. Absent kernel PMUs on this client APU: <code>amd_df</code>, <code>amd_l3</code>, <code>amd_umc</code>.</p>
+<div class="table-wrap"><table><thead><tr><th>PMU</th><th><code>type</code></th><th><code>cpumask</code></th><th>Sampled Event / Mode</th><th>Config / Spec</th><th><code>paranoid=2</code></th><th><code>paranoid=-1</code></th><th>Live Measurement / Sample Verification</th></tr></thead><tbody>
+<tr><td><code>power</code></td><td><code>14</code></td><td><code>0</code></td><td><code>energy-pkg</code></td><td><code>event=0x02</code> (<code>0x2</code>)</td><td><code>EACCES (13)</code></td><td><code>OK (errno=0)</code></td><td><code>6,238,568,448</code> * <code>2.328e-10</code> = <code>1.453 J</code> (<code>25.67 W</code> over <code>0.0566s</code>)</td></tr>
+<tr><td><code>power_core</code></td><td><code>15</code></td><td><code>0-15</code></td><td><code>energy-core</code> (all 16 cores)</td><td><code>event=0x01</code> (<code>0x1</code>)</td><td><code>EACCES (13)</code></td><td><code>OK (errno=0, 16/16)</code></td><td><code>1,300,299,776</code> * <code>2.328e-10</code> = <code>0.303 J</code> (<code>5.37 W</code> over <code>0.0564s</code>)</td></tr>
+<tr><td><code>msr</code></td><td><code>13</code></td><td><code>(none)</code></td><td><code>aperf</code> / <code>mperf</code> / <code>tsc</code> / <code>irperf</code></td><td><code>event=0x01,0x02,0x00,0x06</code></td><td><code>EACCES (13)</code></td><td><code>OK (errno=0)</code></td><td><code>2,260,360</code> / <code>2,373,660</code> / <code>170,906,910</code> / <code>2,084,263</code> (<code>0.056s</code>)</td></tr>
+<tr><td><code>amd_iommu_0</code></td><td><code>12</code></td><td><code>0</code></td><td>GPU GTT DMA (<code>256 MiB</code> <code>hipHostMalloc</code> + <code>hipMalloc</code>)</td><td><code>csource=0x01..0x13</code> (24 events)</td><td><code>EACCES (13)</code></td><td><code>OK (errno=0)</code></td><td><code>mem_trans_total = 2,332,684</code>, <code>mem_iommu_tlb_pte_hit = 695,900</code>, <code>mem_iommu_tlb_pte_mis = 55,271</code>, <code>mem_pass_untrans = 14,132</code> (<code>pretrans/excl/pt_read/tlb_inv = 0</code>)</td></tr>
+<tr><td><code>ibs_fetch</code></td><td><code>10</code></td><td><code>(none)</code></td><td>Ringbuffer mmap sampling (<code>pid=-1, cpu=0</code>, <code>period=50000</code>)</td><td><code>rand_en=1</code> (<code>0x200000000000000</code>)</td><td><code>EACCES (13)</code></td><td><code>OK (errno=0)</code></td><td><strong>1,150 live <code>PERF_RECORD_SAMPLE</code> records</strong> (<code>raw_size=36 B</code>, <code>data_head=65520 B</code> in <code>0.12s</code>); <code>pid=0, cpu=-1</code> -&gt; <code>EINVAL (22)</code></td></tr>
+<tr><td><code>ibs_op</code></td><td><code>11</code></td><td><code>(none)</code></td><td>Ringbuffer mmap sampling (<code>pid=-1, cpu=0</code>, <code>period=50000</code>)</td><td><code>cnt_ctl=0</code> (<code>0x0</code>) / <code>cnt_ctl=1</code> (<code>0x80000</code>)</td><td><code>EACCES (13)</code></td><td><code>OK (errno=0)</code></td><td><strong>736 live <code>PERF_RECORD_SAMPLE</code> records</strong> (<code>raw_size=68 B</code>, <code>data_head=65528 B</code> in <code>0.12s</code>); <code>pid=0, cpu=-1</code> -&gt; <code>EINVAL (22)</code></td></tr>
+<tr><td><code>cpu</code> (sysfs)</td><td><code>4</code></td><td><code>(none)</code></td><td>All 8 sysfs aliases (<code>branch-<em></code>, <code>cache-</em></code>, <code>cycles</code>, <code>insns</code>, <code>ref-cycles</code>, <code>stalled-fe</code>)</td><td><code>event=..</code> (<code>ref-cycles=0x100000120</code>)</td><td><code>EACCES</code> (<code>pid=-1</code>)</td><td><code>OK (errno=0)</code></td><td>All 8 sysfs aliases count live (<code>5.00M insns</code>, <code>7.26M cyc</code>, <code>1.76M ref-cycles</code>)</td></tr>
+<tr><td><code>amd_df</code> (<code>amd-uncore</code>)</td><td><code>16</code></td><td><code>0</code></td><td>16x DF CS beats + FCLK</td><td><code>ev=0x007..0x3c7, um=0x02</code></td><td><code>EACCES</code></td><td><code>OK (errno=0)</code></td><td><strong>Idle 0.176 GB/s / GPU STREAM 237.75 GB/s</strong> (<code>FCLK 1995 MHz</code>, CV 0.43%, 48-bit wrap-free)</td></tr><tr><td><code>amd_l3</code> (<code>amd-uncore</code>)</td><td><code>17</code></td><td><code>0,8</code></td><td>L3 lookup &amp; XiSampledLatency</td><td><code>0x04</code> / <code>0xAC,0xAD</code></td><td><code>EACCES</code></td><td><code>OK (errno=0)</code></td><td><strong>CCD0 141.18 ns (65.0% hit) / CCD1 148.95 ns (46.7% hit)</strong></td></tr><tr><td><code>amd_umc_0..15</code></td><td><code>18..33</code></td><td><code>0</code></td><td>16x UMC channels</td><td><code>event/rdwrmask</code></td><td><code>EACCES</code></td><td>Opens, counts <code>0</code></td><td>Client BIOS/AGESA gates UMC counters to <code>0</code>; use <code>amd_df</code></td></tr><tr><td><code>gpu_metrics_v3_0</code></td><td>sysfs</td><td>N/A</td><td>SMU 264 B binary table</td><td><code>card1/device/gpu_metrics</code></td><td>OK</td><td><code>OK</code> (zero sudo)</td><td>GFX/Core[16] W &amp; MHz, throttle residency, u16 DRAM unwrap in <code>rooflab</code></td></tr>
+</tbody></table></div>
+<p><em>Note on <code>amd_iommu_0</code> under <code>iommu=pt</code>:</em> Host PCIe uses passthrough (<code>mem_pass_untrans = 14,132</code>), while KFD/SVM GPU DMA still generates active IOMMU page-table translations (<code>2.33M</code> <code>mem_trans_total</code>, <code>695.9k</code> PTE hits, <code>55.3k</code> PTE misses).</p>
+<hr>
+<h2>Table 3: APU Socket Power Sensor Cross-Check (Low CPU Load vs. Heavy GPU Load)</h2>
+<div class="table-wrap"><table><thead><tr><th>Workload</th><th><code>power/energy-pkg</code> (<code>RAPL</code>)</th><th><code>hwmon3/power1_average</code> (<code>PPT</code>)</th><th><code>power_core/energy-core</code> (<code>16</code> Zen 5 Cores)</th><th>Physical Finding</th></tr></thead><tbody>
+<tr><td>CPU DRAM Burst (<code>0.253s</code>)</td><td><code>26.22 W</code></td><td><code>25.66 W</code> (mean, <code>n=79</code>)</td><td><code>6.09 W</code></td><td>Baseline low-power CPU + SoC agreement</td></tr>
+<tr><td><code>test-backend-ops MUL_MAT q4_K ROCm0</code> (<code>2.794s</code>)</td><td><code>138.63 W</code></td><td><code>124.35 W</code> active mean (<code>143.11 W</code> max, <code>96.11 W</code> all-mean)</td><td><code>26.18 W</code></td><td><strong><code>power/energy-pkg</code> includes GPU GFX rail</strong> (socket total ~<code>139 W</code>, cores only <code>26 W</code>, GPU+SoC ~<code>112 W</code>)</td></tr>
+<tr><td>Vulkan <code>llama-server Bench-API</code> (<code>Gemma-4 / Qwen3.8 / Qwen3.6</code>)</td><td><code>118.71 / 123.25 / 106.90 W</code></td><td><code>117.10 / 123.21 / 106.50 W</code></td><td><code>5.96 / 5.87 / 6.90 W</code></td><td><code>&lt; 1.4%</code> agreement between RAPL <code>energy-pkg</code> and <code>hwmon3 PPT</code> during steady inference (~<code>94%</code> GPU+SoC)</td></tr>
+</tbody></table></div>
+<hr>
+<h2>Table 4: GPU PMUs on Radeon 8060S (<code>gfx1151</code>): ROCm <code>rocprofv3</code> &amp; Vulkan RADV</h2>
+<h3>4A: <code>rocprofv3</code> Live Multi-Pass Counter Verification (ROCm 7.2.4 / HSA 1.18.0)</h3>
+<ul>
+<li><strong>Inventory (<code>rocprofv3 --list-avail</code>):</strong> <code>123</code> total entries (<code>64</code> non-constant hardware/derived counters: <code>DERIVED=33</code>, <code>SQ=18</code>, <code>GL2C=10</code>, <code>GRBM=2</code>, <code>TA=1</code>).</li>
+<li><strong>Live Hardware Collection Constraint:</strong> <code>gfx1151</code> exposes <code>4</code> hardware PMCs per <code>GL2C</code> block per pass. Because derived <code>FETCH_SIZE</code> expands to all <code>4</code> <code>GL2C_EA_RDREQ_{32,64,96,128}B_sum</code> counters, requesting extra <code>GL2C_*</code> counters in the same <code>--pmc</code> invocation fails with <code>rocprofiler_create_counter_config</code> error code <code>38</code> (<code>Request exceeds the capabilities of the hardware to collect</code>). All 7 split passes below succeeded (<code>returncode = 0</code>) with zero multiplexing.</li>
+</ul>
+<div class="table-wrap"><table><thead><tr><th>Pass</th><th>PMCs Collected</th><th>Target Kernel Reading</th><th>Notes</th></tr></thead><tbody>
+<tr><td><code>pass1_sq_gl2c</code></td><td><code>SQ_WAVES</code>, <code>SQ_INSTS_VALU</code>, <code>GL2C_HIT</code>, <code>GL2C_MISS</code></td><td><code>sum_read_kernel</code>: <code>131,072</code> / <code>1,310,720</code> / <code>65,561</code> / <code>32,772</code></td><td>Clean single-pass SQ + GL2C hit/miss</td></tr>
+<tr><td><code>pass2_fetch_size</code></td><td><code>FETCH_SIZE</code> (KiB)</td><td><code>sum_read_kernel</code>: <code>4096.375</code></td><td>Exact 4.00 MiB GL2C-&gt;EA read</td></tr>
+<tr><td><code>pass3_write_grbm</code></td><td><code>WRITE_SIZE</code> (KiB), <code>GRBM_COUNT</code>, <code>GRBM_GUI_ACTIVE</code></td><td><code>fillBuffer</code>: <code>3712.250</code> KiB / <code>73,336</code> / <code>73,336</code></td><td>GPU write BW + GUI active cycles</td></tr>
+<tr><td><code>pass4_l2_wave</code></td><td><code>L2CacheHit</code>, <code>SQ_WAVE32_INSTS</code>, <code>SQ_WAVE64_INSTS</code></td><td><code>lds_read_kernel</code>: <code>0.184%</code> / <code>4,589,824</code> / <code>0</code></td><td>Confirms native RDNA 3.5 wave32 execution</td></tr>
+<tr><td><code>pass5_occ_mem</code></td><td><code>OccupancyPercent</code>, <code>MeanOccupancyPerActiveCU</code>, <code>MemUnitBusy</code>, <code>WriteUnitStalled</code></td><td><code>lds_read_kernel</code>: <code>76.023%</code> / <code>57.26</code> / <code>69.898%</code> / <code>0.0%</code></td><td>Memory-unit busy &amp; CU occupancy</td></tr>
+<tr><td><code>pass6_lds_salu</code></td><td><code>SQ_INSTS_LDS</code>, <code>SQ_INSTS_SMEM</code>, <code>SQ_INSTS_SALU</code>, <code>LDSBankConflict</code></td><td><code>lds_read_kernel</code>: <code>131,200</code> / <code>393,280</code> / <code>656,128</code> / <code>0.0%</code></td><td>LDS traffic &amp; zero bank conflicts</td></tr>
+<tr><td><code>pass7_ta_busy</code></td><td><code>TA_TA_BUSY</code>, <code>GPUBusy</code></td><td><code>lds_read_kernel</code>: <code>2,907,712</code> / <code>100.0%</code></td><td>Texture addressing busy cycles</td></tr>
+</tbody></table></div>
+<h3>4B: Vulkan RADV (<code>Mesa 26.2.2</code>) &amp; CLI Tool Availability</h3>
+<div class="table-wrap"><table><thead><tr><th>Interface / Tool</th><th>Status on Strix Halo Host</th><th>Notes</th></tr></thead><tbody>
+<tr><td><code>VK_KHR_performance_query</code> (RADV)</td><td><code>True</code> (supported)</td><td>Vulkan-side HW query extension exposed on <code>radeon_icd.json</code></td></tr>
+<tr><td><code>VK_KHR_pipeline_executable_properties</code> (RADV)</td><td><code>True</code> (supported)</td><td>Shader IR/ISA/VGPR/SGPR stats accessible in-driver</td></tr>
+<tr><td><code>VK_KHR_cooperative_matrix</code> (RADV)</td><td><code>True</code> (supported)</td><td>Native RDNA 3.5 WMMA support</td></tr>
+<tr><td><code>VK_AMD_shader_info</code> (RADV)</td><td><code>False</code> (AMDVLK/proprietary only)</td><td>Not exposed by Mesa RADV</td></tr>
+<tr><td><code>amdgpu_top</code> / <code>radeontop</code> / <code>umr</code></td><td>Not installed (<code>None</code>)</td><td><code>rocprofv3</code>, <code>perf_event_open</code>, <code>hwmon3</code>, DRM sysfs, <code>vulkaninfo</code> all active</td></tr>
+</tbody></table></div>
+</body>
+</html>

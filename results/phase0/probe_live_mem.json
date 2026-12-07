@@ -1,0 +1,73 @@
+{
+  "detected_host": {
+    "platform": "Linux-7.1.13-2-MANJARO-x86_64-with-glibc2.44",
+    "system": "linux",
+    "machine": "x86_64",
+    "cpu_model": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
+    "logical_cpus": 32,
+    "physical_cores": 16,
+    "cpu_isa": [
+      "AVX2",
+      "FMA",
+      "F16C",
+      "AVX512F",
+      "AVX512_VNNI",
+      "AVX512_BF16"
+    ],
+    "ram_total_mib": 112307,
+    "ram_available_mib": 71388,
+    "swap_used_mib": 1617,
+    "thp_mode": "[always] madvise never",
+    "gpus": [
+      {
+        "vendor": "AMD",
+        "name": "AMD Radeon 8060S Graphics",
+        "card": "card1",
+        "arch": "gfx1151",
+        "pci_device_id": "0x1586",
+        "is_uma": true,
+        "vram_total_mib": 16384,
+        "vram_used_mib": 3481,
+        "vram_free_mib": 12903,
+        "gtt_total_mib": 112307,
+        "gtt_used_mib": 1339,
+        "gtt_free_mib": 110968
+      }
+    ],
+    "ttm": {
+      "present": true,
+      "pages_limit_pages": 32505856,
+      "pages_limit_mib": 126976,
+      "pages_limit_default": false,
+      "page_pool_size_pages": 0,
+      "page_pool_size_mib": 0,
+      "below_half_ram": false,
+      "recommended_gttsize_mib": null,
+      "recommended_pages_limit": null
+    },
+    "vulkan": {
+      "available": true,
+      "devices": [
+        "AMD Radeon 8060S Graphics (RADV STRIX_HALO)"
+      ],
+      "drivers": [
+        "DRIVER_ID_MESA_RADV",
+        "radv"
+      ],
+      "has_radv": true
+    },
+    "backends_detected": {
+      "cuda": false,
+      "rocm": true,
+      "amd_smi": false,
+      "rocm_smi": true,
+      "vulkan": true,
+      "vulkan_radv": true,
+      "metal": false
+    },
+    "os_warnings": [
+      "Host swap is non-zero (1617 MiB used). Clear swap before benchmarking for deterministic memory timing."
+    ],
+    "host_mem_bench_gbs": 52.39
+  }
+}

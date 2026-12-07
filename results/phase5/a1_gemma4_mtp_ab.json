@@ -1,0 +1,363 @@
+{
+  "model": "Gemma-4-26B + MTP K=3",
+  "target_model": "<models_dir>/coder-candidates/gemma4-26b-a4b-qat/gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf",
+  "draft_a": "<models_dir>/coder-candidates/gemma4-26b-a4b-qat/MTP/gemma-4-26B-A4B-it-Q8_0-MTP.gguf",
+  "draft_b": "/tmp/g4_mtp_candidates/g4_q4_0_all.gguf",
+  "q8_bytes": 461784000,
+  "q4_bytes": 251937728,
+  "parity": [
+    {
+      "mode": "gemma4_a1_q4_0",
+      "prompt_id": "code_refactor",
+      "verdict": "EXACT_MATCH",
+      "t_diff": null,
+      "n_tokens": 128,
+      "sha256_match": true,
+      "stock_sha256": "f6bcd529a2dbf44b",
+      "patched_sha256": "f6bcd529a2dbf44b"
+    },
+    {
+      "mode": "gemma4_a1_q4_0",
+      "prompt_id": "technical_de_prose",
+      "verdict": "EXACT_MATCH",
+      "t_diff": null,
+      "n_tokens": 128,
+      "sha256_match": true,
+      "stock_sha256": "c055d4ebe99b3f50",
+      "patched_sha256": "c055d4ebe99b3f50"
+    },
+    {
+      "mode": "gemma4_a1_q4_0",
+      "prompt_id": "structured_json",
+      "verdict": "EXACT_MATCH",
+      "t_diff": null,
+      "n_tokens": 128,
+      "sha256_match": true,
+      "stock_sha256": "11a59005c0cc9b56",
+      "patched_sha256": "11a59005c0cc9b56"
+    }
+  ],
+  "pairs": [
+    {
+      "pair": 0,
+      "order": "AB",
+      "q8_base": {
+        "tps": 96.585,
+        "accept_rate": 0.611,
+        "j_per_tok": 1.1345,
+        "telemetry": {
+          "socket_power_w_mean": 109.58,
+          "gfx_power_w_mean": 38.68,
+          "temp_c_mean": null,
+          "gfxclk_mhz_mean": null,
+          "smu_dram_read_gbps_mean": 131.88,
+          "df_dram_read_gbps_mean": null,
+          "max_vm_swap_kb": 0
+        }
+      },
+      "q4_draft": {
+        "tps": 107.761,
+        "accept_rate": 0.6181,
+        "j_per_tok": 1.0246,
+        "telemetry": {
+          "socket_power_w_mean": 110.41,
+          "gfx_power_w_mean": 40.16,
+          "temp_c_mean": null,
+          "gfxclk_mhz_mean": null,
+          "smu_dram_read_gbps_mean": 124.33,
+          "df_dram_read_gbps_mean": null,
+          "max_vm_swap_kb": 0
+        }
+      }
+    },
+    {
+      "pair": 1,
+      "order": "BA",
+      "q4_draft": {
+        "tps": 108.102,
+        "accept_rate": 0.6181,
+        "j_per_tok": 1.0274,
+        "telemetry": {
+          "socket_power_w_mean": 111.06,
+          "gfx_power_w_mean": 40.22,
+          "temp_c_mean": null,
+          "gfxclk_mhz_mean": null,
+          "smu_dram_read_gbps_mean": 123.98,
+          "df_dram_read_gbps_mean": null,
+          "max_vm_swap_kb": 0
+        }
+      },
+      "q8_base": {
+        "tps": 96.781,
+        "accept_rate": 0.611,
+        "j_per_tok": 1.1521,
+        "telemetry": {
+          "socket_power_w_mean": 111.5,
+          "gfx_power_w_mean": 39.44,
+          "temp_c_mean": null,
+          "gfxclk_mhz_mean": null,
+          "smu_dram_read_gbps_mean": 132.6,
+          "df_dram_read_gbps_mean": null,
+          "max_vm_swap_kb": 0
+        }
+      }
+    },
+    {
+      "pair": 2,
+      "order": "AB",
+      "q8_base": {
+        "tps": 97.009,
+        "accept_rate": 0.611,
+        "j_per_tok": 1.1526,
+        "telemetry": {
+          "socket_power_w_mean": 111.81,
+          "gfx_power_w_mean": 39.4,
+          "temp_c_mean": null,
+          "gfxclk_mhz_mean": null,
+          "smu_dram_read_gbps_mean": 132.08,
+          "df_dram_read_gbps_mean": null,
+          "max_vm_swap_kb": 0
+        }
+      },
+      "q4_draft": {
+        "tps": 107.886,
+        "accept_rate": 0.6181,
+        "j_per_tok": 1.024,
+        "telemetry": {
+          "socket_power_w_mean": 110.48,
+          "gfx_power_w_mean": 40.71,
+          "temp_c_mean": null,
+          "gfxclk_mhz_mean": null,
+          "smu_dram_read_gbps_mean": 123.96,
+          "df_dram_read_gbps_mean": null,
+          "max_vm_swap_kb": 0
+        }
+      }
+    },
+    {
+      "pair": 3,
+      "order": "BA",
+      "q4_draft": {
+        "tps": 107.946,
+        "accept_rate": 0.6181,
+        "j_per_tok": 1.0191,
+        "telemetry": {
+          "socket_power_w_mean": 110.01,
+          "gfx_power_w_mean": 40.45,
+          "temp_c_mean": null,
+          "gfxclk_mhz_mean": null,
+          "smu_dram_read_gbps_mean": 123.18,
+          "df_dram_read_gbps_mean": null,
+          "max_vm_swap_kb": 0
+        }
+      },
+      "q8_base": {
+        "tps": 96.493,
+        "accept_rate": 0.611,
+        "j_per_tok": 1.1438,
+        "telemetry": {
+          "socket_power_w_mean": 110.37,
+          "gfx_power_w_mean": 39.46,
+          "temp_c_mean": null,
+          "gfxclk_mhz_mean": null,
+          "smu_dram_read_gbps_mean": 131.17,
+          "df_dram_read_gbps_mean": null,
+          "max_vm_swap_kb": 0
+        }
+      }
+    },
+    {
+      "pair": 4,
+      "order": "AB",
+      "q8_base": {
+        "tps": 97.089,
+        "accept_rate": 0.611,
+        "j_per_tok": 1.1442,
+        "telemetry": {
+          "socket_power_w_mean": 111.09,
+          "gfx_power_w_mean": 39.4,
+          "temp_c_mean": null,
+          "gfxclk_mhz_mean": null,
+          "smu_dram_read_gbps_mean": 132.1,
+          "df_dram_read_gbps_mean": null,
+          "max_vm_swap_kb": 0
+        }
+      },
+      "q4_draft": {
+        "tps": 107.945,
+        "accept_rate": 0.6181,
+        "j_per_tok": 1.0516,
+        "telemetry": {
+          "socket_power_w_mean": 113.51,
+          "gfx_power_w_mean": 40.84,
+          "temp_c_mean": null,
+          "gfxclk_mhz_mean": null,
+          "smu_dram_read_gbps_mean": 124.24,
+          "df_dram_read_gbps_mean": null,
+          "max_vm_swap_kb": 0
+        }
+      }
+    },
+    {
+      "pair": 5,
+      "order": "BA",
+      "q4_draft": {
+        "tps": 107.929,
+        "accept_rate": 0.6181,
+        "j_per_tok": 1.0,
+        "telemetry": {
+          "socket_power_w_mean": 107.93,
+          "gfx_power_w_mean": 39.36,
+          "temp_c_mean": null,
+          "gfxclk_mhz_mean": null,
+          "smu_dram_read_gbps_mean": 123.27,
+          "df_dram_read_gbps_mean": null,
+          "max_vm_swap_kb": 0
+        }
+      },
+      "q8_base": {
+        "tps": 96.5,
+        "accept_rate": 0.611,
+        "j_per_tok": 1.1049,
+        "telemetry": {
+          "socket_power_w_mean": 106.62,
+          "gfx_power_w_mean": 38.38,
+          "temp_c_mean": null,
+          "gfxclk_mhz_mean": null,
+          "smu_dram_read_gbps_mean": 131.22,
+          "df_dram_read_gbps_mean": null,
+          "max_vm_swap_kb": 0
+        }
+      }
+    }
+  ],
+  "q8_tps_values": [
+    96.585,
+    96.781,
+    97.009,
+    96.493,
+    97.089,
+    96.5
+  ],
+  "q4_tps_values": [
+    107.761,
+    108.102,
+    107.886,
+    107.946,
+    107.945,
+    107.929
+  ],
+  "q8_mean_tps": 96.743,
+  "q4_mean_tps": 107.928,
+  "delta_pct": 11.56,
+  "q8_median_tps": 96.683,
+  "q4_median_tps": 107.937,
+  "q8_min_max": [
+    96.49,
+    97.09
+  ],
+  "q4_min_max": [
+    107.76,
+    108.1
+  ],
+  "q8_std": 0.26,
+  "q4_std": 0.11,
+  "q8_accept_mean": 0.611,
+  "q4_accept_mean": 0.6181,
+  "q8_power_w_mean": 110.16,
+  "q4_power_w_mean": 110.57,
+  "q8_j_per_tok": 1.1387,
+  "q4_j_per_tok": 1.0244,
+  "q8_df_gbps_mean": null,
+  "q4_df_gbps_mean": null,
+  "max_vm_swap_kb": 0,
+  "ab_stats": {
+    "n_pairs": 6,
+    "higher_is_better": true,
+    "mean_off": 96.7429,
+    "mean_on": 107.928,
+    "std_off": 0.2602,
+    "std_on": 0.1101,
+    "cv_off_pct": 0.269,
+    "cv_on_pct": 0.102,
+    "pair_deltas_pct": [
+      11.571,
+      11.697,
+      11.212,
+      11.869,
+      11.181,
+      11.843
+    ],
+    "wins": 6,
+    "mean_delta_pct": 11.562,
+    "median_delta_pct": 11.634,
+    "std_delta_pct": 0.303,
+    "sem_delta_pct": 0.124,
+    "t_crit_95": 2.5706,
+    "t_ci95_low_pct": 11.244,
+    "t_ci95_high_pct": 11.88,
+    "boot_ci95_low_pct": 11.343,
+    "boot_ci95_high_pct": 11.778,
+    "perm_p_two_sided": 0.0312,
+    "observed_mde95_pct": 0.318,
+    "calibrated_noise_floor_pct": null,
+    "thermal_drift_off_pct_per_pair": -0.0,
+    "drift_warning": false,
+    "required_pairs_for_0p5_pct": 5,
+    "required_pairs_for_1p0_pct": 3,
+    "required_pairs_for_observed_effect": 3,
+    "stat_verdict": "STAT_WIN",
+    "summary_line": "+11.56% +/- 0.32% (95% t-CI [+11.24%, +11.88%], wins 6/6, MDE95=0.32%, p_perm=0.031) -> STAT_WIN",
+    "pair_orders": [
+      "AB",
+      "BA",
+      "AB",
+      "BA",
+      "AB",
+      "BA"
+    ],
+    "first_arm_balanced": true,
+    "first_arm_imbalance_warning": false,
+    "position_bias": {
+      "n_pairs": 6,
+      "n_ab": 3,
+      "n_ba": 3,
+      "first_arm_balanced": true,
+      "mean_ab_delta_pct": 11.3214,
+      "mean_ba_delta_pct": 11.8031,
+      "ab_minus_ba_gap_pct": -0.4817,
+      "within_pair_position_effect_pct": -0.2408,
+      "raw_mean_delta_pct": 11.5623,
+      "debiased_mean_delta_pct": 11.5623,
+      "induced_schedule_bias_pct": 0.0,
+      "position_bias_warning": false,
+      "schedule_imbalance_contaminated": false,
+      "note": "Position effect within threshold.",
+      "orders_inferred": false
+    },
+    "autocorrelation": {
+      "ljung_box": {
+        "n": 6,
+        "q_stat": 6.492918,
+        "df": 1,
+        "p_value": 0.010831,
+        "alpha": 0.05,
+        "rho_1": -0.822402,
+        "autocorrelations": [
+          -0.822402
+        ],
+        "bartlett_n_eff": 6.0,
+        "white_noise_pass": false,
+        "autocorrelation_warning": true
+      },
+      "rho_1": -0.822402,
+      "bartlett_n_eff": 6.0,
+      "sem_iid_pct": 0.1237,
+      "sem_hac_pct": 0.1237,
+      "hac_lag": 0,
+      "hac_inflation_factor": 1.0,
+      "hac_applied": false
+    },
+    "telemetry_correlation": null
+  }
+}

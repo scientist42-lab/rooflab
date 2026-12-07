@@ -1,0 +1,270 @@
+{
+  "schema_version": "strix_halo_xray_v1",
+  "mode": "bench",
+  "hardware": "AMD Strix Halo (gfx1151, 128 GiB LPDDR5X UMA)",
+  "model_name": "Gemma-4-26B",
+  "model_file": "gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf",
+  "power_source": "hwmon_power_uw",
+  "bench_config": {
+    "ngl": 99,
+    "n_prompt_decode": 0,
+    "n_gen_decode": 128,
+    "no_mmap": true,
+    "flash_attn": true,
+    "kv_type": "q8_0"
+  },
+  "backend_a": {
+    "label": "Vulkan_RADV",
+    "binary": "llama-bench",
+    "mean_tok_s": 75.28,
+    "std_tok_s": 0.213,
+    "cv_pct": 0.28,
+    "mean_watts": 75.14,
+    "joules_per_tok": 0.9982,
+    "tok_per_joule": 1.0018,
+    "samples_tok_s": [
+      75.1668,
+      75.5656,
+      75.3059,
+      75.4765,
+      75.1586,
+      74.9983
+    ]
+  },
+  "backend_b": {
+    "label": "ROCm_HIP",
+    "binary": "llama-bench",
+    "mean_tok_s": 66.19,
+    "std_tok_s": 0.833,
+    "cv_pct": 1.26,
+    "mean_watts": 76.02,
+    "joules_per_tok": 1.1485,
+    "tok_per_joule": 0.8707,
+    "samples_tok_s": [
+      64.6179,
+      66.1484,
+      66.0973,
+      66.8469,
+      66.7389,
+      66.6929
+    ]
+  },
+  "best_backend": {
+    "label": "Vulkan_RADV",
+    "mean_tok_s": 75.28,
+    "mean_watts": 75.14,
+    "joules_per_tok": 0.9982,
+    "tok_per_joule": 1.0018
+  },
+  "paired_stats": {
+    "n_pairs": 6,
+    "schedule_orders": [
+      "AB",
+      "BA",
+      "BA",
+      "AB",
+      "AB",
+      "BA"
+    ],
+    "schedule_str": "AB/BA/BA/AB/AB/BA",
+    "mean_delta_b_vs_a_pct": -12.072,
+    "median_delta_pct": -11.831,
+    "t_ci95_low_pct": -13.75,
+    "t_ci95_high_pct": -10.395,
+    "boot_ci95_low_pct": -12.986,
+    "boot_ci95_high_pct": -11.369,
+    "perm_p_two_sided": 0.0312,
+    "wins_b_over_a": 0,
+    "observed_mde95_pct": 1.678,
+    "raw_stat_verdict": "STAT_REGRESSION",
+    "verdict": "STAT_REGRESSION",
+    "winner": "Vulkan_RADV",
+    "summary_line": "-12.07% +/- 1.68% (95% t-CI [-13.75%, -10.39%], wins 0/6, MDE95=1.68%, p_perm=0.031) -> STAT_REGRESSION"
+  },
+  "pairs": [
+    {
+      "pair_index": 1,
+      "order": "AB",
+      "arm_a": {
+        "tok_s": 75.1668,
+        "mean_watts": 84.37,
+        "joules_per_tok": 1.1224,
+        "tok_per_joule": 0.8909,
+        "power_samples": 18
+      },
+      "arm_b": {
+        "tok_s": 64.6179,
+        "mean_watts": 77.53,
+        "joules_per_tok": 1.1998,
+        "tok_per_joule": 0.8335,
+        "power_samples": 21
+      },
+      "delta_b_vs_a_pct": -14.034
+    },
+    {
+      "pair_index": 2,
+      "order": "BA",
+      "arm_b": {
+        "tok_s": 66.1484,
+        "mean_watts": 75.23,
+        "joules_per_tok": 1.1373,
+        "tok_per_joule": 0.8793,
+        "power_samples": 20
+      },
+      "arm_a": {
+        "tok_s": 75.5656,
+        "mean_watts": 74.96,
+        "joules_per_tok": 0.992,
+        "tok_per_joule": 1.0081,
+        "power_samples": 17
+      },
+      "delta_b_vs_a_pct": -12.462
+    },
+    {
+      "pair_index": 3,
+      "order": "BA",
+      "arm_b": {
+        "tok_s": 66.0973,
+        "mean_watts": 75.73,
+        "joules_per_tok": 1.1457,
+        "tok_per_joule": 0.8728,
+        "power_samples": 21
+      },
+      "arm_a": {
+        "tok_s": 75.3059,
+        "mean_watts": 71.81,
+        "joules_per_tok": 0.9536,
+        "tok_per_joule": 1.0487,
+        "power_samples": 17
+      },
+      "delta_b_vs_a_pct": -12.228
+    },
+    {
+      "pair_index": 4,
+      "order": "AB",
+      "arm_a": {
+        "tok_s": 75.4765,
+        "mean_watts": 74.86,
+        "joules_per_tok": 0.9918,
+        "tok_per_joule": 1.0082,
+        "power_samples": 17
+      },
+      "arm_b": {
+        "tok_s": 66.8469,
+        "mean_watts": 74.55,
+        "joules_per_tok": 1.1152,
+        "tok_per_joule": 0.8967,
+        "power_samples": 21
+      },
+      "delta_b_vs_a_pct": -11.433
+    },
+    {
+      "pair_index": 5,
+      "order": "AB",
+      "arm_a": {
+        "tok_s": 75.1586,
+        "mean_watts": 73.12,
+        "joules_per_tok": 0.9729,
+        "tok_per_joule": 1.0279,
+        "power_samples": 17
+      },
+      "arm_b": {
+        "tok_s": 66.7389,
+        "mean_watts": 77.24,
+        "joules_per_tok": 1.1573,
+        "tok_per_joule": 0.864,
+        "power_samples": 21
+      },
+      "delta_b_vs_a_pct": -11.203
+    },
+    {
+      "pair_index": 6,
+      "order": "BA",
+      "arm_b": {
+        "tok_s": 66.6929,
+        "mean_watts": 75.83,
+        "joules_per_tok": 1.137,
+        "tok_per_joule": 0.8795,
+        "power_samples": 20
+      },
+      "arm_a": {
+        "tok_s": 74.9983,
+        "mean_watts": 71.69,
+        "joules_per_tok": 0.9559,
+        "tok_per_joule": 1.0461,
+        "power_samples": 17
+      },
+      "delta_b_vs_a_pct": -11.074
+    }
+  ],
+  "verify_curve": [
+    {
+      "batch_b": 1,
+      "a_ms": 13.225,
+      "b_ms": 17.892,
+      "a_norm": 1.0,
+      "b_norm": 1.0
+    },
+    {
+      "batch_b": 2,
+      "a_ms": 16.835,
+      "b_ms": 21.488,
+      "a_norm": 1.273,
+      "b_norm": 1.201
+    },
+    {
+      "batch_b": 3,
+      "a_ms": 19.013,
+      "b_ms": 24.12,
+      "a_norm": 1.438,
+      "b_norm": 1.348
+    },
+    {
+      "batch_b": 4,
+      "a_ms": 22.007,
+      "b_ms": 26.011,
+      "a_norm": 1.664,
+      "b_norm": 1.454
+    },
+    {
+      "batch_b": 5,
+      "a_ms": 24.111,
+      "b_ms": 28.346,
+      "a_norm": 1.823,
+      "b_norm": 1.584
+    },
+    {
+      "batch_b": 6,
+      "a_ms": 26.649,
+      "b_ms": 30.662,
+      "a_norm": 2.015,
+      "b_norm": 1.714
+    },
+    {
+      "batch_b": 7,
+      "a_ms": 27.48,
+      "b_ms": 31.789,
+      "a_norm": 2.078,
+      "b_norm": 1.777
+    },
+    {
+      "batch_b": 8,
+      "a_ms": 30.209,
+      "b_ms": 34.232,
+      "a_norm": 2.284,
+      "b_norm": 1.913
+    }
+  ],
+  "amdgcn_audit": [
+    {
+      "binary": "libggml-hip.so",
+      "status": "SKIPPED",
+      "reason": "cuobjdump executable not found; pass --cuobjdump or offline --sass-log/--resource-log",
+      "n_kernels_audited": 0,
+      "max_vgprs": 0,
+      "max_sgprs": 0,
+      "total_scratch_spill_ops": 0,
+      "top_hot_windows": []
+    }
+  ]
+}

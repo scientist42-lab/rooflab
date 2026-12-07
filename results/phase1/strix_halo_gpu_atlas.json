@@ -1,0 +1,328 @@
+{
+  "schema_version": "1.0.0",
+  "gpu_name": "AMD Radeon 8060S Graphics",
+  "arch": "gfx1151",
+  "wgp_count": 20,
+  "clock_ghz": 2.9,
+  "l2_attr_mb": 2.0,
+  "mall_hw_mb": 32.0,
+  "vm_swap_kb": 0,
+  "probe_vector": {
+    "L0_L1_peak_gbps": 2061.79,
+    "GL2_2MB_peak_gbps": 8441.63,
+    "MALL_32MB_peak_gbps": 985.47,
+    "MALL_16MB_streaming_nt_gbps": 241.92,
+    "dram_stream_cached_gbps": 221.88,
+    "dram_stream_nt_gbps": 237.46,
+    "hip_graph_1node_us": 23.61,
+    "hip_graph_32node_us": 107.257,
+    "hip_graph_128node_us": 360.481,
+    "hip_graph_us_per_node": 2.6525,
+    "atomic_grid_barrier_us": 2.8053,
+    "barrier_timed_out": false,
+    "threadfence_device_us": 0.36307,
+    "threadfence_system_us": 0.36755,
+    "alpha_fma_vs_add_shfl": 5.8886
+  },
+  "sweep_cached": [
+    {
+      "ws_kb": 16.0,
+      "ws_mb": 0.0156,
+      "passes": 4096,
+      "gbps": 78.09,
+      "kernel_us": 859.33
+    },
+    {
+      "ws_kb": 32.0,
+      "ws_mb": 0.0312,
+      "passes": 4096,
+      "gbps": 121.81,
+      "kernel_us": 1101.84
+    },
+    {
+      "ws_kb": 64.0,
+      "ws_mb": 0.0625,
+      "passes": 4096,
+      "gbps": 297.15,
+      "kernel_us": 903.37
+    },
+    {
+      "ws_kb": 128.0,
+      "ws_mb": 0.125,
+      "passes": 4096,
+      "gbps": 2061.79,
+      "kernel_us": 260.39
+    },
+    {
+      "ws_kb": 256.0,
+      "ws_mb": 0.25,
+      "passes": 2048,
+      "gbps": 971.36,
+      "kernel_us": 552.7
+    },
+    {
+      "ws_kb": 512.0,
+      "ws_mb": 0.5,
+      "passes": 1024,
+      "gbps": 7294.74,
+      "kernel_us": 73.6
+    },
+    {
+      "ws_kb": 1024.0,
+      "ws_mb": 1.0,
+      "passes": 512,
+      "gbps": 8441.63,
+      "kernel_us": 63.6
+    },
+    {
+      "ws_kb": 1536.0,
+      "ws_mb": 1.5,
+      "passes": 341,
+      "gbps": 4868.97,
+      "kernel_us": 110.16
+    },
+    {
+      "ws_kb": 2048.0,
+      "ws_mb": 2.0,
+      "passes": 256,
+      "gbps": 2604.25,
+      "kernel_us": 206.15
+    },
+    {
+      "ws_kb": 3072.0,
+      "ws_mb": 3.0,
+      "passes": 170,
+      "gbps": 985.47,
+      "kernel_us": 542.66
+    },
+    {
+      "ws_kb": 4096.0,
+      "ws_mb": 4.0,
+      "passes": 128,
+      "gbps": 918.83,
+      "kernel_us": 584.3
+    },
+    {
+      "ws_kb": 8192.0,
+      "ws_mb": 8.0,
+      "passes": 64,
+      "gbps": 800.47,
+      "kernel_us": 670.69
+    },
+    {
+      "ws_kb": 16384.0,
+      "ws_mb": 16.0,
+      "passes": 32,
+      "gbps": 691.55,
+      "kernel_us": 776.33
+    },
+    {
+      "ws_kb": 24576.0,
+      "ws_mb": 24.0,
+      "passes": 21,
+      "gbps": 639.65,
+      "kernel_us": 826.21
+    },
+    {
+      "ws_kb": 32768.0,
+      "ws_mb": 32.0,
+      "passes": 16,
+      "gbps": 653.47,
+      "kernel_us": 821.57
+    },
+    {
+      "ws_kb": 40960.0,
+      "ws_mb": 40.0,
+      "passes": 12,
+      "gbps": 214.84,
+      "kernel_us": 2342.75
+    },
+    {
+      "ws_kb": 49152.0,
+      "ws_mb": 48.0,
+      "passes": 10,
+      "gbps": 218.85,
+      "kernel_us": 2299.79
+    },
+    {
+      "ws_kb": 65536.0,
+      "ws_mb": 64.0,
+      "passes": 8,
+      "gbps": 218.79,
+      "kernel_us": 2453.79
+    },
+    {
+      "ws_kb": 98304.0,
+      "ws_mb": 96.0,
+      "passes": 5,
+      "gbps": 214.99,
+      "kernel_us": 2341.11
+    },
+    {
+      "ws_kb": 131072.0,
+      "ws_mb": 128.0,
+      "passes": 4,
+      "gbps": 221.88,
+      "kernel_us": 2419.63
+    }
+  ],
+  "sweep_streaming_nt": [
+    {
+      "ws_kb": 16.0,
+      "ws_mb": 0.0156,
+      "passes": 4096,
+      "gbps": 65.23,
+      "kernel_us": 1028.8
+    },
+    {
+      "ws_kb": 32.0,
+      "ws_mb": 0.0312,
+      "passes": 4096,
+      "gbps": 128.66,
+      "kernel_us": 1043.16
+    },
+    {
+      "ws_kb": 64.0,
+      "ws_mb": 0.0625,
+      "passes": 4096,
+      "gbps": 626.62,
+      "kernel_us": 428.38
+    },
+    {
+      "ws_kb": 128.0,
+      "ws_mb": 0.125,
+      "passes": 4096,
+      "gbps": 1893.92,
+      "kernel_us": 283.47
+    },
+    {
+      "ws_kb": 256.0,
+      "ws_mb": 0.25,
+      "passes": 2048,
+      "gbps": 2655.77,
+      "kernel_us": 202.15
+    },
+    {
+      "ws_kb": 512.0,
+      "ws_mb": 0.5,
+      "passes": 1024,
+      "gbps": 2370.59,
+      "kernel_us": 226.47
+    },
+    {
+      "ws_kb": 1024.0,
+      "ws_mb": 1.0,
+      "passes": 512,
+      "gbps": 2732.54,
+      "kernel_us": 196.47
+    },
+    {
+      "ws_kb": 1536.0,
+      "ws_mb": 1.5,
+      "passes": 341,
+      "gbps": 1686.48,
+      "kernel_us": 318.03
+    },
+    {
+      "ws_kb": 2048.0,
+      "ws_mb": 2.0,
+      "passes": 256,
+      "gbps": 838.63,
+      "kernel_us": 640.18
+    },
+    {
+      "ws_kb": 3072.0,
+      "ws_mb": 3.0,
+      "passes": 170,
+      "gbps": 375.76,
+      "kernel_us": 1423.19
+    },
+    {
+      "ws_kb": 4096.0,
+      "ws_mb": 4.0,
+      "passes": 128,
+      "gbps": 338.78,
+      "kernel_us": 1584.74
+    },
+    {
+      "ws_kb": 8192.0,
+      "ws_mb": 8.0,
+      "passes": 64,
+      "gbps": 259.38,
+      "kernel_us": 2069.84
+    },
+    {
+      "ws_kb": 16384.0,
+      "ws_mb": 16.0,
+      "passes": 32,
+      "gbps": 241.92,
+      "kernel_us": 2219.23
+    },
+    {
+      "ws_kb": 24576.0,
+      "ws_mb": 24.0,
+      "passes": 21,
+      "gbps": 243.83,
+      "kernel_us": 2167.4
+    },
+    {
+      "ws_kb": 32768.0,
+      "ws_mb": 32.0,
+      "passes": 16,
+      "gbps": 235.35,
+      "kernel_us": 2281.15
+    },
+    {
+      "ws_kb": 40960.0,
+      "ws_mb": 40.0,
+      "passes": 12,
+      "gbps": 235.15,
+      "kernel_us": 2140.4
+    },
+    {
+      "ws_kb": 49152.0,
+      "ws_mb": 48.0,
+      "passes": 10,
+      "gbps": 235.33,
+      "kernel_us": 2138.76
+    },
+    {
+      "ws_kb": 65536.0,
+      "ws_mb": 64.0,
+      "passes": 8,
+      "gbps": 222.64,
+      "kernel_us": 2411.43
+    },
+    {
+      "ws_kb": 98304.0,
+      "ws_mb": 96.0,
+      "passes": 5,
+      "gbps": 228.13,
+      "kernel_us": 2206.32
+    },
+    {
+      "ws_kb": 131072.0,
+      "ws_mb": 128.0,
+      "passes": 4,
+      "gbps": 237.46,
+      "kernel_us": 2260.87
+    }
+  ],
+  "wave32_vs_wave64_reduction": {
+    "2048": {
+      "wave32_us": 30.487,
+      "wave64_us": 27.427,
+      "wave32_speedup_pct": -11.16
+    },
+    "4096": {
+      "wave32_us": 47.306,
+      "wave64_us": 22.711,
+      "wave32_speedup_pct": -108.3
+    },
+    "5120": {
+      "wave32_us": 68.687,
+      "wave64_us": 44.078,
+      "wave32_speedup_pct": -55.83
+    }
+  }
+}

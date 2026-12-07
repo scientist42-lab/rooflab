@@ -1,0 +1,371 @@
+{
+  "schema_version": "4.0.0",
+  "profile_id": "tier-b-vulkan0",
+  "source": "rooflab_tier_b_probe",
+  "probe_binary": "test-backend-ops",
+  "provenance": "MEASURED",
+  "synthetic": false,
+  "timestamp_utc": "2026-12-06T14:19:59Z",
+  "gpu_available": true,
+  "host_meta": {
+    "cpu_model": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
+    "cpu_isa": [
+      "AVX2",
+      "FMA",
+      "F16C",
+      "AVX512F",
+      "AVX512_VNNI",
+      "AVX512_BF16"
+    ],
+    "physical_cores": 16,
+    "logical_cpus": 32,
+    "total_ram_mib": 112307,
+    "available_ram_mib": 75767,
+    "swap_used_mib": 4821
+  },
+  "probe1_cpu_imc": {
+    "ok": false,
+    "measured": false,
+    "provenance": "UNKNOWN",
+    "logical_cpus": 32,
+    "physical_cores": 16,
+    "total_ram_mib": 112307,
+    "latency_ladder": [],
+    "stream_scaling": [],
+    "strided_access": []
+  },
+  "derived": {
+    "cpu": {
+      "physical_cores": 16,
+      "logical_cpus": 32,
+      "total_ram_mib": 112307,
+      "avail_ram_mib": 75767,
+      "peak_copy_gbps": null,
+      "peak_read_gbps": null,
+      "loaded_latency": {
+        "ok": false,
+        "provenance": "UNKNOWN"
+      }
+    },
+    "gpu_mem": {
+      "peak_read_gbps": 207.093,
+      "peak_copy_gbps": 207.093,
+      "l2_peak_read_gbps": null,
+      "eta_q_anchors": null,
+      "provenance": "MEASURED"
+    },
+    "gpu_control": {
+      "small_op_floor_us": null,
+      "flash_attn_long_ctx_us": null,
+      "flash_attn_long_ctx_kv_len": null,
+      "flash_attn_long_ctx_floor_us": null,
+      "loggp": null,
+      "provenance": "UNKNOWN"
+    },
+    "pcie": null,
+    "contention": null,
+    "overlap_tensor": {
+      "domain_is_uma": true,
+      "memory_pools_independent": false
+    },
+    "thermal_coupling": null
+  },
+  "facts": {
+    "cpu_ram_total_mib": {
+      "value": 112307,
+      "unit": "MiB",
+      "prov": "MEAS",
+      "tier": "A",
+      "method": "/proc/meminfo or sysctl"
+    },
+    "cpu_mem_bw_gbps": {
+      "value": null,
+      "unit": "GB/s",
+      "prov": "UNKNOWN",
+      "tier": null
+    },
+    "gpu_vram_total_mib": {
+      "value": 16384,
+      "unit": "MiB",
+      "prov": "MEAS",
+      "tier": "A",
+      "method": "Tier-A GPU sysfs/NVML/sysctl"
+    },
+    "gpu_mem_bw_gbps": {
+      "value": 207.093,
+      "unit": "GB/s",
+      "prov": "MEAS",
+      "tier": "B",
+      "method": "test-backend-ops perf -b Vulkan0 -o CPY (>64 MiB)",
+      "device": "Vulkan0"
+    },
+    "eta_q": {},
+    "flash_attn_long_ctx_floor_us": {
+      "value": null,
+      "unit": "us",
+      "prov": "UNKNOWN",
+      "tier": null,
+      "device": "Vulkan0"
+    },
+    "llama_bench_mmap_delta": {
+      "value": null,
+      "unit": "%",
+      "prov": "UNKNOWN",
+      "tier": null
+    },
+    "backend_ab": {
+      "value": null,
+      "unit": "tok/s",
+      "prov": "UNKNOWN",
+      "tier": null
+    },
+    "aa_self_determinism": {
+      "value": {
+        "repeats": 2,
+        "values_tps": [
+          76.382,
+          76.567
+        ],
+        "mean_tps": 76.475,
+        "aa_delta_pct": 0.242,
+        "aa_cv_pct": 0.171,
+        "self_consistent": true
+      },
+      "unit": "pct",
+      "prov": "MEAS",
+      "tier": "B",
+      "method": "llama-bench repeated same-binary A/A"
+    },
+    "nvml_memory_temp_c": {
+      "value": null,
+      "unit": "C",
+      "prov": "UNKNOWN",
+      "tier": null
+    },
+    "nvml_pstate": {
+      "value": null,
+      "unit": "",
+      "prov": "UNKNOWN",
+      "tier": null
+    },
+    "nvml_rebar_enabled": {
+      "value": null,
+      "unit": "bool",
+      "prov": "UNKNOWN",
+      "tier": null
+    },
+    "backends": {
+      "Vulkan0": {
+        "bw_mem_gbps": {
+          "value": 207.093,
+          "unit": "GB/s",
+          "prov": "MEAS",
+          "tier": "B",
+          "method": "test-backend-ops perf -b Vulkan0 -o CPY (>64 MiB)",
+          "device": "Vulkan0"
+        },
+        "flash_attn_long_ctx_floor_us": {
+          "value": null,
+          "unit": "us",
+          "prov": "UNKNOWN",
+          "tier": null,
+          "device": "Vulkan0"
+        }
+      }
+    }
+  },
+  "tier_a": {
+    "host": {
+      "platform": "Linux-7.1.13-2-MANJARO-x86_64-with-glibc2.44",
+      "system": "linux",
+      "machine": "x86_64",
+      "cpu_model": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
+      "logical_cpus": 32,
+      "physical_cores": 16,
+      "cpu_isa": [
+        "AVX2",
+        "FMA",
+        "F16C",
+        "AVX512F",
+        "AVX512_VNNI",
+        "AVX512_BF16"
+      ],
+      "ram_total_mib": 112307,
+      "ram_available_mib": 75767,
+      "swap_used_mib": 4821,
+      "thp_mode": "[always] madvise never",
+      "gpus": [
+        {
+          "vendor": "AMD",
+          "name": "AMD Radeon 8060S Graphics",
+          "card": "card1",
+          "arch": "gfx1151",
+          "pci_device_id": "0x1586",
+          "is_uma": true,
+          "vram_total_mib": 16384,
+          "vram_used_mib": 3525,
+          "vram_free_mib": 12859,
+          "gtt_total_mib": 112307,
+          "gtt_used_mib": 1328,
+          "gtt_free_mib": 110979
+        }
+      ],
+      "ttm": {
+        "present": true,
+        "pages_limit_pages": 32505856,
+        "pages_limit_mib": 126976,
+        "pages_limit_default": false,
+        "page_pool_size_pages": 0,
+        "page_pool_size_mib": 0,
+        "below_half_ram": false,
+        "recommended_gttsize_mib": null,
+        "recommended_pages_limit": null
+      },
+      "vulkan": {
+        "available": true,
+        "devices": [
+          "AMD Radeon 8060S Graphics (RADV STRIX_HALO)"
+        ],
+        "drivers": [
+          "DRIVER_ID_MESA_RADV",
+          "radv"
+        ],
+        "has_radv": true
+      },
+      "backends_detected": {
+        "cuda": false,
+        "rocm": true,
+        "amd_smi": false,
+        "rocm_smi": true,
+        "vulkan": true,
+        "vulkan_radv": true,
+        "metal": false
+      },
+      "os_warnings": [
+        "Host swap is non-zero (4821 MiB used). Clear swap before benchmarking for deterministic memory timing."
+      ],
+      "host_mem_bench_gbs": null
+    },
+    "nvml_telemetry": [],
+    "os_warnings": [
+      "Host swap is non-zero (4821 MiB used). Clear swap before benchmarking for deterministic memory timing."
+    ]
+  },
+  "tier_b": {
+    "status": "MEASURED",
+    "test_backend_ops_bin": "test-backend-ops",
+    "llama_bench_bin": "llama-bench",
+    "compare_llama_bench_bin": null,
+    "target_devices": [
+      "Vulkan0"
+    ],
+    "commands_executed": [
+      "test-backend-ops perf -b Vulkan0 -o CPY",
+      "test-backend-ops perf -b Vulkan0 -o MUL_MAT",
+      "test-backend-ops perf -b Vulkan0 -o FLASH_ATTN_EXT",
+      "llama-bench -m gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf -mmp 0 -fa 1 -p 512 -n 128 -r 3 -o json",
+      "llama-bench -m gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf -mmp 1 -fa 1 -p 512 -n 128 -r 3 -o json"
+    ],
+    "backends": {
+      "Vulkan0": {
+        "backend": "Vulkan0",
+        "devices": [
+          {
+            "backend": "Vulkan0",
+            "description": "AMD Radeon 8060S Graphics (RADV STRIX_HALO)",
+            "memory_total_mib": 128691,
+            "memory_free_mib": 123837
+          }
+        ],
+        "bw_mem_gbps": 207.093,
+        "bw_mem_peak_gbps": 220.944,
+        "cpy_source": "large_working_set_cpy",
+        "cpy_warning": null,
+        "cpy_large_count": 9,
+        "cpy_cache_resident_count": 5,
+        "eta_q": {},
+        "eta_q_all_batches": {},
+        "eta_q_anchors": [],
+        "mul_mat_count": 0,
+        "flash_attn_long_ctx_floor_us": null,
+        "flash_attn_max_kv": 0,
+        "flash_attn_count": 0,
+        "small_op_floor_us": null
+      }
+    },
+    "eta_q": {},
+    "eta_q_anchors": [],
+    "flash_attn_long_ctx_floor_us": null,
+    "llama_bench_runs": [],
+    "llama_bench_compare_runs": [],
+    "mmap_comparison": null,
+    "backend_ab": null,
+    "aa_determinism": {
+      "repeats": 2,
+      "values_tps": [
+        76.382,
+        76.567
+      ],
+      "mean_tps": 76.475,
+      "aa_delta_pct": 0.242,
+      "aa_cv_pct": 0.171,
+      "self_consistent": true
+    },
+    "requested_engine": "llamacpp",
+    "supports_kernel_probe": true
+  },
+  "recommendations": [
+    {
+      "scope": "linux_swap",
+      "action": "advisory_only",
+      "command": "sudo swapoff -a && sudo swapon -a",
+      "reason": "Non-zero host swap risks page-fault latency spikes during A/B runs."
+    }
+  ],
+  "os_warnings": [
+    "Host swap is non-zero (4821 MiB used). Clear swap before benchmarking for deterministic memory timing."
+  ],
+  "gpu_device": {
+    "name": "AMD Radeon 8060S Graphics",
+    "vendor": "amd",
+    "arch": "gfx1151",
+    "cc_major": 0,
+    "cc_minor": 0,
+    "total_vram_mib": 16384,
+    "vram_total_mib": 16384,
+    "free_vram_mib": 12859,
+    "usable_vram_mib": 123838.0,
+    "gtt_total_mib": 112307,
+    "gtt_free_mib": 110979,
+    "integrated": true,
+    "memory_temp_c": null,
+    "pstate": null,
+    "pstate_label": null,
+    "bar1_total_mib": null,
+    "rebar_enabled": null
+  },
+  "probe2_pcie_bus": {
+    "ok": false,
+    "measured": false,
+    "provenance": "UNKNOWN"
+  },
+  "probe3_coupled_contention": {
+    "ok": false,
+    "measured": false,
+    "provenance": "UNKNOWN"
+  },
+  "probe4_gpu_control_path": {
+    "ok": false,
+    "measured": false,
+    "provenance": "UNKNOWN"
+  },
+  "probe5_gpu_mem_controller": {
+    "ok": true,
+    "measured": true,
+    "provenance": "MEASURED",
+    "peak_copy_gbps": 207.093,
+    "peak_read_gbps": 207.093,
+    "l2_peak_read_gbps": null,
+    "eta_q_anchors": null
+  }
+}

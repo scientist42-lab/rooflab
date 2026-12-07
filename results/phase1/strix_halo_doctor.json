@@ -1,0 +1,104 @@
+{
+  "schema_version": "strix_halo_xray_v1",
+  "mode": "doctor",
+  "overall_status": "PASS",
+  "counts": {
+    "PASS": 5,
+    "WARN": 0,
+    "FAIL": 0,
+    "INFO": 0
+  },
+  "checks": [
+    {
+      "id": "kernel_cmdline_ttm",
+      "name": "Kernel Cmdline & TTM/GTT Unified Memory Limits",
+      "status": "PASS",
+      "summary": "MemTotal=109.68 GiB, gttsize=124.0 GiB, ttm.pages_limit=124.0 GiB, iommu=pt",
+      "details": {
+        "mem_total_gib": 109.68,
+        "amdgpu_gttsize_mib": 126976,
+        "ttm_pages_limit": 32505856,
+        "ttm_page_pool_size": 0,
+        "iommu": "pt"
+      },
+      "recommendation": "Large GTT/TTM pool configured for 128 GiB UMA."
+    },
+    {
+      "id": "drm_sysfs_uma",
+      "name": "DRM sysfs VRAM/GTT Split & Power Telemetry",
+      "status": "PASS",
+      "summary": "card1 AMD device=0x1586 VRAM=16.0 GiB, GTT=109.68 GiB, power=hwmon_power_uw",
+      "details": {
+        "cards": [
+          {
+            "card": "card1",
+            "vendor": "0x1002",
+            "device": "0x1586",
+            "vram_gib": 16.0,
+            "gtt_gib": 109.68,
+            "gpu_busy_percent": 1
+          }
+        ],
+        "power_sensors": {
+          "active_mode": "hwmon_power_uw",
+          "hwmon_power": [
+            {
+              "card": "card1",
+              "sensor_name": "amdgpu",
+              "kind": "power1_average",
+              "path": "/sys/class/drm/card1/device/hwmon/hwmon3/power1_average"
+            }
+          ],
+          "hwmon_energy": [],
+          "rapl_energy": []
+        }
+      },
+      "recommendation": "Use --no-mmap (-mmp 0) in llama.cpp/llama-bench so unified memory does not double-pin page cache + GTT."
+    },
+    {
+      "id": "vulkan_radv",
+      "name": "Vulkan RADV / gfx1151 Device Discovery",
+      "status": "PASS",
+      "summary": "vulkaninfo ok (RADV=True, StrixHalo/gfx1151=True).",
+      "details": {
+        "vulkaninfo_path": "/usr/bin/vulkaninfo",
+        "radv_detected": true,
+        "gfx1151_or_strix_detected": true,
+        "vk_driver_files_env": null
+      },
+      "recommendation": "Pin RADV explicitly if AMDVLK is also installed via VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.x86_64.json."
+    },
+    {
+      "id": "rocm_hip",
+      "name": "ROCm / HIP Agents & Tools",
+      "status": "PASS",
+      "summary": "rocminfo detected gfx1151 (5 agents; rocm-smi=yes).",
+      "details": {
+        "rocminfo_path": "/opt/rocm/bin/rocminfo",
+        "rocm_smi_path": "/opt/rocm/bin/rocm-smi",
+        "gfx1151_detected": true,
+        "agents": [
+          "AMD",
+          "gfx1151",
+          "amdgcn-amd-amdhsa--gfx1151",
+          "amdgcn-amd-amdhsa--gfx11-generic",
+          "aie2p"
+        ]
+      },
+      "recommendation": "Test ROCm HIP with HSA_ENABLE_SDMA=0 / hipBLASLt vs rocWMMA and compare against Vulkan RADV via --bench."
+    },
+    {
+      "id": "bench_and_disasm_tools",
+      "name": "llama-bench & Disassembler Availability",
+      "status": "PASS",
+      "summary": "llama-bench=found, rocobjdump=missing, llvm-objdump=found",
+      "details": {
+        "llama_bench": "<llama_cpp_root>/build-vk/bin/llama-bench",
+        "rocobjdump": null,
+        "llvm_objdump": "/opt/rocm/llvm/bin/llvm-objdump",
+        "cuobjdump": null
+      },
+      "recommendation": "Ready for --bench."
+    }
+  ]
+}

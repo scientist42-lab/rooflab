@@ -1,0 +1,1636 @@
+{
+  "telemetry_start": {
+    "cpu_freq_avg_mhz": 2506.3,
+    "cpu_freq_min_mhz": 2000.0,
+    "cpu_freq_max_mhz": 5128.8,
+    "cpu_temp_c": 49.0,
+    "rapl_energy_uj": null,
+    "gpu_clock_sm_mhz": 2900.0,
+    "gpu_clock_mem_mhz": 1000.0,
+    "gpu_temp_c": 45.0,
+    "gpu_power_w": 17.9,
+    "gpu_vram_used_mib": 3524.34,
+    "gpu_gtt_used_mib": 1332.14,
+    "gpu_busy_percent": 1
+  },
+  "experiments": [
+    {
+      "label": "gemma4-26b_vk_vs_rocm_f16_pp512",
+      "model": "gemma4-26b",
+      "phase": "pp512",
+      "kv_type": "f16",
+      "arm_a": "vk_coopmat_on (lm=none)",
+      "arm_b": "rocm_default (lm=none)",
+      "stats_summary": "+20.01% +/- 1.78% (95% t-CI [+18.23%, +21.79%], wins 6/6, MDE95=1.78%, p_perm=0.031) -> STAT_WIN",
+      "stat_verdict": "STAT_WIN",
+      "mean_delta_pct": 20.01,
+      "t_ci95_pct": [
+        18.23,
+        21.79
+      ],
+      "mde95_pct": 1.78,
+      "cv_pct": {
+        "a": 1.49,
+        "b": 0.27
+      },
+      "position_bias_warning": false,
+      "a_samples": [
+        1454.06,
+        1448.6,
+        1457.33,
+        1410.8,
+        1452.65,
+        1413.13
+      ],
+      "b_samples": [
+        1728.9,
+        1721.63,
+        1727.69,
+        1725.62,
+        1734.98,
+        1724.27
+      ],
+      "power_caveat": "hwmon3 power1_average is PPT (total APU socket package power, filtered to gpu_busy>=50%)",
+      "med_a_tok_s": 1450.63,
+      "med_b_tok_s": 1726.66,
+      "wall_med_a_s": 2.44,
+      "wall_med_b_s": 2.74,
+      "max_majflt": {
+        "a": 0,
+        "b": 1
+      },
+      "max_vmswap_kb": {
+        "a": 0,
+        "b": 0
+      },
+      "active_ppt_w": {
+        "a": 91.5,
+        "b": 78.44
+      },
+      "ttft_ms": {
+        "a": 353.0,
+        "b": 296.5
+      }
+    },
+    {
+      "label": "gemma4-26b_vk_vs_rocm_f16_tg128",
+      "model": "gemma4-26b",
+      "phase": "tg128",
+      "kv_type": "f16",
+      "arm_a": "vk_coopmat_on (lm=none)",
+      "arm_b": "rocm_default (lm=none)",
+      "stats_summary": "-11.20% +/- 0.40% (95% t-CI [-11.60%, -10.80%], wins 0/6, MDE95=0.40%, p_perm=0.031) -> STAT_REGRESSION",
+      "stat_verdict": "STAT_REGRESSION",
+      "mean_delta_pct": -11.2,
+      "t_ci95_pct": [
+        -11.6,
+        -10.8
+      ],
+      "mde95_pct": 0.4,
+      "cv_pct": {
+        "a": 0.42,
+        "b": 0.04
+      },
+      "position_bias_warning": false,
+      "a_samples": [
+        76.88,
+        77.4,
+        76.72,
+        76.83,
+        77.5,
+        76.95
+      ],
+      "b_samples": [
+        68.4,
+        68.45,
+        68.43,
+        68.43,
+        68.37,
+        68.41
+      ],
+      "power_caveat": "hwmon3 power1_average is PPT (total APU socket package power, filtered to gpu_busy>=50%)",
+      "med_a_tok_s": 76.91,
+      "med_b_tok_s": 68.42,
+      "wall_med_a_s": 3.35,
+      "wall_med_b_s": 4.08,
+      "max_majflt": {
+        "a": 0,
+        "b": 0
+      },
+      "max_vmswap_kb": {
+        "a": 0,
+        "b": 0
+      },
+      "active_ppt_w": {
+        "a": 79.44,
+        "b": 75.57
+      },
+      "ms_per_tok": {
+        "a": 13.0,
+        "b": 14.61
+      },
+      "pct_read_stream": {
+        "a": 71.0,
+        "b": 63.1
+      },
+      "pct_vk_cpy": {
+        "a": 81.3,
+        "b": 72.3
+      },
+      "j_per_tok": {
+        "a": 1.033,
+        "b": 1.104
+      }
+    },
+    {
+      "label": "gemma4-26b_vk_vs_rocm_f16_d4096",
+      "model": "gemma4-26b",
+      "phase": "tg128@d4096",
+      "kv_type": "f16",
+      "arm_a": "vk_coopmat_on (lm=none)",
+      "arm_b": "rocm_default (lm=none)",
+      "stats_summary": "-12.19% +/- 0.22% (95% t-CI [-12.41%, -11.97%], wins 0/6, MDE95=0.22%, p_perm=0.031) -> STAT_REGRESSION",
+      "stat_verdict": "STAT_REGRESSION",
+      "mean_delta_pct": -12.19,
+      "t_ci95_pct": [
+        -12.41,
+        -11.97
+      ],
+      "mde95_pct": 0.22,
+      "cv_pct": {
+        "a": 0.18,
+        "b": 0.04
+      },
+      "position_bias_warning": false,
+      "a_samples": [
+        66.59,
+        66.41,
+        66.53,
+        66.69,
+        66.72,
+        66.69
+      ],
+      "b_samples": [
+        58.46,
+        58.48,
+        58.47,
+        58.5,
+        58.51,
+        58.46
+      ],
+      "power_caveat": "hwmon3 power1_average is PPT (total APU socket package power, filtered to gpu_busy>=50%)",
+      "med_a_tok_s": 66.64,
+      "med_b_tok_s": 58.48,
+      "wall_med_a_s": 6.81,
+      "wall_med_b_s": 7.05,
+      "max_majflt": {
+        "a": 0,
+        "b": 0
+      },
+      "max_vmswap_kb": {
+        "a": 0,
+        "b": 0
+      },
+      "active_ppt_w": {
+        "a": 124.9,
+        "b": 110.78
+      },
+      "ms_per_tok": {
+        "a": 15.01,
+        "b": 17.1
+      },
+      "pct_read_stream": {
+        "a": 61.5,
+        "b": 54.0
+      },
+      "pct_vk_cpy": {
+        "a": 70.5,
+        "b": 61.8
+      },
+      "j_per_tok": {
+        "a": 1.874,
+        "b": 1.894
+      }
+    },
+    {
+      "label": "gemma4-26b_vk_vs_rocm_q8_0_pp512",
+      "model": "gemma4-26b",
+      "phase": "pp512",
+      "kv_type": "q8_0",
+      "arm_a": "vk_coopmat_on (lm=none)",
+      "arm_b": "rocm_default (lm=none)",
+      "stats_summary": "+19.65% +/- 1.28% (95% t-CI [+18.37%, +20.93%], wins 6/6, MDE95=1.28%, p_perm=0.031) -> STAT_WIN",
+      "stat_verdict": "STAT_WIN",
+      "mean_delta_pct": 19.65,
+      "t_ci95_pct": [
+        18.37,
+        20.93
+      ],
+      "mde95_pct": 1.28,
+      "cv_pct": {
+        "a": 0.92,
+        "b": 0.16
+      },
+      "position_bias_warning": false,
+      "a_samples": [
+        1428.95,
+        1408.0,
+        1440.37,
+        1437.42,
+        1429.24,
+        1445.0
+      ],
+      "b_samples": [
+        1714.58,
+        1713.68,
+        1709.7,
+        1715.33,
+        1713.86,
+        1708.6
+      ],
+      "power_caveat": "hwmon3 power1_average is PPT (total APU socket package power, filtered to gpu_busy>=50%)",
+      "med_a_tok_s": 1433.33,
+      "med_b_tok_s": 1713.77,
+      "wall_med_a_s": 2.46,
+      "wall_med_b_s": 2.75,
+      "max_majflt": {
+        "a": 0,
+        "b": 0
+      },
+      "max_vmswap_kb": {
+        "a": 0,
+        "b": 0
+      },
+      "active_ppt_w": {
+        "a": 90.45,
+        "b": 77.88
+      },
+      "ttft_ms": {
+        "a": 357.2,
+        "b": 298.8
+      }
+    },
+    {
+      "label": "gemma4-26b_vk_vs_rocm_q8_0_d4096",
+      "model": "gemma4-26b",
+      "phase": "tg128@d4096",
+      "kv_type": "q8_0",
+      "arm_a": "vk_coopmat_on (lm=none)",
+      "arm_b": "rocm_default (lm=none)",
+      "stats_summary": "-14.38% +/- 0.82% (95% t-CI [-15.20%, -13.57%], wins 0/6, MDE95=0.82%, p_perm=0.031) -> STAT_REGRESSION",
+      "stat_verdict": "STAT_REGRESSION",
+      "mean_delta_pct": -14.38,
+      "t_ci95_pct": [
+        -15.2,
+        -13.57
+      ],
+      "mde95_pct": 0.82,
+      "cv_pct": {
+        "a": 0.32,
+        "b": 0.57
+      },
+      "position_bias_warning": false,
+      "a_samples": [
+        70.66,
+        70.7,
+        70.09,
+        70.34,
+        70.55,
+        70.45
+      ],
+      "b_samples": [
+        59.64,
+        60.42,
+        60.48,
+        60.43,
+        60.48,
+        60.52
+      ],
+      "power_caveat": "hwmon3 power1_average is PPT (total APU socket package power, filtered to gpu_busy>=50%)",
+      "med_a_tok_s": 70.5,
+      "med_b_tok_s": 60.46,
+      "wall_med_a_s": 6.69,
+      "wall_med_b_s": 7.04,
+      "max_majflt": {
+        "a": 1,
+        "b": 1
+      },
+      "max_vmswap_kb": {
+        "a": 0,
+        "b": 0
+      },
+      "active_ppt_w": {
+        "a": 127.2,
+        "b": 113.06
+      },
+      "ms_per_tok": {
+        "a": 14.18,
+        "b": 16.54
+      },
+      "pct_read_stream": {
+        "a": 65.1,
+        "b": 55.8
+      },
+      "pct_vk_cpy": {
+        "a": 74.5,
+        "b": 63.9
+      },
+      "j_per_tok": {
+        "a": 1.804,
+        "b": 1.87
+      }
+    },
+    {
+      "label": "qwen38-27b_vk_vs_rocm_f16_pp512",
+      "model": "qwen38-27b",
+      "phase": "pp512",
+      "kv_type": "f16",
+      "arm_a": "vk_coopmat_on (lm=none)",
+      "arm_b": "rocm_default (lm=none)",
+      "stats_summary": "+79.44% +/- 0.45% (95% t-CI [+78.99%, +79.89%], wins 6/6, MDE95=0.45%, p_perm=0.031) -> STAT_WIN",
+      "stat_verdict": "STAT_WIN",
+      "mean_delta_pct": 79.44,
+      "t_ci95_pct": [
+        78.99,
+        79.89
+      ],
+      "mde95_pct": 0.45,
+      "cv_pct": {
+        "a": 0.19,
+        "b": 0.35
+      },
+      "position_bias_warning": false,
+      "a_samples": [
+        232.98,
+        233.64,
+        234.24,
+        233.18,
+        233.32,
+        233.68
+      ],
+      "b_samples": [
+        417.91,
+        420.52,
+        420.2,
+        416.68,
+        418.97,
+        419.79
+      ],
+      "power_caveat": "hwmon3 power1_average is PPT (total APU socket package power, filtered to gpu_busy>=50%)",
+      "med_a_tok_s": 233.48,
+      "med_b_tok_s": 419.38,
+      "wall_med_a_s": 6.32,
+      "wall_med_b_s": 4.82,
+      "max_majflt": {
+        "a": 0,
+        "b": 6
+      },
+      "max_vmswap_kb": {
+        "a": 0,
+        "b": 0
+      },
+      "active_ppt_w": {
+        "a": 131.76,
+        "b": 118.14
+      },
+      "ttft_ms": {
+        "a": 2192.9,
+        "b": 1220.9
+      }
+    },
+    {
+      "label": "qwen38-27b_vk_vs_rocm_f16_tg128",
+      "model": "qwen38-27b",
+      "phase": "tg128",
+      "kv_type": "f16",
+      "arm_a": "vk_coopmat_on (lm=none)",
+      "arm_b": "rocm_default (lm=none)",
+      "stats_summary": "-1.74% +/- 0.32% (95% t-CI [-2.07%, -1.42%], wins 0/6, MDE95=0.32%, p_perm=0.031) -> STAT_REGRESSION",
+      "stat_verdict": "STAT_REGRESSION",
+      "mean_delta_pct": -1.74,
+      "t_ci95_pct": [
+        -2.07,
+        -1.42
+      ],
+      "mde95_pct": 0.32,
+      "cv_pct": {
+        "a": 0.09,
+        "b": 0.32
+      },
+      "position_bias_warning": false,
+      "a_samples": [
+        12.35,
+        12.34,
+        12.35,
+        12.35,
+        12.32,
+        12.33
+      ],
+      "b_samples": [
+        12.13,
+        12.14,
+        12.16,
+        12.16,
+        12.07,
+        12.09
+      ],
+      "power_caveat": "hwmon3 power1_average is PPT (total APU socket package power, filtered to gpu_busy>=50%)",
+      "med_a_tok_s": 12.34,
+      "med_b_tok_s": 12.14,
+      "wall_med_a_s": 12.39,
+      "wall_med_b_s": 12.97,
+      "max_majflt": {
+        "a": 1,
+        "b": 0
+      },
+      "max_vmswap_kb": {
+        "a": 0,
+        "b": 0
+      },
+      "active_ppt_w": {
+        "a": 98.85,
+        "b": 113.94
+      },
+      "ms_per_tok": {
+        "a": 81.01,
+        "b": 82.41
+      },
+      "pct_read_stream": {
+        "a": 86.6,
+        "b": 85.1
+      },
+      "pct_vk_cpy": {
+        "a": 98.2,
+        "b": 96.6
+      },
+      "j_per_tok": {
+        "a": 8.008,
+        "b": 9.389
+      }
+    },
+    {
+      "label": "qwen38-27b_vk_vs_rocm_f16_d4096",
+      "model": "qwen38-27b",
+      "phase": "tg128@d4096",
+      "kv_type": "f16",
+      "arm_a": "vk_coopmat_on (lm=none)",
+      "arm_b": "rocm_default (lm=none)",
+      "stats_summary": "-0.88% +/- 0.22% (95% t-CI [-1.10%, -0.66%], wins 0/6, MDE95=0.22%, p_perm=0.031) -> STAT_REGRESSION",
+      "stat_verdict": "STAT_REGRESSION",
+      "mean_delta_pct": -0.88,
+      "t_ci95_pct": [
+        -1.1,
+        -0.66
+      ],
+      "mde95_pct": 0.22,
+      "cv_pct": {
+        "a": 0.22,
+        "b": 0.07
+      },
+      "position_bias_warning": false,
+      "a_samples": [
+        12.07,
+        12.07,
+        12.09,
+        12.11,
+        12.03,
+        12.05
+      ],
+      "b_samples": [
+        11.96,
+        11.97,
+        11.97,
+        11.96,
+        11.95,
+        11.97
+      ],
+      "power_caveat": "hwmon3 power1_average is PPT (total APU socket package power, filtered to gpu_busy>=50%)",
+      "med_a_tok_s": 12.07,
+      "med_b_tok_s": 11.97,
+      "wall_med_a_s": 31.03,
+      "wall_med_b_s": 23.24,
+      "max_majflt": {
+        "a": 1,
+        "b": 0
+      },
+      "max_vmswap_kb": {
+        "a": 0,
+        "b": 0
+      },
+      "active_ppt_w": {
+        "a": 130.09,
+        "b": 133.41
+      },
+      "ms_per_tok": {
+        "a": 82.85,
+        "b": 83.57
+      },
+      "pct_read_stream": {
+        "a": 84.7,
+        "b": 84.0
+      },
+      "pct_vk_cpy": {
+        "a": 96.1,
+        "b": 95.2
+      },
+      "j_per_tok": {
+        "a": 10.778,
+        "b": 11.149
+      }
+    },
+    {
+      "label": "qwen38-27b_vk_vs_rocm_q8_0_pp512",
+      "model": "qwen38-27b",
+      "phase": "pp512",
+      "kv_type": "q8_0",
+      "arm_a": "vk_coopmat_on (lm=none)",
+      "arm_b": "rocm_default (lm=none)",
+      "stats_summary": "+79.06% +/- 0.63% (95% t-CI [+78.43%, +79.69%], wins 6/6, MDE95=0.63%, p_perm=0.031) -> STAT_WIN",
+      "stat_verdict": "STAT_WIN",
+      "mean_delta_pct": 79.06,
+      "t_ci95_pct": [
+        78.43,
+        79.69
+      ],
+      "mde95_pct": 0.63,
+      "cv_pct": {
+        "a": 0.22,
+        "b": 0.34
+      },
+      "position_bias_warning": false,
+      "a_samples": [
+        231.21,
+        232.12,
+        232.31,
+        232.1,
+        232.51,
+        232.62
+      ],
+      "b_samples": [
+        415.53,
+        413.35,
+        415.49,
+        416.12,
+        415.9,
+        417.69
+      ],
+      "power_caveat": "hwmon3 power1_average is PPT (total APU socket package power, filtered to gpu_busy>=50%)",
+      "med_a_tok_s": 232.22,
+      "med_b_tok_s": 415.71,
+      "wall_med_a_s": 6.36,
+      "wall_med_b_s": 4.87,
+      "max_majflt": {
+        "a": 0,
+        "b": 0
+      },
+      "max_vmswap_kb": {
+        "a": 0,
+        "b": 0
+      },
+      "active_ppt_w": {
+        "a": 135.18,
+        "b": 120.83
+      },
+      "ttft_ms": {
+        "a": 2204.8,
+        "b": 1231.6
+      }
+    },
+    {
+      "label": "qwen38-27b_vk_vs_rocm_q8_0_d4096",
+      "model": "qwen38-27b",
+      "phase": "tg128@d4096",
+      "kv_type": "q8_0",
+      "arm_a": "vk_coopmat_on (lm=none)",
+      "arm_b": "rocm_default (lm=none)",
+      "stats_summary": "-0.74% +/- 0.12% (95% t-CI [-0.86%, -0.62%], wins 0/6, MDE95=0.12%, p_perm=0.031) -> STAT_REGRESSION",
+      "stat_verdict": "STAT_REGRESSION",
+      "mean_delta_pct": -0.74,
+      "t_ci95_pct": [
+        -0.86,
+        -0.62
+      ],
+      "mde95_pct": 0.12,
+      "cv_pct": {
+        "a": 0.12,
+        "b": 0.03
+      },
+      "position_bias_warning": false,
+      "a_samples": [
+        12.06,
+        12.03,
+        12.05,
+        12.06,
+        12.06,
+        12.07
+      ],
+      "b_samples": [
+        11.97,
+        11.96,
+        11.97,
+        11.96,
+        11.97,
+        11.97
+      ],
+      "power_caveat": "hwmon3 power1_average is PPT (total APU socket package power, filtered to gpu_busy>=50%)",
+      "med_a_tok_s": 12.06,
+      "med_b_tok_s": 11.97,
+      "wall_med_a_s": 31.07,
+      "wall_med_b_s": 23.27,
+      "max_majflt": {
+        "a": 0,
+        "b": 0
+      },
+      "max_vmswap_kb": {
+        "a": 0,
+        "b": 0
+      },
+      "active_ppt_w": {
+        "a": 130.37,
+        "b": 133.05
+      },
+      "ms_per_tok": {
+        "a": 82.92,
+        "b": 83.56
+      },
+      "pct_read_stream": {
+        "a": 84.6,
+        "b": 84.0
+      },
+      "pct_vk_cpy": {
+        "a": 96.0,
+        "b": 95.2
+      },
+      "j_per_tok": {
+        "a": 10.81,
+        "b": 11.118
+      }
+    },
+    {
+      "label": "qwen36-35b_vk_vs_rocm_f16_pp512",
+      "model": "qwen36-35b",
+      "phase": "pp512",
+      "kv_type": "f16",
+      "arm_a": "vk_coopmat_on (lm=none)",
+      "arm_b": "rocm_default (lm=none)",
+      "stats_summary": "+45.94% +/- 1.87% (95% t-CI [+44.07%, +47.81%], wins 6/6, MDE95=1.87%, p_perm=0.031) -> STAT_WIN",
+      "stat_verdict": "STAT_WIN",
+      "mean_delta_pct": 45.94,
+      "t_ci95_pct": [
+        44.07,
+        47.81
+      ],
+      "mde95_pct": 1.87,
+      "cv_pct": {
+        "a": 0.84,
+        "b": 0.5
+      },
+      "position_bias_warning": true,
+      "a_samples": [
+        1099.03,
+        1116.24,
+        1120.4,
+        1114.88,
+        1105.49,
+        1123.62
+      ],
+      "b_samples": [
+        1637.53,
+        1621.36,
+        1615.64,
+        1617.81,
+        1626.48,
+        1628.85
+      ],
+      "power_caveat": "hwmon3 power1_average is PPT (total APU socket package power, filtered to gpu_busy>=50%)",
+      "med_a_tok_s": 1115.56,
+      "med_b_tok_s": 1623.92,
+      "wall_med_a_s": 5.6,
+      "wall_med_b_s": 6.37,
+      "max_majflt": {
+        "a": 0,
+        "b": 2
+      },
+      "max_vmswap_kb": {
+        "a": 0,
+        "b": 0
+      },
+      "active_ppt_w": {
+        "a": 96.68,
+        "b": 78.65
+      },
+      "ttft_ms": {
+        "a": 459.0,
+        "b": 315.3
+      }
+    },
+    {
+      "label": "qwen36-35b_vk_vs_rocm_f16_tg128",
+      "model": "qwen36-35b",
+      "phase": "tg128",
+      "kv_type": "f16",
+      "arm_a": "vk_coopmat_on (lm=none)",
+      "arm_b": "rocm_default (lm=none)",
+      "stats_summary": "-14.27% +/- 1.15% (95% t-CI [-15.41%, -13.12%], wins 0/6, MDE95=1.15%, p_perm=0.031) -> STAT_REGRESSION",
+      "stat_verdict": "STAT_REGRESSION",
+      "mean_delta_pct": -14.27,
+      "t_ci95_pct": [
+        -15.41,
+        -13.12
+      ],
+      "mde95_pct": 1.15,
+      "cv_pct": {
+        "a": 0.23,
+        "b": 1.33
+      },
+      "position_bias_warning": false,
+      "a_samples": [
+        58.94,
+        59.23,
+        58.85,
+        58.89,
+        58.93,
+        58.98
+      ],
+      "b_samples": [
+        50.75,
+        51.29,
+        50.31,
+        49.37,
+        50.62,
+        51.0
+      ],
+      "power_caveat": "hwmon3 power1_average is PPT (total APU socket package power, filtered to gpu_busy>=50%)",
+      "med_a_tok_s": 58.93,
+      "med_b_tok_s": 50.69,
+      "wall_med_a_s": 6.67,
+      "wall_med_b_s": 9.33,
+      "max_majflt": {
+        "a": 0,
+        "b": 2
+      },
+      "max_vmswap_kb": {
+        "a": 0,
+        "b": 0
+      },
+      "active_ppt_w": {
+        "a": 82.43,
+        "b": 78.16
+      },
+      "ms_per_tok": {
+        "a": 16.97,
+        "b": 19.73
+      },
+      "pct_read_stream": {
+        "a": 72.3,
+        "b": 62.2
+      },
+      "pct_vk_cpy": {
+        "a": 82.0,
+        "b": 70.6
+      },
+      "j_per_tok": {
+        "a": 1.399,
+        "b": 1.542
+      }
+    },
+    {
+      "label": "qwen36-35b_vk_vs_rocm_f16_d4096",
+      "model": "qwen36-35b",
+      "phase": "tg128@d4096",
+      "kv_type": "f16",
+      "arm_a": "vk_coopmat_on (lm=none)",
+      "arm_b": "rocm_default (lm=none)",
+      "stats_summary": "-12.72% +/- 1.22% (95% t-CI [-13.93%, -11.50%], wins 0/6, MDE95=1.22%, p_perm=0.031) -> STAT_REGRESSION",
+      "stat_verdict": "STAT_REGRESSION",
+      "mean_delta_pct": -12.72,
+      "t_ci95_pct": [
+        -13.93,
+        -11.5
+      ],
+      "mde95_pct": 1.22,
+      "cv_pct": {
+        "a": 0.33,
+        "b": 0.77
+      },
+      "position_bias_warning": false,
+      "a_samples": [
+        56.99,
+        56.94,
+        57.13,
+        56.72,
+        56.63,
+        56.99
+      ],
+      "b_samples": [
+        49.5,
+        49.14,
+        49.64,
+        49.75,
+        49.63,
+        50.31
+      ],
+      "power_caveat": "hwmon3 power1_average is PPT (total APU socket package power, filtered to gpu_busy>=50%)",
+      "med_a_tok_s": 56.96,
+      "med_b_tok_s": 49.64,
+      "wall_med_a_s": 10.91,
+      "wall_med_b_s": 12.57,
+      "max_majflt": {
+        "a": 0,
+        "b": 1
+      },
+      "max_vmswap_kb": {
+        "a": 0,
+        "b": 0
+      },
+      "active_ppt_w": {
+        "a": 129.7,
+        "b": 110.79
+      },
+      "ms_per_tok": {
+        "a": 17.55,
+        "b": 20.15
+      },
+      "pct_read_stream": {
+        "a": 69.9,
+        "b": 60.9
+      },
+      "pct_vk_cpy": {
+        "a": 79.3,
+        "b": 69.1
+      },
+      "j_per_tok": {
+        "a": 2.277,
+        "b": 2.232
+      }
+    },
+    {
+      "label": "qwen36-35b_vk_vs_rocm_q8_0_pp512",
+      "model": "qwen36-35b",
+      "phase": "pp512",
+      "kv_type": "q8_0",
+      "arm_a": "vk_coopmat_on (lm=none)",
+      "arm_b": "rocm_default (lm=none)",
+      "stats_summary": "+45.43% +/- 1.09% (95% t-CI [+44.33%, +46.52%], wins 6/6, MDE95=1.09%, p_perm=0.031) -> STAT_WIN",
+      "stat_verdict": "STAT_WIN",
+      "mean_delta_pct": 45.43,
+      "t_ci95_pct": [
+        44.33,
+        46.52
+      ],
+      "mde95_pct": 1.09,
+      "cv_pct": {
+        "a": 0.61,
+        "b": 0.38
+      },
+      "position_bias_warning": false,
+      "a_samples": [
+        1122.41,
+        1110.43,
+        1113.17,
+        1128.99,
+        1115.75,
+        1120.52
+      ],
+      "b_samples": [
+        1625.37,
+        1636.5,
+        1619.82,
+        1629.63,
+        1620.85,
+        1627.49
+      ],
+      "power_caveat": "hwmon3 power1_average is PPT (total APU socket package power, filtered to gpu_busy>=50%)",
+      "med_a_tok_s": 1118.14,
+      "med_b_tok_s": 1626.43,
+      "wall_med_a_s": 5.49,
+      "wall_med_b_s": 6.83,
+      "max_majflt": {
+        "a": 0,
+        "b": 2
+      },
+      "max_vmswap_kb": {
+        "a": 0,
+        "b": 0
+      },
+      "active_ppt_w": {
+        "a": 95.04,
+        "b": 77.42
+      },
+      "ttft_ms": {
+        "a": 457.9,
+        "b": 314.8
+      }
+    },
+    {
+      "label": "qwen36-35b_vk_vs_rocm_q8_0_d4096",
+      "model": "qwen36-35b",
+      "phase": "tg128@d4096",
+      "kv_type": "q8_0",
+      "arm_a": "vk_coopmat_on (lm=none)",
+      "arm_b": "rocm_default (lm=none)",
+      "stats_summary": "-12.55% +/- 0.64% (95% t-CI [-13.19%, -11.91%], wins 0/6, MDE95=0.64%, p_perm=0.031) -> STAT_REGRESSION",
+      "stat_verdict": "STAT_REGRESSION",
+      "mean_delta_pct": -12.55,
+      "t_ci95_pct": [
+        -13.19,
+        -11.91
+      ],
+      "mde95_pct": 0.64,
+      "cv_pct": {
+        "a": 0.5,
+        "b": 0.69
+      },
+      "position_bias_warning": false,
+      "a_samples": [
+        56.9,
+        57.24,
+        57.09,
+        57.13,
+        56.51,
+        57.3
+      ],
+      "b_samples": [
+        49.74,
+        50.3,
+        49.52,
+        49.55,
+        49.85,
+        50.27
+      ],
+      "power_caveat": "hwmon3 power1_average is PPT (total APU socket package power, filtered to gpu_busy>=50%)",
+      "med_a_tok_s": 57.11,
+      "med_b_tok_s": 49.8,
+      "wall_med_a_s": 10.76,
+      "wall_med_b_s": 12.55,
+      "max_majflt": {
+        "a": 0,
+        "b": 2
+      },
+      "max_vmswap_kb": {
+        "a": 0,
+        "b": 0
+      },
+      "active_ppt_w": {
+        "a": 130.13,
+        "b": 110.41
+      },
+      "ms_per_tok": {
+        "a": 17.51,
+        "b": 20.08
+      },
+      "pct_read_stream": {
+        "a": 70.1,
+        "b": 61.1
+      },
+      "pct_vk_cpy": {
+        "a": 79.5,
+        "b": 69.3
+      },
+      "j_per_tok": {
+        "a": 2.279,
+        "b": 2.217
+      }
+    },
+    {
+      "label": "gemma4-26b_vk_coopmat_pp512",
+      "model": "gemma4-26b",
+      "phase": "pp512",
+      "kv_type": "f16",
+      "arm_a": "vk_coopmat_on (lm=none)",
+      "arm_b": "vk_coopmat_off (lm=none)",
+      "stats_summary": "+1.01% +/- 1.89% (95% t-CI [-0.88%, +2.90%], wins 5/6, MDE95=1.89%, p_perm=0.156) -> DRIFT_CONTAMINATED",
+      "stat_verdict": "DRIFT_CONTAMINATED",
+      "mean_delta_pct": 1.01,
+      "t_ci95_pct": [
+        -0.88,
+        2.9
+      ],
+      "mde95_pct": 1.89,
+      "cv_pct": {
+        "a": 1.16,
+        "b": 0.38
+      },
+      "position_bias_warning": false,
+      "a_samples": [
+        1445.24,
+        1446.23,
+        1448.15,
+        1424.0,
+        1405.76,
+        1438.84
+      ],
+      "b_samples": [
+        1450.19,
+        1439.51,
+        1452.9,
+        1452.7,
+        1453.09,
+        1445.43
+      ],
+      "power_caveat": "hwmon3 power1_average is PPT (total APU socket package power, filtered to gpu_busy>=50%)",
+      "med_a_tok_s": 1442.04,
+      "med_b_tok_s": 1451.44,
+      "wall_med_a_s": 2.44,
+      "wall_med_b_s": 2.45,
+      "max_majflt": {
+        "a": 0,
+        "b": 0
+      },
+      "max_vmswap_kb": {
+        "a": 0,
+        "b": 0
+      },
+      "active_ppt_w": {
+        "a": 91.88,
+        "b": 92.37
+      },
+      "ttft_ms": {
+        "a": 355.1,
+        "b": 352.8
+      }
+    },
+    {
+      "label": "gemma4-26b_vk_coopmat_tg128",
+      "model": "gemma4-26b",
+      "phase": "tg128",
+      "kv_type": "f16",
+      "arm_a": "vk_coopmat_on (lm=none)",
+      "arm_b": "vk_coopmat_off (lm=none)",
+      "stats_summary": "-0.19% +/- 0.52% (95% t-CI [-0.71%, +0.33%], wins 2/6, MDE95=0.52%, p_perm=0.344) -> NEUTRAL_OR_UNDERPOWERED",
+      "stat_verdict": "NEUTRAL_OR_UNDERPOWERED",
+      "mean_delta_pct": -0.19,
+      "t_ci95_pct": [
+        -0.71,
+        0.33
+      ],
+      "mde95_pct": 0.52,
+      "cv_pct": {
+        "a": 0.24,
+        "b": 0.27
+      },
+      "position_bias_warning": false,
+      "a_samples": [
+        77.26,
+        77.21,
+        77.24,
+        76.84,
+        76.92,
+        77.21
+      ],
+      "b_samples": [
+        76.64,
+        77.06,
+        76.88,
+        77.11,
+        77.24,
+        76.87
+      ],
+      "power_caveat": "hwmon3 power1_average is PPT (total APU socket package power, filtered to gpu_busy>=50%)",
+      "med_a_tok_s": 77.21,
+      "med_b_tok_s": 76.97,
+      "wall_med_a_s": 3.34,
+      "wall_med_b_s": 3.34,
+      "max_majflt": {
+        "a": 0,
+        "b": 0
+      },
+      "max_vmswap_kb": {
+        "a": 0,
+        "b": 0
+      },
+      "active_ppt_w": {
+        "a": 81.68,
+        "b": 79.8
+      },
+      "ms_per_tok": {
+        "a": 12.95,
+        "b": 12.99
+      },
+      "pct_read_stream": {
+        "a": 71.2,
+        "b": 71.0
+      },
+      "pct_vk_cpy": {
+        "a": 81.6,
+        "b": 81.4
+      },
+      "j_per_tok": {
+        "a": 1.058,
+        "b": 1.037
+      }
+    },
+    {
+      "label": "gemma4-26b_rocm_blt_pp512",
+      "model": "gemma4-26b",
+      "phase": "pp512",
+      "kv_type": "f16",
+      "arm_a": "rocm_default (lm=none)",
+      "arm_b": "rocm_hipblaslt (lm=none)",
+      "stats_summary": "-0.01% +/- 1.31% (95% t-CI [-1.32%, +1.31%], wins 4/6, MDE95=1.31%, p_perm=1.000) -> NEUTRAL_OR_UNDERPOWERED",
+      "stat_verdict": "NEUTRAL_OR_UNDERPOWERED",
+      "mean_delta_pct": -0.01,
+      "t_ci95_pct": [
+        -1.32,
+        1.31
+      ],
+      "mde95_pct": 1.31,
+      "cv_pct": {
+        "a": 0.87,
+        "b": 0.74
+      },
+      "position_bias_warning": false,
+      "a_samples": [
+        1726.68,
+        1731.37,
+        1727.61,
+        1727.07,
+        1730.77,
+        1692.39
+      ],
+      "b_samples": [
+        1730.67,
+        1732.44,
+        1719.94,
+        1727.66,
+        1697.81,
+        1725.95
+      ],
+      "power_caveat": "hwmon3 power1_average is PPT (total APU socket package power, filtered to gpu_busy>=50%)",
+      "med_a_tok_s": 1727.34,
+      "med_b_tok_s": 1726.8,
+      "wall_med_a_s": 2.64,
+      "wall_med_b_s": 2.64,
+      "max_majflt": {
+        "a": 0,
+        "b": 0
+      },
+      "max_vmswap_kb": {
+        "a": 0,
+        "b": 0
+      },
+      "active_ppt_w": {
+        "a": 77.76,
+        "b": 77.38
+      },
+      "ttft_ms": {
+        "a": 296.4,
+        "b": 296.5
+      }
+    },
+    {
+      "label": "gemma4-26b_rocm_blt_tg128",
+      "model": "gemma4-26b",
+      "phase": "tg128",
+      "kv_type": "f16",
+      "arm_a": "rocm_default (lm=none)",
+      "arm_b": "rocm_hipblaslt (lm=none)",
+      "stats_summary": "-0.05% +/- 0.08% (95% t-CI [-0.13%, +0.03%], wins 1/6, MDE95=0.08%, p_perm=0.188) -> NEUTRAL_OR_UNDERPOWERED",
+      "stat_verdict": "NEUTRAL_OR_UNDERPOWERED",
+      "mean_delta_pct": -0.05,
+      "t_ci95_pct": [
+        -0.13,
+        0.03
+      ],
+      "mde95_pct": 0.08,
+      "cv_pct": {
+        "a": 0.06,
+        "b": 0.08
+      },
+      "position_bias_warning": false,
+      "a_samples": [
+        68.36,
+        68.42,
+        68.48,
+        68.46,
+        68.42,
+        68.45
+      ],
+      "b_samples": [
+        68.34,
+        68.47,
+        68.38,
+        68.44,
+        68.34,
+        68.41
+      ],
+      "power_caveat": "hwmon3 power1_average is PPT (total APU socket package power, filtered to gpu_busy>=50%)",
+      "med_a_tok_s": 68.44,
+      "med_b_tok_s": 68.4,
+      "wall_med_a_s": 3.97,
+      "wall_med_b_s": 3.98,
+      "max_majflt": {
+        "a": 0,
+        "b": 0
+      },
+      "max_vmswap_kb": {
+        "a": 0,
+        "b": 0
+      },
+      "active_ppt_w": {
+        "a": 74.23,
+        "b": 75.58
+      },
+      "ms_per_tok": {
+        "a": 14.61,
+        "b": 14.62
+      },
+      "pct_read_stream": {
+        "a": 63.1,
+        "b": 63.1
+      },
+      "pct_vk_cpy": {
+        "a": 72.4,
+        "b": 72.3
+      },
+      "j_per_tok": {
+        "a": 1.085,
+        "b": 1.105
+      }
+    },
+    {
+      "label": "qwen38-27b_rocm_blt_pp512",
+      "model": "qwen38-27b",
+      "phase": "pp512",
+      "kv_type": "f16",
+      "arm_a": "rocm_default (lm=none)",
+      "arm_b": "rocm_hipblaslt (lm=none)",
+      "stats_summary": "+0.50% +/- 0.90% (95% t-CI [-0.41%, +1.40%], wins 5/6, MDE95=0.90%, p_perm=0.156) -> NEUTRAL_OR_UNDERPOWERED",
+      "stat_verdict": "NEUTRAL_OR_UNDERPOWERED",
+      "mean_delta_pct": 0.5,
+      "t_ci95_pct": [
+        -0.41,
+        1.41
+      ],
+      "mde95_pct": 0.91,
+      "cv_pct": {
+        "a": 0.16,
+        "b": 0.61
+      },
+      "position_bias_warning": false,
+      "a_samples": [
+        416.2,
+        416.86,
+        417.1,
+        415.74,
+        417.53,
+        417.22
+      ],
+      "b_samples": [
+        421.07,
+        418.86,
+        420.58,
+        420.58,
+        417.77,
+        414.27
+      ],
+      "power_caveat": "hwmon3 power1_average is PPT (total APU socket package power, filtered to gpu_busy>=50%)",
+      "med_a_tok_s": 416.98,
+      "med_b_tok_s": 419.72,
+      "wall_med_a_s": 4.86,
+      "wall_med_b_s": 4.87,
+      "max_majflt": {
+        "a": 0,
+        "b": 0
+      },
+      "max_vmswap_kb": {
+        "a": 0,
+        "b": 0
+      },
+      "active_ppt_w": {
+        "a": 118.95,
+        "b": 118.25
+      },
+      "ttft_ms": {
+        "a": 1227.9,
+        "b": 1219.9
+      }
+    },
+    {
+      "label": "qwen38-27b_rocm_blt_tg128",
+      "model": "qwen38-27b",
+      "phase": "tg128",
+      "kv_type": "f16",
+      "arm_a": "rocm_default (lm=none)",
+      "arm_b": "rocm_hipblaslt (lm=none)",
+      "stats_summary": "+0.10% +/- 0.16% (95% t-CI [-0.05%, +0.26%], wins 5/6, MDE95=0.16%, p_perm=0.156) -> NEUTRAL_OR_UNDERPOWERED",
+      "stat_verdict": "NEUTRAL_OR_UNDERPOWERED",
+      "mean_delta_pct": 0.1,
+      "t_ci95_pct": [
+        -0.06,
+        0.26
+      ],
+      "mde95_pct": 0.16,
+      "cv_pct": {
+        "a": 0.16,
+        "b": 0.06
+      },
+      "position_bias_warning": false,
+      "a_samples": [
+        12.11,
+        12.15,
+        12.15,
+        12.14,
+        12.14,
+        12.16
+      ],
+      "b_samples": [
+        12.15,
+        12.16,
+        12.16,
+        12.16,
+        12.14,
+        12.16
+      ],
+      "power_caveat": "hwmon3 power1_average is PPT (total APU socket package power, filtered to gpu_busy>=50%)",
+      "med_a_tok_s": 12.15,
+      "med_b_tok_s": 12.16,
+      "wall_med_a_s": 12.98,
+      "wall_med_b_s": 12.98,
+      "max_majflt": {
+        "a": 0,
+        "b": 0
+      },
+      "max_vmswap_kb": {
+        "a": 0,
+        "b": 0
+      },
+      "active_ppt_w": {
+        "a": 114.01,
+        "b": 113.22
+      },
+      "ms_per_tok": {
+        "a": 82.34,
+        "b": 82.26
+      },
+      "pct_read_stream": {
+        "a": 85.2,
+        "b": 85.3
+      },
+      "pct_vk_cpy": {
+        "a": 96.7,
+        "b": 96.8
+      },
+      "j_per_tok": {
+        "a": 9.387,
+        "b": 9.313
+      }
+    },
+    {
+      "label": "qwen36-35b_vk_lm_pp512",
+      "model": "qwen36-35b",
+      "phase": "pp512",
+      "kv_type": "q8_0",
+      "arm_a": "vk_coopmat_on (lm=none)",
+      "arm_b": "vk_coopmat_on (lm=mmap)",
+      "stats_summary": "+0.50% +/- 1.60% (95% t-CI [-1.11%, +2.10%], wins 3/6, MDE95=1.60%, p_perm=0.469) -> NEUTRAL_OR_UNDERPOWERED",
+      "stat_verdict": "NEUTRAL_OR_UNDERPOWERED",
+      "mean_delta_pct": 0.5,
+      "t_ci95_pct": [
+        -1.11,
+        2.1
+      ],
+      "mde95_pct": 1.6,
+      "cv_pct": {
+        "a": 1.06,
+        "b": 0.6
+      },
+      "position_bias_warning": false,
+      "a_samples": [
+        1113.32,
+        1112.29,
+        1121.42,
+        1088.98,
+        1119.08,
+        1105.22
+      ],
+      "b_samples": [
+        1111.01,
+        1116.59,
+        1104.3,
+        1120.09,
+        1117.94,
+        1122.54
+      ],
+      "power_caveat": "hwmon3 power1_average is PPT (total APU socket package power, filtered to gpu_busy>=50%)",
+      "med_a_tok_s": 1112.81,
+      "med_b_tok_s": 1117.27,
+      "wall_med_a_s": 3.35,
+      "wall_med_b_s": 4.37,
+      "max_majflt": {
+        "a": 98,
+        "b": 6
+      },
+      "max_vmswap_kb": {
+        "a": 0,
+        "b": 0
+      },
+      "active_ppt_w": {
+        "a": 95.66,
+        "b": 99.25
+      },
+      "ttft_ms": {
+        "a": 460.1,
+        "b": 458.3
+      }
+    },
+    {
+      "label": "qwen36-35b_vk_lm_tg128",
+      "model": "qwen36-35b",
+      "phase": "tg128",
+      "kv_type": "q8_0",
+      "arm_a": "vk_coopmat_on (lm=none)",
+      "arm_b": "vk_coopmat_on (lm=mmap)",
+      "stats_summary": "-0.22% +/- 0.40% (95% t-CI [-0.61%, +0.18%], wins 2/6, MDE95=0.40%, p_perm=0.250) -> NEUTRAL_OR_UNDERPOWERED",
+      "stat_verdict": "NEUTRAL_OR_UNDERPOWERED",
+      "mean_delta_pct": -0.21,
+      "t_ci95_pct": [
+        -0.61,
+        0.18
+      ],
+      "mde95_pct": 0.4,
+      "cv_pct": {
+        "a": 0.18,
+        "b": 0.3
+      },
+      "position_bias_warning": false,
+      "a_samples": [
+        58.67,
+        58.77,
+        58.81,
+        58.58,
+        58.79,
+        58.58
+      ],
+      "b_samples": [
+        58.78,
+        58.29,
+        58.55,
+        58.47,
+        58.67,
+        58.67
+      ],
+      "power_caveat": "hwmon3 power1_average is PPT (total APU socket package power, filtered to gpu_busy>=50%)",
+      "med_a_tok_s": 58.72,
+      "med_b_tok_s": 58.61,
+      "wall_med_a_s": 4.65,
+      "wall_med_b_s": 5.67,
+      "max_majflt": {
+        "a": 0,
+        "b": 0
+      },
+      "max_vmswap_kb": {
+        "a": 0,
+        "b": 0
+      },
+      "active_ppt_w": {
+        "a": 82.27,
+        "b": 82.94
+      },
+      "ms_per_tok": {
+        "a": 17.03,
+        "b": 17.06
+      },
+      "pct_read_stream": {
+        "a": 72.1,
+        "b": 71.9
+      },
+      "pct_vk_cpy": {
+        "a": 81.7,
+        "b": 81.6
+      },
+      "j_per_tok": {
+        "a": 1.401,
+        "b": 1.415
+      }
+    },
+    {
+      "label": "qwen36-35b_rocm_lm_pp512",
+      "model": "qwen36-35b",
+      "phase": "pp512",
+      "kv_type": "q8_0",
+      "arm_a": "rocm_default (lm=none)",
+      "arm_b": "rocm_default (lm=mmap)",
+      "stats_summary": "-1.13% +/- 1.94% (95% t-CI [-3.07%, +0.81%], wins 0/6, MDE95=1.94%, p_perm=0.031) -> DRIFT_CONTAMINATED",
+      "stat_verdict": "DRIFT_CONTAMINATED",
+      "mean_delta_pct": -1.13,
+      "t_ci95_pct": [
+        -3.07,
+        0.81
+      ],
+      "mde95_pct": 1.94,
+      "cv_pct": {
+        "a": 1.2,
+        "b": 2.97
+      },
+      "position_bias_warning": false,
+      "a_samples": [
+        1590.67,
+        1638.68,
+        1632.73,
+        1631.73,
+        1642.54,
+        1641.66
+      ],
+      "b_samples": [
+        1514.89,
+        1628.35,
+        1621.69,
+        1627.82,
+        1640.57,
+        1635.77
+      ],
+      "power_caveat": "hwmon3 power1_average is PPT (total APU socket package power, filtered to gpu_busy>=50%)",
+      "med_a_tok_s": 1635.7,
+      "med_b_tok_s": 1628.09,
+      "wall_med_a_s": 3.81,
+      "wall_med_b_s": 3.36,
+      "max_majflt": {
+        "a": 16799,
+        "b": 99
+      },
+      "max_vmswap_kb": {
+        "a": 79224,
+        "b": 0
+      },
+      "active_ppt_w": {
+        "a": 79.58,
+        "b": 79.02
+      },
+      "ttft_ms": {
+        "a": 313.0,
+        "b": 314.5
+      }
+    },
+    {
+      "label": "qwen36-35b_rocm_lm_tg128",
+      "model": "qwen36-35b",
+      "phase": "tg128",
+      "kv_type": "q8_0",
+      "arm_a": "rocm_default (lm=none)",
+      "arm_b": "rocm_default (lm=mmap)",
+      "stats_summary": "-0.01% +/- 0.16% (95% t-CI [-0.17%, +0.14%], wins 4/6, MDE95=0.16%, p_perm=0.875) -> NEUTRAL_OR_UNDERPOWERED",
+      "stat_verdict": "NEUTRAL_OR_UNDERPOWERED",
+      "mean_delta_pct": -0.01,
+      "t_ci95_pct": [
+        -0.17,
+        0.14
+      ],
+      "mde95_pct": 0.15,
+      "cv_pct": {
+        "a": 0.08,
+        "b": 0.08
+      },
+      "position_bias_warning": false,
+      "a_samples": [
+        51.13,
+        51.12,
+        51.12,
+        51.19,
+        51.21,
+        51.17
+      ],
+      "b_samples": [
+        51.17,
+        51.13,
+        51.2,
+        51.12,
+        51.1,
+        51.18
+      ],
+      "power_caveat": "hwmon3 power1_average is PPT (total APU socket package power, filtered to gpu_busy>=50%)",
+      "med_a_tok_s": 51.15,
+      "med_b_tok_s": 51.15,
+      "wall_med_a_s": 5.7,
+      "wall_med_b_s": 5.42,
+      "max_majflt": {
+        "a": 2,
+        "b": 0
+      },
+      "max_vmswap_kb": {
+        "a": 0,
+        "b": 0
+      },
+      "active_ppt_w": {
+        "a": 78.92,
+        "b": 79.17
+      },
+      "ms_per_tok": {
+        "a": 19.55,
+        "b": 19.55
+      },
+      "pct_read_stream": {
+        "a": 62.8,
+        "b": 62.8
+      },
+      "pct_vk_cpy": {
+        "a": 71.2,
+        "b": 71.2
+      },
+      "j_per_tok": {
+        "a": 1.543,
+        "b": 1.548
+      }
+    }
+  ]
+}

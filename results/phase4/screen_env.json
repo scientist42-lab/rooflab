@@ -1,0 +1,152 @@
+{
+  "env_screen": {
+    "qwen36_35b": {
+      "stock": {
+        "vm_swap_kb": 96752,
+        "pp3_ts": 123.118,
+        "pp3_ms": 24.368,
+        "pp512_ts": 1571.372,
+        "tg128_ts": 57.833,
+        "tg128_ms_tok": 17.291
+      },
+      "max_nodes_10k": {
+        "vm_swap_kb": 0,
+        "pp3_ts": 125.735,
+        "pp3_ms": 23.86,
+        "pp512_ts": 1585.113,
+        "tg128_ts": 57.842,
+        "tg128_ms_tok": 17.288
+      },
+      "force_mmvq": {
+        "vm_swap_kb": 0,
+        "pp3_ts": 123.818,
+        "pp3_ms": 24.23,
+        "pp512_ts": 1592.393,
+        "tg128_ts": 56.913,
+        "tg128_ms_tok": 17.571
+      },
+      "disable_mmvq": {
+        "vm_swap_kb": 0,
+        "pp3_ts": 127.614,
+        "pp3_ms": 23.51,
+        "pp512_ts": 1595.041,
+        "tg128_ts": 59.116,
+        "tg128_ms_tok": 16.916
+      },
+      "nodes10k_force_mmvq": {
+        "vm_swap_kb": 0,
+        "pp3_ts": 123.348,
+        "pp3_ms": 24.328,
+        "pp512_ts": 1585.807,
+        "tg128_ts": 56.551,
+        "tg128_ms_tok": 17.683
+      }
+    },
+    "gemma4_26b": {
+      "stock": {
+        "vm_swap_kb": 0,
+        "pp4_ts": 183.045,
+        "pp4_ms": 21.857,
+        "pp512_ts": 2103.86,
+        "tg128_ts": 75.202,
+        "tg128_ms_tok": 13.298
+      },
+      "max_nodes_10k": {
+        "vm_swap_kb": 0,
+        "pp4_ts": 185.08,
+        "pp4_ms": 21.614,
+        "pp512_ts": 2093.231,
+        "tg128_ts": 74.189,
+        "tg128_ms_tok": 13.479
+      },
+      "force_mmvq": {
+        "vm_swap_kb": 0,
+        "pp4_ts": 186.092,
+        "pp4_ms": 21.499,
+        "pp512_ts": 2090.424,
+        "tg128_ts": 75.749,
+        "tg128_ms_tok": 13.201
+      },
+      "disable_mmvq": {
+        "vm_swap_kb": 0,
+        "pp4_ts": 175.586,
+        "pp4_ms": 22.781,
+        "pp512_ts": 2093.958,
+        "tg128_ts": 76.147,
+        "tg128_ms_tok": 13.132
+      },
+      "nodes10k_force_mmvq": {
+        "vm_swap_kb": 0,
+        "pp4_ts": 184.534,
+        "pp4_ms": 21.681,
+        "pp512_ts": 2089.803,
+        "tg128_ts": 74.865,
+        "tg128_ms_tok": 13.357
+      }
+    },
+    "qwen38_27b": {
+      "stock": {
+        "vm_swap_kb": 0,
+        "pp7_ts": 75.213,
+        "pp7_ms": 93.069,
+        "pp512_ts": 445.938,
+        "tg128_ts": 12.274,
+        "tg128_ms_tok": 81.47
+      },
+      "max_nodes_10k": {
+        "vm_swap_kb": 0,
+        "pp7_ts": 74.859,
+        "pp7_ms": 93.51,
+        "pp512_ts": 446.26,
+        "tg128_ts": 12.321,
+        "tg128_ms_tok": 81.16
+      },
+      "force_mmvq": {
+        "vm_swap_kb": 0,
+        "pp7_ts": 74.767,
+        "pp7_ms": 93.633,
+        "pp512_ts": 435.454,
+        "tg128_ts": 12.247,
+        "tg128_ms_tok": 81.652
+      },
+      "disable_mmvq": {
+        "vm_swap_kb": 0,
+        "pp7_ts": 52.378,
+        "pp7_ms": 133.672,
+        "pp512_ts": 434.364,
+        "tg128_ts": 12.069,
+        "tg128_ms_tok": 82.86
+      },
+      "nodes10k_force_mmvq": {
+        "vm_swap_kb": 0,
+        "pp7_ts": 75.851,
+        "pp7_ms": 92.286,
+        "pp512_ts": 441.647,
+        "tg128_ts": 12.343,
+        "tg128_ms_tok": 81.02
+      }
+    }
+  },
+  "vk_perf_logger": {
+    "q36_stock": "perf_logger_q36_stock.txt",
+    "q36_nodes10k": "perf_logger_q36_nodes10k.txt",
+    "q38_pp4": "perf_logger_q38_pp4.txt",
+    "q38_pp7": "perf_logger_q38_pp7.txt"
+  },
+  "rocm_graph_debug": {
+    "gemma4_26b": {
+      "log_file": "rocm_graph_debug_gemma4_26b.txt",
+      "unique_lines": [
+        "ggml_cuda_init: found 1 ROCm devices (Total VRAM: 126976 MiB):",
+        "  Device 0: AMD Radeon 8060S Graphics, gfx1151 (0x1151), VMM: no, Wave Size: 32, VRAM: 126976 MiB"
+      ]
+    },
+    "qwen36_35b": {
+      "log_file": "rocm_graph_debug_qwen36_35b.txt",
+      "unique_lines": [
+        "ggml_cuda_init: found 1 ROCm devices (Total VRAM: 126976 MiB):",
+        "  Device 0: AMD Radeon 8060S Graphics, gfx1151 (0x1151), VMM: no, Wave Size: 32, VRAM: 126976 MiB"
+      ]
+    }
+  }
+}

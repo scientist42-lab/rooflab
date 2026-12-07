@@ -1,0 +1,72 @@
+{
+  "schema_version": "1.0.0",
+  "timestamp_utc": "2026-12-06T18:41:07Z",
+  "url": "http://127.0.0.1:18099/v1",
+  "model": "<models_dir>/qwen3.8-27b/Qwen3.8-27B-UD-Q4_K_XL.gguf",
+  "cache_mode": "cold",
+  "prefix_cache_contaminated": false,
+  "vm_swap_kb": 0,
+  "void": false,
+  "diagnostics": [],
+  "max_tokens": 128,
+  "rounds": 3,
+  "warmup": 1,
+  "memory": {
+    "poller_source": "amd_sysfs",
+    "samples": 1515,
+    "peak_vram_mib": 16277.78,
+    "min_free_vram_mib": 105774.68,
+    "peak_gtt_mib": 6639.19,
+    "vm_swap_kb": 0
+  },
+  "roofline_verdict": {
+    "verdict": "MEMORY_BW_BOUND",
+    "reason": "Aggregate throughput scaled 3.17x from C=1 to C=4: weight reads amortize cleanly across streams.",
+    "scaling_ratio": 3.165,
+    "itl_p95_to_p50": 1.015,
+    "ttft_ratio": 3.89,
+    "min_free_vram_mib": 105774.68
+  },
+  "levels": [
+    {
+      "concurrency": 1,
+      "requests_total": 3,
+      "requests_ok": 3,
+      "requests_failed": 0,
+      "level_wall_s": 32.4533,
+      "total_output_tokens": 384,
+      "ttft_p50_ms": 355.23,
+      "ttft_p95_ms": 366.29,
+      "itl_p50_ms": 82.3,
+      "itl_p95_ms": 83.55,
+      "per_stream_decode_tps": 12.14,
+      "aggregate_tps": 11.83,
+      "scaling_vs_c1": 1.0,
+      "itl_p99_ms": 85.25,
+      "step_cycle_p50_ms": 82.3,
+      "step_cycle_p95_ms": 83.55,
+      "speculative_burst_detected": false,
+      "server_predicted_ms_per_tok": 82.369
+    },
+    {
+      "concurrency": 4,
+      "requests_total": 12,
+      "requests_ok": 12,
+      "requests_failed": 0,
+      "level_wall_s": 41.0242,
+      "total_output_tokens": 1536,
+      "ttft_p50_ms": 1170.32,
+      "ttft_p95_ms": 1381.9,
+      "itl_p50_ms": 98.0,
+      "itl_p95_ms": 99.94,
+      "per_stream_decode_tps": 10.19,
+      "aggregate_tps": 37.44,
+      "scaling_vs_c1": 3.165,
+      "itl_p99_ms": 102.82,
+      "step_cycle_p50_ms": 98.0,
+      "step_cycle_p95_ms": 99.94,
+      "speculative_burst_detected": false,
+      "server_predicted_ms_per_tok": 98.179
+    }
+  ]
+}

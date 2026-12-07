@@ -1,0 +1,84 @@
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 45bfe52..572097f 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -1,5 +1,17 @@
+ #include "ggml-vulkan-common.h"
+ 
++static bool ggml_vk_env_bool(const char * name, bool default_val = false) {
++    const char * val = getenv(name);
++    if (val == nullptr || val[0] == '\0') {
++        return default_val;
++    }
++    if (strcmp(val, "0") == 0 || strcmp(val, "false") == 0 || strcmp(val, "FALSE") == 0 ||
++        strcmp(val, "no") == 0 || strcmp(val, "NO") == 0 || strcmp(val, "off") == 0 || strcmp(val, "OFF") == 0) {
++        return false;
++    }
++    return true;
++}
++
+ static vk_device_architecture get_device_architecture(const vk::PhysicalDevice& device) {
+     vk::PhysicalDeviceProperties props = device.getProperties();
+ 
+@@ -4465,7 +4477,7 @@ vk_device ggml_vk_get_device(size_t idx) {
+                 device->subgroup_size_control = true;
+ #if defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
+             } else if (strcmp("VK_KHR_cooperative_matrix", properties.extensionName) == 0 &&
+-                       !getenv("GGML_VK_DISABLE_COOPMAT")) {
++                       !ggml_vk_env_bool("GGML_VK_DISABLE_COOPMAT", false)) {
+                 device->coopmat_support = true;
+                 device->coopmat_m = 0;
+                 device->coopmat_n = 0;
+@@ -4473,15 +4485,15 @@ vk_device ggml_vk_get_device(size_t idx) {
+ #endif
+ #if defined(GGML_VULKAN_COOPMAT2_GLSLC_SUPPORT)
+             } else if (strcmp("VK_NV_cooperative_matrix2", properties.extensionName) == 0 &&
+-                       !getenv("GGML_VK_DISABLE_COOPMAT2")) {
++                       !ggml_vk_env_bool("GGML_VK_DISABLE_COOPMAT2", false)) {
+                 coopmat2_support = true;
+ #endif
+             } else if (strcmp(VK_NV_COOPERATIVE_MATRIX_DECODE_VECTOR_EXTENSION_NAME, properties.extensionName) == 0 &&
+-                       !getenv("GGML_VK_DISABLE_COOPMAT2_DECODE_VECTOR")) {
++                       !ggml_vk_env_bool("GGML_VK_DISABLE_COOPMAT2_DECODE_VECTOR", false)) {
+                 coopmat2_decode_vector_support = true;
+ #if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
+             } else if (strcmp("VK_KHR_shader_integer_dot_product", properties.extensionName) == 0 &&
+-                       !getenv("GGML_VK_DISABLE_INTEGER_DOT_PRODUCT")) {
++                       !ggml_vk_env_bool("GGML_VK_DISABLE_INTEGER_DOT_PRODUCT", false)) {
+                 device->integer_dot_product = true;
+ #endif
+ #if defined(GGML_VULKAN_BFLOAT16_GLSLC_SUPPORT)
+@@ -4695,7 +4707,7 @@ vk_device ggml_vk_get_device(size_t idx) {
+ 
+         // Try to find a non-graphics compute queue and transfer-focused queues
+         // Allow overriding avoiding the graphics queue because it can increase performance on RADV
+-        const bool allow_graphics_queue = (getenv("GGML_VK_ALLOW_GRAPHICS_QUEUE") != nullptr);
++        const bool allow_graphics_queue = ggml_vk_env_bool("GGML_VK_ALLOW_GRAPHICS_QUEUE", false);
+         const vk::QueueFlagBits graphics_flag = allow_graphics_queue ? (vk::QueueFlagBits)0 : vk::QueueFlagBits::eGraphics;
+         const uint32_t compute_queue_family_index = ggml_vk_find_queue_family_index(queue_family_props, vk::QueueFlagBits::eCompute, graphics_flag, -1, 1);
+         const uint32_t transfer_queue_family_index = ggml_vk_find_queue_family_index(queue_family_props, vk::QueueFlagBits::eTransfer, vk::QueueFlagBits::eCompute | graphics_flag, compute_queue_family_index, 1);
+@@ -5402,20 +5414,20 @@ static void ggml_vk_print_gpu_info(size_t idx) {
+             fp16_compute = true;
+ #if defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
+        } else if (strcmp("VK_KHR_cooperative_matrix", properties.extensionName) == 0 &&
+-                   !getenv("GGML_VK_DISABLE_COOPMAT")) {
++                   !ggml_vk_env_bool("GGML_VK_DISABLE_COOPMAT", false)) {
+             coopmat_support = true;
+ #endif
+ #if defined(GGML_VULKAN_COOPMAT2_GLSLC_SUPPORT)
+         } else if (strcmp("VK_NV_cooperative_matrix2", properties.extensionName) == 0 &&
+-                   !getenv("GGML_VK_DISABLE_COOPMAT2")) {
++                   !ggml_vk_env_bool("GGML_VK_DISABLE_COOPMAT2", false)) {
+             coopmat2_support = true;
+ #endif
+         } else if (strcmp(VK_NV_COOPERATIVE_MATRIX_DECODE_VECTOR_EXTENSION_NAME, properties.extensionName) == 0 &&
+-                   !getenv("GGML_VK_DISABLE_COOPMAT2_DECODE_VECTOR")) {
++                   !ggml_vk_env_bool("GGML_VK_DISABLE_COOPMAT2_DECODE_VECTOR", false)) {
+             coopmat2_decode_vector_support = true;
+ #if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
+         } else if (strcmp("VK_KHR_shader_integer_dot_product", properties.extensionName) == 0 &&
+-                    !getenv("GGML_VK_DISABLE_INTEGER_DOT_PRODUCT")) {
++                    !ggml_vk_env_bool("GGML_VK_DISABLE_INTEGER_DOT_PRODUCT", false)) {
+             integer_dot_product = true;
+ #endif
+ #if defined(GGML_VULKAN_BFLOAT16_GLSLC_SUPPORT)

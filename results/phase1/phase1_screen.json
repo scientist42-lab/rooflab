@@ -1,0 +1,220 @@
+[
+  {
+    "model": "gemma4-26b",
+    "arm": "vk_coopmat_on",
+    "metrics": {
+      "pp512": 1446.906706,
+      "tg128": 76.836913
+    },
+    "wall_s": 9.551,
+    "max_vmswap_kb": 0,
+    "mean_ppt_w": 64.51,
+    "mean_sclk_mhz": 2888.4,
+    "max_temp_c": 80.0
+  },
+  {
+    "model": "gemma4-26b",
+    "arm": "vk_coopmat_off",
+    "metrics": {
+      "pp512": 1416.744467,
+      "tg128": 77.001227
+    },
+    "wall_s": 6.064,
+    "max_vmswap_kb": 0,
+    "mean_ppt_w": 85.32,
+    "mean_sclk_mhz": 2864.3,
+    "max_temp_c": 83.0
+  },
+  {
+    "model": "gemma4-26b",
+    "arm": "rocm_default",
+    "metrics": {
+      "pp512": 1697.375276,
+      "tg128": 66.973694
+    },
+    "wall_s": 7.311,
+    "max_vmswap_kb": 0,
+    "mean_ppt_w": 74.74,
+    "mean_sclk_mhz": 2898.0,
+    "max_temp_c": 77.0
+  },
+  {
+    "model": "gemma4-26b",
+    "arm": "rocm_hipblaslt",
+    "metrics": {
+      "pp512": 1708.699554,
+      "tg128": 58.358543
+    },
+    "wall_s": 7.62,
+    "max_vmswap_kb": 0,
+    "mean_ppt_w": 72.84,
+    "mean_sclk_mhz": 2897.6,
+    "max_temp_c": 79.0
+  },
+  {
+    "model": "gemma4-26b",
+    "arm": "rocm_no_graphs",
+    "metrics": {
+      "pp512": 1746.061847,
+      "tg128": 68.559745
+    },
+    "wall_s": 6.845,
+    "max_vmswap_kb": 0,
+    "mean_ppt_w": 71.98,
+    "mean_sclk_mhz": 2898.2,
+    "max_temp_c": 78.0
+  },
+  {
+    "model": "gemma4-26b",
+    "arm": "vk_coopmat_on_lm_none",
+    "metrics": {
+      "pp512": 1440.31805,
+      "tg128": 76.728498
+    },
+    "wall_s": 6.203,
+    "majflt": 2,
+    "max_vmswap_kb": 0
+  },
+  {
+    "model": "gemma4-26b",
+    "arm": "vk_coopmat_on_lm_mmap",
+    "metrics": {
+      "pp512": 1443.06974,
+      "tg128": 76.662858
+    },
+    "wall_s": 6.66,
+    "majflt": 0,
+    "max_vmswap_kb": 0
+  },
+  {
+    "model": "gemma4-26b",
+    "arm": "rocm_default_lm_none",
+    "metrics": {
+      "pp512": 1736.348326,
+      "tg128": 68.537655
+    },
+    "wall_s": 6.868,
+    "majflt": 0,
+    "max_vmswap_kb": 0
+  },
+  {
+    "model": "gemma4-26b",
+    "arm": "rocm_default_lm_mmap",
+    "metrics": {
+      "pp512": 1728.388909,
+      "tg128": 68.477277
+    },
+    "wall_s": 6.755,
+    "majflt": 1,
+    "max_vmswap_kb": 0
+  },
+  {
+    "model": "qwen38-27b",
+    "arm": "vk_coopmat_on",
+    "metrics": {
+      "pp512": 234.165158,
+      "tg128": 12.336284
+    },
+    "wall_s": 33.637,
+    "max_vmswap_kb": 0,
+    "mean_ppt_w": 96.01,
+    "mean_sclk_mhz": 2895.6,
+    "max_temp_c": 89.0
+  },
+  {
+    "model": "qwen38-27b",
+    "arm": "vk_coopmat_off",
+    "metrics": {
+      "pp512": 233.510435,
+      "tg128": 12.369527
+    },
+    "wall_s": 29.192,
+    "max_vmswap_kb": 0,
+    "mean_ppt_w": 109.65,
+    "mean_sclk_mhz": 2894.3,
+    "max_temp_c": 93.0
+  },
+  {
+    "model": "qwen38-27b",
+    "arm": "rocm_default",
+    "metrics": {
+      "pp512": 400.422633,
+      "tg128": 11.965682
+    },
+    "wall_s": 32.238,
+    "max_vmswap_kb": 0,
+    "mean_ppt_w": 103.56,
+    "mean_sclk_mhz": 2882.3,
+    "max_temp_c": 89.0
+  },
+  {
+    "model": "qwen38-27b",
+    "arm": "rocm_hipblaslt",
+    "metrics": {
+      "pp512": 418.514251,
+      "tg128": 12.036922
+    },
+    "wall_s": 27.635,
+    "max_vmswap_kb": 0,
+    "mean_ppt_w": 113.31,
+    "mean_sclk_mhz": 2897.0,
+    "max_temp_c": 87.0
+  },
+  {
+    "model": "qwen38-27b",
+    "arm": "rocm_no_graphs",
+    "metrics": {
+      "pp512": 419.514032,
+      "tg128": 12.0988
+    },
+    "wall_s": 27.999,
+    "max_vmswap_kb": 0,
+    "mean_ppt_w": 109.09,
+    "mean_sclk_mhz": 2896.2,
+    "max_temp_c": 89.0
+  },
+  {
+    "model": "qwen38-27b",
+    "arm": "vk_coopmat_on_lm_none",
+    "metrics": {
+      "pp512": 233.40231,
+      "tg128": 12.334835
+    },
+    "wall_s": 29.6,
+    "majflt": 27,
+    "max_vmswap_kb": 0
+  },
+  {
+    "model": "qwen38-27b",
+    "arm": "vk_coopmat_on_lm_mmap",
+    "metrics": {
+      "pp512": 233.579332,
+      "tg128": 12.309655
+    },
+    "wall_s": 30.248,
+    "majflt": 1,
+    "max_vmswap_kb": 0
+  },
+  {
+    "model": "qwen38-27b",
+    "arm": "rocm_default_lm_none",
+    "metrics": {
+      "pp512": 402.548999,
+      "tg128": 12.127619
+    },
+    "wall_s": 27.919,
+    "majflt": 0,
+    "max_vmswap_kb": 0
+  },
+  {
+    "model": "qwen38-27b",
+    "arm": "rocm_default_lm_mmap",
+    "metrics": {
+      "pp512": 416.394378,
+      "tg128": 12.145096
+    },
+    "wall_s": 27.187,
+    "majflt": 3,
+    "max_vmswap_kb": 0
+  }
+]

@@ -1,0 +1,2283 @@
+{
+  "cpu": "AMD RYZEN AI MAX+ 395 (Family 0x1A, Model 0x70, Zen 5)",
+  "gpu": "AMD Radeon 8060S Graphics (gfx1151, RDNA 3.5)",
+  "perf_event_paranoid": -1,
+  "steps_per_tier": 2000000,
+  "tiers": {
+    "L1D_16KiB": {
+      "grp_generic_a": [
+        {
+          "name": "CPU_CYCLES",
+          "type": 0,
+          "config_hex": "0x0",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 10151354,
+          "enabled_ns": 1980469,
+          "running_ns": 1980469,
+          "running_ratio": 1.0,
+          "dt_s": 0.002
+        },
+        {
+          "name": "INSTRUCTIONS",
+          "type": 0,
+          "config_hex": "0x1",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 10074602,
+          "enabled_ns": 1987850,
+          "running_ns": 1987850,
+          "running_ratio": 1.0,
+          "dt_s": 0.002
+        },
+        {
+          "name": "CACHE_REFERENCES",
+          "type": 0,
+          "config_hex": "0x2",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 13107,
+          "enabled_ns": 1991180,
+          "running_ns": 1991180,
+          "running_ratio": 1.0,
+          "dt_s": 0.002
+        },
+        {
+          "name": "CACHE_MISSES",
+          "type": 0,
+          "config_hex": "0x3",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 2136,
+          "enabled_ns": 1993490,
+          "running_ns": 1993490,
+          "running_ratio": 1.0,
+          "dt_s": 0.002
+        },
+        {
+          "name": "BRANCH_MISSES",
+          "type": 0,
+          "config_hex": "0x5",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 1162,
+          "enabled_ns": 1995450,
+          "running_ns": 1995450,
+          "running_ratio": 1.0,
+          "dt_s": 0.002
+        }
+      ],
+      "grp_zen5_a_tlb_l2": [
+        {
+          "name": "CPU_CYCLES",
+          "type": 0,
+          "config_hex": "0x0",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 10034468,
+          "enabled_ns": 1956928,
+          "running_ns": 1956928,
+          "running_ratio": 1.0,
+          "dt_s": 0.002
+        },
+        {
+          "name": "LS_DMND_FILLS_ANY",
+          "type": 4,
+          "config_hex": "0xff43",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 944,
+          "enabled_ns": 1959348,
+          "running_ns": 1959348,
+          "running_ratio": 1.0,
+          "dt_s": 0.002
+        },
+        {
+          "name": "LS_L1_DTLB_MISS_ALL",
+          "type": 4,
+          "config_hex": "0xff45",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 385,
+          "enabled_ns": 1961409,
+          "running_ns": 1961409,
+          "running_ratio": 1.0,
+          "dt_s": 0.002
+        },
+        {
+          "name": "LS_L1_DTLB_MISS_L2_MISS",
+          "type": 4,
+          "config_hex": "0xf045",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 4,
+          "enabled_ns": 1965269,
+          "running_ns": 1965269,
+          "running_ratio": 1.0,
+          "dt_s": 0.002
+        },
+        {
+          "name": "L2_CACHE_REQ_IC_DC_MISS",
+          "type": 4,
+          "config_hex": "0x964",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 415,
+          "enabled_ns": 1967559,
+          "running_ns": 1967559,
+          "running_ratio": 1.0,
+          "dt_s": 0.002
+        }
+      ],
+      "grp_zen5_b_fills": [
+        {
+          "name": "CPU_CYCLES",
+          "type": 0,
+          "config_hex": "0x0",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 10094719,
+          "enabled_ns": 2057250,
+          "running_ns": 2057250,
+          "running_ratio": 1.0,
+          "dt_s": 0.0021
+        },
+        {
+          "name": "LS_ANY_FILLS_L2",
+          "type": 4,
+          "config_hex": "0x144",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 805,
+          "enabled_ns": 2067330,
+          "running_ns": 2067330,
+          "running_ratio": 1.0,
+          "dt_s": 0.0021
+        },
+        {
+          "name": "LS_ANY_FILLS_L3_CCX",
+          "type": 4,
+          "config_hex": "0x244",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 993,
+          "enabled_ns": 2071180,
+          "running_ns": 2071180,
+          "running_ratio": 1.0,
+          "dt_s": 0.0021
+        },
+        {
+          "name": "LS_ANY_FILLS_DRAM_NEAR",
+          "type": 4,
+          "config_hex": "0x844",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 48,
+          "enabled_ns": 2073461,
+          "running_ns": 2073461,
+          "running_ratio": 1.0,
+          "dt_s": 0.0021
+        },
+        {
+          "name": "LS_ANY_FILLS_DRAM_ALL",
+          "type": 4,
+          "config_hex": "0x4844",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 53,
+          "enabled_ns": 2076311,
+          "running_ns": 2076311,
+          "running_ratio": 1.0,
+          "dt_s": 0.0021
+        }
+      ],
+      "grp_zen5_c_exec_dispatch": [
+        {
+          "name": "CPU_CYCLES",
+          "type": 0,
+          "config_hex": "0x0",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 10045955,
+          "enabled_ns": 1960239,
+          "running_ns": 1960239,
+          "running_ratio": 1.0,
+          "dt_s": 0.002
+        },
+        {
+          "name": "EX_RET_OPS",
+          "type": 4,
+          "config_hex": "0xc1",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 8058228,
+          "enabled_ns": 1963209,
+          "running_ns": 1963209,
+          "running_ratio": 1.0,
+          "dt_s": 0.002
+        },
+        {
+          "name": "STALLED_FE_SYSFS",
+          "type": 4,
+          "config_hex": "0xa9",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 32423,
+          "enabled_ns": 1965279,
+          "running_ns": 1965279,
+          "running_ratio": 1.0,
+          "dt_s": 0.002
+        },
+        {
+          "name": "DE_NO_DISPATCH_BACKEND",
+          "type": 4,
+          "config_hex": "0x100001ea0",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 71009537,
+          "enabled_ns": 1967659,
+          "running_ns": 1967659,
+          "running_ratio": 1.0,
+          "dt_s": 0.002
+        },
+        {
+          "name": "L2_CACHE_REQ_DC_HIT",
+          "type": 4,
+          "config_hex": "0x7064",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 804,
+          "enabled_ns": 1969629,
+          "running_ns": 1969629,
+          "running_ratio": 1.0,
+          "dt_s": 0.002
+        }
+      ],
+      "grp_zen5_d_extra": [
+        {
+          "name": "LS_DISPATCH_LD_ST",
+          "type": 4,
+          "config_hex": "0x729",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 2025785,
+          "enabled_ns": 1958819,
+          "running_ns": 1958819,
+          "running_ratio": 1.0,
+          "dt_s": 0.002
+        },
+        {
+          "name": "LS_RETIRED_LOADS",
+          "type": 4,
+          "config_hex": "0x129",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 2021179,
+          "enabled_ns": 1961799,
+          "running_ns": 1961799,
+          "running_ratio": 1.0,
+          "dt_s": 0.002
+        },
+        {
+          "name": "L2_PF_HIT_L2",
+          "type": 4,
+          "config_hex": "0xff70",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 367,
+          "enabled_ns": 1964159,
+          "running_ns": 1964159,
+          "running_ratio": 1.0,
+          "dt_s": 0.002
+        },
+        {
+          "name": "L2_PF_HIT_L3",
+          "type": 4,
+          "config_hex": "0xff71",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 310,
+          "enabled_ns": 1966549,
+          "running_ns": 1966549,
+          "running_ratio": 1.0,
+          "dt_s": 0.002
+        },
+        {
+          "name": "L2_PF_MISS_L2_L3",
+          "type": 4,
+          "config_hex": "0xff72",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 43,
+          "enabled_ns": 1968509,
+          "running_ns": 1968509,
+          "running_ratio": 1.0,
+          "dt_s": 0.002
+        }
+      ]
+    },
+    "L2_512KiB": {
+      "grp_generic_a": [
+        {
+          "name": "CPU_CYCLES",
+          "type": 0,
+          "config_hex": "0x0",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 33859251,
+          "enabled_ns": 6597714,
+          "running_ns": 6597714,
+          "running_ratio": 1.0,
+          "dt_s": 0.0066
+        },
+        {
+          "name": "INSTRUCTIONS",
+          "type": 0,
+          "config_hex": "0x1",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 10061570,
+          "enabled_ns": 6600724,
+          "running_ns": 6600724,
+          "running_ratio": 1.0,
+          "dt_s": 0.0066
+        },
+        {
+          "name": "CACHE_REFERENCES",
+          "type": 0,
+          "config_hex": "0x2",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 3963421,
+          "enabled_ns": 6602434,
+          "running_ns": 6602434,
+          "running_ratio": 1.0,
+          "dt_s": 0.0066
+        },
+        {
+          "name": "CACHE_MISSES",
+          "type": 0,
+          "config_hex": "0x3",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 8804,
+          "enabled_ns": 6604064,
+          "running_ns": 6604064,
+          "running_ratio": 1.0,
+          "dt_s": 0.0066
+        },
+        {
+          "name": "BRANCH_MISSES",
+          "type": 0,
+          "config_hex": "0x5",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 350,
+          "enabled_ns": 6605894,
+          "running_ns": 6605894,
+          "running_ratio": 1.0,
+          "dt_s": 0.0066
+        }
+      ],
+      "grp_zen5_a_tlb_l2": [
+        {
+          "name": "CPU_CYCLES",
+          "type": 0,
+          "config_hex": "0x0",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 33753262,
+          "enabled_ns": 6585423,
+          "running_ns": 6585423,
+          "running_ratio": 1.0,
+          "dt_s": 0.0066
+        },
+        {
+          "name": "LS_DMND_FILLS_ANY",
+          "type": 4,
+          "config_hex": "0xff43",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 2000675,
+          "enabled_ns": 6588093,
+          "running_ns": 6588093,
+          "running_ratio": 1.0,
+          "dt_s": 0.0066
+        },
+        {
+          "name": "LS_L1_DTLB_MISS_ALL",
+          "type": 4,
+          "config_hex": "0xff45",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 510397,
+          "enabled_ns": 6589833,
+          "running_ns": 6589833,
+          "running_ratio": 1.0,
+          "dt_s": 0.0066
+        },
+        {
+          "name": "LS_L1_DTLB_MISS_L2_MISS",
+          "type": 4,
+          "config_hex": "0xf045",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 1,
+          "enabled_ns": 6591513,
+          "running_ns": 6591513,
+          "running_ratio": 1.0,
+          "dt_s": 0.0066
+        },
+        {
+          "name": "L2_CACHE_REQ_IC_DC_MISS",
+          "type": 4,
+          "config_hex": "0x964",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 5277,
+          "enabled_ns": 6593143,
+          "running_ns": 6593143,
+          "running_ratio": 1.0,
+          "dt_s": 0.0066
+        }
+      ],
+      "grp_zen5_b_fills": [
+        {
+          "name": "CPU_CYCLES",
+          "type": 0,
+          "config_hex": "0x0",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 33802731,
+          "enabled_ns": 6593954,
+          "running_ns": 6593954,
+          "running_ratio": 1.0,
+          "dt_s": 0.0066
+        },
+        {
+          "name": "LS_ANY_FILLS_L2",
+          "type": 4,
+          "config_hex": "0x144",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 1995104,
+          "enabled_ns": 6596734,
+          "running_ns": 6596734,
+          "running_ratio": 1.0,
+          "dt_s": 0.0066
+        },
+        {
+          "name": "LS_ANY_FILLS_L3_CCX",
+          "type": 4,
+          "config_hex": "0x244",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 5694,
+          "enabled_ns": 6598594,
+          "running_ns": 6598594,
+          "running_ratio": 1.0,
+          "dt_s": 0.0066
+        },
+        {
+          "name": "LS_ANY_FILLS_DRAM_NEAR",
+          "type": 4,
+          "config_hex": "0x844",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 32,
+          "enabled_ns": 6602144,
+          "running_ns": 6602144,
+          "running_ratio": 1.0,
+          "dt_s": 0.0066
+        },
+        {
+          "name": "LS_ANY_FILLS_DRAM_ALL",
+          "type": 4,
+          "config_hex": "0x4844",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 39,
+          "enabled_ns": 6604074,
+          "running_ns": 6604074,
+          "running_ratio": 1.0,
+          "dt_s": 0.0066
+        }
+      ],
+      "grp_zen5_c_exec_dispatch": [
+        {
+          "name": "CPU_CYCLES",
+          "type": 0,
+          "config_hex": "0x0",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 33919853,
+          "enabled_ns": 6617734,
+          "running_ns": 6617734,
+          "running_ratio": 1.0,
+          "dt_s": 0.0066
+        },
+        {
+          "name": "EX_RET_OPS",
+          "type": 4,
+          "config_hex": "0xc1",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 8061949,
+          "enabled_ns": 6621414,
+          "running_ns": 6621414,
+          "running_ratio": 1.0,
+          "dt_s": 0.0066
+        },
+        {
+          "name": "STALLED_FE_SYSFS",
+          "type": 4,
+          "config_hex": "0xa9",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 36831,
+          "enabled_ns": 6623594,
+          "running_ns": 6623594,
+          "running_ratio": 1.0,
+          "dt_s": 0.0066
+        },
+        {
+          "name": "DE_NO_DISPATCH_BACKEND",
+          "type": 4,
+          "config_hex": "0x100001ea0",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 260375967,
+          "enabled_ns": 6625534,
+          "running_ns": 6625534,
+          "running_ratio": 1.0,
+          "dt_s": 0.0066
+        },
+        {
+          "name": "L2_CACHE_REQ_DC_HIT",
+          "type": 4,
+          "config_hex": "0x7064",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 1992923,
+          "enabled_ns": 6627144,
+          "running_ns": 6627144,
+          "running_ratio": 1.0,
+          "dt_s": 0.0066
+        }
+      ],
+      "grp_zen5_d_extra": [
+        {
+          "name": "LS_DISPATCH_LD_ST",
+          "type": 4,
+          "config_hex": "0x729",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 2026713,
+          "enabled_ns": 6570763,
+          "running_ns": 6570763,
+          "running_ratio": 1.0,
+          "dt_s": 0.0066
+        },
+        {
+          "name": "LS_RETIRED_LOADS",
+          "type": 4,
+          "config_hex": "0x129",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 2021550,
+          "enabled_ns": 6573253,
+          "running_ns": 6573253,
+          "running_ratio": 1.0,
+          "dt_s": 0.0066
+        },
+        {
+          "name": "L2_PF_HIT_L2",
+          "type": 4,
+          "config_hex": "0xff70",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 1962504,
+          "enabled_ns": 6575143,
+          "running_ns": 6575143,
+          "running_ratio": 1.0,
+          "dt_s": 0.0066
+        },
+        {
+          "name": "L2_PF_HIT_L3",
+          "type": 4,
+          "config_hex": "0xff71",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 3215,
+          "enabled_ns": 6576963,
+          "running_ns": 6576963,
+          "running_ratio": 1.0,
+          "dt_s": 0.0066
+        },
+        {
+          "name": "L2_PF_MISS_L2_L3",
+          "type": 4,
+          "config_hex": "0xff72",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 31,
+          "enabled_ns": 6578653,
+          "running_ns": 6578653,
+          "running_ratio": 1.0,
+          "dt_s": 0.0066
+        }
+      ]
+    },
+    "L3_16MiB": {
+      "grp_generic_a": [
+        {
+          "name": "CPU_CYCLES",
+          "type": 0,
+          "config_hex": "0x0",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 102267759,
+          "enabled_ns": 19937773,
+          "running_ns": 19937773,
+          "running_ratio": 1.0,
+          "dt_s": 0.0199
+        },
+        {
+          "name": "INSTRUCTIONS",
+          "type": 0,
+          "config_hex": "0x1",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 10060333,
+          "enabled_ns": 19943343,
+          "running_ns": 19943343,
+          "running_ratio": 1.0,
+          "dt_s": 0.0199
+        },
+        {
+          "name": "CACHE_REFERENCES",
+          "type": 0,
+          "config_hex": "0x2",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 3911729,
+          "enabled_ns": 19946203,
+          "running_ns": 19946203,
+          "running_ratio": 1.0,
+          "dt_s": 0.0199
+        },
+        {
+          "name": "CACHE_MISSES",
+          "type": 0,
+          "config_hex": "0x3",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 1931502,
+          "enabled_ns": 19948133,
+          "running_ns": 19948133,
+          "running_ratio": 1.0,
+          "dt_s": 0.0199
+        },
+        {
+          "name": "BRANCH_MISSES",
+          "type": 0,
+          "config_hex": "0x5",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 581,
+          "enabled_ns": 19950123,
+          "running_ns": 19950123,
+          "running_ratio": 1.0,
+          "dt_s": 0.0199
+        }
+      ],
+      "grp_zen5_a_tlb_l2": [
+        {
+          "name": "CPU_CYCLES",
+          "type": 0,
+          "config_hex": "0x0",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 103745259,
+          "enabled_ns": 20236885,
+          "running_ns": 20236885,
+          "running_ratio": 1.0,
+          "dt_s": 0.0202
+        },
+        {
+          "name": "LS_DMND_FILLS_ANY",
+          "type": 4,
+          "config_hex": "0xff43",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 2001057,
+          "enabled_ns": 20247886,
+          "running_ns": 20247886,
+          "running_ratio": 1.0,
+          "dt_s": 0.0202
+        },
+        {
+          "name": "LS_L1_DTLB_MISS_ALL",
+          "type": 4,
+          "config_hex": "0xff45",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 212938,
+          "enabled_ns": 20251866,
+          "running_ns": 20251866,
+          "running_ratio": 1.0,
+          "dt_s": 0.0202
+        },
+        {
+          "name": "LS_L1_DTLB_MISS_L2_MISS",
+          "type": 4,
+          "config_hex": "0xf045",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 620,
+          "enabled_ns": 20256866,
+          "running_ns": 20256866,
+          "running_ratio": 1.0,
+          "dt_s": 0.0202
+        },
+        {
+          "name": "L2_CACHE_REQ_IC_DC_MISS",
+          "type": 4,
+          "config_hex": "0x964",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 1933360,
+          "enabled_ns": 20264836,
+          "running_ns": 20264836,
+          "running_ratio": 1.0,
+          "dt_s": 0.0202
+        }
+      ],
+      "grp_zen5_b_fills": [
+        {
+          "name": "CPU_CYCLES",
+          "type": 0,
+          "config_hex": "0x0",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 102737030,
+          "enabled_ns": 20037083,
+          "running_ns": 20037083,
+          "running_ratio": 1.0,
+          "dt_s": 0.02
+        },
+        {
+          "name": "LS_ANY_FILLS_L2",
+          "type": 4,
+          "config_hex": "0x144",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 71157,
+          "enabled_ns": 20046563,
+          "running_ns": 20046563,
+          "running_ratio": 1.0,
+          "dt_s": 0.02
+        },
+        {
+          "name": "LS_ANY_FILLS_L3_CCX",
+          "type": 4,
+          "config_hex": "0x244",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 1929752,
+          "enabled_ns": 20050123,
+          "running_ns": 20050123,
+          "running_ratio": 1.0,
+          "dt_s": 0.02
+        },
+        {
+          "name": "LS_ANY_FILLS_DRAM_NEAR",
+          "type": 4,
+          "config_hex": "0x844",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 371,
+          "enabled_ns": 20053333,
+          "running_ns": 20053333,
+          "running_ratio": 1.0,
+          "dt_s": 0.02
+        },
+        {
+          "name": "LS_ANY_FILLS_DRAM_ALL",
+          "type": 4,
+          "config_hex": "0x4844",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 372,
+          "enabled_ns": 20056513,
+          "running_ns": 20056513,
+          "running_ratio": 1.0,
+          "dt_s": 0.02
+        }
+      ],
+      "grp_zen5_c_exec_dispatch": [
+        {
+          "name": "CPU_CYCLES",
+          "type": 0,
+          "config_hex": "0x0",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 102490784,
+          "enabled_ns": 19986993,
+          "running_ns": 19986993,
+          "running_ratio": 1.0,
+          "dt_s": 0.02
+        },
+        {
+          "name": "EX_RET_OPS",
+          "type": 4,
+          "config_hex": "0xc1",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 8077975,
+          "enabled_ns": 19995973,
+          "running_ns": 19995973,
+          "running_ratio": 1.0,
+          "dt_s": 0.02
+        },
+        {
+          "name": "STALLED_FE_SYSFS",
+          "type": 4,
+          "config_hex": "0xa9",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 115214,
+          "enabled_ns": 19998883,
+          "running_ns": 19998883,
+          "running_ratio": 1.0,
+          "dt_s": 0.02
+        },
+        {
+          "name": "DE_NO_DISPATCH_BACKEND",
+          "type": 4,
+          "config_hex": "0x100001ea0",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 785879516,
+          "enabled_ns": 20001263,
+          "running_ns": 20001263,
+          "running_ratio": 1.0,
+          "dt_s": 0.02
+        },
+        {
+          "name": "L2_CACHE_REQ_DC_HIT",
+          "type": 4,
+          "config_hex": "0x7064",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 70419,
+          "enabled_ns": 20006113,
+          "running_ns": 20006113,
+          "running_ratio": 1.0,
+          "dt_s": 0.02
+        }
+      ],
+      "grp_zen5_d_extra": [
+        {
+          "name": "LS_DISPATCH_LD_ST",
+          "type": 4,
+          "config_hex": "0x729",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 2045244,
+          "enabled_ns": 19961083,
+          "running_ns": 19961083,
+          "running_ratio": 1.0,
+          "dt_s": 0.02
+        },
+        {
+          "name": "LS_RETIRED_LOADS",
+          "type": 4,
+          "config_hex": "0x129",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 2037913,
+          "enabled_ns": 19966433,
+          "running_ns": 19966433,
+          "running_ratio": 1.0,
+          "dt_s": 0.02
+        },
+        {
+          "name": "L2_PF_HIT_L2",
+          "type": 4,
+          "config_hex": "0xff70",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 51817,
+          "enabled_ns": 19968823,
+          "running_ns": 19968823,
+          "running_ratio": 1.0,
+          "dt_s": 0.02
+        },
+        {
+          "name": "L2_PF_HIT_L3",
+          "type": 4,
+          "config_hex": "0xff71",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 1853767,
+          "enabled_ns": 19971113,
+          "running_ns": 19971113,
+          "running_ratio": 1.0,
+          "dt_s": 0.02
+        },
+        {
+          "name": "L2_PF_MISS_L2_L3",
+          "type": 4,
+          "config_hex": "0xff72",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 199,
+          "enabled_ns": 19973033,
+          "running_ns": 19973033,
+          "running_ratio": 1.0,
+          "dt_s": 0.02
+        }
+      ]
+    },
+    "DRAM_128MiB": {
+      "grp_generic_a": [
+        {
+          "name": "CPU_CYCLES",
+          "type": 0,
+          "config_hex": "0x0",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 1463707531,
+          "enabled_ns": 285335749,
+          "running_ns": 285335749,
+          "running_ratio": 1.0,
+          "dt_s": 0.2854
+        },
+        {
+          "name": "INSTRUCTIONS",
+          "type": 0,
+          "config_hex": "0x1",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 10060564,
+          "enabled_ns": 285358688,
+          "running_ns": 285358688,
+          "running_ratio": 1.0,
+          "dt_s": 0.2854
+        },
+        {
+          "name": "CACHE_REFERENCES",
+          "type": 0,
+          "config_hex": "0x2",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 3967825,
+          "enabled_ns": 285363858,
+          "running_ns": 285363858,
+          "running_ratio": 1.0,
+          "dt_s": 0.2854
+        },
+        {
+          "name": "CACHE_MISSES",
+          "type": 0,
+          "config_hex": "0x3",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 2000101,
+          "enabled_ns": 285368628,
+          "running_ns": 285368628,
+          "running_ratio": 1.0,
+          "dt_s": 0.2854
+        },
+        {
+          "name": "BRANCH_MISSES",
+          "type": 0,
+          "config_hex": "0x5",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 1935,
+          "enabled_ns": 285379298,
+          "running_ns": 285379298,
+          "running_ratio": 1.0,
+          "dt_s": 0.2854
+        }
+      ],
+      "grp_zen5_a_tlb_l2": [
+        {
+          "name": "CPU_CYCLES",
+          "type": 0,
+          "config_hex": "0x0",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 1467562857,
+          "enabled_ns": 286429438,
+          "running_ns": 286429438,
+          "running_ratio": 1.0,
+          "dt_s": 0.2865
+        },
+        {
+          "name": "LS_DMND_FILLS_ANY",
+          "type": 4,
+          "config_hex": "0xff43",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 2001682,
+          "enabled_ns": 286455739,
+          "running_ns": 286455739,
+          "running_ratio": 1.0,
+          "dt_s": 0.2865
+        },
+        {
+          "name": "LS_L1_DTLB_MISS_ALL",
+          "type": 4,
+          "config_hex": "0xff45",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 55300,
+          "enabled_ns": 286461479,
+          "running_ns": 286461479,
+          "running_ratio": 1.0,
+          "dt_s": 0.2865
+        },
+        {
+          "name": "LS_L1_DTLB_MISS_L2_MISS",
+          "type": 4,
+          "config_hex": "0xf045",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 617,
+          "enabled_ns": 286465989,
+          "running_ns": 286465989,
+          "running_ratio": 1.0,
+          "dt_s": 0.2865
+        },
+        {
+          "name": "L2_CACHE_REQ_IC_DC_MISS",
+          "type": 4,
+          "config_hex": "0x964",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 1999490,
+          "enabled_ns": 286470319,
+          "running_ns": 286470319,
+          "running_ratio": 1.0,
+          "dt_s": 0.2865
+        }
+      ],
+      "grp_zen5_b_fills": [
+        {
+          "name": "CPU_CYCLES",
+          "type": 0,
+          "config_hex": "0x0",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 1461027398,
+          "enabled_ns": 285147387,
+          "running_ns": 285147387,
+          "running_ratio": 1.0,
+          "dt_s": 0.2852
+        },
+        {
+          "name": "LS_ANY_FILLS_L2",
+          "type": 4,
+          "config_hex": "0x144",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 7379,
+          "enabled_ns": 285176138,
+          "running_ns": 285176138,
+          "running_ratio": 1.0,
+          "dt_s": 0.2852
+        },
+        {
+          "name": "LS_ANY_FILLS_L3_CCX",
+          "type": 4,
+          "config_hex": "0x244",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 142546,
+          "enabled_ns": 285181968,
+          "running_ns": 285181968,
+          "running_ratio": 1.0,
+          "dt_s": 0.2852
+        },
+        {
+          "name": "LS_ANY_FILLS_DRAM_NEAR",
+          "type": 4,
+          "config_hex": "0x844",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 1853975,
+          "enabled_ns": 285186798,
+          "running_ns": 285186798,
+          "running_ratio": 1.0,
+          "dt_s": 0.2852
+        },
+        {
+          "name": "LS_ANY_FILLS_DRAM_ALL",
+          "type": 4,
+          "config_hex": "0x4844",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 1853991,
+          "enabled_ns": 285196148,
+          "running_ns": 285196148,
+          "running_ratio": 1.0,
+          "dt_s": 0.2852
+        }
+      ],
+      "grp_zen5_c_exec_dispatch": [
+        {
+          "name": "CPU_CYCLES",
+          "type": 0,
+          "config_hex": "0x0",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 1454761117,
+          "enabled_ns": 283502838,
+          "running_ns": 283502838,
+          "running_ratio": 1.0,
+          "dt_s": 0.2836
+        },
+        {
+          "name": "EX_RET_OPS",
+          "type": 4,
+          "config_hex": "0xc1",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 8248029,
+          "enabled_ns": 283520748,
+          "running_ns": 283520748,
+          "running_ratio": 1.0,
+          "dt_s": 0.2836
+        },
+        {
+          "name": "STALLED_FE_SYSFS",
+          "type": 4,
+          "config_hex": "0xa9",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 932712,
+          "enabled_ns": 283525949,
+          "running_ns": 283525949,
+          "running_ratio": 1.0,
+          "dt_s": 0.2836
+        },
+        {
+          "name": "DE_NO_DISPATCH_BACKEND",
+          "type": 4,
+          "config_hex": "0x100001ea0",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 11612974584,
+          "enabled_ns": 283530259,
+          "running_ns": 283530259,
+          "running_ratio": 1.0,
+          "dt_s": 0.2836
+        },
+        {
+          "name": "L2_CACHE_REQ_DC_HIT",
+          "type": 4,
+          "config_hex": "0x7064",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 5542,
+          "enabled_ns": 283534539,
+          "running_ns": 283534539,
+          "running_ratio": 1.0,
+          "dt_s": 0.2836
+        }
+      ],
+      "grp_zen5_d_extra": [
+        {
+          "name": "LS_DISPATCH_LD_ST",
+          "type": 4,
+          "config_hex": "0x729",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 2137235,
+          "enabled_ns": 286320098,
+          "running_ns": 286320098,
+          "running_ratio": 1.0,
+          "dt_s": 0.2863
+        },
+        {
+          "name": "LS_RETIRED_LOADS",
+          "type": 4,
+          "config_hex": "0x129",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 2091347,
+          "enabled_ns": 286344279,
+          "running_ns": 286344279,
+          "running_ratio": 1.0,
+          "dt_s": 0.2863
+        },
+        {
+          "name": "L2_PF_HIT_L2",
+          "type": 4,
+          "config_hex": "0xff70",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 9200,
+          "enabled_ns": 286349829,
+          "running_ns": 286349829,
+          "running_ratio": 1.0,
+          "dt_s": 0.2863
+        },
+        {
+          "name": "L2_PF_HIT_L3",
+          "type": 4,
+          "config_hex": "0xff71",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 120711,
+          "enabled_ns": 286354449,
+          "running_ns": 286354449,
+          "running_ratio": 1.0,
+          "dt_s": 0.2863
+        },
+        {
+          "name": "L2_PF_MISS_L2_L3",
+          "type": 4,
+          "config_hex": "0xff72",
+          "opened": true,
+          "errno": 0,
+          "cap_user_rdpmc": true,
+          "val": 1827408,
+          "enabled_ns": 286366219,
+          "running_ns": 286366219,
+          "running_ratio": 1.0,
+          "dt_s": 0.2863
+        }
+      ]
+    }
+  },
+  "sysfs_pmus": [
+    {
+      "pmu": "amd_iommu_0",
+      "type": 12,
+      "cpumask": "0",
+      "events_count": 24,
+      "probes": [
+        {
+          "event": "mem_trans_total",
+          "spec": "csource=0x05",
+          "config_hex": "0x5",
+          "opened_pid_neg1": true,
+          "errno": 0,
+          "cpus_opened": 1,
+          "cpumask_total": 1,
+          "delta": 0,
+          "dt_s": 0.0574,
+          "scale": 1.0,
+          "unit": "",
+          "scaled_value": 0.0,
+          "watts": null
+        },
+        {
+          "event": "mem_iommu_tlb_pte_hit",
+          "spec": "csource=0x06",
+          "config_hex": "0x6",
+          "opened_pid_neg1": true,
+          "errno": 0,
+          "cpus_opened": 1,
+          "cpumask_total": 1,
+          "delta": 0,
+          "dt_s": 0.0566,
+          "scale": 1.0,
+          "unit": "",
+          "scaled_value": 0.0,
+          "watts": null
+        },
+        {
+          "event": "mem_iommu_tlb_pte_mis",
+          "spec": "csource=0x07",
+          "config_hex": "0x7",
+          "opened_pid_neg1": true,
+          "errno": 0,
+          "cpus_opened": 1,
+          "cpumask_total": 1,
+          "delta": 0,
+          "dt_s": 0.0568,
+          "scale": 1.0,
+          "unit": "",
+          "scaled_value": 0.0,
+          "watts": null
+        },
+        {
+          "event": "mem_iommu_tlb_pde_hit",
+          "spec": "csource=0x08",
+          "config_hex": "0x8",
+          "opened_pid_neg1": true,
+          "errno": 0,
+          "cpus_opened": 1,
+          "cpumask_total": 1,
+          "delta": 0,
+          "dt_s": 0.057,
+          "scale": 1.0,
+          "unit": "",
+          "scaled_value": 0.0,
+          "watts": null
+        },
+        {
+          "event": "mem_iommu_tlb_pde_mis",
+          "spec": "csource=0x09",
+          "config_hex": "0x9",
+          "opened_pid_neg1": true,
+          "errno": 0,
+          "cpus_opened": 1,
+          "cpumask_total": 1,
+          "delta": 0,
+          "dt_s": 0.0566,
+          "scale": 1.0,
+          "unit": "",
+          "scaled_value": 0.0,
+          "watts": null
+        },
+        {
+          "event": "page_tbl_read_tot",
+          "spec": "csource=0x0c",
+          "config_hex": "0xc",
+          "opened_pid_neg1": true,
+          "errno": 0,
+          "cpus_opened": 1,
+          "cpumask_total": 1,
+          "delta": 0,
+          "dt_s": 0.0559,
+          "scale": 1.0,
+          "unit": "",
+          "scaled_value": 0.0,
+          "watts": null
+        },
+        {
+          "event": "cmd_processed",
+          "spec": "csource=0x11",
+          "config_hex": "0x11",
+          "opened_pid_neg1": true,
+          "errno": 0,
+          "cpus_opened": 1,
+          "cpumask_total": 1,
+          "delta": 0,
+          "dt_s": 0.0562,
+          "scale": 1.0,
+          "unit": "",
+          "scaled_value": 0.0,
+          "watts": null
+        },
+        {
+          "event": "tlb_inv",
+          "spec": "csource=0x13",
+          "config_hex": "0x13",
+          "opened_pid_neg1": true,
+          "errno": 0,
+          "cpus_opened": 1,
+          "cpumask_total": 1,
+          "delta": 0,
+          "dt_s": 0.0571,
+          "scale": 1.0,
+          "unit": "",
+          "scaled_value": 0.0,
+          "watts": null
+        },
+        {
+          "event": "cmd_processed_inv",
+          "spec": "csource=0x12",
+          "config_hex": "0x12",
+          "opened_pid_neg1": true,
+          "errno": 0,
+          "cpus_opened": 1,
+          "cpumask_total": 1,
+          "delta": 0,
+          "dt_s": 0.0576,
+          "scale": 1.0,
+          "unit": "",
+          "scaled_value": 0.0,
+          "watts": null
+        },
+        {
+          "event": "ign_rd_wr_mmio_1ff8h",
+          "spec": "csource=0x14",
+          "config_hex": "0x14",
+          "opened_pid_neg1": true,
+          "errno": 0,
+          "cpus_opened": 1,
+          "cpumask_total": 1,
+          "delta": 0,
+          "dt_s": 0.056,
+          "scale": 1.0,
+          "unit": "",
+          "scaled_value": 0.0,
+          "watts": null
+        }
+      ]
+    },
+    {
+      "pmu": "cpu",
+      "type": 4,
+      "cpumask": "(none)",
+      "events_count": 8,
+      "probes": [
+        {
+          "event": "branch-instructions",
+          "spec": "event=0xc2",
+          "config_hex": "0xc2",
+          "opened_pid_neg1": true,
+          "errno": 0,
+          "cpus_opened": 1,
+          "cpumask_total": 1,
+          "delta": 740076,
+          "dt_s": 0.0565,
+          "scale": 1.0,
+          "unit": "",
+          "scaled_value": 740076.0,
+          "watts": null
+        },
+        {
+          "event": "branch-misses",
+          "spec": "event=0xc3",
+          "config_hex": "0xc3",
+          "opened_pid_neg1": true,
+          "errno": 0,
+          "cpus_opened": 1,
+          "cpumask_total": 1,
+          "delta": 8645,
+          "dt_s": 0.0563,
+          "scale": 1.0,
+          "unit": "",
+          "scaled_value": 8645.0,
+          "watts": null
+        },
+        {
+          "event": "cache-misses",
+          "spec": "event=0x64,umask=0x09",
+          "config_hex": "0x964",
+          "opened_pid_neg1": true,
+          "errno": 0,
+          "cpus_opened": 1,
+          "cpumask_total": 1,
+          "delta": 39145,
+          "dt_s": 0.0565,
+          "scale": 1.0,
+          "unit": "",
+          "scaled_value": 39145.0,
+          "watts": null
+        },
+        {
+          "event": "cache-references",
+          "spec": "event=0x60,umask=0xff",
+          "config_hex": "0xff60",
+          "opened_pid_neg1": true,
+          "errno": 0,
+          "cpus_opened": 1,
+          "cpumask_total": 1,
+          "delta": 206869,
+          "dt_s": 0.0571,
+          "scale": 1.0,
+          "unit": "",
+          "scaled_value": 206869.0,
+          "watts": null
+        },
+        {
+          "event": "cpu-cycles",
+          "spec": "event=0x76",
+          "config_hex": "0x76",
+          "opened_pid_neg1": true,
+          "errno": 0,
+          "cpus_opened": 1,
+          "cpumask_total": 1,
+          "delta": 7263341,
+          "dt_s": 0.0578,
+          "scale": 1.0,
+          "unit": "",
+          "scaled_value": 7263341.0,
+          "watts": null
+        },
+        {
+          "event": "instructions",
+          "spec": "event=0xc0",
+          "config_hex": "0xc0",
+          "opened_pid_neg1": true,
+          "errno": 0,
+          "cpus_opened": 1,
+          "cpumask_total": 1,
+          "delta": 5000304,
+          "dt_s": 0.0575,
+          "scale": 1.0,
+          "unit": "",
+          "scaled_value": 5000304.0,
+          "watts": null
+        },
+        {
+          "event": "ref-cycles",
+          "spec": "event=0x120,umask=0x01",
+          "config_hex": "0x100000120",
+          "opened_pid_neg1": true,
+          "errno": 0,
+          "cpus_opened": 1,
+          "cpumask_total": 1,
+          "delta": 1755360,
+          "dt_s": 0.0562,
+          "scale": 1.0,
+          "unit": "",
+          "scaled_value": 1755360.0,
+          "watts": null
+        },
+        {
+          "event": "stalled-cycles-frontend",
+          "spec": "event=0xa9",
+          "config_hex": "0xa9",
+          "opened_pid_neg1": true,
+          "errno": 0,
+          "cpus_opened": 1,
+          "cpumask_total": 1,
+          "delta": 1430499,
+          "dt_s": 0.055,
+          "scale": 1.0,
+          "unit": "",
+          "scaled_value": 1430499.0,
+          "watts": null
+        }
+      ]
+    },
+    {
+      "pmu": "ibs_fetch",
+      "type": 10,
+      "cpumask": "(none)",
+      "events_count": 0,
+      "probes": [
+        {
+          "event": "ibs_fetch_rand_pid_neg1_cpu0",
+          "spec": "rand_en=1 (bit 57), sample_period=50000",
+          "config_hex": "0x200000000000000",
+          "mode": "pid_neg1_cpu0",
+          "opened": true,
+          "errno": 0
+        },
+        {
+          "event": "ibs_fetch_rand_pid0_cpu_neg1",
+          "spec": "rand_en=1 (bit 57), sample_period=50000",
+          "config_hex": "0x200000000000000",
+          "mode": "pid0_cpu_neg1",
+          "opened": false,
+          "errno": 22
+        }
+      ]
+    },
+    {
+      "pmu": "ibs_op",
+      "type": 11,
+      "cpumask": "(none)",
+      "events_count": 0,
+      "probes": [
+        {
+          "event": "ibs_op_cycles_pid_neg1_cpu0",
+          "spec": "cnt_ctl=0 (cycles), sample_period=50000",
+          "config_hex": "0x0",
+          "mode": "pid_neg1_cpu0",
+          "opened": true,
+          "errno": 0
+        },
+        {
+          "event": "ibs_op_cycles_pid0_cpu_neg1",
+          "spec": "cnt_ctl=0 (cycles), sample_period=50000",
+          "config_hex": "0x0",
+          "mode": "pid0_cpu_neg1",
+          "opened": false,
+          "errno": 22
+        },
+        {
+          "event": "ibs_op_uops_pid_neg1_cpu0",
+          "spec": "cnt_ctl=1 (uops, bit 19), sample_period=50000",
+          "config_hex": "0x80000",
+          "mode": "pid_neg1_cpu0",
+          "opened": true,
+          "errno": 0
+        },
+        {
+          "event": "ibs_op_uops_pid0_cpu_neg1",
+          "spec": "cnt_ctl=1 (uops, bit 19), sample_period=50000",
+          "config_hex": "0x80000",
+          "mode": "pid0_cpu_neg1",
+          "opened": false,
+          "errno": 22
+        }
+      ]
+    },
+    {
+      "pmu": "msr",
+      "type": 13,
+      "cpumask": "(none)",
+      "events_count": 4,
+      "probes": [
+        {
+          "event": "aperf",
+          "spec": "event=0x01",
+          "config_hex": "0x1",
+          "opened_pid_neg1": true,
+          "errno": 0,
+          "cpus_opened": 1,
+          "cpumask_total": 1,
+          "delta": 2260360,
+          "dt_s": 0.056,
+          "scale": 1.0,
+          "unit": "",
+          "scaled_value": 2260360.0,
+          "watts": null
+        },
+        {
+          "event": "irperf",
+          "spec": "event=0x06",
+          "config_hex": "0x6",
+          "opened_pid_neg1": true,
+          "errno": 0,
+          "cpus_opened": 1,
+          "cpumask_total": 1,
+          "delta": 2084263,
+          "dt_s": 0.0568,
+          "scale": 1.0,
+          "unit": "",
+          "scaled_value": 2084263.0,
+          "watts": null
+        },
+        {
+          "event": "mperf",
+          "spec": "event=0x02",
+          "config_hex": "0x2",
+          "opened_pid_neg1": true,
+          "errno": 0,
+          "cpus_opened": 1,
+          "cpumask_total": 1,
+          "delta": 2373660,
+          "dt_s": 0.0561,
+          "scale": 1.0,
+          "unit": "",
+          "scaled_value": 2373660.0,
+          "watts": null
+        },
+        {
+          "event": "tsc",
+          "spec": "event=0x00",
+          "config_hex": "0x0",
+          "opened_pid_neg1": true,
+          "errno": 0,
+          "cpus_opened": 1,
+          "cpumask_total": 1,
+          "delta": 170906910,
+          "dt_s": 0.0569,
+          "scale": 1.0,
+          "unit": "",
+          "scaled_value": 170906910.0,
+          "watts": null
+        }
+      ]
+    },
+    {
+      "pmu": "power",
+      "type": 14,
+      "cpumask": "0",
+      "events_count": 1,
+      "probes": [
+        {
+          "event": "energy-pkg",
+          "spec": "event=0x02",
+          "config_hex": "0x2",
+          "opened_pid_neg1": true,
+          "errno": 0,
+          "cpus_opened": 1,
+          "cpumask_total": 1,
+          "delta": 6238568448,
+          "dt_s": 0.0566,
+          "scale": 2.3283064365386963e-10,
+          "unit": "Joules",
+          "scaled_value": 1.45253,
+          "watts": 25.666
+        }
+      ]
+    },
+    {
+      "pmu": "power_core",
+      "type": 15,
+      "cpumask": "0-15",
+      "events_count": 1,
+      "probes": [
+        {
+          "event": "energy-core",
+          "spec": "event=0x01",
+          "config_hex": "0x1",
+          "opened_pid_neg1": true,
+          "errno": 0,
+          "cpus_opened": 16,
+          "cpumask_total": 16,
+          "delta": 1300299776,
+          "dt_s": 0.0564,
+          "scale": 2.3283064365386963e-10,
+          "unit": "Joules",
+          "scaled_value": 0.30275,
+          "watts": 5.372
+        }
+      ]
+    }
+  ],
+  "absent_uncore_pmus": [
+    "amd_df",
+    "amd_l3",
+    "amd_umc"
+  ],
+  "power_cross_check": {
+    "collector_opened": true,
+    "wall_s": 0.2529,
+    "rapl_pkg_w": 26.22,
+    "rapl_core_sum_w": 6.09,
+    "hwmon3_ppt_mean_w": 25.66,
+    "hwmon3_ppt_samples": 79,
+    "caveat": "hwmon3 power1_average (PPT) measures full APU socket package power (CPU + GPU + SoC), comparable to power/energy-pkg; power_core/energy-core sums all 16 physical Zen 5 cores."
+  },
+  "gpu_pmu_tools": {
+    "rocprofv3": "/opt/rocm/bin/rocprofv3",
+    "rocprof": "/opt/rocm/bin/rocprof",
+    "rocprof-sys": null,
+    "rocprof-compute": null,
+    "amd-smi": null,
+    "rocm-smi": "/opt/rocm/bin/rocm-smi"
+  },
+  "gpu_pmu_rocprofv3": {
+    "available": true,
+    "tool": "/opt/rocm/bin/rocprofv3",
+    "total_list_avail_entries": 123,
+    "non_constant_counter_count": 64,
+    "non_constant_blocks": {
+      "DERIVED": 33,
+      "GL2C": 10,
+      "GRBM": 2,
+      "SQ": 18,
+      "TA": 1
+    },
+    "non_constant_counter_names": [
+      "CU_NUM",
+      "SIMD_NUM",
+      "FETCH_SIZE",
+      "GL2C_EA_RDREQ_128B",
+      "GL2C_EA_RDREQ_128B_sum",
+      "GL2C_EA_RDREQ_32B",
+      "GL2C_EA_RDREQ_32B_sum",
+      "GL2C_EA_RDREQ_64B",
+      "GL2C_EA_RDREQ_64B_sum",
+      "GL2C_EA_RDREQ_96B",
+      "GL2C_EA_RDREQ_96B_sum",
+      "GL2C_EA_WRREQ_64B",
+      "GL2C_EA_WRREQ_64B_sum",
+      "GL2C_HIT",
+      "GL2C_HIT_sum",
+      "GL2C_MC_RDREQ",
+      "GL2C_MC_RDREQ_sum",
+      "GL2C_MC_WRREQ",
+      "GL2C_MC_WRREQ_STALL",
+      "GL2C_MC_WRREQ_sum",
+      "GL2C_MISS",
+      "GL2C_MISS_sum",
+      "GL2C_WRREQ_STALL_max",
+      "GPUBusy",
+      "GPU_UTIL",
+      "GRBM_COUNT",
+      "GRBM_GUI_ACTIVE",
+      "L2CacheHit",
+      "LDSBankConflict",
+      "MAX_WAVE_SIZE",
+      "MeanOccupancyPerActiveCU",
+      "MeanOccupancyPerCU",
+      "OccupancyPercent",
+      "MemUnitBusy",
+      "SALUInsts",
+      "SE_NUM",
+      "SFetchInsts",
+      "SQC_LDS_BANK_CONFLICT",
+      "SQC_LDS_IDX_ACTIVE",
+      "SQ_ACCUM_PREV",
+      "SQ_BUSY_CYCLES",
+      "SQ_INSTS_FLAT",
+      "SQ_INSTS_LDS",
+      "SQ_INSTS_SALU",
+      "SQ_INSTS_SMEM",
+      "SQ_INSTS_TEX_LOAD",
+      "SQ_INSTS_TEX_STORE",
+      "SQ_INSTS_VALU",
+      "SQ_INSTS_WAVE32",
+      "SQ_INSTS_WAVE32_LDS",
+      "SQ_INSTS_WAVE32_VALU",
+      "SQ_WAVE32_INSTS",
+      "SQ_WAVE64_INSTS",
+      "SQ_WAVES",
+      "SQ_WAVES_sum",
+      "SQ_WAVE_CYCLES",
+      "TA_BUSY_avr",
+      "TA_BUSY_max",
+      "TA_BUSY_min",
+      "TA_TA_BUSY",
+      "VALUInsts",
+      "WRITE_SIZE",
+      "Wavefronts",
+      "WriteUnitStalled"
+    ],
+    "live_probe": {
+      "ran": true,
+      "passes": [
+        {
+          "pass": "pass_sq_gl2c",
+          "pmcs": [
+            "SQ_WAVES",
+            "SQ_INSTS_VALU",
+            "GL2C_HIT",
+            "GL2C_MISS"
+          ],
+          "returncode": 0,
+          "rows": 16,
+          "stderr_tail": []
+        },
+        {
+          "pass": "pass_fetch_size",
+          "pmcs": [
+            "FETCH_SIZE"
+          ],
+          "returncode": 0,
+          "rows": 4,
+          "stderr_tail": []
+        },
+        {
+          "pass": "pass_write_grbm",
+          "pmcs": [
+            "WRITE_SIZE",
+            "GRBM_COUNT",
+            "GRBM_GUI_ACTIVE"
+          ],
+          "returncode": 0,
+          "rows": 12,
+          "stderr_tail": []
+        }
+      ],
+      "target": "hip_pmu_probe (gfx1151 1-dispatch 16 MiB kernel)",
+      "returncode": 0,
+      "raw_counter_rows": 32,
+      "csv_files": [
+        "1224712_counter_collection.csv",
+        "1224720_counter_collection.csv",
+        "1224726_counter_collection.csv"
+      ],
+      "kernels": [
+        {
+          "kernel_name": "sum_read_kernel(float const*, float*, unsigned long)",
+          "counters": {
+            "FETCH_SIZE": 4096.375,
+            "GL2C_HIT": 65561.0,
+            "GL2C_MISS": 32772.0,
+            "GRBM_COUNT": 152907.0,
+            "GRBM_GUI_ACTIVE": 152907.0,
+            "SQ_INSTS_VALU": 1310720.0,
+            "SQ_WAVES": 131072.0,
+            "WRITE_SIZE": 0.0
+          }
+        },
+        {
+          "kernel_name": "__amd_rocclr_fillBufferAligned",
+          "counters": {
+            "FETCH_SIZE": 1.5,
+            "GL2C_HIT": 32809.0,
+            "GL2C_MISS": 32776.0,
+            "GRBM_COUNT": 73336.0,
+            "GRBM_GUI_ACTIVE": 73336.0,
+            "SQ_INSTS_VALU": 115443.0,
+            "SQ_WAVES": 84.0,
+            "WRITE_SIZE": 3712.25
+          }
+        },
+        {
+          "kernel_name": "__amd_rocclr_copyBuffer",
+          "counters": {
+            "FETCH_SIZE": 0.25,
+            "GL2C_HIT": 3.0,
+            "GL2C_MISS": 4.0,
+            "GRBM_COUNT": 19511.0,
+            "GRBM_GUI_ACTIVE": 19511.0,
+            "SQ_INSTS_VALU": 129.0,
+            "SQ_WAVES": 16.0,
+            "WRITE_SIZE": 0.031
+          }
+        }
+      ],
+      "multi_pass_note": "gfx1151 GL2C has 4 hardware PMCs per pass; FETCH_SIZE expands to 4 GL2C counters alone, so simultaneous collection with extra GL2C counters returns rocprofiler error 38 and must be split into passes."
+    }
+  },
+  "pmu_gaps_verified": {
+    "gap1_iommu_gpu_dma": {
+      "ok": true,
+      "dma_stdout": "GTT_DMA_OK 5.0",
+      "kernel_cmdline": "BOOT_IMAGE=/@/boot/vmlinuz-7.1-x86_64 root=UUID=redacted-session-id rw rootflags=subvol=@ quiet iommu=pt amdgpu.gttsize=126976 ttm.pages_limit=32505856 splash apparmor=1 security=apparmor udev.log_priority=3 amdgpu.cwsr_enable=0 thunderbolt.host_reset=false thunderbolt.clx=0 pcie_aspm.policy=performance pcie_port_pm=off pci=realloc",
+      "events": [
+        {
+          "event": "mem_pass_untrans",
+          "csource": "0x1",
+          "opened": true,
+          "errno": 0,
+          "delta": 14132
+        },
+        {
+          "event": "mem_pass_pretrans",
+          "csource": "0x2",
+          "opened": true,
+          "errno": 0,
+          "delta": 0
+        },
+        {
+          "event": "mem_pass_excl",
+          "csource": "0x3",
+          "opened": true,
+          "errno": 0,
+          "delta": 0
+        },
+        {
+          "event": "mem_trans_total",
+          "csource": "0x5",
+          "opened": true,
+          "errno": 0,
+          "delta": 2332684
+        },
+        {
+          "event": "mem_iommu_tlb_pte_hit",
+          "csource": "0x6",
+          "opened": true,
+          "errno": 0,
+          "delta": 695900
+        },
+        {
+          "event": "mem_iommu_tlb_pte_mis",
+          "csource": "0x7",
+          "opened": true,
+          "errno": 0,
+          "delta": 55271
+        },
+        {
+          "event": "page_tbl_read_tot",
+          "csource": "0xc",
+          "opened": true,
+          "errno": 0,
+          "delta": 0
+        },
+        {
+          "event": "tlb_inv",
+          "csource": "0x13",
+          "opened": true,
+          "errno": 0,
+          "delta": 0
+        }
+      ]
+    },
+    "gap2_ibs_sample_delivery": {
+      "cpu_pinned": 0,
+      "results": [
+        {
+          "pmu": "ibs_fetch",
+          "spec": "rand_en=1",
+          "opened": true,
+          "errno": 0,
+          "data_head_bytes": 65520,
+          "records_parsed": 1185,
+          "perf_record_sample_count": 1150,
+          "sample_raw_sizes": [
+            36
+          ],
+          "delivery_verified": true
+        },
+        {
+          "pmu": "ibs_op",
+          "spec": "cnt_ctl=0 (cycles)",
+          "opened": true,
+          "errno": 0,
+          "data_head_bytes": 65528,
+          "records_parsed": 760,
+          "perf_record_sample_count": 736,
+          "sample_raw_sizes": [
+            68
+          ],
+          "delivery_verified": true
+        }
+      ]
+    },
+    "gap3_dtlb_4k_vs_2m": {
+      "buffer_mib": 128,
+      "steps": 2000000,
+      "cases": {
+        "pages_4k_NOHUGEPAGE": {
+          "anon_hugepages_kb": null,
+          "dt_s": 0.2987,
+          "metrics": {
+            "CPU_CYCLES": {
+              "val": 1519548138,
+              "rr": 1.0,
+              "errno": 0
+            },
+            "LS_L1_DTLB_MISS_ALL": {
+              "val": 1996392,
+              "rr": 1.0,
+              "errno": 0
+            },
+            "LS_L1_DTLB_MISS_L2_MISS": {
+              "val": 1759428,
+              "rr": 1.0,
+              "errno": 0
+            },
+            "LS_ANY_FILLS_DRAM_ALL": {
+              "val": 1841000,
+              "rr": 1.0,
+              "errno": 0
+            }
+          }
+        },
+        "pages_2m_HUGEPAGE": {
+          "anon_hugepages_kb": null,
+          "dt_s": 0.2767,
+          "metrics": {
+            "CPU_CYCLES": {
+              "val": 1420031659,
+              "rr": 1.0,
+              "errno": 0
+            },
+            "LS_L1_DTLB_MISS_ALL": {
+              "val": 22108,
+              "rr": 1.0,
+              "errno": 0
+            },
+            "LS_L1_DTLB_MISS_L2_MISS": {
+              "val": 107,
+              "rr": 1.0,
+              "errno": 0
+            },
+            "LS_ANY_FILLS_DRAM_ALL": {
+              "val": 1808042,
+              "rr": 1.0,
+              "errno": 0
+            }
+          }
+        }
+      }
+    },
+    "gap4_heavy_gpu_power": {
+      "workload": "test-backend-ops MUL_MAT q4_K (4096x14336x1, ROCm0)",
+      "returncode": 0,
+      "wall_s": 2.794,
+      "rapl_pkg_w": 138.63,
+      "rapl_core_sum_w": 26.18,
+      "hwmon3_ppt_all_mean_w": 96.11,
+      "hwmon3_ppt_active_mean_w": 124.35,
+      "hwmon3_ppt_max_w": 143.11,
+      "active_samples": 30
+    },
+    "gap5_gpu_llm_counters_and_vulkan": {
+      "rocprofv3_extra_passes": [
+        {
+          "pass": "pass4_l2_wave",
+          "pmcs": [
+            "L2CacheHit",
+            "SQ_WAVE32_INSTS",
+            "SQ_WAVE64_INSTS"
+          ],
+          "returncode": 0,
+          "rows": 12,
+          "stderr_tail": []
+        },
+        {
+          "pass": "pass5_occ_mem",
+          "pmcs": [
+            "OccupancyPercent",
+            "MeanOccupancyPerActiveCU",
+            "MemUnitBusy",
+            "WriteUnitStalled"
+          ],
+          "returncode": 0,
+          "rows": 16,
+          "stderr_tail": []
+        },
+        {
+          "pass": "pass6_lds_salu",
+          "pmcs": [
+            "SQ_INSTS_LDS",
+            "SQ_INSTS_SMEM",
+            "SQ_INSTS_SALU",
+            "LDSBankConflict"
+          ],
+          "returncode": 0,
+          "rows": 16,
+          "stderr_tail": []
+        },
+        {
+          "pass": "pass7_ta_busy",
+          "pmcs": [
+            "TA_TA_BUSY",
+            "GPUBusy"
+          ],
+          "returncode": 0,
+          "rows": 8,
+          "stderr_tail": []
+        }
+      ],
+      "lds_kernel_counters": {
+        "__amd_rocclr_fillBufferAligned": {
+          "L2CacheHit": 25.011,
+          "SQ_WAVE32_INSTS": 479571.0,
+          "SQ_WAVE64_INSTS": 0.0,
+          "MeanOccupancyPerActiveCU": 6.519,
+          "OccupancyPercent": 5.007,
+          "MemUnitBusy": 49.237,
+          "WriteUnitStalled": 0.081,
+          "LDSBankConflict": 0.0,
+          "SQ_INSTS_LDS": 0.0,
+          "SQ_INSTS_SALU": 181898.0,
+          "SQ_INSTS_SMEM": 16552.0,
+          "GPUBusy": 100.0,
+          "TA_TA_BUSY": 1954587.0
+        },
+        "lds_read_kernel(float const*, float*, unsigned long)": {
+          "L2CacheHit": 0.184,
+          "SQ_WAVE32_INSTS": 4589824.0,
+          "SQ_WAVE64_INSTS": 0.0,
+          "MeanOccupancyPerActiveCU": 57.26,
+          "OccupancyPercent": 76.023,
+          "MemUnitBusy": 69.898,
+          "WriteUnitStalled": 0.0,
+          "LDSBankConflict": 0.0,
+          "SQ_INSTS_LDS": 131200.0,
+          "SQ_INSTS_SALU": 656128.0,
+          "SQ_INSTS_SMEM": 393280.0,
+          "GPUBusy": 100.0,
+          "TA_TA_BUSY": 2907712.0
+        },
+        "__amd_rocclr_copyBuffer": {
+          "L2CacheHit": 42.857,
+          "SQ_WAVE32_INSTS": 543.0,
+          "SQ_WAVE64_INSTS": 0.0,
+          "MeanOccupancyPerActiveCU": 10.378,
+          "OccupancyPercent": 0.177,
+          "MemUnitBusy": 0.0,
+          "WriteUnitStalled": 0.0,
+          "LDSBankConflict": 0.0,
+          "SQ_INSTS_LDS": 0.0,
+          "SQ_INSTS_SALU": 186.0,
+          "SQ_INSTS_SMEM": 32.0,
+          "GPUBusy": 100.0,
+          "TA_TA_BUSY": 0.0
+        }
+      },
+      "vulkan_radv_pmu_extensions": {
+        "VK_KHR_performance_query": true,
+        "VK_KHR_pipeline_executable_properties": true,
+        "VK_AMD_shader_info": false,
+        "VK_KHR_cooperative_matrix": true
+      },
+      "system_gpu_tools": {
+        "amdgpu_top": null,
+        "radeontop": null,
+        "umr": null,
+        "vulkaninfo": "/usr/bin/vulkaninfo"
+      }
+    }
+  }
+}

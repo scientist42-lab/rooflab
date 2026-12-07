@@ -1,0 +1,429 @@
+{
+  "path": "<models_dir>/qwen3.8-27b/Qwen3.8-27B-UD-Q4_K_XL.gguf",
+  "file_size_bytes": 17559178144,
+  "gguf_version": 3,
+  "architecture": "qwen35",
+  "model_name": "Qwen3.8-27B",
+  "tensor_count": 866,
+  "total_tensor_bytes": 17548181504,
+  "dtype_breakdown_bytes": {
+    "Q6_K": 2862182400,
+    "F32": 10686464,
+    "Q4_K": 3059712000,
+    "Q5_K": 7926251520,
+    "IQ4_XS": 3125084160,
+    "Q3_K": 114892800,
+    "Q8_0": 130908160,
+    "IQ4_NL": 280166400,
+    "IQ3_S": 38297600
+  },
+  "arch_summary": {
+    "architecture": "qwen35",
+    "block_count": 65,
+    "context_length": 262144,
+    "embedding_length": 5120,
+    "feed_forward_length": 17408,
+    "head_count": 24,
+    "head_count_kv": 4,
+    "key_length": 256,
+    "value_length": 256,
+    "sliding_window": null,
+    "attn_logit_softcapping": 0.0,
+    "final_logit_softcapping": 0.0,
+    "expert_count": 0,
+    "expert_used_count": 0,
+    "ssm_conv_kernel": 4,
+    "ssm_state_size": 128,
+    "shortconv_l_cache": null,
+    "vocab_size": 248320
+  },
+  "moe_fanout": {},
+  "pitfalls": [
+    {
+      "severity": "OPPORTUNITY",
+      "code": "HYBRID_SSM_ROLLBACK",
+      "summary": "Hybrid SSM/GDN/ShortConv tensors detected: verify need_n_rs_seq() enables O(1) state rollback for N-Gram drafters and consider ReplaySSM input ring buffer (W1).",
+      "hardware_relevance": "All backends (0 MiB extra VRAM)"
+    },
+    {
+      "severity": "INFO",
+      "code": "QUANTIZED_SHANNON_CEILING",
+      "summary": "Majority of weights are 4-6 bit block-quantized (Shannon-saturated ~94-99%): lossless bitstream compression yields <5-9% and breaks zero-copy mmap. Focus on traffic reduction (speculative decoding, MoE cache, fused kernels).",
+      "hardware_relevance": "All backends"
+    }
+  ],
+  "lossless_summary": {
+    "estimated_total_lossless_savings_pct": 1.22,
+    "estimated_saved_mib": 203.43,
+    "per_dtype_avg_savings_pct": {
+      "Q6_K": 0.84,
+      "F32": 46.91,
+      "Q4_K": 2.62,
+      "Q5_K": 0.35,
+      "IQ4_XS": 1.95,
+      "Q3_K": 0.26,
+      "Q8_0": 6.11,
+      "IQ4_NL": 2.48,
+      "IQ3_S": 0.61
+    }
+  },
+  "tensor_audits": [
+    {
+      "name": "output.weight",
+      "ggml_type": "Q6_K",
+      "dims": [
+        5120,
+        248320
+      ],
+      "n_bytes": 1042944000,
+      "entropy": {
+        "sample_bytes": 262144,
+        "byte_entropy_bits": 7.9402,
+        "byte_entropy_ratio": 0.9925,
+        "zlib_ratio": 0.9986,
+        "structured_ideal_ratio": 0.9925,
+        "estimated_lossless_savings_pct": 0.75,
+        "verdict": "SHANNON_SATURATED",
+        "detail": {}
+      },
+      "structure": null
+    },
+    {
+      "name": "token_embd.weight",
+      "ggml_type": "Q4_K",
+      "dims": [
+        5120,
+        248320
+      ],
+      "n_bytes": 715161600,
+      "entropy": {
+        "sample_bytes": 262144,
+        "byte_entropy_bits": 7.8504,
+        "byte_entropy_ratio": 0.9813,
+        "zlib_ratio": 0.9854,
+        "structured_ideal_ratio": 0.9738,
+        "estimated_lossless_savings_pct": 2.62,
+        "verdict": "SHANNON_SATURATED",
+        "detail": {
+          "header_byte_H": 7.638,
+          "nibble_4b_H": 3.905
+        }
+      },
+      "structure": null
+    },
+    {
+      "name": "blk.0.ssm_conv1d.weight",
+      "ggml_type": "F32",
+      "dims": [
+        4,
+        10240
+      ],
+      "n_bytes": 163840,
+      "entropy": {
+        "sample_bytes": 163840,
+        "byte_entropy_bits": 4.2471,
+        "byte_entropy_ratio": 0.5309,
+        "zlib_ratio": 0.4937,
+        "structured_ideal_ratio": 0.5309,
+        "estimated_lossless_savings_pct": 46.91,
+        "verdict": "HIGH_LOSSLESS_GAIN",
+        "detail": {}
+      },
+      "structure": {
+        "sampled_elements": 40960,
+        "abs_max": 0.51172,
+        "rms": 0.03365,
+        "outlier_ratio_max_over_rms": 15.208,
+        "frac_gt_6sigma": 0.004492,
+        "excess_kurtosis": 26.564,
+        "quant_sensitivity": "HIGH_OUTLIER_SENSITIVE",
+        "svd_effective_rank": null,
+        "svd_rank95_ratio": null,
+        "svd_shape": null,
+        "router_norm_cv": null,
+        "router_mean_abs_cos": null,
+        "router_max_abs_cos": null
+      }
+    },
+    {
+      "name": "blk.3.ffn_down.weight",
+      "ggml_type": "Q5_K",
+      "dims": [
+        17408,
+        5120
+      ],
+      "n_bytes": 61276160,
+      "entropy": {
+        "sample_bytes": 262144,
+        "byte_entropy_bits": 7.9718,
+        "byte_entropy_ratio": 0.9965,
+        "zlib_ratio": 1.0003,
+        "structured_ideal_ratio": 0.9965,
+        "estimated_lossless_savings_pct": 0.35,
+        "verdict": "SHANNON_SATURATED",
+        "detail": {}
+      },
+      "structure": null
+    },
+    {
+      "name": "blk.0.ffn_down.weight",
+      "ggml_type": "IQ4_XS",
+      "dims": [
+        17408,
+        5120
+      ],
+      "n_bytes": 47349760,
+      "entropy": {
+        "sample_bytes": 262144,
+        "byte_entropy_bits": 7.8441,
+        "byte_entropy_ratio": 0.9805,
+        "zlib_ratio": 0.9877,
+        "structured_ideal_ratio": 0.9805,
+        "estimated_lossless_savings_pct": 1.95,
+        "verdict": "SHANNON_SATURATED",
+        "detail": {}
+      },
+      "structure": null
+    },
+    {
+      "name": "blk.0.ffn_up.weight",
+      "ggml_type": "Q3_K",
+      "dims": [
+        5120,
+        17408
+      ],
+      "n_bytes": 38297600,
+      "entropy": {
+        "sample_bytes": 262144,
+        "byte_entropy_bits": 7.9788,
+        "byte_entropy_ratio": 0.9974,
+        "zlib_ratio": 1.0003,
+        "structured_ideal_ratio": 0.9974,
+        "estimated_lossless_savings_pct": 0.26,
+        "verdict": "SHANNON_SATURATED",
+        "detail": {}
+      },
+      "structure": null
+    },
+    {
+      "name": "blk.0.ssm_out.weight",
+      "ggml_type": "Q8_0",
+      "dims": [
+        6144,
+        5120
+      ],
+      "n_bytes": 33423360,
+      "entropy": {
+        "sample_bytes": 262144,
+        "byte_entropy_bits": 7.6521,
+        "byte_entropy_ratio": 0.9565,
+        "zlib_ratio": 0.9635,
+        "structured_ideal_ratio": 0.9389,
+        "estimated_lossless_savings_pct": 6.11,
+        "verdict": "MODERATE_GAIN",
+        "detail": {
+          "scale_bits_H": 10.163,
+          "qs_8b_H": 7.663
+        }
+      },
+      "structure": {
+        "sampled_elements": 246720,
+        "abs_max": 0.1133,
+        "rms": 0.01469,
+        "outlier_ratio_max_over_rms": 7.715,
+        "frac_gt_6sigma": 8e-06,
+        "excess_kurtosis": 0.493,
+        "quant_sensitivity": "MODERATE_OUTLIER",
+        "svd_effective_rank": 35.17,
+        "svd_rank95_ratio": 0.875,
+        "svd_shape": [
+          40,
+          192
+        ],
+        "router_norm_cv": null,
+        "router_mean_abs_cos": null,
+        "router_max_abs_cos": null
+      }
+    },
+    {
+      "name": "blk.1.ffn_down.weight",
+      "ggml_type": "IQ4_NL",
+      "dims": [
+        17408,
+        5120
+      ],
+      "n_bytes": 50135040,
+      "entropy": {
+        "sample_bytes": 262144,
+        "byte_entropy_bits": 7.8018,
+        "byte_entropy_ratio": 0.9752,
+        "zlib_ratio": 0.9828,
+        "structured_ideal_ratio": 0.9752,
+        "estimated_lossless_savings_pct": 2.48,
+        "verdict": "SHANNON_SATURATED",
+        "detail": {}
+      },
+      "structure": null
+    },
+    {
+      "name": "blk.14.ffn_down.weight",
+      "ggml_type": "IQ3_S",
+      "dims": [
+        17408,
+        5120
+      ],
+      "n_bytes": 38297600,
+      "entropy": {
+        "sample_bytes": 262144,
+        "byte_entropy_bits": 7.951,
+        "byte_entropy_ratio": 0.9939,
+        "zlib_ratio": 1.0002,
+        "structured_ideal_ratio": 0.9939,
+        "estimated_lossless_savings_pct": 0.61,
+        "verdict": "SHANNON_SATURATED",
+        "detail": {}
+      },
+      "structure": null
+    },
+    {
+      "name": "blk.56.ffn_down.weight",
+      "ggml_type": "Q6_K",
+      "dims": [
+        17408,
+        5120
+      ],
+      "n_bytes": 73113600,
+      "entropy": {
+        "sample_bytes": 262144,
+        "byte_entropy_bits": 7.9322,
+        "byte_entropy_ratio": 0.9915,
+        "zlib_ratio": 0.9979,
+        "structured_ideal_ratio": 0.9915,
+        "estimated_lossless_savings_pct": 0.85,
+        "verdict": "SHANNON_SATURATED",
+        "detail": {}
+      },
+      "structure": null
+    },
+    {
+      "name": "blk.57.ffn_down.weight",
+      "ggml_type": "Q6_K",
+      "dims": [
+        17408,
+        5120
+      ],
+      "n_bytes": 73113600,
+      "entropy": {
+        "sample_bytes": 262144,
+        "byte_entropy_bits": 7.9319,
+        "byte_entropy_ratio": 0.9915,
+        "zlib_ratio": 0.9977,
+        "structured_ideal_ratio": 0.9915,
+        "estimated_lossless_savings_pct": 0.85,
+        "verdict": "SHANNON_SATURATED",
+        "detail": {}
+      },
+      "structure": null
+    },
+    {
+      "name": "blk.58.ffn_down.weight",
+      "ggml_type": "Q6_K",
+      "dims": [
+        17408,
+        5120
+      ],
+      "n_bytes": 73113600,
+      "entropy": {
+        "sample_bytes": 262144,
+        "byte_entropy_bits": 7.9328,
+        "byte_entropy_ratio": 0.9916,
+        "zlib_ratio": 0.9977,
+        "structured_ideal_ratio": 0.9916,
+        "estimated_lossless_savings_pct": 0.84,
+        "verdict": "SHANNON_SATURATED",
+        "detail": {}
+      },
+      "structure": null
+    },
+    {
+      "name": "blk.58.ffn_gate.weight",
+      "ggml_type": "Q6_K",
+      "dims": [
+        5120,
+        17408
+      ],
+      "n_bytes": 73113600,
+      "entropy": {
+        "sample_bytes": 262144,
+        "byte_entropy_bits": 7.9316,
+        "byte_entropy_ratio": 0.9915,
+        "zlib_ratio": 0.9977,
+        "structured_ideal_ratio": 0.9915,
+        "estimated_lossless_savings_pct": 0.85,
+        "verdict": "SHANNON_SATURATED",
+        "detail": {}
+      },
+      "structure": null
+    },
+    {
+      "name": "blk.59.ffn_down.weight",
+      "ggml_type": "Q6_K",
+      "dims": [
+        17408,
+        5120
+      ],
+      "n_bytes": 73113600,
+      "entropy": {
+        "sample_bytes": 262144,
+        "byte_entropy_bits": 7.9315,
+        "byte_entropy_ratio": 0.9914,
+        "zlib_ratio": 0.9977,
+        "structured_ideal_ratio": 0.9914,
+        "estimated_lossless_savings_pct": 0.86,
+        "verdict": "SHANNON_SATURATED",
+        "detail": {}
+      },
+      "structure": null
+    },
+    {
+      "name": "blk.59.ffn_gate.weight",
+      "ggml_type": "Q6_K",
+      "dims": [
+        5120,
+        17408
+      ],
+      "n_bytes": 73113600,
+      "entropy": {
+        "sample_bytes": 262144,
+        "byte_entropy_bits": 7.9323,
+        "byte_entropy_ratio": 0.9915,
+        "zlib_ratio": 0.9978,
+        "structured_ideal_ratio": 0.9915,
+        "estimated_lossless_savings_pct": 0.85,
+        "verdict": "SHANNON_SATURATED",
+        "detail": {}
+      },
+      "structure": null
+    },
+    {
+      "name": "blk.59.ffn_up.weight",
+      "ggml_type": "Q6_K",
+      "dims": [
+        5120,
+        17408
+      ],
+      "n_bytes": 73113600,
+      "entropy": {
+        "sample_bytes": 262144,
+        "byte_entropy_bits": 7.9316,
+        "byte_entropy_ratio": 0.9915,
+        "zlib_ratio": 0.9977,
+        "structured_ideal_ratio": 0.9915,
+        "estimated_lossless_savings_pct": 0.85,
+        "verdict": "SHANNON_SATURATED",
+        "detail": {}
+      },
+      "structure": null
+    }
+  ]
+}

@@ -1,0 +1,33 @@
+{
+  "profile": {
+    "name": "strix-halo-128g",
+    "description": "AMD Ryzen AI Max+ 395 Strix Halo 128 GB UMA (gfx1151 RDNA 3.5)",
+    "architecture_class": "uma_rocm_vulkan",
+    "cpu_model": "AMD Ryzen AI Max+ 395 (Zen 5)",
+    "cpu_cores": 16,
+    "cpu_isa": [
+      "AVX2",
+      "FMA",
+      "F16C",
+      "AVX512F",
+      "AVX512_VNNI",
+      "AVX512_BF16"
+    ],
+    "host_ram_mib": 131072,
+    "host_mem_bw_gbs": 215.0,
+    "gpu_name": "AMD Radeon 8060S (Strix Halo 40 CU)",
+    "gpu_arch": "gfx1151",
+    "gpu_vram_mib": 114688,
+    "gpu_usable_vram_mib": 106000,
+    "gpu_mem_bw_gbs": 215.0,
+    "gpu_fp32_tflops": 23.0,
+    "gpu_int8_or_fp16_tops": 59.0,
+    "pcie_bw_gbs": 215.0,
+    "is_unified_memory": true,
+    "notes": [
+      "Linux GRUB recommended: ttm.pages_limit + ttm.page_pool_size (legacy: amdgpu.gttsize) for 96-112 GiB GPU pool.",
+      "Unified ~215 GB/s sustained bus: huge sparse MoE models (70B-235B active 3B-12B) shine here.",
+      "Compare ROCm (HIP/rocWMMA) vs Vulkan (RADV) per model for best prefill vs decode."
+    ]
+  }
+}

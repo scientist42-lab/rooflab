@@ -1,0 +1,280 @@
+{
+  "stock_baseline": {
+    "qwen36_35b": {
+      "vm_swap_kb": 0,
+      "pp3_ts": 125.928,
+      "pp3_ms": 23.824,
+      "pp512_ts": 1583.531,
+      "pp512_ms": 323.332,
+      "tg128_ts": 58.436
+    },
+    "gemma4_26b": {
+      "vm_swap_kb": 0,
+      "pp4_ts": 183.828,
+      "pp4_ms": 21.766,
+      "pp512_ts": 2096.586,
+      "pp512_ms": 244.209,
+      "tg128_ts": 75.121
+    },
+    "qwen38_27b": {
+      "vm_swap_kb": 0,
+      "pp4_ts": 48.188,
+      "pp4_ms": 83.008,
+      "pp7_ts": 74.498,
+      "pp7_ms": 93.962,
+      "pp512_ts": 444.207,
+      "pp512_ms": 1152.662,
+      "tg128_ts": 12.24
+    }
+  },
+  "candidates": {
+    "p4c_nommvq_mmid_n1": {
+      "qwen36_35b": {
+        "metrics": {
+          "vm_swap_kb": 0,
+          "pp3_ts": 125.594,
+          "pp3_ms": 23.887,
+          "pp512_ts": 1598.916,
+          "pp512_ms": 320.253,
+          "tg128_ts": 59.223
+        },
+        "delta_vs_stock_pct": {
+          "tg128_ts": 1.35,
+          "pp3_ts": -0.27,
+          "pp512_ts": 0.97
+        }
+      },
+      "gemma4_26b": {
+        "metrics": {
+          "vm_swap_kb": 0,
+          "pp4_ts": 183.635,
+          "pp4_ms": 21.787,
+          "pp512_ts": 2094.139,
+          "pp512_ms": 244.504,
+          "tg128_ts": 76.332
+        },
+        "delta_vs_stock_pct": {
+          "tg128_ts": 1.61,
+          "pp4_ts": -0.1,
+          "pp512_ts": -0.12
+        }
+      }
+    },
+    "p4c_dmmv_lg_dense": {
+      "qwen36_35b": {
+        "metrics": {
+          "vm_swap_kb": 0,
+          "pp3_ts": 123.739,
+          "pp3_ms": 24.245,
+          "pp512_ts": 1586.794,
+          "pp512_ms": 322.669,
+          "tg128_ts": 58.66
+        },
+        "delta_vs_stock_pct": {
+          "tg128_ts": 0.38,
+          "pp3_ts": -1.74,
+          "pp512_ts": 0.21
+        }
+      },
+      "gemma4_26b": {
+        "metrics": {
+          "vm_swap_kb": 0,
+          "pp4_ts": 170.279,
+          "pp4_ms": 23.508,
+          "pp512_ts": 2111.344,
+          "pp512_ms": 242.5,
+          "tg128_ts": 73.767
+        },
+        "delta_vs_stock_pct": {
+          "tg128_ts": -1.8,
+          "pp4_ts": -7.37,
+          "pp512_ts": 0.7
+        }
+      },
+      "qwen38_27b": {
+        "metrics": {
+          "vm_swap_kb": 0,
+          "pp4_ts": 47.367,
+          "pp4_ms": 84.448,
+          "pp7_ts": 70.143,
+          "pp7_ms": 99.797,
+          "pp512_ts": 445.752,
+          "pp512_ms": 1148.635,
+          "tg128_ts": 12.38
+        },
+        "delta_vs_stock_pct": {
+          "tg128_ts": 1.14,
+          "pp4_ts": -1.7,
+          "pp7_ts": -5.85,
+          "pp512_ts": 0.35
+        }
+      }
+    },
+    "p4c_dmmv_lg_id": {
+      "qwen36_35b": {
+        "metrics": {
+          "vm_swap_kb": 0,
+          "pp3_ts": 124.859,
+          "pp3_ms": 24.027,
+          "pp512_ts": 1590.125,
+          "pp512_ms": 322.013,
+          "tg128_ts": 58.224
+        },
+        "delta_vs_stock_pct": {
+          "tg128_ts": -0.36,
+          "pp3_ts": -0.85,
+          "pp512_ts": 0.42
+        }
+      },
+      "gemma4_26b": {
+        "metrics": {
+          "vm_swap_kb": 0,
+          "pp4_ts": 183.144,
+          "pp4_ms": 21.841,
+          "pp512_ts": 2107.567,
+          "pp512_ms": 242.936,
+          "tg128_ts": 76.03
+        },
+        "delta_vs_stock_pct": {
+          "tg128_ts": 1.21,
+          "pp4_ts": -0.37,
+          "pp512_ts": 0.52
+        }
+      }
+    },
+    "p4d_mmid_thr2": {
+      "qwen36_35b": {
+        "metrics": {
+          "vm_swap_kb": 0,
+          "pp3_ts": 86.363,
+          "pp3_ms": 34.74,
+          "pp512_ts": 1588.972,
+          "pp512_ms": 322.232,
+          "tg128_ts": 58.467
+        },
+        "delta_vs_stock_pct": {
+          "tg128_ts": 0.05,
+          "pp3_ts": -31.42,
+          "pp512_ts": 0.34
+        }
+      },
+      "gemma4_26b": {
+        "metrics": {
+          "vm_swap_kb": 0,
+          "pp4_ts": 154.034,
+          "pp4_ms": 25.973,
+          "pp512_ts": 2108.089,
+          "pp512_ms": 242.882,
+          "tg128_ts": 75.761
+        },
+        "delta_vs_stock_pct": {
+          "tg128_ts": 0.85,
+          "pp4_ts": -16.21,
+          "pp512_ts": 0.55
+        }
+      }
+    },
+    "p4d_mmid_thr1": {
+      "qwen36_35b": {
+        "metrics": {
+          "vm_swap_kb": 0,
+          "pp3_ts": 87.112,
+          "pp3_ms": 34.443,
+          "pp512_ts": 1586.002,
+          "pp512_ms": 322.835,
+          "tg128_ts": 58.652
+        },
+        "delta_vs_stock_pct": {
+          "tg128_ts": 0.37,
+          "pp3_ts": -30.82,
+          "pp512_ts": 0.16
+        }
+      },
+      "gemma4_26b": {
+        "metrics": {
+          "vm_swap_kb": 0,
+          "pp4_ts": 151.625,
+          "pp4_ms": 26.387,
+          "pp512_ts": 2105.82,
+          "pp512_ms": 243.136,
+          "tg128_ts": 75.73
+        },
+        "delta_vs_stock_pct": {
+          "tg128_ts": 0.81,
+          "pp4_ts": -17.52,
+          "pp512_ts": 0.44
+        }
+      }
+    },
+    "p4d_gdn16": {
+      "qwen36_35b": {
+        "metrics": {
+          "vm_swap_kb": 0,
+          "pp3_ts": 125.35,
+          "pp3_ms": 23.933,
+          "pp512_ts": 1579.75,
+          "pp512_ms": 324.108,
+          "tg128_ts": 58.671
+        },
+        "delta_vs_stock_pct": {
+          "tg128_ts": 0.4,
+          "pp3_ts": -0.46,
+          "pp512_ts": -0.24
+        }
+      },
+      "qwen38_27b": {
+        "metrics": {
+          "vm_swap_kb": 0,
+          "pp4_ts": 48.102,
+          "pp4_ms": 83.157,
+          "pp7_ts": 74.482,
+          "pp7_ms": 93.982,
+          "pp512_ts": 442.494,
+          "pp512_ms": 1157.083,
+          "tg128_ts": 12.242
+        },
+        "delta_vs_stock_pct": {
+          "tg128_ts": 0.02,
+          "pp4_ts": -0.18,
+          "pp7_ts": -0.02,
+          "pp512_ts": -0.39
+        }
+      }
+    },
+    "p4d_gdn32": {
+      "qwen36_35b": {
+        "metrics": {
+          "vm_swap_kb": 0,
+          "pp3_ts": 126.145,
+          "pp3_ms": 23.782,
+          "pp512_ts": 1503.033,
+          "pp512_ms": 340.657,
+          "tg128_ts": 58.632
+        },
+        "delta_vs_stock_pct": {
+          "tg128_ts": 0.34,
+          "pp3_ts": 0.17,
+          "pp512_ts": -5.08
+        }
+      },
+      "qwen38_27b": {
+        "metrics": {
+          "vm_swap_kb": 0,
+          "pp4_ts": 48.048,
+          "pp4_ms": 83.25,
+          "pp7_ts": 74.366,
+          "pp7_ms": 94.129,
+          "pp512_ts": 424.921,
+          "pp512_ms": 1204.967,
+          "tg128_ts": 12.237
+        },
+        "delta_vs_stock_pct": {
+          "tg128_ts": -0.02,
+          "pp4_ts": -0.29,
+          "pp7_ts": -0.18,
+          "pp512_ts": -4.34
+        }
+      }
+    }
+  }
+}

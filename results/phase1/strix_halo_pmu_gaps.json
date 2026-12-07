@@ -1,0 +1,273 @@
+{
+  "gap1_iommu_gpu_dma": {
+    "ok": true,
+    "dma_stdout": "GTT_DMA_OK 5.0",
+    "kernel_cmdline": "BOOT_IMAGE=/@/boot/vmlinuz-7.1-x86_64 root=UUID=redacted-session-id rw rootflags=subvol=@ quiet iommu=pt amdgpu.gttsize=126976 ttm.pages_limit=32505856 splash apparmor=1 security=apparmor udev.log_priority=3 amdgpu.cwsr_enable=0 thunderbolt.host_reset=false thunderbolt.clx=0 pcie_aspm.policy=performance pcie_port_pm=off pci=realloc",
+    "events": [
+      {
+        "event": "mem_pass_untrans",
+        "csource": "0x1",
+        "opened": true,
+        "errno": 0,
+        "delta": 14132
+      },
+      {
+        "event": "mem_pass_pretrans",
+        "csource": "0x2",
+        "opened": true,
+        "errno": 0,
+        "delta": 0
+      },
+      {
+        "event": "mem_pass_excl",
+        "csource": "0x3",
+        "opened": true,
+        "errno": 0,
+        "delta": 0
+      },
+      {
+        "event": "mem_trans_total",
+        "csource": "0x5",
+        "opened": true,
+        "errno": 0,
+        "delta": 2332684
+      },
+      {
+        "event": "mem_iommu_tlb_pte_hit",
+        "csource": "0x6",
+        "opened": true,
+        "errno": 0,
+        "delta": 695900
+      },
+      {
+        "event": "mem_iommu_tlb_pte_mis",
+        "csource": "0x7",
+        "opened": true,
+        "errno": 0,
+        "delta": 55271
+      },
+      {
+        "event": "page_tbl_read_tot",
+        "csource": "0xc",
+        "opened": true,
+        "errno": 0,
+        "delta": 0
+      },
+      {
+        "event": "tlb_inv",
+        "csource": "0x13",
+        "opened": true,
+        "errno": 0,
+        "delta": 0
+      }
+    ]
+  },
+  "gap2_ibs_sample_delivery": {
+    "cpu_pinned": 0,
+    "results": [
+      {
+        "pmu": "ibs_fetch",
+        "spec": "rand_en=1",
+        "opened": true,
+        "errno": 0,
+        "data_head_bytes": 65520,
+        "records_parsed": 1185,
+        "perf_record_sample_count": 1150,
+        "sample_raw_sizes": [
+          36
+        ],
+        "delivery_verified": true
+      },
+      {
+        "pmu": "ibs_op",
+        "spec": "cnt_ctl=0 (cycles)",
+        "opened": true,
+        "errno": 0,
+        "data_head_bytes": 65528,
+        "records_parsed": 760,
+        "perf_record_sample_count": 736,
+        "sample_raw_sizes": [
+          68
+        ],
+        "delivery_verified": true
+      }
+    ]
+  },
+  "gap3_dtlb_4k_vs_2m": {
+    "buffer_mib": 128,
+    "steps": 2000000,
+    "cases": {
+      "pages_4k_NOHUGEPAGE": {
+        "anon_hugepages_kb": null,
+        "dt_s": 0.2987,
+        "metrics": {
+          "CPU_CYCLES": {
+            "val": 1519548138,
+            "rr": 1.0,
+            "errno": 0
+          },
+          "LS_L1_DTLB_MISS_ALL": {
+            "val": 1996392,
+            "rr": 1.0,
+            "errno": 0
+          },
+          "LS_L1_DTLB_MISS_L2_MISS": {
+            "val": 1759428,
+            "rr": 1.0,
+            "errno": 0
+          },
+          "LS_ANY_FILLS_DRAM_ALL": {
+            "val": 1841000,
+            "rr": 1.0,
+            "errno": 0
+          }
+        }
+      },
+      "pages_2m_HUGEPAGE": {
+        "anon_hugepages_kb": null,
+        "dt_s": 0.2767,
+        "metrics": {
+          "CPU_CYCLES": {
+            "val": 1420031659,
+            "rr": 1.0,
+            "errno": 0
+          },
+          "LS_L1_DTLB_MISS_ALL": {
+            "val": 22108,
+            "rr": 1.0,
+            "errno": 0
+          },
+          "LS_L1_DTLB_MISS_L2_MISS": {
+            "val": 107,
+            "rr": 1.0,
+            "errno": 0
+          },
+          "LS_ANY_FILLS_DRAM_ALL": {
+            "val": 1808042,
+            "rr": 1.0,
+            "errno": 0
+          }
+        }
+      }
+    }
+  },
+  "gap4_heavy_gpu_power": {
+    "workload": "test-backend-ops MUL_MAT q4_K (4096x14336x1, ROCm0)",
+    "returncode": 0,
+    "wall_s": 2.794,
+    "rapl_pkg_w": 138.63,
+    "rapl_core_sum_w": 26.18,
+    "hwmon3_ppt_all_mean_w": 96.11,
+    "hwmon3_ppt_active_mean_w": 124.35,
+    "hwmon3_ppt_max_w": 143.11,
+    "active_samples": 30
+  },
+  "gap5_gpu_llm_counters_and_vulkan": {
+    "rocprofv3_extra_passes": [
+      {
+        "pass": "pass4_l2_wave",
+        "pmcs": [
+          "L2CacheHit",
+          "SQ_WAVE32_INSTS",
+          "SQ_WAVE64_INSTS"
+        ],
+        "returncode": 0,
+        "rows": 12,
+        "stderr_tail": []
+      },
+      {
+        "pass": "pass5_occ_mem",
+        "pmcs": [
+          "OccupancyPercent",
+          "MeanOccupancyPerActiveCU",
+          "MemUnitBusy",
+          "WriteUnitStalled"
+        ],
+        "returncode": 0,
+        "rows": 16,
+        "stderr_tail": []
+      },
+      {
+        "pass": "pass6_lds_salu",
+        "pmcs": [
+          "SQ_INSTS_LDS",
+          "SQ_INSTS_SMEM",
+          "SQ_INSTS_SALU",
+          "LDSBankConflict"
+        ],
+        "returncode": 0,
+        "rows": 16,
+        "stderr_tail": []
+      },
+      {
+        "pass": "pass7_ta_busy",
+        "pmcs": [
+          "TA_TA_BUSY",
+          "GPUBusy"
+        ],
+        "returncode": 0,
+        "rows": 8,
+        "stderr_tail": []
+      }
+    ],
+    "lds_kernel_counters": {
+      "__amd_rocclr_fillBufferAligned": {
+        "L2CacheHit": 25.011,
+        "SQ_WAVE32_INSTS": 479571.0,
+        "SQ_WAVE64_INSTS": 0.0,
+        "MeanOccupancyPerActiveCU": 6.519,
+        "OccupancyPercent": 5.007,
+        "MemUnitBusy": 49.237,
+        "WriteUnitStalled": 0.081,
+        "LDSBankConflict": 0.0,
+        "SQ_INSTS_LDS": 0.0,
+        "SQ_INSTS_SALU": 181898.0,
+        "SQ_INSTS_SMEM": 16552.0,
+        "GPUBusy": 100.0,
+        "TA_TA_BUSY": 1954587.0
+      },
+      "lds_read_kernel(float const*, float*, unsigned long)": {
+        "L2CacheHit": 0.184,
+        "SQ_WAVE32_INSTS": 4589824.0,
+        "SQ_WAVE64_INSTS": 0.0,
+        "MeanOccupancyPerActiveCU": 57.26,
+        "OccupancyPercent": 76.023,
+        "MemUnitBusy": 69.898,
+        "WriteUnitStalled": 0.0,
+        "LDSBankConflict": 0.0,
+        "SQ_INSTS_LDS": 131200.0,
+        "SQ_INSTS_SALU": 656128.0,
+        "SQ_INSTS_SMEM": 393280.0,
+        "GPUBusy": 100.0,
+        "TA_TA_BUSY": 2907712.0
+      },
+      "__amd_rocclr_copyBuffer": {
+        "L2CacheHit": 42.857,
+        "SQ_WAVE32_INSTS": 543.0,
+        "SQ_WAVE64_INSTS": 0.0,
+        "MeanOccupancyPerActiveCU": 10.378,
+        "OccupancyPercent": 0.177,
+        "MemUnitBusy": 0.0,
+        "WriteUnitStalled": 0.0,
+        "LDSBankConflict": 0.0,
+        "SQ_INSTS_LDS": 0.0,
+        "SQ_INSTS_SALU": 186.0,
+        "SQ_INSTS_SMEM": 32.0,
+        "GPUBusy": 100.0,
+        "TA_TA_BUSY": 0.0
+      }
+    },
+    "vulkan_radv_pmu_extensions": {
+      "VK_KHR_performance_query": true,
+      "VK_KHR_pipeline_executable_properties": true,
+      "VK_AMD_shader_info": false,
+      "VK_KHR_cooperative_matrix": true
+    },
+    "system_gpu_tools": {
+      "amdgpu_top": null,
+      "radeontop": null,
+      "umr": null,
+      "vulkaninfo": "/usr/bin/vulkaninfo"
+    }
+  }
+}

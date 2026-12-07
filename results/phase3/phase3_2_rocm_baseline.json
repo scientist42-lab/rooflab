@@ -1,0 +1,228 @@
+{
+  "microbench": {
+    "MUL_MAT(type_a=q4_0,type_b=f32,m=4096,n=1,k=14336,bs=[1,1],nr=[1,1],per=[0,1,2,3],k_v=0,o=1,src_overlap=0,m_v=0,pad=0,offset_a=0)": {
+      "us": 46.23,
+      "tflops": 2.54
+    },
+    "MUL_MAT(type_a=q8_0,type_b=f32,m=4096,n=1,k=14336,bs=[1,1],nr=[1,1],per=[0,1,2,3],k_v=0,o=1,src_overlap=0,m_v=0,pad=0,offset_a=0)": {
+      "us": 285.89,
+      "tflops": 0.41079000000000004
+    },
+    "MUL_MAT(type_a=q4_K,type_b=f32,m=4096,n=1,k=14336,bs=[1,1],nr=[1,1],per=[0,1,2,3],k_v=0,o=1,src_overlap=0,m_v=0,pad=0,offset_a=0)": {
+      "us": 67.37,
+      "tflops": 1.74
+    },
+    "MUL_MAT(type_a=q5_K,type_b=f32,m=4096,n=1,k=14336,bs=[1,1],nr=[1,1],per=[0,1,2,3],k_v=0,o=1,src_overlap=0,m_v=0,pad=0,offset_a=0)": {
+      "us": 187.05,
+      "tflops": 0.6278400000000001
+    },
+    "MUL_MAT(type_a=q6_K,type_b=f32,m=4096,n=1,k=14336,bs=[1,1],nr=[1,1],per=[0,1,2,3],k_v=0,o=1,src_overlap=0,m_v=0,pad=0,offset_a=0)": {
+      "us": 217.89,
+      "tflops": 0.539
+    },
+    "MUL_MAT(type_a=iq4_xs,type_b=f32,m=4096,n=1,k=14336,bs=[1,1],nr=[1,1],per=[0,1,2,3],k_v=0,o=1,src_overlap=0,m_v=0,pad=0,offset_a=0)": {
+      "us": 44.57,
+      "tflops": 2.64
+    },
+    "MUL_MAT(type_a=q4_0,type_b=f32,m=4096,n=4,k=14336,bs=[1,1],nr=[1,1],per=[0,1,2,3],k_v=0,o=1,src_overlap=0,m_v=0,pad=0,offset_a=0)": {
+      "us": 91.04,
+      "tflops": 5.16
+    },
+    "MUL_MAT(type_a=q8_0,type_b=f32,m=4096,n=4,k=14336,bs=[1,1],nr=[1,1],per=[0,1,2,3],k_v=0,o=1,src_overlap=0,m_v=0,pad=0,offset_a=0)": {
+      "us": 293.93,
+      "tflops": 1.6
+    },
+    "MUL_MAT(type_a=q4_K,type_b=f32,m=4096,n=4,k=14336,bs=[1,1],nr=[1,1],per=[0,1,2,3],k_v=0,o=1,src_overlap=0,m_v=0,pad=0,offset_a=0)": {
+      "us": 163.05,
+      "tflops": 2.88
+    },
+    "MUL_MAT(type_a=q5_K,type_b=f32,m=4096,n=4,k=14336,bs=[1,1],nr=[1,1],per=[0,1,2,3],k_v=0,o=1,src_overlap=0,m_v=0,pad=0,offset_a=0)": {
+      "us": 206.28,
+      "tflops": 2.28
+    },
+    "MUL_MAT(type_a=q6_K,type_b=f32,m=4096,n=4,k=14336,bs=[1,1],nr=[1,1],per=[0,1,2,3],k_v=0,o=1,src_overlap=0,m_v=0,pad=0,offset_a=0)": {
+      "us": 233.75,
+      "tflops": 2.01
+    },
+    "MUL_MAT(type_a=iq4_xs,type_b=f32,m=4096,n=4,k=14336,bs=[1,1],nr=[1,1],per=[0,1,2,3],k_v=0,o=1,src_overlap=0,m_v=0,pad=0,offset_a=0)": {
+      "us": 83.03,
+      "tflops": 5.66
+    },
+    "MUL_MAT(type_a=q4_0,type_b=f32,m=4096,n=8,k=14336,bs=[1,1],nr=[1,1],per=[0,1,2,3],k_v=0,o=1,src_overlap=0,m_v=0,pad=0,offset_a=0)": {
+      "us": 168.84,
+      "tflops": 5.56
+    },
+    "MUL_MAT(type_a=q8_0,type_b=f32,m=4096,n=8,k=14336,bs=[1,1],nr=[1,1],per=[0,1,2,3],k_v=0,o=1,src_overlap=0,m_v=0,pad=0,offset_a=0)": {
+      "us": 318.06,
+      "tflops": 2.95
+    },
+    "MUL_MAT(type_a=q4_K,type_b=f32,m=4096,n=8,k=14336,bs=[1,1],nr=[1,1],per=[0,1,2,3],k_v=0,o=1,src_overlap=0,m_v=0,pad=0,offset_a=0)": {
+      "us": 286.6,
+      "tflops": 3.28
+    },
+    "MUL_MAT(type_a=q5_K,type_b=f32,m=4096,n=8,k=14336,bs=[1,1],nr=[1,1],per=[0,1,2,3],k_v=0,o=1,src_overlap=0,m_v=0,pad=0,offset_a=0)": {
+      "us": 300.77,
+      "tflops": 3.12
+    },
+    "MUL_MAT(type_a=q6_K,type_b=f32,m=4096,n=8,k=14336,bs=[1,1],nr=[1,1],per=[0,1,2,3],k_v=0,o=1,src_overlap=0,m_v=0,pad=0,offset_a=0)": {
+      "us": 312.56,
+      "tflops": 3.01
+    },
+    "MUL_MAT(type_a=iq4_xs,type_b=f32,m=4096,n=8,k=14336,bs=[1,1],nr=[1,1],per=[0,1,2,3],k_v=0,o=1,src_overlap=0,m_v=0,pad=0,offset_a=0)": {
+      "us": 145.99,
+      "tflops": 6.44
+    },
+    "MUL_MAT(type_a=q4_K,type_b=f32,m=14336,n=1,k=4096,bs=[1,1],nr=[1,1],per=[0,1,2,3],k_v=0,o=1,src_overlap=0,m_v=0,pad=0,offset_a=0)": {
+      "us": 65.62,
+      "tflops": 1.79
+    },
+    "MUL_MAT(type_a=q4_K,type_b=f32,m=14336,n=4,k=4096,bs=[1,1],nr=[1,1],per=[0,1,2,3],k_v=0,o=1,src_overlap=0,m_v=0,pad=0,offset_a=0)": {
+      "us": 160.27,
+      "tflops": 2.93
+    },
+    "MUL_MAT(type_a=q4_K,type_b=f32,m=14336,n=8,k=4096,bs=[1,1],nr=[1,1],per=[0,1,2,3],k_v=0,o=1,src_overlap=0,m_v=0,pad=0,offset_a=0)": {
+      "us": 288.1,
+      "tflops": 3.26
+    },
+    "MUL_MAT(type_a=q4_K,type_b=f32,m=4096,n=1,k=4096,bs=[1,1],nr=[1,1],per=[0,1,2,3],k_v=0,o=1,src_overlap=0,m_v=0,pad=0,offset_a=0)": {
+      "us": 22.02,
+      "tflops": 1.52
+    },
+    "MUL_MAT(type_a=q4_K,type_b=f32,m=4096,n=4,k=4096,bs=[1,1],nr=[1,1],per=[0,1,2,3],k_v=0,o=1,src_overlap=0,m_v=0,pad=0,offset_a=0)": {
+      "us": 48.59,
+      "tflops": 2.76
+    },
+    "MUL_MAT(type_a=q4_K,type_b=f32,m=4096,n=8,k=4096,bs=[1,1],nr=[1,1],per=[0,1,2,3],k_v=0,o=1,src_overlap=0,m_v=0,pad=0,offset_a=0)": {
+      "us": 87.38,
+      "tflops": 3.07
+    },
+    "MUL_MAT_ID(type_a=q4_0,type_b=f32,n_mats=128,n_used=8,b=0,m=768,n=1,k=2048,m_v=0,ids_offset=0,skip=0)": {
+      "us": 14.15,
+      "tflops": 1.78
+    },
+    "MUL_MAT_ID(type_a=q8_0,type_b=f32,n_mats=128,n_used=8,b=0,m=768,n=1,k=2048,m_v=0,ids_offset=0,skip=0)": {
+      "us": 20.6,
+      "tflops": 1.22
+    },
+    "MUL_MAT_ID(type_a=q4_K,type_b=f32,n_mats=128,n_used=8,b=0,m=768,n=1,k=2048,m_v=0,ids_offset=0,skip=0)": {
+      "us": 18.59,
+      "tflops": 1.35
+    },
+    "MUL_MAT_ID(type_a=q6_K,type_b=f32,n_mats=128,n_used=8,b=0,m=768,n=1,k=2048,m_v=0,ids_offset=0,skip=0)": {
+      "us": 18.31,
+      "tflops": 1.37
+    },
+    "MUL_MAT_ID(type_a=iq4_xs,type_b=f32,n_mats=128,n_used=8,b=0,m=768,n=1,k=2048,m_v=0,ids_offset=0,skip=0)": {
+      "us": 14.27,
+      "tflops": 1.76
+    },
+    "MUL_MAT_ID(type_a=q4_0,type_b=f32,n_mats=128,n_used=8,b=0,m=768,n=4,k=2048,m_v=0,ids_offset=0,skip=0)": {
+      "us": 39.73,
+      "tflops": 2.53
+    },
+    "MUL_MAT_ID(type_a=q8_0,type_b=f32,n_mats=128,n_used=8,b=0,m=768,n=4,k=2048,m_v=0,ids_offset=0,skip=0)": {
+      "us": 190.4,
+      "tflops": 0.5286900000000001
+    },
+    "MUL_MAT_ID(type_a=q4_K,type_b=f32,n_mats=128,n_used=8,b=0,m=768,n=4,k=2048,m_v=0,ids_offset=0,skip=0)": {
+      "us": 56.01,
+      "tflops": 1.8
+    },
+    "MUL_MAT_ID(type_a=q6_K,type_b=f32,n_mats=128,n_used=8,b=0,m=768,n=4,k=2048,m_v=0,ids_offset=0,skip=0)": {
+      "us": 112.72,
+      "tflops": 0.8930499999999999
+    },
+    "MUL_MAT_ID(type_a=iq4_xs,type_b=f32,n_mats=128,n_used=8,b=0,m=768,n=4,k=2048,m_v=0,ids_offset=0,skip=0)": {
+      "us": 39.97,
+      "tflops": 2.52
+    },
+    "MUL_MAT_ID(type_a=q4_0,type_b=f32,n_mats=128,n_used=8,b=0,m=768,n=8,k=2048,m_v=0,ids_offset=0,skip=0)": {
+      "us": 196.1,
+      "tflops": 1.03
+    },
+    "MUL_MAT_ID(type_a=q8_0,type_b=f32,n_mats=128,n_used=8,b=0,m=768,n=8,k=2048,m_v=0,ids_offset=0,skip=0)": {
+      "us": 414.1,
+      "tflops": 0.48617
+    },
+    "MUL_MAT_ID(type_a=q4_K,type_b=f32,n_mats=128,n_used=8,b=0,m=768,n=8,k=2048,m_v=0,ids_offset=0,skip=0)": {
+      "us": 242.08,
+      "tflops": 0.8316699999999999
+    },
+    "MUL_MAT_ID(type_a=q6_K,type_b=f32,n_mats=128,n_used=8,b=0,m=768,n=8,k=2048,m_v=0,ids_offset=0,skip=0)": {
+      "us": 325.03,
+      "tflops": 0.61941
+    },
+    "MUL_MAT_ID(type_a=iq4_xs,type_b=f32,n_mats=128,n_used=8,b=0,m=768,n=8,k=2048,m_v=0,ids_offset=0,skip=0)": {
+      "us": 193.27,
+      "tflops": 1.04
+    }
+  },
+  "models": {
+    "gemma4_26b": {
+      "runs": [
+        {
+          "vm_swap_kb": 0.0,
+          "pp512": 1715.346198,
+          "tg128_d0": 66.833174,
+          "tg128_d4096": 60.934598
+        },
+        {
+          "vm_swap_kb": 0.0,
+          "pp512": 1718.366,
+          "tg128_d0": 66.932915,
+          "tg128_d4096": 60.87529
+        }
+      ],
+      "mean_tps": {
+        "tg128_d0": 66.883,
+        "tg128_d4096": 60.905,
+        "pp512": 1716.856
+      },
+      "max_vm_swap_kb": 0
+    },
+    "qwen38_27b": {
+      "runs": [
+        {
+          "vm_swap_kb": 0.0,
+          "pp512": 415.019321,
+          "tg128_d0": 12.103935,
+          "tg128_d4096": 11.947321
+        },
+        {
+          "vm_swap_kb": 0.0,
+          "pp512": 416.438544,
+          "tg128_d0": 12.062687,
+          "tg128_d4096": 11.95094
+        }
+      ],
+      "mean_tps": {
+        "tg128_d0": 12.083,
+        "tg128_d4096": 11.949,
+        "pp512": 415.729
+      },
+      "max_vm_swap_kb": 0
+    },
+    "qwen36_35b": {
+      "runs": [
+        {
+          "vm_swap_kb": 0.0,
+          "pp512": 1559.863584,
+          "tg128_d0": 50.817925,
+          "tg128_d4096": 49.897028
+        },
+        {
+          "vm_swap_kb": 0.0,
+          "pp512": 1641.976312,
+          "tg128_d0": 51.097101,
+          "tg128_d4096": 49.967488
+        }
+      ],
+      "mean_tps": {
+        "tg128_d0": 50.958,
+        "tg128_d4096": 49.932,
+        "pp512": 1600.92
+      },
+      "max_vm_swap_kb": 0
+    }
+  }
+}

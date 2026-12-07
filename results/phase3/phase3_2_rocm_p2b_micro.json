@@ -1,0 +1,358 @@
+{
+  "label": "p2b",
+  "patched": {
+    "MUL_MAT(type_a=q4_0,type_b=f32,m=4096,n=1,k=14336,bs=[1,1],nr=[1,1],per=[0,1,2,3],k_v=0,o=1,src_overlap=0,m_v=0,pad=0,offset_a=0)": {
+      "us": 53.4,
+      "tflops": 2.2
+    },
+    "MUL_MAT(type_a=q8_0,type_b=f32,m=4096,n=1,k=14336,bs=[1,1],nr=[1,1],per=[0,1,2,3],k_v=0,o=1,src_overlap=0,m_v=0,pad=0,offset_a=0)": {
+      "us": 274.08,
+      "tflops": 0.42849
+    },
+    "MUL_MAT(type_a=q4_K,type_b=f32,m=4096,n=1,k=14336,bs=[1,1],nr=[1,1],per=[0,1,2,3],k_v=0,o=1,src_overlap=0,m_v=0,pad=0,offset_a=0)": {
+      "us": 74.69,
+      "tflops": 1.57
+    },
+    "MUL_MAT(type_a=q5_K,type_b=f32,m=4096,n=1,k=14336,bs=[1,1],nr=[1,1],per=[0,1,2,3],k_v=0,o=1,src_overlap=0,m_v=0,pad=0,offset_a=0)": {
+      "us": 186.31,
+      "tflops": 0.63034
+    },
+    "MUL_MAT(type_a=q6_K,type_b=f32,m=4096,n=1,k=14336,bs=[1,1],nr=[1,1],per=[0,1,2,3],k_v=0,o=1,src_overlap=0,m_v=0,pad=0,offset_a=0)": {
+      "us": 219.63,
+      "tflops": 0.53471
+    },
+    "MUL_MAT(type_a=iq4_xs,type_b=f32,m=4096,n=1,k=14336,bs=[1,1],nr=[1,1],per=[0,1,2,3],k_v=0,o=1,src_overlap=0,m_v=0,pad=0,offset_a=0)": {
+      "us": 50.96,
+      "tflops": 2.3
+    },
+    "MUL_MAT(type_a=q4_0,type_b=f32,m=4096,n=4,k=14336,bs=[1,1],nr=[1,1],per=[0,1,2,3],k_v=0,o=1,src_overlap=0,m_v=0,pad=0,offset_a=0)": {
+      "us": 69.84,
+      "tflops": 6.73
+    },
+    "MUL_MAT(type_a=q8_0,type_b=f32,m=4096,n=4,k=14336,bs=[1,1],nr=[1,1],per=[0,1,2,3],k_v=0,o=1,src_overlap=0,m_v=0,pad=0,offset_a=0)": {
+      "us": 281.35,
+      "tflops": 1.67
+    },
+    "MUL_MAT(type_a=q4_K,type_b=f32,m=4096,n=4,k=14336,bs=[1,1],nr=[1,1],per=[0,1,2,3],k_v=0,o=1,src_overlap=0,m_v=0,pad=0,offset_a=0)": {
+      "us": 136.52,
+      "tflops": 3.44
+    },
+    "MUL_MAT(type_a=q5_K,type_b=f32,m=4096,n=4,k=14336,bs=[1,1],nr=[1,1],per=[0,1,2,3],k_v=0,o=1,src_overlap=0,m_v=0,pad=0,offset_a=0)": {
+      "us": 183.71,
+      "tflops": 2.56
+    },
+    "MUL_MAT(type_a=q6_K,type_b=f32,m=4096,n=4,k=14336,bs=[1,1],nr=[1,1],per=[0,1,2,3],k_v=0,o=1,src_overlap=0,m_v=0,pad=0,offset_a=0)": {
+      "us": 214.71,
+      "tflops": 2.19
+    },
+    "MUL_MAT(type_a=iq4_xs,type_b=f32,m=4096,n=4,k=14336,bs=[1,1],nr=[1,1],per=[0,1,2,3],k_v=0,o=1,src_overlap=0,m_v=0,pad=0,offset_a=0)": {
+      "us": 75.41,
+      "tflops": 6.23
+    },
+    "MUL_MAT(type_a=q4_0,type_b=f32,m=4096,n=8,k=14336,bs=[1,1],nr=[1,1],per=[0,1,2,3],k_v=0,o=1,src_overlap=0,m_v=0,pad=0,offset_a=0)": {
+      "us": 112.87,
+      "tflops": 8.32
+    },
+    "MUL_MAT(type_a=q8_0,type_b=f32,m=4096,n=8,k=14336,bs=[1,1],nr=[1,1],per=[0,1,2,3],k_v=0,o=1,src_overlap=0,m_v=0,pad=0,offset_a=0)": {
+      "us": 319.0,
+      "tflops": 2.95
+    },
+    "MUL_MAT(type_a=q4_K,type_b=f32,m=4096,n=8,k=14336,bs=[1,1],nr=[1,1],per=[0,1,2,3],k_v=0,o=1,src_overlap=0,m_v=0,pad=0,offset_a=0)": {
+      "us": 238.43,
+      "tflops": 3.94
+    },
+    "MUL_MAT(type_a=q5_K,type_b=f32,m=4096,n=8,k=14336,bs=[1,1],nr=[1,1],per=[0,1,2,3],k_v=0,o=1,src_overlap=0,m_v=0,pad=0,offset_a=0)": {
+      "us": 252.81,
+      "tflops": 3.72
+    },
+    "MUL_MAT(type_a=q6_K,type_b=f32,m=4096,n=8,k=14336,bs=[1,1],nr=[1,1],per=[0,1,2,3],k_v=0,o=1,src_overlap=0,m_v=0,pad=0,offset_a=0)": {
+      "us": 242.09,
+      "tflops": 3.88
+    },
+    "MUL_MAT(type_a=iq4_xs,type_b=f32,m=4096,n=8,k=14336,bs=[1,1],nr=[1,1],per=[0,1,2,3],k_v=0,o=1,src_overlap=0,m_v=0,pad=0,offset_a=0)": {
+      "us": 118.32,
+      "tflops": 7.94
+    },
+    "MUL_MAT(type_a=q4_K,type_b=f32,m=14336,n=1,k=4096,bs=[1,1],nr=[1,1],per=[0,1,2,3],k_v=0,o=1,src_overlap=0,m_v=0,pad=0,offset_a=0)": {
+      "us": 100.17,
+      "tflops": 1.17
+    },
+    "MUL_MAT(type_a=q4_K,type_b=f32,m=14336,n=4,k=4096,bs=[1,1],nr=[1,1],per=[0,1,2,3],k_v=0,o=1,src_overlap=0,m_v=0,pad=0,offset_a=0)": {
+      "us": 144.71,
+      "tflops": 3.25
+    },
+    "MUL_MAT(type_a=q4_K,type_b=f32,m=14336,n=8,k=4096,bs=[1,1],nr=[1,1],per=[0,1,2,3],k_v=0,o=1,src_overlap=0,m_v=0,pad=0,offset_a=0)": {
+      "us": 247.65,
+      "tflops": 3.79
+    },
+    "MUL_MAT(type_a=q4_K,type_b=f32,m=4096,n=1,k=4096,bs=[1,1],nr=[1,1],per=[0,1,2,3],k_v=0,o=1,src_overlap=0,m_v=0,pad=0,offset_a=0)": {
+      "us": 28.32,
+      "tflops": 1.18
+    },
+    "MUL_MAT(type_a=q4_K,type_b=f32,m=4096,n=4,k=4096,bs=[1,1],nr=[1,1],per=[0,1,2,3],k_v=0,o=1,src_overlap=0,m_v=0,pad=0,offset_a=0)": {
+      "us": 45.69,
+      "tflops": 2.94
+    },
+    "MUL_MAT(type_a=q4_K,type_b=f32,m=4096,n=8,k=4096,bs=[1,1],nr=[1,1],per=[0,1,2,3],k_v=0,o=1,src_overlap=0,m_v=0,pad=0,offset_a=0)": {
+      "us": 76.57,
+      "tflops": 3.51
+    },
+    "MUL_MAT_ID(type_a=q4_0,type_b=f32,n_mats=128,n_used=8,b=0,m=768,n=1,k=2048,m_v=0,ids_offset=0,skip=0)": {
+      "us": 28.23,
+      "tflops": 0.89138
+    },
+    "MUL_MAT_ID(type_a=q8_0,type_b=f32,n_mats=128,n_used=8,b=0,m=768,n=1,k=2048,m_v=0,ids_offset=0,skip=0)": {
+      "us": 31.61,
+      "tflops": 0.79613
+    },
+    "MUL_MAT_ID(type_a=q4_K,type_b=f32,n_mats=128,n_used=8,b=0,m=768,n=1,k=2048,m_v=0,ids_offset=0,skip=0)": {
+      "us": 30.71,
+      "tflops": 0.81951
+    },
+    "MUL_MAT_ID(type_a=q6_K,type_b=f32,n_mats=128,n_used=8,b=0,m=768,n=1,k=2048,m_v=0,ids_offset=0,skip=0)": {
+      "us": 31.17,
+      "tflops": 0.80728
+    },
+    "MUL_MAT_ID(type_a=iq4_xs,type_b=f32,n_mats=128,n_used=8,b=0,m=768,n=1,k=2048,m_v=0,ids_offset=0,skip=0)": {
+      "us": 31.31,
+      "tflops": 0.80388
+    },
+    "MUL_MAT_ID(type_a=q4_0,type_b=f32,n_mats=128,n_used=8,b=0,m=768,n=4,k=2048,m_v=0,ids_offset=0,skip=0)": {
+      "us": 40.36,
+      "tflops": 2.49
+    },
+    "MUL_MAT_ID(type_a=q8_0,type_b=f32,n_mats=128,n_used=8,b=0,m=768,n=4,k=2048,m_v=0,ids_offset=0,skip=0)": {
+      "us": 206.65,
+      "tflops": 0.48712
+    },
+    "MUL_MAT_ID(type_a=q4_K,type_b=f32,n_mats=128,n_used=8,b=0,m=768,n=4,k=2048,m_v=0,ids_offset=0,skip=0)": {
+      "us": 55.96,
+      "tflops": 1.8
+    },
+    "MUL_MAT_ID(type_a=q6_K,type_b=f32,n_mats=128,n_used=8,b=0,m=768,n=4,k=2048,m_v=0,ids_offset=0,skip=0)": {
+      "us": 117.86,
+      "tflops": 0.85412
+    },
+    "MUL_MAT_ID(type_a=iq4_xs,type_b=f32,n_mats=128,n_used=8,b=0,m=768,n=4,k=2048,m_v=0,ids_offset=0,skip=0)": {
+      "us": 40.05,
+      "tflops": 2.51
+    },
+    "MUL_MAT_ID(type_a=q4_0,type_b=f32,n_mats=128,n_used=8,b=0,m=768,n=8,k=2048,m_v=0,ids_offset=0,skip=0)": {
+      "us": 172.55,
+      "tflops": 1.17
+    },
+    "MUL_MAT_ID(type_a=q8_0,type_b=f32,n_mats=128,n_used=8,b=0,m=768,n=8,k=2048,m_v=0,ids_offset=0,skip=0)": {
+      "us": 411.22,
+      "tflops": 0.48957999999999996
+    },
+    "MUL_MAT_ID(type_a=q4_K,type_b=f32,n_mats=128,n_used=8,b=0,m=768,n=8,k=2048,m_v=0,ids_offset=0,skip=0)": {
+      "us": 251.79,
+      "tflops": 0.79959
+    },
+    "MUL_MAT_ID(type_a=q6_K,type_b=f32,n_mats=128,n_used=8,b=0,m=768,n=8,k=2048,m_v=0,ids_offset=0,skip=0)": {
+      "us": 335.6,
+      "tflops": 0.5999
+    },
+    "MUL_MAT_ID(type_a=iq4_xs,type_b=f32,n_mats=128,n_used=8,b=0,m=768,n=8,k=2048,m_v=0,ids_offset=0,skip=0)": {
+      "us": 196.74,
+      "tflops": 1.02
+    }
+  },
+  "vs_stock": {
+    "MUL_MAT(type_a=q4_0,type_b=f32,m=4096,n=1,k=14336,bs=[1,1],nr=[1,1],per=[0,1,2,3],k_v=0,o=1,src_overlap=0,m_v=0,pad=0,offset_a=0)": {
+      "stock_us": 46.23,
+      "patched_us": 53.4,
+      "speedup_pct": -15.51
+    },
+    "MUL_MAT(type_a=q8_0,type_b=f32,m=4096,n=1,k=14336,bs=[1,1],nr=[1,1],per=[0,1,2,3],k_v=0,o=1,src_overlap=0,m_v=0,pad=0,offset_a=0)": {
+      "stock_us": 285.89,
+      "patched_us": 274.08,
+      "speedup_pct": 4.13
+    },
+    "MUL_MAT(type_a=q4_K,type_b=f32,m=4096,n=1,k=14336,bs=[1,1],nr=[1,1],per=[0,1,2,3],k_v=0,o=1,src_overlap=0,m_v=0,pad=0,offset_a=0)": {
+      "stock_us": 67.37,
+      "patched_us": 74.69,
+      "speedup_pct": -10.87
+    },
+    "MUL_MAT(type_a=q5_K,type_b=f32,m=4096,n=1,k=14336,bs=[1,1],nr=[1,1],per=[0,1,2,3],k_v=0,o=1,src_overlap=0,m_v=0,pad=0,offset_a=0)": {
+      "stock_us": 187.05,
+      "patched_us": 186.31,
+      "speedup_pct": 0.4
+    },
+    "MUL_MAT(type_a=q6_K,type_b=f32,m=4096,n=1,k=14336,bs=[1,1],nr=[1,1],per=[0,1,2,3],k_v=0,o=1,src_overlap=0,m_v=0,pad=0,offset_a=0)": {
+      "stock_us": 217.89,
+      "patched_us": 219.63,
+      "speedup_pct": -0.8
+    },
+    "MUL_MAT(type_a=iq4_xs,type_b=f32,m=4096,n=1,k=14336,bs=[1,1],nr=[1,1],per=[0,1,2,3],k_v=0,o=1,src_overlap=0,m_v=0,pad=0,offset_a=0)": {
+      "stock_us": 44.57,
+      "patched_us": 50.96,
+      "speedup_pct": -14.34
+    },
+    "MUL_MAT(type_a=q4_0,type_b=f32,m=4096,n=4,k=14336,bs=[1,1],nr=[1,1],per=[0,1,2,3],k_v=0,o=1,src_overlap=0,m_v=0,pad=0,offset_a=0)": {
+      "stock_us": 91.04,
+      "patched_us": 69.84,
+      "speedup_pct": 23.29
+    },
+    "MUL_MAT(type_a=q8_0,type_b=f32,m=4096,n=4,k=14336,bs=[1,1],nr=[1,1],per=[0,1,2,3],k_v=0,o=1,src_overlap=0,m_v=0,pad=0,offset_a=0)": {
+      "stock_us": 293.93,
+      "patched_us": 281.35,
+      "speedup_pct": 4.28
+    },
+    "MUL_MAT(type_a=q4_K,type_b=f32,m=4096,n=4,k=14336,bs=[1,1],nr=[1,1],per=[0,1,2,3],k_v=0,o=1,src_overlap=0,m_v=0,pad=0,offset_a=0)": {
+      "stock_us": 163.05,
+      "patched_us": 136.52,
+      "speedup_pct": 16.27
+    },
+    "MUL_MAT(type_a=q5_K,type_b=f32,m=4096,n=4,k=14336,bs=[1,1],nr=[1,1],per=[0,1,2,3],k_v=0,o=1,src_overlap=0,m_v=0,pad=0,offset_a=0)": {
+      "stock_us": 206.28,
+      "patched_us": 183.71,
+      "speedup_pct": 10.94
+    },
+    "MUL_MAT(type_a=q6_K,type_b=f32,m=4096,n=4,k=14336,bs=[1,1],nr=[1,1],per=[0,1,2,3],k_v=0,o=1,src_overlap=0,m_v=0,pad=0,offset_a=0)": {
+      "stock_us": 233.75,
+      "patched_us": 214.71,
+      "speedup_pct": 8.15
+    },
+    "MUL_MAT(type_a=iq4_xs,type_b=f32,m=4096,n=4,k=14336,bs=[1,1],nr=[1,1],per=[0,1,2,3],k_v=0,o=1,src_overlap=0,m_v=0,pad=0,offset_a=0)": {
+      "stock_us": 83.03,
+      "patched_us": 75.41,
+      "speedup_pct": 9.18
+    },
+    "MUL_MAT(type_a=q4_0,type_b=f32,m=4096,n=8,k=14336,bs=[1,1],nr=[1,1],per=[0,1,2,3],k_v=0,o=1,src_overlap=0,m_v=0,pad=0,offset_a=0)": {
+      "stock_us": 168.84,
+      "patched_us": 112.87,
+      "speedup_pct": 33.15
+    },
+    "MUL_MAT(type_a=q8_0,type_b=f32,m=4096,n=8,k=14336,bs=[1,1],nr=[1,1],per=[0,1,2,3],k_v=0,o=1,src_overlap=0,m_v=0,pad=0,offset_a=0)": {
+      "stock_us": 318.06,
+      "patched_us": 319.0,
+      "speedup_pct": -0.3
+    },
+    "MUL_MAT(type_a=q4_K,type_b=f32,m=4096,n=8,k=14336,bs=[1,1],nr=[1,1],per=[0,1,2,3],k_v=0,o=1,src_overlap=0,m_v=0,pad=0,offset_a=0)": {
+      "stock_us": 286.6,
+      "patched_us": 238.43,
+      "speedup_pct": 16.81
+    },
+    "MUL_MAT(type_a=q5_K,type_b=f32,m=4096,n=8,k=14336,bs=[1,1],nr=[1,1],per=[0,1,2,3],k_v=0,o=1,src_overlap=0,m_v=0,pad=0,offset_a=0)": {
+      "stock_us": 300.77,
+      "patched_us": 252.81,
+      "speedup_pct": 15.95
+    },
+    "MUL_MAT(type_a=q6_K,type_b=f32,m=4096,n=8,k=14336,bs=[1,1],nr=[1,1],per=[0,1,2,3],k_v=0,o=1,src_overlap=0,m_v=0,pad=0,offset_a=0)": {
+      "stock_us": 312.56,
+      "patched_us": 242.09,
+      "speedup_pct": 22.55
+    },
+    "MUL_MAT(type_a=iq4_xs,type_b=f32,m=4096,n=8,k=14336,bs=[1,1],nr=[1,1],per=[0,1,2,3],k_v=0,o=1,src_overlap=0,m_v=0,pad=0,offset_a=0)": {
+      "stock_us": 145.99,
+      "patched_us": 118.32,
+      "speedup_pct": 18.95
+    },
+    "MUL_MAT(type_a=q4_K,type_b=f32,m=14336,n=1,k=4096,bs=[1,1],nr=[1,1],per=[0,1,2,3],k_v=0,o=1,src_overlap=0,m_v=0,pad=0,offset_a=0)": {
+      "stock_us": 65.62,
+      "patched_us": 100.17,
+      "speedup_pct": -52.65
+    },
+    "MUL_MAT(type_a=q4_K,type_b=f32,m=14336,n=4,k=4096,bs=[1,1],nr=[1,1],per=[0,1,2,3],k_v=0,o=1,src_overlap=0,m_v=0,pad=0,offset_a=0)": {
+      "stock_us": 160.27,
+      "patched_us": 144.71,
+      "speedup_pct": 9.71
+    },
+    "MUL_MAT(type_a=q4_K,type_b=f32,m=14336,n=8,k=4096,bs=[1,1],nr=[1,1],per=[0,1,2,3],k_v=0,o=1,src_overlap=0,m_v=0,pad=0,offset_a=0)": {
+      "stock_us": 288.1,
+      "patched_us": 247.65,
+      "speedup_pct": 14.04
+    },
+    "MUL_MAT(type_a=q4_K,type_b=f32,m=4096,n=1,k=4096,bs=[1,1],nr=[1,1],per=[0,1,2,3],k_v=0,o=1,src_overlap=0,m_v=0,pad=0,offset_a=0)": {
+      "stock_us": 22.02,
+      "patched_us": 28.32,
+      "speedup_pct": -28.61
+    },
+    "MUL_MAT(type_a=q4_K,type_b=f32,m=4096,n=4,k=4096,bs=[1,1],nr=[1,1],per=[0,1,2,3],k_v=0,o=1,src_overlap=0,m_v=0,pad=0,offset_a=0)": {
+      "stock_us": 48.59,
+      "patched_us": 45.69,
+      "speedup_pct": 5.97
+    },
+    "MUL_MAT(type_a=q4_K,type_b=f32,m=4096,n=8,k=4096,bs=[1,1],nr=[1,1],per=[0,1,2,3],k_v=0,o=1,src_overlap=0,m_v=0,pad=0,offset_a=0)": {
+      "stock_us": 87.38,
+      "patched_us": 76.57,
+      "speedup_pct": 12.37
+    },
+    "MUL_MAT_ID(type_a=q4_0,type_b=f32,n_mats=128,n_used=8,b=0,m=768,n=1,k=2048,m_v=0,ids_offset=0,skip=0)": {
+      "stock_us": 14.15,
+      "patched_us": 28.23,
+      "speedup_pct": -99.51
+    },
+    "MUL_MAT_ID(type_a=q8_0,type_b=f32,n_mats=128,n_used=8,b=0,m=768,n=1,k=2048,m_v=0,ids_offset=0,skip=0)": {
+      "stock_us": 20.6,
+      "patched_us": 31.61,
+      "speedup_pct": -53.45
+    },
+    "MUL_MAT_ID(type_a=q4_K,type_b=f32,n_mats=128,n_used=8,b=0,m=768,n=1,k=2048,m_v=0,ids_offset=0,skip=0)": {
+      "stock_us": 18.59,
+      "patched_us": 30.71,
+      "speedup_pct": -65.2
+    },
+    "MUL_MAT_ID(type_a=q6_K,type_b=f32,n_mats=128,n_used=8,b=0,m=768,n=1,k=2048,m_v=0,ids_offset=0,skip=0)": {
+      "stock_us": 18.31,
+      "patched_us": 31.17,
+      "speedup_pct": -70.23
+    },
+    "MUL_MAT_ID(type_a=iq4_xs,type_b=f32,n_mats=128,n_used=8,b=0,m=768,n=1,k=2048,m_v=0,ids_offset=0,skip=0)": {
+      "stock_us": 14.27,
+      "patched_us": 31.31,
+      "speedup_pct": -119.41
+    },
+    "MUL_MAT_ID(type_a=q4_0,type_b=f32,n_mats=128,n_used=8,b=0,m=768,n=4,k=2048,m_v=0,ids_offset=0,skip=0)": {
+      "stock_us": 39.73,
+      "patched_us": 40.36,
+      "speedup_pct": -1.59
+    },
+    "MUL_MAT_ID(type_a=q8_0,type_b=f32,n_mats=128,n_used=8,b=0,m=768,n=4,k=2048,m_v=0,ids_offset=0,skip=0)": {
+      "stock_us": 190.4,
+      "patched_us": 206.65,
+      "speedup_pct": -8.53
+    },
+    "MUL_MAT_ID(type_a=q4_K,type_b=f32,n_mats=128,n_used=8,b=0,m=768,n=4,k=2048,m_v=0,ids_offset=0,skip=0)": {
+      "stock_us": 56.01,
+      "patched_us": 55.96,
+      "speedup_pct": 0.09
+    },
+    "MUL_MAT_ID(type_a=q6_K,type_b=f32,n_mats=128,n_used=8,b=0,m=768,n=4,k=2048,m_v=0,ids_offset=0,skip=0)": {
+      "stock_us": 112.72,
+      "patched_us": 117.86,
+      "speedup_pct": -4.56
+    },
+    "MUL_MAT_ID(type_a=iq4_xs,type_b=f32,n_mats=128,n_used=8,b=0,m=768,n=4,k=2048,m_v=0,ids_offset=0,skip=0)": {
+      "stock_us": 39.97,
+      "patched_us": 40.05,
+      "speedup_pct": -0.2
+    },
+    "MUL_MAT_ID(type_a=q4_0,type_b=f32,n_mats=128,n_used=8,b=0,m=768,n=8,k=2048,m_v=0,ids_offset=0,skip=0)": {
+      "stock_us": 196.1,
+      "patched_us": 172.55,
+      "speedup_pct": 12.01
+    },
+    "MUL_MAT_ID(type_a=q8_0,type_b=f32,n_mats=128,n_used=8,b=0,m=768,n=8,k=2048,m_v=0,ids_offset=0,skip=0)": {
+      "stock_us": 414.1,
+      "patched_us": 411.22,
+      "speedup_pct": 0.7
+    },
+    "MUL_MAT_ID(type_a=q4_K,type_b=f32,n_mats=128,n_used=8,b=0,m=768,n=8,k=2048,m_v=0,ids_offset=0,skip=0)": {
+      "stock_us": 242.08,
+      "patched_us": 251.79,
+      "speedup_pct": -4.01
+    },
+    "MUL_MAT_ID(type_a=q6_K,type_b=f32,n_mats=128,n_used=8,b=0,m=768,n=8,k=2048,m_v=0,ids_offset=0,skip=0)": {
+      "stock_us": 325.03,
+      "patched_us": 335.6,
+      "speedup_pct": -3.25
+    },
+    "MUL_MAT_ID(type_a=iq4_xs,type_b=f32,n_mats=128,n_used=8,b=0,m=768,n=8,k=2048,m_v=0,ids_offset=0,skip=0)": {
+      "stock_us": 193.27,
+      "patched_us": 196.74,
+      "speedup_pct": -1.8
+    }
+  }
+}

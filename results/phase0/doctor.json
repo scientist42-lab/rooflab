@@ -1,0 +1,154 @@
+{
+  "schema_version": "1.0.0",
+  "timestamp_utc": "2026-12-06T13:48:14Z",
+  "read_only": true,
+  "overall_status": "FAIL",
+  "summary": {
+    "total": 9,
+    "pass": 4,
+    "warn": 3,
+    "fail": 1,
+    "unknown": 1
+  },
+  "host": {
+    "system": "linux",
+    "cpu_model": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
+    "physical_cores": 16,
+    "ram_total_mib": 112307,
+    "ram_available_mib": 71499,
+    "swap_used_mib": 1617,
+    "gpus": [
+      {
+        "vendor": "AMD",
+        "name": "AMD Radeon 8060S Graphics",
+        "card": "card1",
+        "arch": "gfx1151",
+        "pci_device_id": "0x1586",
+        "is_uma": true,
+        "vram_total_mib": 16384,
+        "vram_used_mib": 3481,
+        "vram_free_mib": 12903,
+        "gtt_total_mib": 112307,
+        "gtt_used_mib": 1333,
+        "gtt_free_mib": 110974
+      }
+    ]
+  },
+  "checks": [
+    {
+      "id": "amd_ttm_pages_limit",
+      "status": "PASS",
+      "category": "amd_uma",
+      "title": "AMD TTM unified page pool cap (ttm.pages_limit)",
+      "measured": "pages_limit=126976 MiB (113.1% of 112307 MiB RAM), page_pool_size=0 MiB",
+      "detail": "TTM pool exposes >= 75% of unified system memory for GPU weights and KV cache.",
+      "fix_cmd": ""
+    },
+    {
+      "id": "amdgpu_gtt_vram_split",
+      "status": "PASS",
+      "category": "amd_uma",
+      "title": "amdgpu static VRAM carve-out vs GTT split",
+      "measured": "VRAM=16384 MiB (used 3481), GTT=112307 MiB (used 1333)",
+      "detail": "Dynamic GTT pool is sized cleanly without excessive static carve-out.",
+      "fix_cmd": ""
+    },
+    {
+      "id": "amd_platform_profile",
+      "status": "UNKNOWN",
+      "category": "amd_uma",
+      "title": "ACPI platform_profile power policy",
+      "measured": "unreadable",
+      "detail": "/sys/firmware/acpi/platform_profile not exposed on this kernel/board.",
+      "fix_cmd": ""
+    },
+    {
+      "id": "amd_uma_no_mmap",
+      "status": "WARN",
+      "category": "amd_uma",
+      "title": "AMD UMA --no-mmap (-lm none) load mode",
+      "measured": "advisory (verify -lm none vs -lm mmap)",
+      "detail": "On AMD UMA, mmap can double-buffer weights across page cache and GTT and trigger page-fault stalls.",
+      "fix_cmd": "Pass --no-mmap (llama-server) or -lm none (llama-bench); verify with rooflab probe --engine --model <gguf>"
+    },
+    {
+      "id": "host_swap_used",
+      "status": "FAIL",
+      "category": "memory",
+      "title": "Active SwapUsed / VmSwap",
+      "measured": "SwapUsed=1617 MiB",
+      "detail": "Active swap pages violate zero-swap determinism and cause tail-latency spikes.",
+      "fix_cmd": "sudo swapoff -a && sudo swapon -a  # flush swap before benchmarking (never auto-applied)"
+    },
+    {
+      "id": "cpu_scaling_governor",
+      "status": "WARN",
+      "category": "cpu",
+      "title": "CPU cpufreq scaling_governor",
+      "measured": "powersave",
+      "detail": "Governor='powersave' introduces frequency ramp lag on hybrid CPU MoE and launch threads.",
+      "fix_cmd": "echo performance | sudo tee /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor"
+    },
+    {
+      "id": "ulimit_core",
+      "status": "WARN",
+      "category": "host",
+      "title": "Core-dump guard (ulimit -c)",
+      "measured": "unlimited",
+      "detail": "Non-zero core dump limit can dump multi-GiB model memory onto disk on crash.",
+      "fix_cmd": "ulimit -c 0"
+    },
+    {
+      "id": "host_mem_available",
+      "status": "PASS",
+      "category": "memory",
+      "title": "Host MemAvailable headroom",
+      "measured": "71499 / 112307 MiB (63.7% available)",
+      "detail": "Healthy free host RAM headroom for weights, KV, and OS page cache.",
+      "fix_cmd": ""
+    },
+    {
+      "id": "falsification_guard",
+      "status": "PASS",
+      "category": "advisor",
+      "title": "Known falsification registry screen",
+      "measured": "0 / 13 disproven rules triggered",
+      "detail": "Screening candidate configs against disproven optimization history prevents regressions.",
+      "fix_cmd": ""
+    }
+  ],
+  "recommendations": [
+    {
+      "id": "amd_uma_no_mmap",
+      "status": "WARN",
+      "title": "AMD UMA --no-mmap (-lm none) load mode",
+      "fix_cmd": "Pass --no-mmap (llama-server) or -lm none (llama-bench); verify with rooflab probe --engine --model <gguf>"
+    },
+    {
+      "id": "host_swap_used",
+      "status": "FAIL",
+      "title": "Active SwapUsed / VmSwap",
+      "fix_cmd": "sudo swapoff -a && sudo swapon -a  # flush swap before benchmarking (never auto-applied)"
+    },
+    {
+      "id": "cpu_scaling_governor",
+      "status": "WARN",
+      "title": "CPU cpufreq scaling_governor",
+      "fix_cmd": "echo performance | sudo tee /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor"
+    },
+    {
+      "id": "ulimit_core",
+      "status": "WARN",
+      "title": "Core-dump guard (ulimit -c)",
+      "fix_cmd": "ulimit -c 0"
+    }
+  ],
+  "falsification_guard": {
+    "schema_version": "1.0.0",
+    "registry_count": 13,
+    "verdict": "CLEAR",
+    "flagged_count": 0,
+    "matches": []
+  },
+  "calibration_summary": null
+}

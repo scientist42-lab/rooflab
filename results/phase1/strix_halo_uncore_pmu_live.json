@@ -1,0 +1,425 @@
+{
+  "schema_version": "1.1.0",
+  "df_formula": "sum_{k=0..15} delta(amd_df/event=0x007+k*0x40,umask=0x02) * 64B / dt (single-CS * 16 approximation CV<1%)",
+  "df_idle": {
+    "regime": "idle",
+    "fclk_mhz_measured": 131.88,
+    "total_df_dram_read_gbps": 0.176,
+    "cs_channel_cv": 0.0,
+    "min_running_ratio": 1.0,
+    "cs_channels": [
+      {
+        "cs_idx": 0,
+        "event": "0x007",
+        "beats": 84654,
+        "gbps_64b": 0.011,
+        "rr": 1.0
+      },
+      {
+        "cs_idx": 1,
+        "event": "0x047",
+        "beats": 84726,
+        "gbps_64b": 0.011,
+        "rr": 1.0
+      },
+      {
+        "cs_idx": 2,
+        "event": "0x087",
+        "beats": 84905,
+        "gbps_64b": 0.011,
+        "rr": 1.0
+      },
+      {
+        "cs_idx": 3,
+        "event": "0x0c7",
+        "beats": 84522,
+        "gbps_64b": 0.011,
+        "rr": 1.0
+      },
+      {
+        "cs_idx": 4,
+        "event": "0x107",
+        "beats": 83983,
+        "gbps_64b": 0.011,
+        "rr": 1.0
+      },
+      {
+        "cs_idx": 5,
+        "event": "0x147",
+        "beats": 84462,
+        "gbps_64b": 0.011,
+        "rr": 1.0
+      },
+      {
+        "cs_idx": 6,
+        "event": "0x187",
+        "beats": 84471,
+        "gbps_64b": 0.011,
+        "rr": 1.0
+      },
+      {
+        "cs_idx": 7,
+        "event": "0x1c7",
+        "beats": 83416,
+        "gbps_64b": 0.011,
+        "rr": 1.0
+      },
+      {
+        "cs_idx": 8,
+        "event": "0x207",
+        "beats": 87171,
+        "gbps_64b": 0.011,
+        "rr": 1.0
+      },
+      {
+        "cs_idx": 9,
+        "event": "0x247",
+        "beats": 85337,
+        "gbps_64b": 0.011,
+        "rr": 1.0
+      },
+      {
+        "cs_idx": 10,
+        "event": "0x287",
+        "beats": 85141,
+        "gbps_64b": 0.011,
+        "rr": 1.0
+      },
+      {
+        "cs_idx": 11,
+        "event": "0x2c7",
+        "beats": 85864,
+        "gbps_64b": 0.011,
+        "rr": 1.0
+      },
+      {
+        "cs_idx": 12,
+        "event": "0x307",
+        "beats": 86114,
+        "gbps_64b": 0.011,
+        "rr": 1.0
+      },
+      {
+        "cs_idx": 13,
+        "event": "0x347",
+        "beats": 84766,
+        "gbps_64b": 0.011,
+        "rr": 1.0
+      },
+      {
+        "cs_idx": 14,
+        "event": "0x387",
+        "beats": 85001,
+        "gbps_64b": 0.011,
+        "rr": 1.0
+      },
+      {
+        "cs_idx": 15,
+        "event": "0x3c7",
+        "beats": 84559,
+        "gbps_64b": 0.011,
+        "rr": 1.0
+      }
+    ],
+    "worker_output": null
+  },
+  "df_gpu_mem_stream": {
+    "regime": "gpu_mem",
+    "fclk_mhz_measured": 1995.18,
+    "total_df_dram_read_gbps": 237.751,
+    "cs_channel_cv": 0.0043,
+    "min_running_ratio": 1.0,
+    "cs_channels": [
+      {
+        "cs_idx": 0,
+        "event": "0x007",
+        "beats": 185772757,
+        "gbps_64b": 14.861,
+        "rr": 1.0
+      },
+      {
+        "cs_idx": 1,
+        "event": "0x047",
+        "beats": 185501508,
+        "gbps_64b": 14.839,
+        "rr": 1.0
+      },
+      {
+        "cs_idx": 2,
+        "event": "0x087",
+        "beats": 186932917,
+        "gbps_64b": 14.953,
+        "rr": 1.0
+      },
+      {
+        "cs_idx": 3,
+        "event": "0x0c7",
+        "beats": 187789346,
+        "gbps_64b": 15.022,
+        "rr": 1.0
+      },
+      {
+        "cs_idx": 4,
+        "event": "0x107",
+        "beats": 185516586,
+        "gbps_64b": 14.84,
+        "rr": 1.0
+      },
+      {
+        "cs_idx": 5,
+        "event": "0x147",
+        "beats": 185533877,
+        "gbps_64b": 14.841,
+        "rr": 1.0
+      },
+      {
+        "cs_idx": 6,
+        "event": "0x187",
+        "beats": 187236928,
+        "gbps_64b": 14.978,
+        "rr": 1.0
+      },
+      {
+        "cs_idx": 7,
+        "event": "0x1c7",
+        "beats": 185540320,
+        "gbps_64b": 14.842,
+        "rr": 1.0
+      },
+      {
+        "cs_idx": 8,
+        "event": "0x207",
+        "beats": 185259785,
+        "gbps_64b": 14.819,
+        "rr": 1.0
+      },
+      {
+        "cs_idx": 9,
+        "event": "0x247",
+        "beats": 185271339,
+        "gbps_64b": 14.82,
+        "rr": 1.0
+      },
+      {
+        "cs_idx": 10,
+        "event": "0x287",
+        "beats": 185282651,
+        "gbps_64b": 14.821,
+        "rr": 1.0
+      },
+      {
+        "cs_idx": 11,
+        "event": "0x2c7",
+        "beats": 185306447,
+        "gbps_64b": 14.823,
+        "rr": 1.0
+      },
+      {
+        "cs_idx": 12,
+        "event": "0x307",
+        "beats": 185305238,
+        "gbps_64b": 14.823,
+        "rr": 1.0
+      },
+      {
+        "cs_idx": 13,
+        "event": "0x347",
+        "beats": 185307101,
+        "gbps_64b": 14.823,
+        "rr": 1.0
+      },
+      {
+        "cs_idx": 14,
+        "event": "0x387",
+        "beats": 185308388,
+        "gbps_64b": 14.823,
+        "rr": 1.0
+      },
+      {
+        "cs_idx": 15,
+        "event": "0x3c7",
+        "beats": 185313017,
+        "gbps_64b": 14.823,
+        "rr": 1.0
+      }
+    ],
+    "worker_output": {
+      "mode": "gpu_mem",
+      "elapsed_s": 2.61,
+      "dispatches": 144,
+      "gbps": 236.961,
+      "tflops": 0.0
+    }
+  },
+  "df_cpu_16t": {
+    "regime": "cpu_16t",
+    "fclk_mhz_measured": 112.4,
+    "total_df_dram_read_gbps": 0.192,
+    "cs_channel_cv": 0.0861,
+    "min_running_ratio": 1.0,
+    "cs_channels": [
+      {
+        "cs_idx": 0,
+        "event": "0x007",
+        "beats": 118994,
+        "gbps_64b": 0.011,
+        "rr": 1.0
+      },
+      {
+        "cs_idx": 1,
+        "event": "0x047",
+        "beats": 119115,
+        "gbps_64b": 0.011,
+        "rr": 1.0
+      },
+      {
+        "cs_idx": 2,
+        "event": "0x087",
+        "beats": 119350,
+        "gbps_64b": 0.011,
+        "rr": 1.0
+      },
+      {
+        "cs_idx": 3,
+        "event": "0x0c7",
+        "beats": 118849,
+        "gbps_64b": 0.011,
+        "rr": 1.0
+      },
+      {
+        "cs_idx": 4,
+        "event": "0x107",
+        "beats": 118086,
+        "gbps_64b": 0.011,
+        "rr": 1.0
+      },
+      {
+        "cs_idx": 5,
+        "event": "0x147",
+        "beats": 118768,
+        "gbps_64b": 0.011,
+        "rr": 1.0
+      },
+      {
+        "cs_idx": 6,
+        "event": "0x187",
+        "beats": 118782,
+        "gbps_64b": 0.011,
+        "rr": 1.0
+      },
+      {
+        "cs_idx": 7,
+        "event": "0x1c7",
+        "beats": 117308,
+        "gbps_64b": 0.011,
+        "rr": 1.0
+      },
+      {
+        "cs_idx": 8,
+        "event": "0x207",
+        "beats": 142418,
+        "gbps_64b": 0.013,
+        "rr": 1.0
+      },
+      {
+        "cs_idx": 9,
+        "event": "0x247",
+        "beats": 142208,
+        "gbps_64b": 0.013,
+        "rr": 1.0
+      },
+      {
+        "cs_idx": 10,
+        "event": "0x287",
+        "beats": 141636,
+        "gbps_64b": 0.013,
+        "rr": 1.0
+      },
+      {
+        "cs_idx": 11,
+        "event": "0x2c7",
+        "beats": 142560,
+        "gbps_64b": 0.013,
+        "rr": 1.0
+      },
+      {
+        "cs_idx": 12,
+        "event": "0x307",
+        "beats": 143006,
+        "gbps_64b": 0.013,
+        "rr": 1.0
+      },
+      {
+        "cs_idx": 13,
+        "event": "0x347",
+        "beats": 141089,
+        "gbps_64b": 0.013,
+        "rr": 1.0
+      },
+      {
+        "cs_idx": 14,
+        "event": "0x387",
+        "beats": 141346,
+        "gbps_64b": 0.013,
+        "rr": 1.0
+      },
+      {
+        "cs_idx": 15,
+        "event": "0x3c7",
+        "beats": 140953,
+        "gbps_64b": 0.013,
+        "rr": 1.0
+      }
+    ],
+    "worker_output": {
+      "mode": "cpu",
+      "threads": 16,
+      "elapsed_s": 2.2046,
+      "total_flops": 450887680000,
+      "gflops": 204.522
+    }
+  },
+  "l3_idle": {
+    "ccd0": {
+      "l3_all_lookups": 841721,
+      "l3_misses": 210877,
+      "l3_hit_pct": 74.95,
+      "xi_sampled_lat_ticks": 31128,
+      "xi_sampled_reqs": 117077,
+      "xi_avg_dram_lat_ns": 2.66
+    },
+    "ccd1": {
+      "l3_all_lookups": 454491,
+      "l3_misses": 178460,
+      "l3_hit_pct": 60.73,
+      "xi_sampled_lat_ticks": 28652,
+      "xi_sampled_reqs": 29693,
+      "xi_avg_dram_lat_ns": 9.65
+    }
+  },
+  "l3_cpu_16t": {
+    "ccd0": {
+      "l3_all_lookups": 8328853,
+      "l3_misses": 2914793,
+      "l3_hit_pct": 65.0,
+      "xi_sampled_lat_ticks": 413980,
+      "xi_sampled_reqs": 29322,
+      "xi_avg_dram_lat_ns": 141.18
+    },
+    "ccd1": {
+      "l3_all_lookups": 2350574,
+      "l3_misses": 1253866,
+      "l3_hit_pct": 46.66,
+      "xi_sampled_lat_ticks": 198210,
+      "xi_sampled_reqs": 13307,
+      "xi_avg_dram_lat_ns": 148.95
+    }
+  },
+  "umc_client_gate_status": {
+    "present": true,
+    "opened": true,
+    "running_ratio": 0.0,
+    "memclk_delta_100ms": 0,
+    "client_fused_zero_note": "On Strix Halo (Fam 1Ah Model 70h A0), amd_umc_0..15 sysfs nodes expose 64 UMC counters via modprobe amd-uncore, but UMC_PerfMonCntr reads 0 across events 0x00..0x3f (client SMU/AGESA gated). Hardware Data Fabric CS beat counters (`amd_df` ev=0x007..0x3c7, um=0x02 * 64B) provide exact unwrapped 48-bit DRAM Read bandwidth across all 16 coherent slave instances instead."
+  }
+}

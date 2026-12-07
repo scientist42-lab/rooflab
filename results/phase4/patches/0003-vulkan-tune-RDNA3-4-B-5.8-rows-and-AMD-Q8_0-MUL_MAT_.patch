@@ -1,0 +1,53 @@
+From 0ca7385f09728aa18854cfd1f0aa089a9da0e705 Mon Sep 17 00:00:00 2001
+From: scientist42-lab <scientist42-lab@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 10:38:15 +0100
+Subject: [PATCH] vulkan: tune RDNA3/4 B=5..8 rows and AMD Q8_0/MUL_MAT_ID MMVQ
+ dispatch
+
+---
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp | 14 +++++++++++---
+ 1 file changed, 11 insertions(+), 3 deletions(-)
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 572097f..47f962d 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -3232,9 +3232,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+         rm_stdq = 2;
+         rm_stdq_int = 2;
+     }
+-    // RDNA3/4: above four columns, static 4 rows for all types bench faster than the default
++    // RDNA3/4: above four columns, 2 rows reduces VGPR pressure and increases CU occupancy vs 4
+     const bool is_rdna3_or_4 = device->vendor_id == VK_VENDOR_ID_AMD && (device->architecture == AMD_RDNA3 || device->architecture == AMD_RDNA4);
+-    auto const &rm_int_n = [&](uint32_t rows, uint32_t i) { return (is_rdna3_or_4 && i >= 4) ? 4u : rows; };
++    auto const &rm_int_n = [&](uint32_t rows, uint32_t i) { return (is_rdna3_or_4 && i >= 4) ? 2u : rows; };
+     // RDNA3/4 and NVIDIA except pre-Turing: use 4 rows for MUL_MAT_ID MMVQ.
+     auto const &rm_id = [&](uint32_t rows) {
+         if (device->vendor_id == VK_VENDOR_ID_NVIDIA &&
+@@ -7102,6 +7102,11 @@ static bool ggml_vk_should_use_mmvq(const vk_device& device, uint32_t m, uint32_
+         return false;
+     }
+ 
++    // On AMD non-GCN, FP16 DMMV outperforms Q8_1 MMVQ for Q8_0 across all batch sizes
++    if (device->vendor_id == VK_VENDOR_ID_AMD && device->architecture != vk_device_architecture::AMD_GCN && src0_type == GGML_TYPE_Q8_0) {
++        return false;
++    }
++
+     // MMVQ is generally good for batches
+     if (n > 1) {
+         return true;
+@@ -8283,7 +8288,10 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
+     const bool y_non_contig = !ggml_vk_dim01_contiguous(src1);
+ 
+     const bool f16_f32_kernel = src1->type == GGML_TYPE_F32;
+-    bool quantize_y = ctx->device->integer_dot_product && src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) && !y_non_contig && (ne11 * ne10) % 4 == 0 && ggml_vk_src1_prec_allows_q8(dst) && ggml_vk_should_use_mmvq(ctx->device, ne01, ne12, ne10, src0->type);
++    const bool is_amd_non_gcn = ctx->device->vendor_id == VK_VENDOR_ID_AMD && ctx->device->architecture != AMD_GCN;
++    // On RDNA/CDNA, FP16 DMMV beats Q8_1 MMVQ for single-token MoE dispatches and batched Q5_K/Q8_0 MoE
++    const bool skip_mmid_mmvq = is_amd_non_gcn && (ne12 == 1 || src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_Q8_0);
++    bool quantize_y = !skip_mmid_mmvq && ctx->device->integer_dot_product && src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) && !y_non_contig && (ne11 * ne10) % 4 == 0 && ggml_vk_src1_prec_allows_q8(dst) && ggml_vk_should_use_mmvq(ctx->device, ne01, ne12, ne10, src0->type);
+ 
+     vk_pipeline to_fp16_vk_0 = nullptr;
+     vk_pipeline to_fp16_vk_1 = nullptr;
+-- 
+2.55.0
+
