@@ -130,3 +130,15 @@ Full details in [`PHASE7A_SUMMARY.md`](results/phase7/PHASE7A_SUMMARY.md) and [`
 - **`Qwen3.6-35B + MTP K=3` (`cal 40K d2t + iq3_xxs` MALL-cached vs Phase 6 `K=3 iq3_xxs`):** **`98.58 -> 104.36 t/s (+5.86%, p=0.0312, 95% CI [+4.90%, +6.83%], STAT_WIN)`**, **`+27.56%` cumulative vs Phase 3 Stock**, energy **`1.2766 -> 1.1534 J/tok (-9.65%)`**, `70.68%` accept rate (`2/3 EXACT_MATCH`, `1/3 FP_REDUCTION_TIE_BREAK gap=0.0095`, `VmSwap=0 kB`). Profiler confirms draft LM-head (`32K iq3_xxs`) at `117-122 us` (`1,151 GFLOPS/s`) + `FILL/SET_ROWS` at `~12 us` while target `Q8_0` LM-head stays untouched (`2,612-2,629 us`).
 - **`Gemma-4-26B + Q4_0-MTP K=3` (`LLAMA_DRAFT_LM_HEAD_TYPE=iq3_xxs` in `gemma4-assistant` vs Phase 6 `off`):** **`106.43 -> 108.95 t/s (+2.37%, p=0.0312, 95% CI [+1.97%, +2.77%], STAT_WIN)`**, **`+12.76%` cumulative vs Phase 3 Stock**, `61.19%` accept rate (`1.0868 -> 1.1750 J/tok`, `2/3 FP_TIE`, `1/3` Top-5 rank-3 near-tie at `t=36 gap=0.144`).
 - **Honest Rejections:** Naive `--vocab-prior` collapsed Gemma-4 (`67.14% -> 15.55%-25.47%`), and `Qwen3.8-27B + DFlash2 K=6` `d2t` stayed neutral (`65K iq3_xxs +0.69%` in screen, not promoted).
+
+---
+
+## Phase 7B: Lookup-Augmented Block Drafting (LABD) with Strix-Halo Span Defaults
+
+Full details in [`PHASE7B_SUMMARY.md`](results/phase7/PHASE7B_SUMMARY.md) and [`phase7b_labd_ab.json`](results/phase7/phase7b_labd_ab.json) ([`0007-spec-add-labd-lookup-fusion.patch`](results/phase7/patches/0007-spec-add-labd-lookup-fusion.patch), commit `151c833`):
+- **Code-Edit / Refactor (`N=6 AB/BA`, `n_predict=192`, `VmSwap=0 kB`):**
+  - **`Gemma-4-26B + Q4_0-MTP K=3` (`iq3_xxs`):** **`140.29 -> 196.16 t/s (+39.83%, wins 6/6, p=0.0312, 95% CI [+39.27%, +40.39%], STAT_WIN)`**, energy **`0.8629 -> 0.6340 J/tok (-26.5%)`**, `GGML_VK_DISABLE_MMVQ=1` parity **`1/3 EXACT_MATCH, 2/3 FP_REDUCTION_TIE_BREAK (gap=0.1269, 0.1453, rank=2)`** (confirming default `de_spec_edit` `0.7335` diff came strictly from Vulkan `Q8_1 MMVQ -> FP16 CoopMat` at `B=16`).
+  - **`Qwen3.6-35B + MTP K=3` (`cal 40K d2t + iq3_xxs`):** **`123.52 -> 132.54 t/s (+7.30%, wins 6/6, p=0.0312, 95% CI [+6.67%, +7.93%], STAT_WIN)`**, energy **`0.9695 -> 0.9065 J/tok (-6.5%)`**, **`3/3 EXACT_MATCH`**.
+  - **`Qwen3.8-27B + DFlash2 K=6` (`iq3_xxs`):** **`54.25 -> 55.99 t/s (+3.22%, wins 6/6, p=0.0312, 95% CI [+3.04%, +3.39%], STAT_WIN)`**, energy **`2.6094 -> 2.5215 J/tok (-3.4%)`**, **`3/3 EXACT_MATCH`**.
+- **Standard Cold Suite (`N=6 AB/BA`, `n_predict=128`, Zero-Regression Guard):** With `!prev_missed && st.last_drafted_k > 0` chain-entry hysteresis and Strix-Halo span defaults (`nmin=16, nmax=32, nstrong=16, nmin_tail=12, long_min=16, chain_minmatch=20, k_long=15`), all three models hold **`3/3 EXACT_MATCH`** and neutral Cold speed (`Gemma-4` `110.61 -> 110.39 t/s -0.20% p=0.2812`, `Qwen3.6` `103.24 -> 103.47 t/s +0.23% p=0.5312`, `Qwen3.8` `36.08 -> 36.06 t/s -0.05% p=0.4688`, `VmSwap=0 kB`).
+- **Honest Ablation Pruning:** `bundle_f_02` host-gap overlap proved neutral/slightly negative on single-stream Vulkan (`-0.35%` Gemma-4, `-0.42%` Qwen3.6, `+0.66%` Qwen3.8) and was cleanly reverted rather than shipped.

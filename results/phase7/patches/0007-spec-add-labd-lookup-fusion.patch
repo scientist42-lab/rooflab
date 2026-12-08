@@ -1,0 +1,1132 @@
+From 151c833e810c158aaf1ff1aeffeb83821245316f Mon Sep 17 00:00:00 2001
+From: scientist42-lab <scientist42-lab@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 14:20:20 +0100
+Subject: [PATCH] spec: add lookup-augmented block drafting (LABD) with
+ Strix-Halo span defaults
+
+---
+ common/speculative.cpp          | 801 +++++++++++++++++++++++++++++++-
+ common/speculative.h            | 149 ++++++
+ tools/server/server-context.cpp |  33 +-
+ 3 files changed, 961 insertions(+), 22 deletions(-)
+
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index b40eb55..4864a4f 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -13,6 +13,7 @@
+ #include <algorithm>
+ #include <cassert>
+ #include <cmath>
++#include <cstdlib>
+ #include <cstring>
+ #include <fstream>
+ #include <iomanip>
+@@ -2755,8 +2756,638 @@ struct common_speculative {
+     std::vector<common_speculative_impl *> impl_last;
+ 
+     std::vector<double> synth_probs;
++
++    // Patch 25a: LABD lookup fusion & greedy drafter-free chain controller
++    orion_labd_config                 labd_cfg;
++    std::vector<orion_labd_seq_state> labd_seq;
++    std::vector<bool>                 labd_chain_last;
++    std::vector<bool>                 labd_tail_last;
++    bool                              labd_active           = false;
++    size_t                            labd_chain_steps      = 0;
++    size_t                            labd_head_hits        = 0;
++    size_t                            labd_tail_steps       = 0;
++    size_t                            labd_chain_tokens     = 0;
++    size_t                            labd_chain_acc_tokens = 0;
+ };
+ 
++static bool orion_env_flag(const char * name, bool default_val) {
++    const char * e = std::getenv(name);
++    if (e == nullptr || e[0] == '\0') {
++        return default_val;
++    }
++    return std::strcmp(e, "0") != 0 && std::strcmp(e, "false") != 0 && std::strcmp(e, "FALSE") != 0;
++}
++
++static int32_t orion_env_int(const char * name, int32_t lo, int32_t hi, int32_t default_val) {
++    const char * e = std::getenv(name);
++    if (e == nullptr || e[0] == '\0') {
++        return default_val;
++    }
++    char * endp = nullptr;
++    const long v = std::strtol(e, &endp, 10);
++    if (endp == e) {
++        return default_val;
++    }
++    if (v < lo) { return lo; }
++    if (v > hi) { return hi; }
++    return (int32_t) v;
++}
++
++static bool orion_spec_is_neural_type(common_speculative_type t) {
++    switch (t) {
++        case COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE:
++        case COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3:
++        case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:
++        case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:
++        case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:
++        case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:
++        case COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR:
++            return true;
++        default:
++            return false;
++    }
++}
++
++orion_suffix_automaton::orion_suffix_automaton() {
++    reset(65536);
++}
++
++void orion_suffix_automaton::reset(size_t capacity) {
++    max_tokens   = std::max<size_t>(256, capacity);
++    tokens.clear();
++    states.clear();
++    states.reserve(256);
++    orion_sam_state root;
++    root.len  = 0;
++    root.link = -1;
++    states.push_back(std::move(root));
++    last_state   = 0;
++    dirty_tokens = 0;
++}
++
++static int32_t sam_find_next(const orion_sam_state & st, llama_token tok) {
++    for (const auto & kv : st.next) {
++        if (kv.first == tok) {
++            return kv.second;
++        }
++    }
++    return -1;
++}
++
++static void sam_set_next(orion_sam_state & st, llama_token tok, int32_t nxt) {
++    for (auto & kv : st.next) {
++        if (kv.first == tok) {
++            kv.second = nxt;
++            return;
++        }
++    }
++    st.next.emplace_back(tok, nxt);
++}
++
++void orion_suffix_automaton::extend(llama_token tok) {
++    if (tokens.size() >= max_tokens) {
++        const size_t keep = max_tokens / 2;
++        std::vector<llama_token> tail(tokens.end() - keep, tokens.end());
++        reset(max_tokens);
++        for (const llama_token t : tail) {
++            extend(t);
++        }
++        rebuild_stats();
++    }
++
++    const int32_t pos = (int32_t) tokens.size();
++    tokens.push_back(tok);
++
++    const int32_t cur = (int32_t) states.size();
++    states.emplace_back();
++    states[cur].len           = states[last_state].len + 1;
++    states[cur].own_pos       = pos;
++    states[cur].latest_endpos = pos;
++    states[cur].prev_endpos   = -1;
++    states[cur].occ           = 1;
++
++    int32_t p = last_state;
++    while (p != -1 && sam_find_next(states[p], tok) < 0) {
++        sam_set_next(states[p], tok, cur);
++        p = states[p].link;
++    }
++
++    if (p == -1) {
++        states[cur].link = 0;
++    } else {
++        const int32_t q = sam_find_next(states[p], tok);
++        if (states[p].len + 1 == states[q].len) {
++            states[cur].link = q;
++        } else {
++            const int32_t clone = (int32_t) states.size();
++            states.push_back(states[q]);
++            states[clone].len     = states[p].len + 1;
++            states[clone].own_pos = -1;
++            while (p != -1 && sam_find_next(states[p], tok) == q) {
++                sam_set_next(states[p], tok, clone);
++                p = states[p].link;
++            }
++            states[q].link   = clone;
++            states[cur].link = clone;
++        }
++    }
++
++    last_state = cur;
++    dirty_tokens++;
++
++    int32_t link_it = states[cur].link;
++    for (int hop = 0; hop < 24 && link_it > 0; ++hop) {
++        auto & ls = states[link_it];
++        if (ls.latest_endpos < pos) {
++            ls.prev_endpos   = ls.latest_endpos;
++            ls.latest_endpos = pos;
++            ls.occ++;
++        }
++        link_it = ls.link;
++    }
++
++    if ((states.size() <= 4096 && dirty_tokens >= 1) || dirty_tokens >= 64) {
++        rebuild_stats();
++    }
++}
++
++void orion_suffix_automaton::rebuild_stats() {
++    if (dirty_tokens == 0 || states.size() <= 1) {
++        dirty_tokens = 0;
++        return;
++    }
++
++    const int32_t n_states = (int32_t) states.size();
++    int32_t max_len = 0;
++    for (int32_t i = 0; i < n_states; ++i) {
++        auto & st = states[i];
++        max_len = std::max(max_len, st.len);
++        st.occ           = (st.own_pos >= 0) ? 1 : 0;
++        st.latest_endpos = st.own_pos;
++        st.prev_endpos   = -1;
++    }
++
++    std::vector<int32_t> cnt(max_len + 1, 0);
++    for (int32_t i = 0; i < n_states; ++i) {
++        cnt[states[i].len]++;
++    }
++    for (int32_t l = 1; l <= max_len; ++l) {
++        cnt[l] += cnt[l - 1];
++    }
++    std::vector<int32_t> order(n_states, 0);
++    for (int32_t i = n_states - 1; i >= 0; --i) {
++        order[--cnt[states[i].len]] = i;
++    }
++
++    auto merge_pos = [](orion_sam_state & dst, int32_t ep) {
++        if (ep < 0) {
++            return;
++        }
++        if (ep > dst.latest_endpos) {
++            dst.prev_endpos   = dst.latest_endpos;
++            dst.latest_endpos = ep;
++        } else if (ep < dst.latest_endpos && ep > dst.prev_endpos) {
++            dst.prev_endpos = ep;
++        }
++    };
++
++    for (int32_t idx = n_states - 1; idx >= 1; --idx) {
++        const int32_t u = order[idx];
++        const int32_t p = states[u].link;
++        if (p > 0) {
++            states[p].occ += states[u].occ;
++            merge_pos(states[p], states[u].latest_endpos);
++            merge_pos(states[p], states[u].prev_endpos);
++        }
++    }
++
++    dirty_tokens = 0;
++}
++
++orion_sam_match orion_suffix_automaton::longest_suffix_match(
++        const llama_token * query,
++        int32_t query_len,
++        int32_t min_len,
++        int32_t min_avail,
++        int32_t forbid_endpos_ge) {
++    if (!query || query_len <= 0 || tokens.empty() || states.size() <= 1) {
++        return {};
++    }
++    if (dirty_tokens > 0 && states.size() <= 4096) {
++        rebuild_stats();
++    }
++
++    int32_t cur     = 0;
++    int32_t cur_len = 0;
++    for (int32_t i = 0; i < query_len; ++i) {
++        const llama_token t = query[i];
++        if (t == LLAMA_TOKEN_NULL) {
++            cur     = 0;
++            cur_len = 0;
++            continue;
++        }
++        while (cur > 0 && sam_find_next(states[cur], t) < 0) {
++            cur     = states[cur].link;
++            cur_len = states[cur].len;
++        }
++        const int32_t nxt = sam_find_next(states[cur], t);
++        if (nxt >= 0) {
++            cur = nxt;
++            cur_len++;
++        } else {
++            cur     = 0;
++            cur_len = 0;
++        }
++    }
++
++    const int32_t n_tok = (int32_t) tokens.size();
++    const int32_t max_ep_limit = forbid_endpos_ge >= 0
++        ? std::min(forbid_endpos_ge, n_tok - std::max(1, min_avail))
++        : (n_tok - std::max(1, min_avail));
++
++    for (int32_t s = cur; s > 0; s = states[s].link) {
++        const int32_t eff_len = std::min(cur_len, states[s].len);
++        if (eff_len < min_len) {
++            break;
++        }
++        const int32_t cands[2] = { states[s].latest_endpos, states[s].prev_endpos };
++        for (const int32_t ep : cands) {
++            if (ep >= 0 && ep < max_ep_limit && ep + 1 < n_tok && tokens[ep + 1] != LLAMA_TOKEN_NULL) {
++                return { eff_len, ep, std::max(1, states[s].occ) };
++            }
++        }
++    }
++
++    return {};
++}
++
++bool orion_spec_w6_labd_disabled() {
++    return orion_env_flag("ORION_DISABLE_W6_LABD", false);
++}
++
++bool orion_spec_w6_labd_chain_enabled() {
++    return orion_env_flag("ORION_LABD_CHAIN", true);
++}
++
++bool orion_spec_w6_labd_allow_rs_ckpt() {
++    return orion_env_flag("ORION_LABD_ALLOW_RS_CKPT", false);
++}
++
++orion_labd_config orion_labd_make_config_from_env() {
++    orion_labd_config cfg;
++    cfg.enabled        = !orion_spec_w6_labd_disabled();
++    cfg.chain_enabled  = cfg.enabled && orion_spec_w6_labd_chain_enabled();
++    cfg.nmin           = orion_env_int("ORION_LABD_NMIN",           2, 32, 16);
++    cfg.nmax           = orion_env_int("ORION_LABD_NMAX",           cfg.nmin, 64, 32);
++    cfg.nstrong        = orion_env_int("ORION_LABD_NSTRONG",        cfg.nmin, cfg.nmax, std::min(16, cfg.nmax));
++    cfg.agree_min      = orion_env_int("ORION_LABD_AGREE",          0, 16, 2);
++    cfg.nmin_tail      = orion_env_int("ORION_LABD_NMIN_TAIL",      2, cfg.nmax, 12);
++    cfg.long_min       = orion_env_int("ORION_LABD_LONGMIN",        cfg.nmin_tail, cfg.nmax, 16);
++    cfg.k_long         = orion_env_int("ORION_LABD_K_LONG",         4, 15, 15);
++    cfg.sticky_steps   = orion_env_int("ORION_LABD_STICKY",         0, 8,  2);
++    cfg.chain_minmatch = orion_env_int("ORION_LABD_CHAIN_MINMATCH", cfg.nmin_tail, cfg.nmax, std::min(20, cfg.nmax));
++    return cfg;
++}
++
++int32_t orion_spec_w6_labd_cap(const common_params_speculative * params) {
++    if (!params || orion_spec_w6_labd_disabled() || params->has_synth()) {
++        return 0;
++    }
++    const bool has_neural = params->has_dft() ||
++        std::any_of(params->types.begin(), params->types.end(), orion_spec_is_neural_type);
++    if (!has_neural) {
++        return 0;
++    }
++    const orion_labd_config cfg = orion_labd_make_config_from_env();
++    return std::max(std::max(0, params->draft.n_max), cfg.k_long);
++}
++
++void orion_labd_sync_sam(
++        orion_labd_seq_state & st,
++        const llama_tokens   & prompt) {
++    const size_t n = prompt.size();
++    if (n == 0) {
++        if (st.indexed_len > 0) {
++            st.sam.reset(65536);
++            st.sam_base_offset  = 0;
++            st.indexed_len      = 0;
++            st.first_tok        = LLAMA_TOKEN_NULL;
++            st.mid_tok          = LLAMA_TOKEN_NULL;
++            st.last_indexed_tok = LLAMA_TOKEN_NULL;
++        }
++        return;
++    }
++
++    const size_t cap_window = 65536;
++    const size_t keep_half  = 32768;
++
++    bool need_reset = (n < st.indexed_len) || (st.sam_base_offset > st.indexed_len);
++    if (!need_reset && st.indexed_len > 0) {
++        const size_t mid_idx = st.sam_base_offset + (st.indexed_len - st.sam_base_offset) / 2;
++        if (prompt[st.sam_base_offset] != st.first_tok ||
++            prompt[st.indexed_len - 1] != st.last_indexed_tok ||
++            (mid_idx < n && prompt[mid_idx] != st.mid_tok)) {
++            need_reset = true;
++        }
++    }
++    if (!need_reset && (n - st.sam_base_offset) >= cap_window) {
++        need_reset = true;
++    }
++
++    if (need_reset) {
++        st.sam.reset(cap_window);
++        st.sam_base_offset = (n > keep_half) ? (n - keep_half) : 0;
++        st.indexed_len     = st.sam_base_offset;
++    }
++
++    for (size_t i = st.indexed_len; i < n; ++i) {
++        st.sam.extend(prompt[i]);
++    }
++    st.indexed_len      = n;
++    st.first_tok        = prompt[st.sam_base_offset];
++    st.last_indexed_tok = prompt[n - 1];
++    const size_t mid_idx = st.sam_base_offset + (n - st.sam_base_offset) / 2;
++    st.mid_tok          = prompt[mid_idx];
++}
++
++orion_labd_lookup_result orion_labd_suffix_lookup(
++        orion_labd_seq_state    & st,
++        const llama_tokens      & prompt,
++        llama_token               id_last,
++        const orion_labd_config & cfg,
++        int32_t                   k_max) {
++    orion_labd_lookup_result out;
++    const int32_t n = (int32_t) prompt.size();
++    const int32_t total_len = n + 1;
++    if (k_max <= 0 || id_last == LLAMA_TOKEN_NULL || total_len < cfg.nmin_tail + 2) {
++        return out;
++    }
++
++    orion_labd_sync_sam(st, prompt);
++
++    auto get_tok = [&](int32_t idx) -> llama_token {
++        return (idx < n) ? prompt[idx] : id_last;
++    };
++
++    const int32_t q_len = std::min(cfg.nmax, total_len);
++    llama_token query[64];
++    const int32_t q_capped = std::min<int32_t>(q_len, 64);
++    for (int32_t i = 0; i < q_capped; ++i) {
++        query[i] = get_tok(total_len - q_capped + i);
++    }
++
++    int64_t best_score = -1;
++    auto consider_ep = [&](int32_t ep) {
++        if (ep < cfg.nmin_tail - 1 || ep >= n) {
++            return;
++        }
++        const int32_t max_l = std::min(q_capped, ep + 1);
++        int32_t ml = 0;
++        while (ml < max_l) {
++            const llama_token a = get_tok(ep - ml);
++            const llama_token b = get_tok(n - ml);
++            if (a == LLAMA_TOKEN_NULL || a != b) {
++                break;
++            }
++            ml++;
++        }
++        if (ml >= cfg.nmin_tail) {
++            const int64_t score = ((int64_t) ml << 32) | (int64_t) ep;
++            if (score > best_score) {
++                best_score = score;
++            }
++        }
++    };
++
++    if (st.sam.states.size() > 1) {
++        int32_t cur = 0;
++        int32_t cur_len = 0;
++        for (int32_t i = 0; i < q_capped; ++i) {
++            const llama_token t = query[i];
++            if (t == LLAMA_TOKEN_NULL) {
++                cur = 0;
++                cur_len = 0;
++                continue;
++            }
++            while (cur > 0 && sam_find_next(st.sam.states[cur], t) < 0) {
++                cur = st.sam.states[cur].link;
++                cur_len = st.sam.states[cur].len;
++            }
++            const int32_t nxt = sam_find_next(st.sam.states[cur], t);
++            if (nxt >= 0) {
++                cur = nxt;
++                cur_len++;
++            } else {
++                cur = 0;
++                cur_len = 0;
++            }
++        }
++
++        for (int32_t s = cur; s > 0; s = st.sam.states[s].link) {
++            const int32_t eff_len = std::min(cur_len, st.sam.states[s].len);
++            if (eff_len < cfg.nmin_tail) {
++                break;
++            }
++            const int32_t cands[2] = { st.sam.states[s].latest_endpos, st.sam.states[s].prev_endpos };
++            for (const int32_t ep_sam : cands) {
++                if (ep_sam >= 0) {
++                    const int64_t ep64 = (int64_t) st.sam_base_offset + (int64_t) ep_sam;
++                    if (ep64 < (int64_t) n) {
++                        consider_ep((int32_t) ep64);
++                    }
++                }
++            }
++        }
++    }
++
++    const int32_t tail_span = (int32_t) st.sam.dirty_tokens + q_capped + 4;
++    const int32_t scan_lo = std::max<int32_t>(cfg.nmin_tail - 1, n - tail_span);
++    for (int32_t ep = n - 1; ep >= scan_lo; --ep) {
++        if (prompt[ep] != id_last) {
++            continue;
++        }
++        consider_ep(ep);
++    }
++
++    if (best_score < 0) {
++        return out;
++    }
++
++    out.match_len = (int32_t) (best_score >> 32);
++    out.endpos    = (int32_t) (best_score & 0xFFFFFFFFLL);
++
++    const int32_t avail = std::min(k_max, n - out.endpos);
++    out.tokens.reserve((size_t) std::max(0, avail));
++    for (int32_t i = 0; i < avail; ++i) {
++        const llama_token tok = get_tok(out.endpos + 1 + i);
++        if (tok == LLAMA_TOKEN_NULL) {
++            break;
++        }
++        out.tokens.push_back(tok);
++    }
++    out.valid = (int32_t) out.tokens.size();
++    return out;
++}
++
++bool orion_labd_try_chain(
++        orion_labd_seq_state           & st,
++        const orion_labd_lookup_result & lookup,
++        const orion_labd_config        & cfg,
++        int32_t                          n_active_reqs,
++        bool                             is_greedy,
++        int32_t                          k_verify_max,
++        llama_tokens                   & out_draft) {
++    if (!cfg.enabled || !cfg.chain_enabled || n_active_reqs != 1 || !is_greedy || k_verify_max <= 0) {
++        st.chain_active     = false;
++        st.chain_prev_chain = false;
++        return false;
++    }
++
++    const bool prev_missed = (st.last_drafted_k > 0) && (st.last_accepted_k < st.last_drafted_k);
++    bool engage = false;
++    if (st.chain_active) {
++        if (prev_missed || lookup.match_len < cfg.nmin_tail || lookup.valid <= 0) {
++            st.chain_active     = false;
++            st.chain_prev_chain = true;
++            return false;
++        }
++        st.chain_prev_chain = true;
++        engage = true;
++    } else {
++        if (!st.chain_prev_chain &&
++            !prev_missed &&
++            st.last_drafted_k > 0 &&
++            st.prev_normal_match_len >= cfg.chain_minmatch &&
++            lookup.match_len >= cfg.nmin_tail &&
++            lookup.valid > 0) {
++            st.chain_active     = true;
++            st.chain_prev_chain = true;
++            engage = true;
++        } else {
++            st.chain_prev_chain = false;
++            return false;
++        }
++    }
++
++    if (!engage) {
++        return false;
++    }
++
++    const int32_t emit_k = std::min({ cfg.k_long, k_verify_max, lookup.valid });
++    if (emit_k <= 0) {
++        st.chain_active = false;
++        return false;
++    }
++
++    out_draft.assign(lookup.tokens.begin(), lookup.tokens.begin() + emit_k);
++    st.last_draft_block = emit_k;
++    st.last_drafted_k   = emit_k;
++    st.last_was_chain   = true;
++    return true;
++}
++
++orion_labd_fuse_outcome orion_labd_fuse_proposal(
++        orion_labd_seq_state                       & st,
++        const orion_labd_lookup_result             & lookup,
++        const orion_labd_config                    & cfg,
++        int32_t                                      n_active_reqs,
++        bool                                         batch_allow_long,
++        int32_t                                      k_verify_max,
++        llama_tokens                               & io_draft,
++        std::vector<std::vector<llama_token_data>> * io_q) {
++    orion_labd_fuse_outcome out;
++    const int32_t draft_block = (int32_t) io_draft.size();
++    if (!cfg.enabled || draft_block <= 0) {
++        st.last_draft_block = draft_block;
++        st.last_drafted_k   = draft_block;
++        st.last_was_chain   = false;
++        return out;
++    }
++
++    const bool has_q = (io_q != nullptr) && (io_q->size() == (size_t) draft_block);
++
++    st.last_was_chain        = false;
++    st.chain_prev_chain      = false;
++    st.prev_normal_match_len = lookup.match_len;
++
++    int32_t agree = 0;
++    const int32_t check_lim = std::min(draft_block, lookup.valid);
++    while (agree < check_lim && io_draft[agree] == lookup.tokens[agree]) {
++        agree++;
++    }
++    out.agree = agree;
++
++    const bool take_head_strong = (lookup.match_len >= cfg.nstrong);
++    const bool take_head_agree  = (lookup.match_len >= cfg.nmin) && (agree >= cfg.agree_min);
++    const bool take_head        = take_head_strong || take_head_agree;
++    const bool take_tail        = (lookup.match_len >= cfg.nmin_tail) && (take_head || agree >= draft_block);
++    const bool has_tail         = (lookup.match_len >= cfg.long_min) &&
++                                  (lookup.valid > draft_block) &&
++                                  take_tail &&
++                                  (k_verify_max > draft_block);
++
++    out.take_head = take_head;
++    out.take_tail = take_tail;
++    out.has_tail  = has_tail;
++
++    const bool prev_saturated = (st.last_draft_block > 0) && (st.last_accepted_k >= st.last_draft_block);
++    const bool want           = st.prev_had_tail && prev_saturated;
++
++    bool long_block = false;
++    if (batch_allow_long && want && st.prev_want) {
++        long_block = true;
++        st.sticky  = (n_active_reqs == 1) ? cfg.sticky_steps : 0;
++    } else if (batch_allow_long && n_active_reqs == 1 && st.sticky > 0) {
++        long_block = true;
++        st.sticky--;
++    } else {
++        long_block = false;
++        st.sticky  = 0;
++    }
++    if (n_active_reqs > 1) {
++        st.sticky = 0;
++    }
++    st.prev_want     = want;
++    st.prev_had_tail = has_tail;
++
++    if (take_head) {
++        const int32_t head_lim = std::min(draft_block, lookup.valid);
++        const int32_t q_start  = take_head_strong ? 0 : cfg.agree_min;
++        for (int32_t idx = q_start; idx < head_lim; ++idx) {
++            if (io_draft[idx] != lookup.tokens[idx]) {
++                io_draft[idx] = lookup.tokens[idx];
++                out.head_overridden++;
++            }
++            if (has_q) {
++                (*io_q)[idx].assign(1, llama_token_data{ io_draft[idx], 0.0f, 1.0f });
++            }
++        }
++    }
++
++    if (long_block && take_tail && lookup.valid > draft_block && k_verify_max > draft_block) {
++        const int32_t tail_lim = std::min({ cfg.k_long, k_verify_max, lookup.valid });
++        for (int32_t idx = draft_block; idx < tail_lim; ++idx) {
++            const llama_token tok = lookup.tokens[idx];
++            io_draft.push_back(tok);
++            if (has_q) {
++                io_q->push_back({ llama_token_data{ tok, 0.0f, 1.0f } });
++            }
++            out.tail_appended++;
++        }
++        out.long_block_used = (out.tail_appended > 0);
++    }
++
++    st.last_draft_block = draft_block;
++    st.last_drafted_k   = (int32_t) io_draft.size();
++    return out;
++}
++
++void orion_labd_on_accept(
++        orion_labd_seq_state & st,
++        uint16_t               n_accepted) {
++    st.last_accepted_k = (int32_t) n_accepted;
++}
++
+ static common_ngram_map get_common_ngram_map(
+         common_speculative_type type,
+         const common_params_speculative_ngram_map & config) {
+@@ -3352,10 +3983,24 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+     }
+ 
+     common_speculative_ptr result(new common_speculative {
+-        /* .dparams     = */ common_speculative_draft_params_vec(n_seq),
+-        /* .impls       = */ std::move(impls),
+-        /* .impl_last   = */ std::vector<common_speculative_impl *>(n_seq, nullptr),
+-        /* .synth_probs = */ {},
++        /* .dparams               = */ common_speculative_draft_params_vec(n_seq),
++        /* .impls                 = */ std::move(impls),
++        /* .impl_last             = */ std::vector<common_speculative_impl *>(n_seq, nullptr),
++        /* .synth_probs           = */ {},
++        /* .labd_cfg              = */ orion_labd_make_config_from_env(),
++        /* .labd_seq              = */ std::vector<orion_labd_seq_state>(n_seq),
++        /* .labd_chain_last       = */ std::vector<bool>(n_seq, false),
++        /* .labd_tail_last        = */ std::vector<bool>(n_seq, false),
++        /* .labd_active           = */ false,
++        /* .labd_chain_steps      = */ 0,
++        /* .labd_head_hits        = */ 0,
++        /* .labd_tail_steps       = */ 0,
++        /* .labd_chain_tokens     = */ 0,
++        /* .labd_chain_acc_tokens = */ 0,
++    });
++
++    const bool has_neural_impl = std::any_of(result->impls.begin(), result->impls.end(), [](const auto & impl) {
++        return orion_spec_is_neural_type(impl->type);
+     });
+ 
+     const int32_t n_max_configured = common_speculative_n_max(&params);
+@@ -3383,6 +4028,15 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+                 rates.size(), acceptance_length, string_join(rates_str, ", ").c_str());
+     }
+ 
++    result->labd_active = result->labd_cfg.enabled && has_neural_impl && result->synth_probs.empty();
++    if (result->labd_active) {
++        SPC_TRC("Orion W6 LABD enabled (nmin=%d nmax=%d nstrong=%d agree=%d nmin_tail=%d k_long=%d sticky=%d chain=%d chain_minmatch=%d)\n",
++                result->labd_cfg.nmin, result->labd_cfg.nmax, result->labd_cfg.nstrong,
++                result->labd_cfg.agree_min, result->labd_cfg.nmin_tail, result->labd_cfg.k_long,
++                result->labd_cfg.sticky_steps, (int) result->labd_cfg.chain_enabled,
++                result->labd_cfg.chain_minmatch);
++    }
++
+     return result.release();
+ }
+ 
+@@ -3408,6 +4062,13 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
+         return;
+     }
+ 
++    if (spec->labd_active && seq_id >= 0 && seq_id < (llama_seq_id) spec->labd_seq.size()) {
++        spec->labd_seq[seq_id].reset_request();
++        orion_labd_sync_sam(spec->labd_seq[seq_id], prompt);
++        spec->labd_chain_last[seq_id] = false;
++        spec->labd_tail_last[seq_id]  = false;
++    }
++
+     for (auto & impl : spec->impls) {
+         common_time_meas tm(impl->t_begin_us, !impl->gen_perf);
+         impl->begin(seq_id, prompt);
+@@ -3435,19 +4096,82 @@ void common_speculative_draft(common_speculative * spec) {
+     }
+ 
+     auto & dparams = spec->dparams;
++    const size_t n_seq = dparams.size();
+ 
++    int n_drafting_initial = 0;
+     {
+-        int n_drafting = 0;
+-
+-        for (auto & dp : dparams) {
++        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
++            auto & dp = dparams[seq_id];
+             GGML_ASSERT(!dp.drafting || dp.result->empty());
+ 
+             if (dp.drafting) {
+-                n_drafting++;
++                n_drafting_initial++;
+             }
+         }
+ 
+-        if (n_drafting == 0) {
++        if (n_drafting_initial == 0) {
++            return;
++        }
++    }
++
++    std::vector<orion_labd_lookup_result> labd_lookups;
++    std::vector<bool>                     labd_eligible;
++    bool batch_allow_long = true;
++
++    if (spec->labd_active) {
++        labd_lookups.resize(n_seq);
++        labd_eligible.assign(n_seq, false);
++
++        int n_active_linear = 0;
++        int n_want_long     = 0;
++        int n_remaining     = n_drafting_initial;
++
++        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
++            auto & dp = dparams[seq_id];
++            if (!dp.drafting) {
++                continue;
++            }
++            spec->labd_chain_last[seq_id] = false;
++            spec->labd_tail_last[seq_id]  = false;
++
++            if (dp.prompt == nullptr) {
++                spec->labd_seq[seq_id].chain_active     = false;
++                spec->labd_seq[seq_id].chain_prev_chain = false;
++                continue;
++            }
++
++            const int32_t k_verify_max = dp.n_max_ctx > 0
++                ? std::min(spec->labd_cfg.k_long, dp.n_max_ctx)
++                : spec->labd_cfg.k_long;
++            labd_lookups[seq_id] = orion_labd_suffix_lookup(
++                    spec->labd_seq[seq_id], *dp.prompt, dp.id_last, spec->labd_cfg, k_verify_max);
++            labd_eligible[seq_id] = true;
++            n_active_linear++;
++
++            const auto & st = spec->labd_seq[seq_id];
++            const bool prev_sat = (st.last_draft_block > 0) && (st.last_accepted_k >= st.last_draft_block);
++            if (st.prev_had_tail && prev_sat && st.prev_want) {
++                n_want_long++;
++            }
++
++            const bool is_greedy = (dp.temp <= 0.0f) && (dp.result_q == nullptr);
++            if (orion_labd_try_chain(
++                    spec->labd_seq[seq_id], labd_lookups[seq_id], spec->labd_cfg,
++                    n_drafting_initial, is_greedy, k_verify_max, *dp.result)) {
++                dp.drafting = false;
++                spec->impl_last[seq_id]       = nullptr;
++                spec->labd_chain_last[seq_id] = true;
++                spec->labd_chain_steps++;
++                spec->labd_chain_tokens += dp.result->size();
++                n_remaining--;
++            }
++        }
++
++        if (n_active_linear > 1) {
++            batch_allow_long = (n_want_long == n_active_linear);
++        }
++
++        if (n_remaining == 0) {
+             return;
+         }
+     }
+@@ -3486,6 +4210,32 @@ void common_speculative_draft(common_speculative * spec) {
+                     }
+                 }
+ 
++                if (spec->labd_active &&
++                    orion_spec_is_neural_type(impl->type) &&
++                    !result.empty() &&
++                    seq_id < (llama_seq_id) labd_eligible.size() &&
++                    labd_eligible[seq_id]) {
++                    const int32_t k_verify_max = dp.n_max_ctx > 0
++                        ? std::min(spec->labd_cfg.k_long, dp.n_max_ctx)
++                        : spec->labd_cfg.k_long;
++                    const auto outcome = orion_labd_fuse_proposal(
++                            spec->labd_seq[seq_id],
++                            labd_lookups[seq_id],
++                            spec->labd_cfg,
++                            n_drafting_initial,
++                            batch_allow_long,
++                            k_verify_max,
++                            result,
++                            dp.result_q);
++                    spec->labd_tail_last[seq_id] = outcome.long_block_used;
++                    if (outcome.take_head) {
++                        spec->labd_head_hits++;
++                    }
++                    if (outcome.long_block_used) {
++                        spec->labd_tail_steps++;
++                    }
++                }
++
+                 if (!result.empty()) {
+                     SPC_DBG("called impl %s, hist size = %zu, call_count = %zu, gen = %zu\n",
+                             common_speculative_type_to_str(impl.get()->type).c_str(), dp.prompt->size(),
+@@ -3520,6 +4270,18 @@ void common_speculative_draft(common_speculative * spec) {
+ }
+ 
+ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, uint16_t n_accepted) {
++    if (spec->labd_active && seq_id >= 0 && seq_id < (llama_seq_id) spec->labd_seq.size()) {
++        orion_labd_on_accept(spec->labd_seq[seq_id], n_accepted);
++        if (spec->labd_chain_last[seq_id]) {
++            spec->labd_chain_last[seq_id] = false;
++            spec->labd_chain_acc_tokens += n_accepted;
++            for (auto & impl_other : spec->impls) {
++                impl_other->accept(seq_id, n_accepted, true);
++            }
++            return;
++        }
++    }
++
+     common_speculative_impl * impl = spec->impl_last[seq_id];
+ 
+     if (impl == nullptr) {
+@@ -3527,6 +4289,15 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
+         return;
+     }
+ 
++    uint16_t impl_acc = n_accepted;
++    if (spec->labd_active && seq_id >= 0 && seq_id < (llama_seq_id) spec->labd_tail_last.size() && spec->labd_tail_last[seq_id]) {
++        spec->labd_tail_last[seq_id] = false;
++        const int32_t db = spec->labd_seq[seq_id].last_draft_block;
++        if (db > 0 && (int32_t) impl_acc > db) {
++            impl_acc = (uint16_t) db;
++        }
++    }
++
+     {
+         common_time_meas tm(impl->t_accept_us, !impl->gen_perf);
+ 
+@@ -3543,7 +4314,7 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
+             impl->n_acc_tokens += n_accepted;
+         }
+ 
+-        impl->accept(seq_id, n_accepted, false);
++        impl->accept(seq_id, impl_acc, false);
+         impl->n_call_accept++;
+     }
+ 
+@@ -3624,4 +4395,14 @@ void common_speculative_print_stats(const common_speculative * spec) {
+                 str_stats.c_str(),
+                 str_perf.c_str());
+     }
++
++    if (spec->labd_active && (spec->labd_head_hits > 0 || spec->labd_tail_steps > 0 || spec->labd_chain_steps > 0)) {
++        SPC_TRC("statistics %16s: #head hits = %6zu, #long tails = %6zu, #chain steps = %6zu, #chain gen = %6zu, #chain acc = %5zu\n",
++                "orion-w6-labd",
++                spec->labd_head_hits,
++                spec->labd_tail_steps,
++                spec->labd_chain_steps,
++                spec->labd_chain_tokens,
++                spec->labd_chain_acc_tokens);
++    }
+ }
+diff --git a/common/speculative.h b/common/speculative.h
+index 949114f..8d7a49e 100644
+--- a/common/speculative.h
++++ b/common/speculative.h
+@@ -79,6 +79,44 @@ struct common_speculative_draft_params {
+     // the target's temp and seed, read only when the drafter samples probabilistically
+     float    temp = 1.0f;
+     uint32_t seed = LLAMA_DEFAULT_SEED;
++
++    // effective per-request verification budget for lookup-augmented drafting (e.g. RS window cap)
++    int32_t n_max_ctx = -1;
++};
++
++struct orion_sam_state {
++    int32_t len           = 0;
++    int32_t link          = -1;
++    int32_t own_pos       = -1;
++    int32_t latest_endpos = -1;
++    int32_t prev_endpos   = -1;
++    int32_t occ           = 0;
++    std::vector<std::pair<llama_token, int32_t>> next;
++};
++
++struct orion_sam_match {
++    int32_t match_len = 0;
++    int32_t endpos    = -1;
++    int32_t occ       = 0;
++};
++
++struct orion_suffix_automaton {
++    std::vector<llama_token>     tokens;
++    std::vector<orion_sam_state> states;
++    int32_t last_state   = 0;
++    size_t  max_tokens   = 65536;
++    size_t  dirty_tokens = 0;
++
++    orion_suffix_automaton();
++    void reset(size_t capacity = 65536);
++    void extend(llama_token tok);
++    void rebuild_stats();
++    orion_sam_match longest_suffix_match(
++            const llama_token * query,
++            int32_t query_len,
++            int32_t min_len,
++            int32_t min_avail,
++            int32_t forbid_endpos_ge = -1);
+ };
+ 
+ common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);
+@@ -102,6 +140,117 @@ void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id
+ // print statistics about the speculative decoding
+ void common_speculative_print_stats(const common_speculative * spec);
+ 
++// Patch 25a: Lookup-Augmented Block Drafting (LABD)
++bool    orion_spec_w6_labd_disabled();
++bool    orion_spec_w6_labd_chain_enabled();
++bool    orion_spec_w6_labd_allow_rs_ckpt();
++int32_t orion_spec_w6_labd_cap(const common_params_speculative * params);
++
++struct orion_labd_config {
++    bool    enabled        = true;
++    bool    chain_enabled  = true;
++    int32_t nmin           = 16;
++    int32_t nmax           = 32;
++    int32_t nstrong        = 16;
++    int32_t agree_min      = 2;
++    int32_t nmin_tail      = 12;
++    int32_t long_min       = 16;
++    int32_t k_long         = 15;
++    int32_t sticky_steps   = 2;
++    int32_t chain_minmatch = 20;
++};
++
++struct orion_labd_lookup_result {
++    int32_t      match_len = 0;
++    int32_t      endpos    = -1;
++    int32_t      valid     = 0;
++    llama_tokens tokens;
++};
++
++struct orion_labd_fuse_outcome {
++    bool    take_head       = false;
++    bool    take_tail       = false;
++    bool    has_tail        = false;
++    bool    long_block_used = false;
++    int32_t agree           = 0;
++    int32_t head_overridden = 0;
++    int32_t tail_appended   = 0;
++};
++
++struct orion_labd_seq_state {
++    orion_suffix_automaton sam;
++    size_t      sam_base_offset       = 0;
++    size_t      indexed_len           = 0;
++    llama_token first_tok             = LLAMA_TOKEN_NULL;
++    llama_token mid_tok               = LLAMA_TOKEN_NULL;
++    llama_token last_indexed_tok      = LLAMA_TOKEN_NULL;
++    int32_t     last_draft_block      = 0;
++    int32_t     last_drafted_k        = 0;
++    int32_t     last_accepted_k       = 0;
++    int32_t     prev_normal_match_len = 0;
++    bool        prev_had_tail         = false;
++    bool        prev_want             = false;
++    bool        last_was_chain        = false;
++    bool        chain_active          = false;
++    bool        chain_prev_chain      = false;
++    int32_t     sticky                = 0;
++
++    void reset_request() {
++        sam.reset(65536);
++        sam_base_offset       = 0;
++        indexed_len           = 0;
++        first_tok             = LLAMA_TOKEN_NULL;
++        mid_tok               = LLAMA_TOKEN_NULL;
++        last_indexed_tok      = LLAMA_TOKEN_NULL;
++        last_draft_block      = 0;
++        last_drafted_k        = 0;
++        last_accepted_k       = 0;
++        prev_normal_match_len = 0;
++        prev_had_tail         = false;
++        prev_want             = false;
++        last_was_chain        = false;
++        chain_active          = false;
++        chain_prev_chain      = false;
++        sticky                = 0;
++    }
++};
++
++orion_labd_config orion_labd_make_config_from_env();
++
++void orion_labd_sync_sam(
++        orion_labd_seq_state & st,
++        const llama_tokens   & prompt);
++
++orion_labd_lookup_result orion_labd_suffix_lookup(
++        orion_labd_seq_state    & st,
++        const llama_tokens      & prompt,
++        llama_token               id_last,
++        const orion_labd_config & cfg,
++        int32_t                   k_max);
++
++bool orion_labd_try_chain(
++        orion_labd_seq_state           & st,
++        const orion_labd_lookup_result & lookup,
++        const orion_labd_config        & cfg,
++        int32_t                          n_active_reqs,
++        bool                             is_greedy,
++        int32_t                          k_verify_max,
++        llama_tokens                   & out_draft);
++
++orion_labd_fuse_outcome orion_labd_fuse_proposal(
++        orion_labd_seq_state                       & st,
++        const orion_labd_lookup_result             & lookup,
++        const orion_labd_config                    & cfg,
++        int32_t                                      n_active_reqs,
++        bool                                         batch_allow_long,
++        int32_t                                      k_verify_max,
++        llama_tokens                               & io_draft,
++        std::vector<std::vector<llama_token_data>> * io_q);
++
++void orion_labd_on_accept(
++        orion_labd_seq_state & st,
++        uint16_t               n_accepted);
++
+ struct common_speculative_deleter {
+     void operator()(common_speculative * s) { common_speculative_free(s); }
+ };
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 93347d7..c7e5b0a 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -61,7 +61,8 @@ static common_speculative_output_limits server_output_limits(const common_params
+     }
+ 
+     auto result = common_speculative_get_output_limits(
+-            params.n_batch, params.n_parallel, common_speculative_n_max(&params.speculative));
++            params.n_batch, params.n_parallel,
++            std::max(common_speculative_n_max(&params.speculative), orion_spec_w6_labd_cap(&params.speculative)));
+ 
+     result.total   = std::max<int32_t>(1, result.total);
+     result.per_seq = std::max<int32_t>(1, result.per_seq);
+@@ -3846,17 +3847,25 @@ private:
+                         slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
+ 
+                         const bool spec_reject = slot.use_spec_rejection();
++                        int32_t n_max_ctx_eff = n_draft_max;
++                        if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && !orion_spec_w6_labd_allow_rs_ckpt()) {
++                            const int32_t rs_cap = (int32_t) llama_n_rs_seq(ctx_tgt);
++                            if (rs_cap > 0) {
++                                n_max_ctx_eff = std::min(n_max_ctx_eff, std::max(rs_cap, params_base.speculative.draft.n_max));
++                            }
++                        }
+ 
+                         common_speculative_get_draft_params(spec.get(), slot.id) = {
+-                            /* .drafting = */ true,
+-                            /* .n_max    = */ n_draft_max,
+-                            /* .pos0     = */ slot.prompt.tokens.pos_next(),
+-                            /* .id_last  = */ slot.sampled,
+-                            /* .prompt   = */ &slot.spec_prompt,
+-                            /* .result   = */ &slot.spec_draft,
+-                            /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
+-                            /* .temp     = */ slot.task->params.sampling.temp,
+-                            /* .seed     = */ slot.task->params.sampling.seed,
++                            /* .drafting  = */ true,
++                            /* .n_max     = */ n_draft_max,
++                            /* .pos0      = */ slot.prompt.tokens.pos_next(),
++                            /* .id_last   = */ slot.sampled,
++                            /* .prompt    = */ &slot.spec_prompt,
++                            /* .result    = */ &slot.spec_draft,
++                            /* .result_q  = */ spec_reject ? &slot.spec_draft_q : nullptr,
++                            /* .temp      = */ slot.task->params.sampling.temp,
++                            /* .seed      = */ slot.task->params.sampling.seed,
++                            /* .n_max_ctx = */ n_max_ctx_eff,
+                         };
+ 
+                         drafting.push_back(&slot);
+@@ -4950,8 +4959,8 @@ private:
+             slot.stats.n_draft_verif_steps += 1;
+ 
+             auto & n_accepted_per_pos = slot.n_accepted_per_pos;
+-            if (n_accepted_per_pos.empty()) {
+-                n_accepted_per_pos.resize(common_speculative_n_max(spec.get()), 0);
++            if (n_accepted_per_pos.size() < n_accepted) {
++                n_accepted_per_pos.resize(std::max<size_t>(n_accepted, (size_t) common_speculative_n_max(spec.get())), 0);
+             }
+             for (size_t i = 0; i < n_accepted && i < n_accepted_per_pos.size(); ++i) {
+                 n_accepted_per_pos[i]++;
+-- 
+2.55.0
+
