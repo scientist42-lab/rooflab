@@ -1,4 +1,4 @@
-# AMD Strix Halo (`gfx1151`) Deep System & LLM Inference Audit Report (Phases 0-6)
+# AMD Strix Halo (`gfx1151`) Deep System & LLM Inference Audit Report (Phases 0-7A)
 
 - **System:** Bosgame M5 (`Sixunited AXB35-02` board, AMI BIOS `1.07`), **AMD Ryzen AI Max+ 395** (`Family 1Ah Model 70h A0`, `CPUID 0x00B70F00`, 16 Zen 5 cores / 32 threads, `2x 32 MiB L3`), **Radeon 8060S** (`gfx1151`, 20 WGP / 40 CU, `2900 MHz`, `2 MiB GL2`, `32 MiB MALL`), **128 GiB Unified LPDDR5X-8000** (`256-bit`, `256.0 GB/s` theor.)
 - **Software Stack:** Linux `7.1.13-2-MANJARO`, ROCm `7.2.4` / HIP, Mesa RADV `26.2.2`, `amd-uncore` loaded (`amd_df`, `amd_l3`, `amd_umc_0..15`), local `llama.cpp` worktree `feat/strix-halo-bench`, local `rooflab` branch `feat/strix-halo`
@@ -121,3 +121,12 @@ Full details in [`PHASE5_SUMMARY.md`](results/phase5/PHASE5_SUMMARY.md), [`a1_ge
 Full details in [`PHASE6_SUMMARY.md`](results/phase6/PHASE6_SUMMARY.md) and [`a2_draft_lm_head_ab.json`](results/phase6/a2_draft_lm_head_ab.json):
 - **A2a (`LLAMA_DRAFT_LM_HEAD_TYPE=iq3_xxs`, commit `c7665f8`):** Requantizes `model.output` on load into a separate `output_draft.weight` tensor used exclusively by MTP (`qwen35.cpp`, `qwen35moe.cpp`) and DFlash (`dflash.cpp`), leaving target `model.output` (`Q8_0` / `Q6_K`) completely untouched (`-63.3%` draft LM-head time on `Qwen3.6-35B`: `2,320 -> 850..855 us`, unlocking `K=3` for **`99.73 t/s` (`+11.49%` vs Phase 5, `+21.90%` vs Phase 3 Stock)** at `3/3 EXACT_MATCH`).
 - **A2b (`DFlash2` Anchor Pos-0 Skip, commit `c7665f8`):** Drops unused block pos `0` before `build_logits` and `dflash2` selector (`n=7 -> n=6`), trimming `Qwen3.8-27B + DFlash2 K=6` draft step `12.24 -> 9.90..9.92 ms` alongside `iq3_xxs` (**`+1.30%`, `35.06 -> 35.52 t/s`**, `p=0.0625`, `STAT_WIN`, **`+15.39%` vs Phase 3 Stock**, **`3/3 EXACT_MATCH`**).
+
+---
+
+## Phase 7A: Calibrated `d2t` Draft-Vocab Sidecars, Gemma-4 Draft Shadow Head & PR1/PR2
+
+Full details in [`PHASE7A_SUMMARY.md`](results/phase7/PHASE7A_SUMMARY.md) and [`phase7a_d2t_ab.json`](results/phase7/phase7a_d2t_ab.json) ([`0006-spec-add-d2t-draft-vocab-sidecar-and-pr1-pr2.patch`](results/phase7/patches/0006-spec-add-d2t-draft-vocab-sidecar-and-pr1-pr2.patch), commit `56053f4`):
+- **`Qwen3.6-35B + MTP K=3` (`cal 40K d2t + iq3_xxs` MALL-cached vs Phase 6 `K=3 iq3_xxs`):** **`98.58 -> 104.36 t/s (+5.86%, p=0.0312, 95% CI [+4.90%, +6.83%], STAT_WIN)`**, **`+27.56%` cumulative vs Phase 3 Stock**, energy **`1.2766 -> 1.1534 J/tok (-9.65%)`**, `70.68%` accept rate (`2/3 EXACT_MATCH`, `1/3 FP_REDUCTION_TIE_BREAK gap=0.0095`, `VmSwap=0 kB`). Profiler confirms draft LM-head (`32K iq3_xxs`) at `117-122 us` (`1,151 GFLOPS/s`) + `FILL/SET_ROWS` at `~12 us` while target `Q8_0` LM-head stays untouched (`2,612-2,629 us`).
+- **`Gemma-4-26B + Q4_0-MTP K=3` (`LLAMA_DRAFT_LM_HEAD_TYPE=iq3_xxs` in `gemma4-assistant` vs Phase 6 `off`):** **`106.43 -> 108.95 t/s (+2.37%, p=0.0312, 95% CI [+1.97%, +2.77%], STAT_WIN)`**, **`+12.76%` cumulative vs Phase 3 Stock**, `61.19%` accept rate (`1.0868 -> 1.1750 J/tok`, `2/3 FP_TIE`, `1/3` Top-5 rank-3 near-tie at `t=36 gap=0.144`).
+- **Honest Rejections:** Naive `--vocab-prior` collapsed Gemma-4 (`67.14% -> 15.55%-25.47%`), and `Qwen3.8-27B + DFlash2 K=6` `d2t` stayed neutral (`65K iq3_xxs +0.69%` in screen, not promoted).
