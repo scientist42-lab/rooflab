@@ -1,4 +1,4 @@
-# AMD Strix Halo (`gfx1151`) Deep System & LLM Inference Audit Report (Phases 0-7A)
+# AMD Strix Halo (`gfx1151`) Deep System & LLM Inference Audit Report (Phases 0-7B)
 
 - **System:** Bosgame M5 (`Sixunited AXB35-02` board, AMI BIOS `1.07`), **AMD Ryzen AI Max+ 395** (`Family 1Ah Model 70h A0`, `CPUID 0x00B70F00`, 16 Zen 5 cores / 32 threads, `2x 32 MiB L3`), **Radeon 8060S** (`gfx1151`, 20 WGP / 40 CU, `2900 MHz`, `2 MiB GL2`, `32 MiB MALL`), **128 GiB Unified LPDDR5X-8000** (`256-bit`, `256.0 GB/s` theor.)
 - **Software Stack:** Linux `7.1.13-2-MANJARO`, ROCm `7.2.4` / HIP, Mesa RADV `26.2.2`, `amd-uncore` loaded (`amd_df`, `amd_l3`, `amd_umc_0..15`), local `llama.cpp` worktree `feat/strix-halo-bench`, local `rooflab` branch `feat/strix-halo`

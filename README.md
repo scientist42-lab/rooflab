@@ -92,7 +92,7 @@ See [docs/RTX3090_PRESETS.md](docs/RTX3090_PRESETS.md) for per-model presets and
 | Hardware / Backend | What Works Today | Custom Kernels |
 | :--- | :--- | :--- |
 | **NVIDIA (CUDA)** | Full CLI (`doctor`, `fit`, `probe`, `bench-api`, `live`, `ocr-bench`) across `sm_61` to `sm_120` | Shipped (`0`-spill `llama.cpp` kernels + prebuilt Linux binary `sm_80..120`) |
-| **AMD (ROCm HIP & Vulkan RADV)** | Full CLI + AMD SMU/DF telemetry + `ttm.pages_limit`/`--no-mmap` checks + [Strix Halo Day-1 X-Ray Kit](kits/strix_halo/README.md) (paired Vulkan vs ROCm `AB/BA`, `hwmon` `J/tok`, AMDGCN `VGPR`/`SGPR` spill audit) | [Strix Halo `gfx1151` Audit](STRIX_HALO_AUDIT_REPORT.md) (`6` verified Vulkan/ROCm/spec patches in `results/phase3..7/patches/`, `+12.8%..+27.6%` vs Stock) |
+| **AMD (ROCm HIP & Vulkan RADV)** | Full CLI + AMD SMU/DF telemetry + `ttm.pages_limit`/`--no-mmap` checks + [Strix Halo Day-1 X-Ray Kit](kits/strix_halo/README.md) (paired Vulkan vs ROCm `AB/BA`, `hwmon` `J/tok`, AMDGCN `VGPR`/`SGPR` spill audit) | [Strix Halo `gfx1151` Audit](STRIX_HALO_AUDIT_REPORT.md) (`7` verified Vulkan/ROCm/spec patches in `results/phase3..7/patches/`, `+12.8%..+27.6%` Cold, `+3.2%..+39.8%` LABD Code-Edit) |
 | **Apple Silicon (Metal / MLX)** | Full CLI (`iogpu.wired_limit_mb` checks, `fit`, `bench-api` across `MLX`, `llama.cpp`, `Ollama`; [docs/HARDWARE_GUIDES.md](docs/HARDWARE_GUIDES.md)) | Uses stock `MLX` / `llama.cpp` Metal |
 | **x86 AVX2 / AMD Zen CPU + Hybrid** | Full CLI (`perf_event_open` DDR4 BW + RAPL `live` monitor, hybrid offload `fit`) | Shipped (`02_cpu_avx2_kernels.patch`, [docs/CPU_AND_LAUNCH_GUIDE.md](docs/CPU_AND_LAUNCH_GUIDE.md)) |
 
@@ -115,7 +115,7 @@ Same native GGUFs, `Q8_0` KV cache, flash attention on, 0 swap, counterbalanced 
 
 Across 4 NVIDIA GPUs (plain `Gemma-4-26B` `UD-Q4_K_XL`): RTX 5090 `269 -> 454 tok/s`, RTX 4090 `195 -> 317 tok/s`, RTX 3090 `159 -> 279 tok/s`, NVIDIA L4 `80 -> 101 tok/s`. Full 9-model, 4-GPU, 11-GPU atlas, `vLLM` vs `llama.cpp` 3-way comparison, and `vLLM` OCR Pareto sweeps live in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
-**AMD Strix Halo (`gfx1151`, 128 GiB LPDDR5X-8000 UMA):** Measured `237.5 GB/s` DRAM read (`92.8%` of `256 GB/s`) via native AMD SMU/DF telemetry and HIP Layer-0 probes; `6` verified Vulkan/ROCm/speculative patches lift `Qwen3.6-35B` (`MTP K=3` + calibrated `40K d2t` + `iq3_xxs`) `+27.6%` (`104.4 tok/s`, `-9.7% J/tok`), `Qwen3.8-27B` (`DFlash2 K=6`) `+15.4%` (`35.5 tok/s`), and `Gemma-4-26B` (`Q4_0-MTP K=3` + `iq3_xxs`) `+12.8%` (`109.0 tok/s`) over stock (`0%` target quality loss). See [STRIX_HALO_AUDIT_REPORT.md](STRIX_HALO_AUDIT_REPORT.md) and the [APU Architecture Diagram](assets/figures/fig_strix_halo_apu_architecture.png).
+**AMD Strix Halo (`gfx1151`, 128 GiB LPDDR5X-8000 UMA):** Measured `237.5 GB/s` DRAM read (`92.8%` of `256 GB/s`) via native AMD SMU/DF telemetry and HIP Layer-0 probes; `7` verified Vulkan/ROCm/speculative patches lift Cold `Qwen3.6-35B` (`MTP K=3` + calibrated `40K d2t` + `iq3_xxs`) `+27.6%` (`104.4 tok/s`, `-9.7% J/tok`), `Qwen3.8-27B` (`DFlash2 K=6`) `+15.4%` (`35.5 tok/s`), and `Gemma-4-26B` (`Q4_0-MTP K=3` + `iq3_xxs`) `+12.8%` (`109.0 tok/s`) over stock, plus Phase 7B LABD Code-Edit/Refactor reaches **`196.2 tok/s`** (`+39.8%`, `0.634 J/tok`) on `Gemma-4-26B`, **`132.5 tok/s`** (`+7.3%`) on `Qwen3.6-35B`, and **`56.0 tok/s`** (`+3.2%`) on `Qwen3.8-27B` with `0%` Cold regression (`3/3 EXACT_MATCH`). See [STRIX_HALO_AUDIT_REPORT.md](STRIX_HALO_AUDIT_REPORT.md) and the [APU Architecture Diagram](assets/figures/fig_strix_halo_apu_architecture.png).
 
 ---
 
@@ -131,7 +131,7 @@ Across 4 NVIDIA GPUs (plain `Gemma-4-26B` `UD-Q4_K_XL`): RTX 5090 `269 -> 454 to
 
 ## Documentation
 
-- [STRIX_HALO_AUDIT_REPORT.md](STRIX_HALO_AUDIT_REPORT.md) - AMD Strix Halo (`gfx1151`, 128 GiB UMA) Layer-0 telemetry, Vulkan vs ROCm audit, and Phase 0-7A verified benchmarks
+- [STRIX_HALO_AUDIT_REPORT.md](STRIX_HALO_AUDIT_REPORT.md) - AMD Strix Halo (`gfx1151`, 128 GiB UMA) Layer-0 telemetry, Vulkan vs ROCm audit, and Phase 0-7B verified benchmarks
 - [docs/BENCHMARKS.md](docs/BENCHMARKS.md) - Full 9-model, 4-GPU, 11-GPU atlas, `vLLM` comparison, parity proofs, and methodology
 - [docs/CLI_REFERENCE.md](docs/CLI_REFERENCE.md) - Full CLI reference (`cmd`, `run`, `fit`, `doctor`, `probe`, `live`, `xray`, `stats ab`, `bench-api`)
 - [docs/RTX3090_PRESETS.md](docs/RTX3090_PRESETS.md) - Ready-to-run `llama-server` presets & pre-flight checks

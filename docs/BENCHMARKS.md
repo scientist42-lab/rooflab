@@ -75,7 +75,7 @@ Measured across 11 GPUs / 7 NVIDIA generations ([BUNDLES_E_F_AND_ATLAS_V3.md](BU
 
 ## AMD Strix Halo (`gfx1151`, 128 GiB LPDDR5X-8000 UMA) Verified Matrix
 
-Measured on Bosgame M5 (`Sixunited AXB35-02`, BIOS `1.07`, Ryzen AI Max+ 395 / Radeon 8060S, `237.46 GB/s` peak DRAM read via HIP STREAM, `32 MiB MALL`, `VmSwap = 0 kB`, counterbalanced `N=6 AB/BA`, `0%` target quality loss). Full Layer-0 telemetry, `amd_df` / SMU `gpu_metrics_v3_0` probes, and Phase 0-7A patches live in [STRIX_HALO_AUDIT_REPORT.md](../STRIX_HALO_AUDIT_REPORT.md) and [profiles/strix_halo_v2.json](../profiles/strix_halo_v2.json).
+Measured on Bosgame M5 (`Sixunited AXB35-02`, BIOS `1.07`, Ryzen AI Max+ 395 / Radeon 8060S, `237.46 GB/s` peak DRAM read via HIP STREAM, `32 MiB MALL`, `VmSwap = 0 kB`, counterbalanced `N=6 AB/BA`, `0%` target quality loss). Full Layer-0 telemetry, `amd_df` / SMU `gpu_metrics_v3_0` probes, and Phase 0-7B patches live in [STRIX_HALO_AUDIT_REPORT.md](../STRIX_HALO_AUDIT_REPORT.md) and [profiles/strix_halo_v2.json](../profiles/strix_halo_v2.json).
 
 ![AMD Strix Halo APU Architecture](../assets/figures/fig_strix_halo_apu_architecture.png)
 
@@ -88,6 +88,7 @@ Measured on Bosgame M5 (`Sixunited AXB35-02`, BIOS `1.07`, Ryzen AI Max+ 395 / R
 - **ROCm HIP `P2d` (`MMVQ_PARAMETERS_RDNA3_5`, [0002-hip-mmvq-rdna3_5-parameters.patch](../results/phase3/patches/0002-hip-mmvq-rdna3_5-parameters.patch)):** `3,869/3,869` ops pass; `Qwen3.8-27B + DFlash2 K=6` improves `29.27 -> 31.66 t/s` (`+8.19%`, `p=0.0312`, `amd_df` `141.99 -> 154.02 GB/s`, `4.79 -> 4.45 J/tok`).
 - **Vulkan RADV Phase 4-6 (`0003`..`0005` in `results/phase4..6/patches/`):** `rm_int_n=2` for `B=5..8`, zero-copy `GATED_DELTA_NET_CPY` elision (`2.02 GiB` snapshot copy removed per `Qwen3.8` verify step, `CPY 7,618 -> 175 us`), and draft-only `output_draft.weight` (`iq3_xxs`) + `DFlash2` pos-0 skip.
 - **Phase 7A ([`0006-spec-add-d2t-draft-vocab-sidecar-and-pr1-pr2.patch`](../results/phase7/patches/0006-spec-add-d2t-draft-vocab-sidecar-and-pr1-pr2.patch), [PHASE7A_SUMMARY.md](../results/phase7/PHASE7A_SUMMARY.md)):** Calibrated `40K d2t + iq3_xxs` (`~30.6 MiB` MALL-cached draft LM head at `117-122 us` + `12 us` `FILL/SET_ROWS`), `gemma4-assistant` `iq3_xxs` shadow head, plus `upstream_pr1` (`O(unique)` penalty fast path) and `upstream_pr2` (skip sampler clone on non-checkpointed `RS` rollbacks).
+- **Phase 7B LABD ([`0007-spec-add-labd-lookup-fusion.patch`](../results/phase7/patches/0007-spec-add-labd-lookup-fusion.patch), [PHASE7B_SUMMARY.md](../results/phase7/PHASE7B_SUMMARY.md)):** Lookup-Augmented Block Drafting with Strix-Halo span defaults (`nmin=16, nstrong=16, chain_minmatch=20, k_long=15`) + `!prev_missed` chain hysteresis: Code-Edit/Refactor (`N=6 AB/BA`, `n_predict=192`, `p=0.0312 STAT_WIN`) hits **`140.29 -> 196.16 t/s (+39.83%, 0.634 J/tok)`** on `Gemma-4-26B` (`GGML_VK_DISABLE_MMVQ=1` cross-check `1/3 EXACT, 2/3 FP_TIE <=0.145`), **`123.52 -> 132.54 t/s (+7.30%, 3/3 EXACT)`** on `Qwen3.6-35B`, and **`54.25 -> 55.99 t/s (+3.22%, 3/3 EXACT)`** on `Qwen3.8-27B`, with `0%` Cold regression (`3/3 EXACT_MATCH`, `-0.20%` / `+0.23%` / `-0.05%`).
 
 ---
 
