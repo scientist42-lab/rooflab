@@ -20,7 +20,7 @@
 
 ## 7A.2 Vulkan RADV Profiler Proof (`GGML_VK_PERF_LOGGER=1`, `Qwen3.6-35B`)
 
-Captured during live `llama-server` generation (`32K d2t + iq3_xxs`, `K=4`):
+Captured locally during live `llama-server` generation (`32K d2t + iq3_xxs` `~24.5 MiB`, `K=4`; raw profiler trace not archived; shipped `40K` head is `~30.6 MiB`):
 - **Target verify LM-head (`MUL_MAT_VEC q8_0 m=248320 n=5 k=2048`):** stays unmodified full-vocab `q8_0` (`2,612-2,629 us`).
 - **Draft LM-head (`MUL_MAT_VEC iq3_xxs m=32768 n=1 k=2048`):** drops from `2,320 us` (`Q8_0` full) and `~850 us` (Phase 6 `iq3_xxs` full) to **`117-122 us`** (`1,100-1,151 GFLOPS/s`, MALL-resident).
 - **`d2t` scatter (`GGML_OP_FILL` + `GGML_OP_SET_ROWS`):** `FILL 8.9-9.6 us` + `SET_ROWS ~3.1 us` = **`~12 us`** total per draft step, shrinking full MTP draft step duration to **`576-586 us`**.
@@ -29,10 +29,10 @@ Captured during live `llama-server` generation (`32K d2t + iq3_xxs`, `K=4`):
 
 ## 7A.3 Verified `N=6 AB/BA` Results (`llama-server :18099`, `VmSwap = 0 kB`)
 
-| Model + Draft Config | Phase 6 (`t/s`) | **Phase 7A (`t/s`)** | Phase 7A Delta | Cumul. vs Phase 3 Stock | Wins / `p` / 95% t-CI | Energy (`J/tok`) | Accept Rate | Parity (3 Prompts) | Verdict |
+| Model + Draft Config | Phase 6 (`t/s`) | **Phase 7A (`t/s`)** | Phase 7A Delta | Cross-Session vs P4 Stock Arm | Wins / `p` / 95% t-CI | Energy (`J/tok`) | Accept Rate | Parity (3 Prompts) | Verdict |
 |---|---:|---:|---:|---:|---|---|---|---|---|
-| **`Qwen3.6-35B + MTP K=3`** (`cal 40K d2t + iq3_xxs` vs `P6 K=3 iq3_xxs`) | `98.58` | **`104.36`** | **`+5.86%`** | **`+27.56%`** (`81.811`) | `6/6`, `p=0.0312`, `[+4.90%, +6.83%]` | `1.2766 -> 1.1534` (`-9.65%`) | `72.02% -> 70.68%` | `2/3 EXACT_MATCH`, `1/3 FP_TIE (gap=0.0095)` | **`STAT_WIN`** |
-| **`Gemma-4-26B + Q4_0-MTP K=3`** (`iq3_xxs` shadow head vs `P6 off`) | `106.43` | **`108.95`** | **`+2.37%`** | **`+12.76%`** (`96.625`) | `6/6`, `p=0.0312`, `[+1.97%, +2.77%]` | `1.0868 -> 1.1750` (`+8.1%`) | `61.81% -> 61.19%` | `2/3 FP_TIE (0.074..0.105)`, `1/3 Top5 rank-3 (0.144)` | **`STAT_WIN`** |
+| **`Qwen3.6-35B + MTP K=3`** (`cal 40K d2t + iq3_xxs` vs `P6 K=3 iq3_xxs`) | `98.58` | **`104.36`** | **`+5.86%`** | `+27.56%` (`81.811`) | `6/6`, `p=0.0312`, `[+4.90%, +6.83%]` | `1.2766 -> 1.1534` (`-9.65%`) | `72.02% -> 70.68%` | `2/3 EXACT_MATCH`, `1/3 FP_TIE (gap=0.0095)` | **`STAT_WIN`** |
+| **`Gemma-4-26B + Q4_0-MTP K=3`** (`iq3_xxs` shadow head vs `P6 off`) | `106.43` | **`108.95`** | **`+2.37%`** | `+12.76%` (`96.625`) | `6/6`, `p=0.0312`, `[+1.97%, +2.77%]` | `1.0868 -> 1.1750` (`+8.1%`) | `61.81% -> 61.19%` | `0/3 EXACT`: `2/3 FP_TIE`, `1/3 DIVERGED (gap=0.1442, rank=3)` | **`STAT_WIN`** |
 | `Qwen3.6-35B + MTP K=4` (`cal 32K d2t + iq3_xxs`, `n_predict=128`) | `98.71` | `100.16` | `+1.46%` | `+22.42%` | `6/6`, `p=0.0312`, `[+0.51%, +2.43%]` | `1.2527 -> 1.2255` | `72.02% -> 60.63%` | `3/3 EXACT_MATCH` | `DRIFT_CONTAMINATED` (superseded by `K=3 40K`) |
 
 ## 7A.4 Honest Caveats & Non-Promoted Paths

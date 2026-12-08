@@ -8,7 +8,7 @@ Copy-paste-ready diagnostics, kernel/driver checklists, and engine tuning comman
 
 ## 1. AMD Strix Halo (`gfx1151`, 128 GiB LPDDR5X-8000 UMA)
 
-Strix Halo (`Ryzen AI Max+ 395`, `Radeon 8060S`, `40` RDNA 3.5 CUs, `32 MiB` MALL cache, `~256 GB/s` peak / `~215 GB/s` sustained unified memory) runs huge `32B..235B` MoEs entirely in unified memory -- provided Linux TTM limits and mmap behavior are configured properly.
+Strix Halo (`Ryzen AI Max+ 395`, `Radeon 8060S`, `40` RDNA 3.5 CUs, `32 MiB` MALL cache, `256.0 GB/s` theoretical / `237.46 GB/s` peak HIP STREAM read) runs `26B..35B` models verified below (and larger MoEs up to 112 GiB GTT) entirely in unified memory -- provided Linux TTM limits and mmap behavior are configured properly.
 
 ### Step 1: Run `rooflab doctor` and Fit Check
 ```bash
@@ -39,7 +39,7 @@ bash configs/strix-halo-128g/build_strix_halo.sh ./llama.cpp both
 rooflab probe --engine \
   --llama-bench ./llama.cpp/build-strix-vk/bin/llama-bench \
   --compare-llama-bench ./llama.cpp/build-strix-rocm/bin/llama-bench \
-  --model /path/to/Qwen3.6-35B-A3B-UD-Q4_K_S.gguf \
+  --model /path/to/Qwen3.6-35B-A3B-UD-Q5_K_XL.gguf \
   --out strix_halo_tier_b.json
 ```
 
