@@ -67,9 +67,9 @@ python3 -B kits/strix_halo/strix_halo_xray.py \
 | ThinkPad P52 (2018) | `sm_61` + DDR4 | `83.2` tok/s | `35.1` tok/s | `32.6` tok/s | `31.6` tok/s | - |
 | RTX 3090 FE (`Slice R1`) | `sm_86` (300W), `B=1` | - | `197.9` tok/s (`MTP`) | `279.0` tok/s (`Plain`) | `206.5` tok/s (`DFlash2`) | - |
 | RTX 3090 FE (`Slice R1`) | `sm_86` (300W), `-np 4` | - | `328.8` tok/s | `492.7` tok/s | `296.5` tok/s | - |
-| **AMD Strix Halo** (`Vulkan RADV`, `N=6`) | `gfx1151` (128 GiB UMA), `B=1` | - | `73.8` Plain / **`107.9`** `MTP K=3` | - | `57.9` Plain / **`99.7`** `MTP K=3` | `12.2` Plain / **`35.5`** `DFlash2 K=6` |
+| **AMD Strix Halo** (`Vulkan RADV`, `N=6`) | `gfx1151` (128 GiB UMA), `B=1` | - | `73.8` Plain / **`109.0`** `MTP K=3` | - | `57.9` Plain / **`104.4`** `MTP K=3` | `12.2` Plain / **`35.5`** `DFlash2 K=6` |
 
-See [`STRIX_HALO_AUDIT_REPORT.md`](../../STRIX_HALO_AUDIT_REPORT.md) for the complete Phase 0-6 Strix Halo hardware audit and verified patchset (`results/phase3..6/patches/`).
+See [`STRIX_HALO_AUDIT_REPORT.md`](../../STRIX_HALO_AUDIT_REPORT.md) for the complete Phase 0-7A Strix Halo hardware audit and verified patchset (`results/phase3..7/patches/`).
 
 ---
 
