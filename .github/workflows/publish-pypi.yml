@@ -1,0 +1,59 @@
+name: Publish to PyPI
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install build and check tools
+        run: python -m pip install --upgrade pip build twine
+
+      - name: Build sdist and wheel
+        run: python -m build --outdir dist/
+
+      - name: Validate package metadata with twine
+        run: twine check --strict dist/*
+
+      - name: Smoke-test built wheel in isolated venv (zero dependencies)
+        run: |
+          python -m venv /tmp/rooflab-wheel-smoke
+          /tmp/rooflab-wheel-smoke/bin/pip install --no-deps --no-index dist/rooflab-*.whl
+          /tmp/rooflab-wheel-smoke/bin/rooflab --version
+          /tmp/rooflab-wheel-smoke/bin/rooflab probe --list-engines
+          /tmp/rooflab-wheel-smoke/bin/rooflab live --demo --once --no-color
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+  pypi-publish:
+    name: Upload release to PyPI
+    needs: [build]
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/rooflab
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+      - name: Publish distribution to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1

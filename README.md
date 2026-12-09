@@ -1,9 +1,10 @@
 <p align="left">
-  <img src="assets/brand/rooflab_logo.svg" alt="rooflab logo" width="56" />
+  <img src="https://raw.githubusercontent.com/scientist42-lab/rooflab/main/assets/brand/rooflab_logo.svg" alt="rooflab logo" width="56" />
 </p>
 
 # rooflab
 
+[![PyPI](https://img.shields.io/pypi/v/rooflab?style=flat-square)](https://pypi.org/project/rooflab/)
 [![CI](https://github.com/scientist42-lab/rooflab/actions/workflows/ci.yml/badge.svg)](https://github.com/scientist42-lab/rooflab/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/scientist42-lab/rooflab?style=flat-square)](https://github.com/scientist42-lab/rooflab/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-slate?style=flat-square)](LICENSE)
@@ -12,7 +13,7 @@
 
 The core tooling (`doctor`, `probe`, `cuda-bench layer-probe`, `sass-audit`, `stats ab`, `ledger`) works for any GPU or CPU performance workload (inference, training, diffusion, or custom kernels) to measure where time and energy actually go instead of guessing from spec sheets. It runs across NVIDIA CUDA, AMD ROCm / Vulkan (including Strix Halo UMA), Apple Silicon (Metal / MLX), and x86/ARM CPUs, stays strictly measurement-driven, and keeps failed ideas documented next to the wins.
 
-![RTX 3090 Stock llama.cpp vs rooflab v0.6.2 + Physical VRAM Ceilings](assets/figures/01_rtx3090_speedups_v062.png)
+![RTX 3090 Stock llama.cpp vs rooflab v0.6.2 + Physical VRAM Ceilings](https://raw.githubusercontent.com/scientist42-lab/rooflab/main/assets/figures/01_rtx3090_speedups_v062.png)
 
 ---
 
@@ -23,8 +24,8 @@ The core tooling (`doctor`, `probe`, `cuda-bench layer-probe`, `sass-audit`, `st
 Works across `llama.cpp`, `vLLM`, `SGLang`, `Ollama`, `MLX`, and any OpenAI-compatible endpoint (`pip install -e .` installs no third-party packages).
 
 ```bash
-pip install git+https://github.com/scientist42-lab/rooflab.git
-# or from a local clone: pip install -e .
+pip install rooflab
+# or latest main: pip install git+https://github.com/scientist42-lab/rooflab.git
 
 # 1. Any GPU/CPU workload: scan OS and hardware traps (P2 clamp, PCIe, ReBAR, AMD TTM, swap)
 rooflab doctor

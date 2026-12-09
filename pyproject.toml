@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rooflab"
-version = "0.6.2"
+version = "0.6.3"
 description = "rooflab: Zero-dependency hardware-roofline, telemetry, spill-audit, and statistical A/B benchmarking toolkit for GPU/CPU workloads (with full LLM/VLM/OCR inference support)."
 readme = "README.md"
 requires-python = ">=3.10"

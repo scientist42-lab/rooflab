@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.6.3] - 2026-12-09
+
+### Added
+- **PyPI Packaging & Trusted Publishing (`.github/workflows/publish-pypi.yml`):**
+  - Added automated GitHub Actions OIDC Trusted Publishing workflow (`python -m build`, `twine check --strict`, zero-dependency isolated wheel smoke test, `pypa/gh-action-pypi-publish`) so `pip install rooflab` installs cleanly on Python 3.10+ with zero third-party dependencies.
+- **AMD Strix Halo (`gfx1151`) Zero-Sudo Silicon Telemetry & Phases 0-7B Audit (`rooflab/amd_gpu_metrics.py`, `rooflab/csrc/orion_hw_probe.cu`, `STRIX_HALO_AUDIT_REPORT.md`):**
+  - Added native zero-sudo AMD SMU `gpu_metrics_v3_0` + 48-bit `amd_df` DRAM bandwidth telemetry, full HIP probe support, and audited 7 Vulkan/ROCm/spec patches + `Q4_0` Gemma draft across Phases 0-7B (`237.5 GB/s` DRAM Stream-NT, `3.04x` `32 MiB` MALL cliff, Qwen3.6 Cold `81.8 -> 104.4 t/s`, Gemma-4 LABD Edit `140.3 -> 196.2 t/s`).
+
+### Fixed
+- **Audit-3 `doctor`, `discover`, and `xray` Hardening (`tests/test_audit3_roof_and_doctor_fixes.py`):**
+  - Idle NVIDIA P8 states return `UNKNOWN` / `PROBE_REQUIRED` instead of vacuous `PASS` or false `NO-GO`, multi-GPU discovery selects the target/highest-VRAM GPU, Field 82 unavailability distinguishes Ampere+/GDDR6X/HBM vs Pascal, `xray --model` preserves exact GGUF `lm_head` / `tied_embeddings` / `n_ssm_layers` / `loop_count`, and macOS CI timing tests are hardened against runner jitter.
+
+---
+
 ## [0.6.2] - 2026-12-04
 
 ### Added
