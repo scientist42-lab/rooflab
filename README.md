@@ -4,7 +4,6 @@
 
 # rooflab
 
-[![PyPI](https://img.shields.io/pypi/v/rooflab?style=flat-square)](https://pypi.org/project/rooflab/)
 [![CI](https://github.com/scientist42-lab/rooflab/actions/workflows/ci.yml/badge.svg)](https://github.com/scientist42-lab/rooflab/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/scientist42-lab/rooflab?style=flat-square)](https://github.com/scientist42-lab/rooflab/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-slate?style=flat-square)](LICENSE)
@@ -24,8 +23,8 @@ The core tooling (`doctor`, `probe`, `cuda-bench layer-probe`, `sass-audit`, `st
 Works across `llama.cpp`, `vLLM`, `SGLang`, `Ollama`, `MLX`, and any OpenAI-compatible endpoint (`pip install -e .` installs no third-party packages).
 
 ```bash
-pip install rooflab
-# or latest main: pip install git+https://github.com/scientist42-lab/rooflab.git
+pip install git+https://github.com/scientist42-lab/rooflab.git
+# or from a local clone: pip install -e .
 
 # 1. Any GPU/CPU workload: scan OS and hardware traps (P2 clamp, PCIe, ReBAR, AMD TTM, swap)
 rooflab doctor
