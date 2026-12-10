@@ -52,7 +52,7 @@ Run the automated same-harness gate script (`scripts/bench_qwen4_v070_gate.py`) 
      --gpu-index 1 --pairs 6 \
      --out data/qwen4_v070_same_harness_gate.json
    ```
-2. **Live PLE Precision Gate (`IQ4_NL` vs `Q8_0` vs `BF16` via `llama-server --ple`):**
+2. **Live PLE Throughput/Hygiene Gate (`IQ4_NL` vs `Q8_0` vs `BF16` via `llama-server --ple`):**
    ```bash
    python3 scripts/bench_qwen4_v070_gate.py \
      --model /path/to/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
