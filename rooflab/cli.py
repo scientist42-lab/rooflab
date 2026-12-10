@@ -843,6 +843,7 @@ def cmd_gate(args: argparse.Namespace) -> int:
             hypothesis=str(getattr(args, "hypothesis", None) or args.label),
             kill_switch=str(args.kill_switch or "manual"),
             hardware_profile=str(getattr(args, "hardware", None) or "auto"),
+            noise_floor_pct=args.noise_floor,
         )
     if args.json:
         _atomic_write_text(args.json, json.dumps(rep, indent=2, allow_nan=False), mode=0o644)

@@ -1175,7 +1175,7 @@ def _evaluate_stage_gate(
         p_perm = _ev_opt_float(
             m.get("p_perm")
             if m.get("p_perm") is not None
-            else (m.get("p_perm_one_sided") if m.get("p_perm_one_sided") is not None else m.get("perm_p_two_sided"))
+            else (m.get("perm_p_two_sided") if m.get("perm_p_two_sided") is not None else m.get("p_perm_one_sided"))
         )
         ci_lo = _ev_opt_float(m.get("ci95_low_pct") if m.get("ci95_low_pct") is not None else m.get("t_ci95_low_pct"))
         ci_hi = _ev_opt_float(m.get("ci95_high_pct") if m.get("ci95_high_pct") is not None else m.get("t_ci95_high_pct"))

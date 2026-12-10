@@ -799,6 +799,8 @@ def record_gate_report_to_events(
     unit_tests_passed: str = "",
     notes: str = "",
     metadata: Mapping[str, Any] | None = None,
+    noise_floor_pct: float | None = None,
+    min_delta_override_pct: float | None = None,
 ) -> dict[str, Any]:
     """Record a `run_oneshot_gate` report directly into `events.chained.jsonl` without forging VRAM."""
     stats = gate_report.get("stats") if isinstance(gate_report.get("stats"), Mapping) else {}
@@ -816,7 +818,8 @@ def record_gate_report_to_events(
     vram_cap_mib = _safe_float(gate_report.get("vram_cap_mib"))
 
     warm_info = gate_report.get("warmup") if isinstance(gate_report.get("warmup"), Mapping) else {}
-    warmup_executed = bool(warm_info.get("executed", True)) if warm_info else True
+    warmup_executed = bool(warm_info.get("executed", False))
+    eff_noise_floor = noise_floor_pct if noise_floor_pct is not None else _safe_float(gate_report.get("noise_floor_pct"))
 
     meta_dict = dict(metadata or {})
     cpu_only = _is_cpu_only(hardware_profile, meta_dict)
@@ -844,6 +847,7 @@ def record_gate_report_to_events(
         p_perm=p_perm,
         ci_low_pct=ci_lo,
         ci_high_pct=ci_hi,
+        noise_floor_pct=eff_noise_floor,
         confound_warning=confound_warn,
         drift_warning=drift_warn,
         position_bias_contaminated=pos_contam,
@@ -853,7 +857,7 @@ def record_gate_report_to_events(
         majflt_delta=majflt_delta,
         warmup_executed=warmup_executed,
         policy=DEFAULT_GATE_POLICY,
-        min_delta_override_pct=0.0,
+        min_delta_override_pct=min_delta_override_pct,
     )
 
     gate_passed = bool(gate_report.get("gate_passed", False))

@@ -7,6 +7,7 @@ import tempfile
 import unittest
 import warnings
 from pathlib import Path
+from unittest import mock
 
 from rooflab.event_store import (
     append_event,
@@ -246,6 +247,84 @@ class TestRooflabV08Phase2EventStore(unittest.TestCase):
                 hardware_profile="orion_rtx3090_sm86",
             )
             self.assertEqual(ev_reg["payload"]["verdict"], "DISPROVEN")
+
+            # 4) Missing warmup, sub-1.5% delta, and noise_floor_pct are all enforced
+            rep_nowarm = {k: v for k, v in rep_win.items() if k != "warmup"}
+            ev_nw = record_gate_report_to_events(
+                ep,
+                rep_nowarm,
+                slice_id="SLICE-NOWARM",
+                model="chandra-ocr-2",
+                hypothesis="Missing warmup must not forge executed=True",
+                kill_switch="ORION_DISABLE_NW=1",
+                hardware_profile="orion_rtx3090_sm86",
+            )
+            self.assertFalse(ev_nw["payload"]["policy_verdict"]["passed"])
+            self.assertEqual(ev_nw["payload"]["policy_verdict"]["verdict"], "HYGIENE_FAIL")
+            self.assertNotEqual(ev_nw["payload"]["verdict"], "KEPT")
+
+            rep_small = {
+                **rep_win,
+                "stats": {**rep_win["stats"], "mean_delta_pct": 1.0},
+            }
+            ev_sm = record_gate_report_to_events(
+                ep,
+                rep_small,
+                slice_id="SLICE-SMALL",
+                model="chandra-ocr-2",
+                hypothesis="Below 1.5% default GatePolicy delta",
+                kill_switch="ORION_DISABLE_SM=1",
+                hardware_profile="orion_rtx3090_sm86",
+            )
+            self.assertFalse(ev_sm["payload"]["policy_verdict"]["passed"])
+            self.assertNotEqual(ev_sm["payload"]["verdict"], "KEPT")
+
+            rep_nf = {
+                **rep_win,
+                "stats": {**rep_win["stats"], "mean_delta_pct": 2.0},
+            }
+            ev_nf = record_gate_report_to_events(
+                ep,
+                rep_nf,
+                slice_id="SLICE-NOISEFLOOR",
+                model="chandra-ocr-2",
+                hypothesis="Noise floor 2.5% blocks 2.0% speedup",
+                kill_switch="ORION_DISABLE_NF=1",
+                hardware_profile="orion_rtx3090_sm86",
+                noise_floor_pct=2.5,
+            )
+            self.assertFalse(ev_nf["payload"]["policy_verdict"]["passed"])
+            self.assertNotEqual(ev_nf["payload"]["verdict"], "KEPT")
+
+            # 5) cmd_gate forwards --noise-floor into record_gate_report_to_events
+            from rooflab.cli import main as cli_main
+
+            cli_rep = {
+                **rep_win,
+                "vram_telemetry_seen": False,
+                "peak_vram_mib": 0.0,
+                "position_bias": {"schedule_imbalance_contaminated": False},
+                "stats": {**rep_win["stats"], "mean_delta_pct": 4.2},
+            }
+            cli_out = Path(td) / "cli_gate_nf.json"
+            with mock.patch("rooflab.test_runner.run_oneshot_gate", return_value=cli_rep):
+                rc_cli = cli_main([
+                    "gate",
+                    "--label", "CliNoiseFloor",
+                    "--cmd", "echo ok",
+                    "--kill-switch", "ORION_SW",
+                    "--pairs", "6",
+                    "--noise-floor", "5.0",
+                    "--events-path", str(ep),
+                    "--slice-id", "SLICE-CLI-NF",
+                    "--model", "chandra-ocr-2",
+                    "--hardware", "cpu-only",
+                    "--json", str(cli_out),
+                ])
+            self.assertEqual(rc_cli, 0)
+            rec_ev = json.loads(cli_out.read_text(encoding="utf-8"))["recorded_event"]
+            self.assertFalse(rec_ev["payload"]["policy_verdict"]["passed"])
+            self.assertNotEqual(rec_ev["payload"]["verdict"], "KEPT")
 
 
 if __name__ == "__main__":

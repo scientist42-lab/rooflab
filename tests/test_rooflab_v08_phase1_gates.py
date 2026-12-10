@@ -95,6 +95,38 @@ class TestRooflabV08Phase1Track2(unittest.TestCase):
             self.assertTrue(adv["stage_passed"], msg=adv)
         self.assertEqual(adv["status"], "KEPT")
 
+        # Evolve MUST prefer two-sided perm_p_two_sided over p_perm_one_sided against 0.03125
+        evo2 = HypothesisEvolutionLedger(ledger_name="v08_twosided_prio", policy=evo_pol)
+        evo2.propose(
+            hyp_id="H_V08_TWOSIDED",
+            model="Chandra-OCR-2",
+            regime="-np 4",
+            target_site="gdn_tree",
+            mutation_family="multislot_ddtree",
+            hypothesis="Prefer perm_p_two_sided over one-sided p_perm_one_sided.",
+        )
+        for st, ev in [
+            ("microbench", {"speedup_pct": 4.0, "eff_bw_gbs": 820.0}),
+            ("spill", {"spill_bytes": 0, "regs_per_thread": 48, "occupancy_pct": 50.0}),
+            ("sanitizer", {"memcheck_errors": 0, "racecheck_errors": 0, "synccheck_errors": 0}),
+            ("kld", {"kl_div": 0.0, "max_abs_logprob_diff": 0.0, "top1_agreement": 1.0}),
+        ]:
+            self.assertTrue(evo2.advance("H_V08_TWOSIDED", st, ev)["stage_passed"])
+        adv2 = evo2.advance(
+            "H_V08_TWOSIDED",
+            "ab_ba",
+            {
+                "n_pairs": 6,
+                "mean_delta_pct": 5.0,
+                "perm_p_two_sided": 0.0625,
+                "p_perm_one_sided": 0.03125,
+                "vmswap_kb": 0,
+                "majflt": 0,
+            },
+        )
+        self.assertFalse(adv2["stage_passed"])
+        self.assertAlmostEqual(adv2["metrics"]["p_perm"], 0.0625, places=6)
+
     def test_stats_gate_enforces_p_perm_and_min_reload_schedule(self) -> None:
         # N=6 with 5/6 wins and 1 tiny loss has p_perm = 4/64 = 0.0625 > 0.03125.
         # Even if t_lo > 0, STAT_WIN MUST enforce p_perm <= 0.03125!
