@@ -34,6 +34,8 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Sequence
 
+from .contract_guard import validate_bench_contract
+
 API_BENCH_SCHEMA_VERSION = "1.0.0"
 
 _MAX_JSON_READ_BYTES = 2 * 1024 * 1024
@@ -737,6 +739,20 @@ def _run_one_sse_request(
     step_cycles = coalesce_step_cycles_ms(itl_ms)
     fast_frac = (sum(1 for dt in itl_ms if dt < _BURST_DELTA_MS) / float(len(itl_ms))) if itl_ms else 0.0
     spec_burst = bool(itl_ms and fast_frac >= 0.25 and decode_tps < 300.0)
+
+    contract = validate_bench_contract(output_tokens=int(out_tokens))
+    if not contract["passed"]:
+        return StreamSample(
+            ok=False,
+            concurrency=concurrency,
+            request_idx=request_idx,
+            ttft_ms=round(ttft_ms, 3),
+            wall_ms=round(wall_s * 1000.0, 3),
+            output_tokens=int(out_tokens),
+            decode_tps=0.0,
+            token_source=token_source,
+            error="EMPTY_OUTPUT_ZERO_TOKENS",
+        )
 
     return StreamSample(
         ok=True,

@@ -99,6 +99,10 @@ class TestZeroNumpyAndIntegrity(unittest.TestCase):
         with mock.patch.dict(sys.modules, {"numpy": None}):
             import rooflab.layer_model as lm
 
+            # Reloading rebinds every class object; restore the original module namespace
+            # afterwards so isinstance checks in later tests still see the imported classes.
+            self.addCleanup(vars(lm).update, dict(vars(lm)))
+
             importlib.reload(lm)
             rep = lm.explain_preset("gemma4-e2b-mtp")
             self.assertGreater(rep.breakdown.predicted_tok_s, 0.0)

@@ -14,10 +14,11 @@ import threading
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 DEFAULT_NVML_VRAM_POLL_INTERVAL_MS: int = 50
 MIN_SAFE_NVML_POLL_INTERVAL_MS: int = 25
+DEFAULT_AUTO_VRAM_CAP_FALLBACK_MIB: float = 24576.0
 
 
 class _NvmlMemInfoV1(ctypes.Structure):
@@ -128,6 +129,7 @@ try:
 except ImportError:  # pragma: no cover - Windows fallback
     resource = None  # type: ignore[assignment]
 
+from .gate_policy import GatePolicy
 from .perf_gate import (
     DEFAULT_VRAM_POLL_INTERVAL_MS,
     MIN_SAFE_VRAM_POLL_INTERVAL_MS,
@@ -143,6 +145,7 @@ from .stats_gate import (
     analyze_paired_ab,
     binary_sha256,
     build_balanced_ab_schedule,
+    build_min_reload_schedule,
     sample_telemetry,
     wait_for_cooldown,
 )
@@ -512,6 +515,36 @@ def _terminate_proc_group(proc: subprocess.Popen[str]) -> None:
             pass
 
 
+def _resolve_auto_vram_cap_mib(nvml_poller: NvmlVramPoller | None) -> tuple[float, str]:
+    """Auto-detect GPU VRAM capacity (MiB) instead of hardcoding retired 3900 MiB caps."""
+    if nvml_poller is not None and bool(getattr(nvml_poller, "available", False)):
+        lib = getattr(nvml_poller, "_lib", None)
+        handle = getattr(nvml_poller, "_handle", None)
+        if lib is not None and handle is not None:
+            mib = 1024.0 * 1024.0
+            mem2_fn = getattr(lib, "nvmlDeviceGetMemoryInfo_v2", None)
+            if mem2_fn is not None:
+                m2 = _NvmlMemInfoV2()
+                m2.version = (2 << 24) | ctypes.sizeof(_NvmlMemInfoV2)
+                if mem2_fn(handle, ctypes.byref(m2)) == 0 and m2.total > 0:
+                    return round(float(m2.total) / mib, 1), "auto_nvml"
+            mem1_fn = getattr(lib, "nvmlDeviceGetMemoryInfo", None)
+            if mem1_fn is not None:
+                m1 = _NvmlMemInfoV1()
+                if mem1_fn(handle, ctypes.byref(m1)) == 0 and m1.total > 0:
+                    return round(float(m1.total) / mib, 1), "auto_nvml"
+    try:
+        from .roofline_probe import detect_host_silicon
+
+        host = detect_host_silicon()
+        v_mib = host.get("vram_usable_mib") or host.get("vram_total_mib")
+        if v_mib is not None and float(v_mib) > 0.0:
+            return round(float(v_mib), 1), "auto_silicon_probe"
+    except Exception:
+        pass
+    return DEFAULT_AUTO_VRAM_CAP_FALLBACK_MIB, "auto_fallback"
+
+
 def _exec_gate_cmd(
     cmd: list[str],
     extra_env: dict[str, str],
@@ -519,6 +552,8 @@ def _exec_gate_cmd(
     *,
     vram_poll_interval_ms: int = DEFAULT_VRAM_POLL_INTERVAL_MS,
     nvml_poller: NvmlVramPoller | None = None,
+    telemetry_sink: list[dict[str, Any]] | None = None,
+    gate_t0_perf: float | None = None,
 ) -> tuple[int, str, float, float | None, int, int]:
     env = dict(os.environ)
     env.update(extra_env)
@@ -527,6 +562,7 @@ def _exec_gate_cmd(
     poll_s = max(min_poll_s, float(vram_poll_interval_ms) / 1000.0)
     swap_before = _read_system_swap_used_kb()
     ru_before = resource.getrusage(resource.RUSAGE_CHILDREN) if resource is not None else None
+    t0_ref = gate_t0_perf if gate_t0_perf is not None else time.perf_counter()
 
     vram_samples: list[float] = []
     proc_swap_samples: list[int] = []
@@ -535,12 +571,27 @@ def _exec_gate_cmd(
     pid_box: list[int | None] = [None]
 
     def _sample_vram_once() -> float | None:
+        now_ms = round((time.perf_counter() - t0_ref) * 1000.0, 3)
         if use_nvml and nvml_poller is not None:
             used_m, _free_m = nvml_poller.sample_vram_mib()
+            if telemetry_sink is not None:
+                fields_fn = getattr(nvml_poller, "sample_telemetry_fields", None)
+                if callable(fields_fn):
+                    extra = fields_fn()
+                    if isinstance(extra, dict) and extra:
+                        telemetry_sink.append({"t_ms": now_ms, **extra})
             if used_m is not None:
                 return float(used_m)
+            return None
         tel = sample_telemetry()
-        v = tel.get("gpu_vram_used_mib") if isinstance(tel, dict) else getattr(tel, "gpu_vram_used_mib", None)
+        if isinstance(tel, dict):
+            v = tel.get("gpu_vram_used_mib")
+            if telemetry_sink is not None:
+                telemetry_sink.append({"t_ms": now_ms, **tel})
+        else:
+            v = getattr(tel, "gpu_vram_used_mib", None)
+            if telemetry_sink is not None and tel is not None:
+                telemetry_sink.append({"t_ms": now_ms, "gpu_vram_used_mib": v})
         return float(v) if v is not None else None
 
     def _poll() -> None:
@@ -625,7 +676,7 @@ def run_oneshot_gate(
     noise_floor_pct: float | None = None,
     check_parity: bool = False,
     parity_regex: str | None = None,
-    vram_cap_mib: float = 3900.0,
+    vram_cap_mib: float = 0.0,
     cooldown: bool = True,
     max_cpu_temp: float = 80.0,
     max_wait_s: float = 30.0,
@@ -643,17 +694,27 @@ def run_oneshot_gate(
     deterministic_moe_commit: bool = False,
     separate_parity_arm: bool = True,
     use_nvml_capi: bool = True,
+    min_reload: bool = False,
+    execute_warmup_pass: bool | None = None,
+    warmup_cmd_off: list[str] | None = None,
+    warmup_cmd_on: list[str] | None = None,
+    policy: GatePolicy | None = None,
+    persistent_group_runner: Callable[[list[str], dict[str, str], int, list[dict[str, Any]]], list[tuple[int, str, float, float | None, int, int]]] | None = None,
 ) -> dict[str, Any]:
     """Execute one-shot provenance + test + cooldown + separated parity lab & async prod AB/BA gate.
 
-    Separates deterministic lab parity (`ORION_MOE_DETERMINISTIC_COMMIT=1`, opt-in or dedicated
-    separate parity arm) from production performance A/B (`ORION_MOE_DETERMINISTIC_COMMIT=0` by
-    default so async PCIe DMA overlap is never inverted into synchronous stalls). Uses zero-fork
-    50 ms ctypes NVML C-API VRAM polling when libnvidia-ml.so.1 is available, falling back
-    cleanly to 500 ms nvidia-smi polling otherwise.
+    Supports:
+      - Auto-detected VRAM capacity when `vram_cap_mib <= 0` (replaces retired 3900 MiB default).
+      - `min_reload=True`: grouped `A|BB|AA|BB|AA|BB|A` schedule (7 loads instead of 12 for N=6).
+      - Real warmup pass execution (`warmup_cmd_*` or `execute_warmup_pass=True`) + env propagation.
+      - Live telemetry sample + `iter_windows_ms` forwarding into `analyze_paired_ab` (`VOID_CONFOUND`).
     """
     max_pairs = max(int(pairs), int(adaptive_max_pairs)) if adaptive_max_pairs > 0 else int(pairs)
-    sched = build_balanced_ab_schedule(max_pairs, start_with=start_with)
+    sched = (
+        build_min_reload_schedule(max_pairs, start_with=start_with)
+        if min_reload
+        else build_balanced_ab_schedule(max_pairs, start_with=start_with)
+    )
 
     nvml_poller: NvmlVramPoller | None = _open_nvml_vram_poller() if use_nvml_capi else None
     using_nvml = nvml_poller is not None and bool(getattr(nvml_poller, "available", False))
@@ -667,6 +728,18 @@ def run_oneshot_gate(
         raise ValueError("vram_poll_interval_ms must be positive")
     req_warmup = int(warmup_tokens)
     eff_warmup = max(MIN_WARMUP_TOKENS_T2_FLOOR, req_warmup)
+
+    if float(vram_cap_mib) <= 0.0:
+        eff_vram_cap_mib, vram_cap_source = _resolve_auto_vram_cap_mib(nvml_poller)
+    else:
+        eff_vram_cap_mib, vram_cap_source = float(vram_cap_mib), "explicit"
+
+    should_run_warmup_pass = (
+        warmup_cmd_off is not None
+        or warmup_cmd_on is not None
+        or execute_warmup_pass is True
+        or (execute_warmup_pass is None and (min_reload or (policy is not None and policy.require_real_warmup)))
+    )
 
     warnings_list: list[str] = []
     if sched["first_arm_imbalance_warning"] and sched.get("warning"):
@@ -723,6 +796,11 @@ def run_oneshot_gate(
         "warmup_tokens": eff_warmup,
         "warmup_t2_floor_tokens": MIN_WARMUP_TOKENS_T2_FLOOR,
         "warmup_clamped_to_t2_floor": bool(req_warmup < MIN_WARMUP_TOKENS_T2_FLOOR),
+        "warmup": {"tokens": eff_warmup, "executed": False, "mode": "env_only", "runs": []},
+        "min_reload": bool(min_reload),
+        "n_loads": int(sched.get("n_loads", 2 * max_pairs)),
+        "loads_saved": int(sched.get("loads_saved", 0)),
+        "load_sequence": sched.get("load_sequence"),
         "page_cache_headroom": pc_headroom,
         "pairs_executed": 0,
         "off_values": [],
@@ -734,7 +812,8 @@ def run_oneshot_gate(
         "parity_mismatches": [],
         "peak_vram_mib": 0.0,
         "vram_telemetry_seen": False,
-        "vram_cap_mib": vram_cap_mib,
+        "vram_cap_mib": round(eff_vram_cap_mib, 1),
+        "vram_cap_source": vram_cap_source,
         "max_swap_delta_kb": 0,
         "max_majflt_delta": 0,
         "max_majflt_cap": max_majflt_delta,
@@ -779,6 +858,49 @@ def run_oneshot_gate(
         max_swap_delta = 0
         max_majflt = 0
         total_majflt = 0
+        collected_tel_samples: list[dict[str, Any]] = []
+        iter_windows_ms: list[tuple[float, float]] = []
+        gate_t0_perf = time.perf_counter()
+
+        # Execute real warmup passes when requested so cold startup / graph capture stays untimed.
+        if should_run_warmup_pass:
+            warmup_runs_info: list[dict[str, Any]] = []
+            for side in ("OFF", "ON"):
+                w_cmd = (warmup_cmd_off if side == "OFF" else warmup_cmd_on) or (cmd_off if side == "OFF" else cmd_on)
+                w_env: dict[str, str] = {
+                    "ORION_GATE_WARMUP_TOKENS": str(eff_warmup),
+                    "ROOFLAB_WARMUP_TOKENS": str(eff_warmup),
+                    "ORION_GATE_WARMUP_ONLY": "1",
+                }
+                if "ORION_MOE_DETERMINISTIC_COMMIT" not in os.environ:
+                    w_env["ORION_MOE_DETERMINISTIC_COMMIT"] = "1" if deterministic_moe_commit else "0"
+                if kill_switch:
+                    w_env[kill_switch] = "1" if side == "OFF" else "0"
+                try:
+                    w_rc, _w_out, w_el, w_vram, w_swap, _w_mf = _exec_gate_cmd(
+                        w_cmd,
+                        w_env,
+                        timeout_s=timeout_per_run_s,
+                        vram_poll_interval_ms=poll_ms,
+                        nvml_poller=nvml_poller,
+                    )
+                except subprocess.TimeoutExpired:
+                    report["failure_reasons"].append(f"WARMUP_TIMEOUT side={side} ({timeout_per_run_s}s)")
+                    return report
+                if w_vram is not None:
+                    saw_vram_telemetry = True
+                    peak_vram = max(peak_vram, float(w_vram))
+                max_swap_delta = max(max_swap_delta, w_swap)
+                warmup_runs_info.append({"side": side, "rc": w_rc, "elapsed_s": round(w_el, 3)})
+                if w_rc != 0:
+                    report["failure_reasons"].append(f"WARMUP_FAILED side={side} rc={w_rc}")
+                    return report
+            report["warmup"] = {
+                "tokens": eff_warmup,
+                "executed": True,
+                "mode": "dedicated_warmup_cmd" if (warmup_cmd_off or warmup_cmd_on) else "pre_pass",
+                "runs": warmup_runs_info,
+            }
 
         # Dedicated deterministic parity lab arm (ORION_MOE_DETERMINISTIC_COMMIT=1),
         # completely separated from timed async production performance A/B runs (=0).
@@ -835,85 +957,197 @@ def run_oneshot_gate(
                 "on_sha256": h_on[:12] if h_on else "NO_MATCH",
             }
 
-        for p in range(max_pairs):
-            order = sched["arm_pairs"][p]
-            order_code = sched["orders"][p]
-            report["pair_order"].append("/".join(order))
-            executed_orders.append(order_code)
-            pair_hashes: dict[str, str | None] = {}
-            for side in order:
-                cmd = cmd_off if side == "OFF" else cmd_on
-                env_add: dict[str, str] = {}
-                if "ORION_MOE_DETERMINISTIC_COMMIT" not in os.environ:
-                    env_add["ORION_MOE_DETERMINISTIC_COMMIT"] = "1" if deterministic_moe_commit else "0"
-                if kill_switch:
-                    env_add[kill_switch] = "1" if side == "OFF" else "0"
+        def _make_run_env(side: str, *, group_size: int = 1, visit_idx: int = 0) -> dict[str, str]:
+            env_add: dict[str, str] = {
+                "ORION_GATE_WARMUP_TOKENS": str(eff_warmup),
+                "ROOFLAB_WARMUP_TOKENS": str(eff_warmup),
+            }
+            if min_reload:
+                env_add["ORION_MIN_RELOAD_GROUP_SIZE"] = str(group_size)
+                env_add["ORION_MIN_RELOAD_VISIT_IDX"] = str(visit_idx)
+            if "ORION_MOE_DETERMINISTIC_COMMIT" not in os.environ:
+                env_add["ORION_MOE_DETERMINISTIC_COMMIT"] = "1" if deterministic_moe_commit else "0"
+            if kill_switch:
+                env_add[kill_switch] = "1" if side == "OFF" else "0"
+            return env_add
+
+        def _exec_visit(
+            p_idx: int,
+            side: str,
+            *,
+            group_size: int = 1,
+            visit_idx: int = 0,
+            precomputed: tuple[int, str, float, float | None, int, int] | None = None,
+        ) -> tuple[float, str | None] | None:
+            nonlocal peak_vram, saw_vram_telemetry, max_swap_delta, max_majflt, total_majflt
+            cmd = cmd_off if side == "OFF" else cmd_on
+            env_add = _make_run_env(side, group_size=group_size, visit_idx=visit_idx)
+            t_win_start = round((time.perf_counter() - gate_t0_perf) * 1000.0, 3)
+            if precomputed is not None:
+                rc, out, elapsed_v, vram, swap_kb, majflt_d = precomputed
+                t_win_end = round(t_win_start + max(1.0, float(elapsed_v) * 1000.0), 3)
+            else:
                 try:
-                    rc, out, _, vram, swap_kb, majflt_d = _exec_gate_cmd(
-                        cmd, env_add, timeout_s=timeout_per_run_s,
-                        vram_poll_interval_ms=poll_ms, nvml_poller=nvml_poller,
+                    rc, out, elapsed_v, vram, swap_kb, majflt_d = _exec_gate_cmd(
+                        cmd,
+                        env_add,
+                        timeout_s=timeout_per_run_s,
+                        vram_poll_interval_ms=poll_ms,
+                        nvml_poller=nvml_poller,
+                        telemetry_sink=collected_tel_samples,
+                        gate_t0_perf=gate_t0_perf,
                     )
                 except subprocess.TimeoutExpired:
                     report["pairs_executed"] = len(off_vals)
                     report["off_values"] = off_vals
                     report["on_values"] = on_vals
                     report["failure_reasons"].append(
-                        f"RUN_TIMEOUT pair={p} side={side} ({timeout_per_run_s}s)"
+                        f"RUN_TIMEOUT pair={p_idx} side={side} ({timeout_per_run_s}s)"
                     )
-                    return report
-                if vram is not None:
-                    saw_vram_telemetry = True
-                    peak_vram = max(peak_vram, float(vram))
-                max_swap_delta = max(max_swap_delta, swap_kb)
-                max_majflt = max(max_majflt, majflt_d)
-                total_majflt += majflt_d
-                report["per_run_majflt"].append({"pair": p, "side": side, "majflt_delta": majflt_d})
-                if rc != 0:
-                    report["failure_reasons"].append(f"RUN_FAILED pair={p} side={side} rc={rc}")
-                    return report
-                val = _extract_metric(out, metric_regex)
-                if side == "OFF":
-                    off_vals.append(val)
-                else:
-                    on_vals.append(val)
+                    return None
+                t_win_end = round((time.perf_counter() - gate_t0_perf) * 1000.0, 3)
+            if t_win_end <= t_win_start:
+                t_win_end = round(t_win_start + 1.0, 3)
+            iter_windows_ms.append((t_win_start, t_win_end))
+            if vram is not None:
+                saw_vram_telemetry = True
+                peak_vram = max(peak_vram, float(vram))
+            max_swap_delta = max(max_swap_delta, swap_kb)
+            max_majflt = max(max_majflt, majflt_d)
+            total_majflt += majflt_d
+            report["per_run_majflt"].append({"pair": p_idx, "side": side, "majflt_delta": majflt_d})
+            if rc != 0:
+                report["failure_reasons"].append(f"RUN_FAILED pair={p_idx} side={side} rc={rc}")
+                return None
+            val = _extract_metric(out, metric_regex)
+            h_par = _extract_parity_hash(out, parity_regex) if (check_parity and not run_separate_parity) else None
+            return val, h_par
+
+        if min_reload and "grouped_runs" in sched:
+            pair_hashes_map: dict[int, dict[str, str | None]] = {}
+            pair_vals_map: dict[int, dict[str, float]] = {}
+            for grp in sched["grouped_runs"]:
+                side = str(grp["side"])
+                visits = list(grp["visits"])
+                cmd = cmd_off if side == "OFF" else cmd_on
+                grp_results: list[tuple[int, str, float, float | None, int, int] | None] = [None] * len(visits)
+                if persistent_group_runner is not None:
+                    grp_env = _make_run_env(side, group_size=len(visits), visit_idx=0)
+                    raw_grp = persistent_group_runner(cmd, grp_env, len(visits), visits)
+                    if len(raw_grp) != len(visits):
+                        raise ValueError(
+                            f"persistent_group_runner returned {len(raw_grp)} results for {len(visits)} visits"
+                        )
+                    grp_results = list(raw_grp)
+                for v_idx, visit in enumerate(visits):
+                    p_idx = int(visit["pair"])
+                    res_v = _exec_visit(
+                        p_idx,
+                        side,
+                        group_size=len(visits),
+                        visit_idx=v_idx,
+                        precomputed=grp_results[v_idx],
+                    )
+                    if res_v is None:
+                        return report
+                    val_v, h_par_v = res_v
+                    pair_vals_map.setdefault(p_idx, {})[side] = val_v
+                    if check_parity and not run_separate_parity:
+                        pair_hashes_map.setdefault(p_idx, {})[side] = h_par_v
+            for p_idx in range(max_pairs):
+                order = sched["arm_pairs"][p_idx]
+                order_code = sched["orders"][p_idx]
+                report["pair_order"].append("/".join(order))
+                executed_orders.append(order_code)
+                off_vals.append(pair_vals_map[p_idx]["OFF"])
+                on_vals.append(pair_vals_map[p_idx]["ON"])
                 if check_parity and not run_separate_parity:
-                    pair_hashes[side] = _extract_parity_hash(out, parity_regex)
+                    ph = pair_hashes_map.get(p_idx, {})
+                    h_off = ph.get("OFF")
+                    h_on = ph.get("ON")
+                    if h_off is None or h_on is None:
+                        report["parity_exact"] = False
+                        report["parity_status"] = "PARITY_UNVERIFIABLE"
+                        report["parity_mismatches"].append(
+                            {
+                                "pair": p_idx,
+                                "off_sha256": (h_off[:12] if h_off else "NO_MATCH"),
+                                "on_sha256": (h_on[:12] if h_on else "NO_MATCH"),
+                                "reason": "PARITY_REGEX_NO_MATCH",
+                            }
+                        )
+                    elif h_off != h_on:
+                        report["parity_exact"] = False
+                        if report["parity_status"] != "PARITY_UNVERIFIABLE":
+                            report["parity_status"] = "FAIL"
+                        report["parity_mismatches"].append(
+                            {"pair": p_idx, "off_sha256": h_off[:12], "on_sha256": h_on[:12]}
+                        )
+        else:
+            for p in range(max_pairs):
+                order = sched["arm_pairs"][p]
+                order_code = sched["orders"][p]
+                report["pair_order"].append("/".join(order))
+                executed_orders.append(order_code)
+                pair_hashes: dict[str, str | None] = {}
+                for side in order:
+                    res_v = _exec_visit(p, side)
+                    if res_v is None:
+                        return report
+                    val, h_par = res_v
+                    if side == "OFF":
+                        off_vals.append(val)
+                    else:
+                        on_vals.append(val)
+                    if check_parity and not run_separate_parity:
+                        pair_hashes[side] = h_par
 
-            if check_parity and not run_separate_parity:
-                h_off = pair_hashes.get("OFF")
-                h_on = pair_hashes.get("ON")
-                if h_off is None or h_on is None:
-                    report["parity_exact"] = False
-                    report["parity_status"] = "PARITY_UNVERIFIABLE"
-                    report["parity_mismatches"].append(
-                        {
-                            "pair": p,
-                            "off_sha256": (h_off[:12] if h_off else "NO_MATCH"),
-                            "on_sha256": (h_on[:12] if h_on else "NO_MATCH"),
-                            "reason": "PARITY_REGEX_NO_MATCH",
-                        }
-                    )
-                elif h_off != h_on:
-                    report["parity_exact"] = False
-                    if report["parity_status"] != "PARITY_UNVERIFIABLE":
-                        report["parity_status"] = "FAIL"
-                    report["parity_mismatches"].append(
-                        {"pair": p, "off_sha256": h_off[:12], "on_sha256": h_on[:12]}
-                    )
+                if check_parity and not run_separate_parity:
+                    h_off = pair_hashes.get("OFF")
+                    h_on = pair_hashes.get("ON")
+                    if h_off is None or h_on is None:
+                        report["parity_exact"] = False
+                        report["parity_status"] = "PARITY_UNVERIFIABLE"
+                        report["parity_mismatches"].append(
+                            {
+                                "pair": p,
+                                "off_sha256": (h_off[:12] if h_off else "NO_MATCH"),
+                                "on_sha256": (h_on[:12] if h_on else "NO_MATCH"),
+                                "reason": "PARITY_REGEX_NO_MATCH",
+                            }
+                        )
+                    elif h_off != h_on:
+                        report["parity_exact"] = False
+                        if report["parity_status"] != "PARITY_UNVERIFIABLE":
+                            report["parity_status"] = "FAIL"
+                        report["parity_mismatches"].append(
+                            {"pair": p, "off_sha256": h_off[:12], "on_sha256": h_on[:12]}
+                        )
 
-            if adaptive_max_pairs > 0 and len(off_vals) >= pairs:
-                adapt = adaptive_stop_decision(
-                    off_vals,
-                    on_vals,
-                    higher_is_better=not lower_is_better,
-                    min_pairs=pairs,
-                    max_pairs=adaptive_max_pairs,
-                    noise_floor_pct=noise_floor_pct,
-                    pair_orders=executed_orders,
-                )
-                report["adaptive"] = adapt
-                if adapt["action"] != "CONTINUE_NEXT_PAIR":
-                    break
+                if adaptive_max_pairs > 0 and len(off_vals) >= pairs:
+                    adapt = adaptive_stop_decision(
+                        off_vals,
+                        on_vals,
+                        higher_is_better=not lower_is_better,
+                        min_pairs=pairs,
+                        max_pairs=adaptive_max_pairs,
+                        noise_floor_pct=noise_floor_pct,
+                        pair_orders=executed_orders,
+                    )
+                    report["adaptive"] = adapt
+                    if adapt["action"] != "CONTINUE_NEXT_PAIR":
+                        break
+
+        covariate_keys = ("clk_sm_mhz", "clk_mem_mhz", "cpu_freq_avg_mhz", "temp_c", "cpu_temp_c", "power_w")
+        cov_sample_count = sum(
+            1 for s in collected_tel_samples if any(s.get(k) is not None for k in covariate_keys)
+        )
+        eff_tel_samples = collected_tel_samples if cov_sample_count >= 2 else None
+        eff_windows = (
+            iter_windows_ms
+            if (eff_tel_samples is not None and len(iter_windows_ms) == 2 * len(off_vals))
+            else None
+        )
 
         stats = analyze_paired_ab(
             off_vals,
@@ -921,6 +1155,9 @@ def run_oneshot_gate(
             higher_is_better=not lower_is_better,
             noise_floor_pct=noise_floor_pct,
             pair_orders=executed_orders,
+            telemetry_samples=eff_tel_samples,
+            iter_windows_ms=eff_windows,
+            policy=policy,
         )
         if stats.position_bias.get("schedule_imbalance_contaminated"):
             warnings_list.append(str(stats.position_bias.get("note", "Position bias contamination detected.")))
@@ -938,8 +1175,8 @@ def run_oneshot_gate(
 
         if not saw_vram_telemetry and not allow_no_vram:
             report["failure_reasons"].append("VRAM_TELEMETRY_MISSING")
-        if peak_vram > vram_cap_mib:
-            report["failure_reasons"].append(f"VRAM_CAP_EXCEEDED ({peak_vram:.1f} > {vram_cap_mib:.1f} MiB)")
+        if peak_vram > eff_vram_cap_mib:
+            report["failure_reasons"].append(f"VRAM_CAP_EXCEEDED ({peak_vram:.1f} > {eff_vram_cap_mib:.1f} MiB)")
         if max_swap_delta > 0:
             report["failure_reasons"].append(f"SWAP_DELTA_NONZERO ({max_swap_delta} kB)")
         if max_majflt_delta is not None and max_majflt > int(max_majflt_delta):
@@ -949,7 +1186,7 @@ def run_oneshot_gate(
                 report["failure_reasons"].append("PARITY_REGEX_NO_MATCH")
             else:
                 report["failure_reasons"].append("PARITY_MISMATCH")
-        if stats.stat_verdict in ("STAT_REGRESSION", "DRIFT_CONTAMINATED"):
+        if stats.stat_verdict in ("STAT_REGRESSION", "DRIFT_CONTAMINATED", "VOID_CONFOUND"):
             report["failure_reasons"].append(stats.stat_verdict)
 
         report["gate_passed"] = len(report["failure_reasons"]) == 0 and stats.stat_verdict == "STAT_WIN"

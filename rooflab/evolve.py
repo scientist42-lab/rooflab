@@ -22,6 +22,8 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
+from .gate_policy import DEFAULT_GATE_POLICY, p_perm_passes
+
 REQUIRED_ANTI_CHEAT_STAGES = (
     "ptx_gate",      # Stage 1: 0 B spill, reg/smem/occ cap
     "smoke",         # Stage 2: deterministic reference shape
@@ -791,3 +793,1231 @@ class VerifiedLineageTree:
                         wm[nd.failure_signature] = wm.get(nd.failure_signature, 0) + 1
         tree.attempt_order = attempt_order
         return tree
+
+
+# ---------------------------------------------------------------------------
+# Closed-Loop Physics-Grounded Hypothesis-Evolution Ledger & Valley Ranker
+# (Autoresearch / OpenEvolve + Three Conservation Laws)
+# ---------------------------------------------------------------------------
+
+EVOLUTION_LEDGER_SCHEMA = "rooflab_evolution_ledger_v1"
+VALLEY_QUEUE_SCHEMA = "rooflab_valley_target_queue_v1"
+
+EVOLUTION_STAGES: tuple[str, ...] = (
+    "microbench",
+    "spill",
+    "sanitizer",
+    "kld",
+    "ab_ba",
+)
+
+HYPOTHESIS_STATUSES: tuple[str, ...] = (
+    "PROPOSED",
+    "IN_PROGRESS",
+    "KEPT",
+    "REVERTED",
+    "FALSIFIED",
+    "BLOCKED_FALSIFIED",
+)
+
+
+@dataclass(frozen=True)
+class EvolutionGatePolicy:
+    """Physics, numeric, and statistical gate thresholds for closed-loop hypothesis evolution."""
+
+    target_util: float = 0.92
+    residual_warn_pct: float = 1.0
+    min_microbench_speedup_pct: float = 0.0
+    max_kl_div: float = 1e-4
+    max_abs_logprob_diff: float = 1e-2
+    min_top1_agreement: float = 0.95
+    min_ab_pairs: int = DEFAULT_GATE_POLICY.min_pairs
+    max_p_perm: float = DEFAULT_GATE_POLICY.max_p_perm  # 1/32 = 0.03125 exact
+    min_ab_speedup_pct: float = 0.0
+    require_zero_spills: bool = True
+    require_zero_vmswap: bool = True
+    require_zero_majflt: bool = True
+
+
+def _ev_clean(text: Any) -> str:
+    s = str(text if text is not None else "").replace("\u2014", "-").replace("\u2013", "-")
+    return s.encode("ascii", errors="replace").decode("ascii").strip()
+
+
+def _ev_sanitize_finite(obj: Any) -> Any:
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {str(k): _ev_sanitize_finite(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_ev_sanitize_finite(v) for v in obj]
+    return obj
+
+
+def _ev_opt_float(val: Any) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _ev_opt_int(val: Any) -> int | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return None
+
+
+def normalize_hypothesis_key(
+    model: str,
+    regime: str,
+    target_site: str,
+    mutation_family: str,
+) -> str:
+    """Build a canonical, case-normalized key identifying an optimization path."""
+    from .fleet_audit import normalize_regime
+
+    m = _ev_clean(model).lower()
+    r = normalize_regime(regime).lower() if _ev_clean(regime) != "*" else "*"
+    t = _ev_clean(target_site).lower()
+    f = _ev_clean(mutation_family).lower()
+    return f"{m}|{r}|{t}|{f}"
+
+
+def compute_hypothesis_signature(
+    model: str,
+    regime: str,
+    target_site: str,
+    mutation_family: str,
+    keywords: Sequence[str] = (),
+) -> str:
+    """Compute deterministic 24-hex SHA-256 signature for falsification deduplication."""
+    key = normalize_hypothesis_key(model, regime, target_site, mutation_family)
+    kws = sorted({_ev_clean(k).lower() for k in keywords if _ev_clean(k)})
+    payload = json.dumps({"key": key, "keywords": kws}, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:24]
+
+
+def _suggest_mutation_family(target_site: str, op_type: str, valley_band: str, tail_cliff: bool) -> str:
+    low_site = _ev_clean(target_site).lower()
+    low_op = _ev_clean(op_type).lower()
+    if "host_sync" in low_site or "d2h" in low_site or "host_sync" in low_op:
+        return "host_sync_zero_d2h"
+    if "graph_launch" in low_site or "launch" in low_op:
+        return "graph_launch_collapse"
+    if tail_cliff:
+        return "tail_wave_split_k"
+    if "flash_attn" in low_op or "fattn" in low_site:
+        return "flash_attn_kv_fusion"
+    if "norm" in low_op or "norm" in low_site:
+        return "norm_quant_side_fusion"
+    if "moe" in low_site or "mul_mat_id" in low_op:
+        return "moe_soa_fusion"
+    if valley_band == "DEAD_VALLEY_LT10":
+        return "dead_valley_kernel_fusion"
+    return "mid_valley_bw_opt"
+
+
+@dataclass
+class StageTransition:
+    stage: str
+    passed: bool
+    timestamp_utc: str
+    metrics: dict[str, Any] = field(default_factory=dict)
+    reason: str = ""
+    notes: str = ""
+
+
+@dataclass
+class HypothesisRecord:
+    hyp_id: str
+    model: str
+    regime: str
+    target_site: str
+    mutation_family: str
+    hypothesis: str
+    hypothesis_key: str = ""
+    signature_hash: str = ""
+    recoverable_us_est: float = 0.0
+    wall_us_baseline: float = 0.0
+    keywords: tuple[str, ...] = ()
+    status: str = "PROPOSED"
+    current_stage: str = "proposed"
+    stages_passed: dict[str, bool] = field(default_factory=dict)
+    transitions: list[dict[str, Any]] = field(default_factory=list)
+    falsified_reason: str | None = None
+    falsified_evidence: str | None = None
+    created_utc: str = ""
+    updated_utc: str = ""
+    notes: str = ""
+
+    def __post_init__(self) -> None:
+        from .fleet_audit import normalize_regime
+
+        now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        self.hyp_id = _ev_clean(self.hyp_id)
+        self.model = _ev_clean(self.model) or "unknown"
+        self.regime = "*" if _ev_clean(self.regime) == "*" else normalize_regime(self.regime)
+        self.target_site = _ev_clean(self.target_site) or "unknown"
+        self.mutation_family = _ev_clean(self.mutation_family) or "generic"
+        self.hypothesis = _ev_clean(self.hypothesis)
+        self.keywords = tuple(sorted({_ev_clean(k).lower() for k in self.keywords if _ev_clean(k)}))
+        if not self.hypothesis_key:
+            self.hypothesis_key = normalize_hypothesis_key(
+                self.model, self.regime, self.target_site, self.mutation_family
+            )
+        if not self.signature_hash:
+            self.signature_hash = compute_hypothesis_signature(
+                self.model, self.regime, self.target_site, self.mutation_family, self.keywords
+            )
+        self.recoverable_us_est = round(max(0.0, float(self.recoverable_us_est)), 3)
+        self.wall_us_baseline = round(max(0.0, float(self.wall_us_baseline)), 3)
+        if not self.created_utc:
+            self.created_utc = now
+        if not self.updated_utc:
+            self.updated_utc = self.created_utc
+        self.notes = _ev_clean(self.notes)
+
+
+def _evaluate_stage_gate(
+    stage: str,
+    metrics: Mapping[str, Any],
+    policy: EvolutionGatePolicy,
+) -> tuple[bool, str, dict[str, Any], bool]:
+    """Evaluate a single evolution stage gate.
+
+    Returns (passed, reason, normalized_metrics, falsifies_on_fail).
+    """
+    m = dict(metrics)
+    st = stage.lower().strip()
+    if st not in EVOLUTION_STAGES:
+        raise ValueError(f"Unknown evolution stage {stage!r}; expected one of {EVOLUTION_STAGES}")
+
+    if st == "microbench":
+        explicit_pass = m.get("passed")
+        spd_pct = _ev_opt_float(m.get("speedup_pct"))
+        delta_us = _ev_opt_float(m.get("delta_us"))
+        base_us = _ev_opt_float(m.get("baseline_us"))
+        cand_us = _ev_opt_float(m.get("candidate_us"))
+        if delta_us is None and base_us is not None and cand_us is not None:
+            delta_us = cand_us - base_us
+        if spd_pct is None and base_us is not None and cand_us is not None and cand_us > 0.0:
+            spd_pct = (base_us / cand_us - 1.0) * 100.0
+        eff_bw = _ev_opt_float(m.get("eff_bw_gbps") or m.get("eff_bw_gbs"))
+        l2_cold = bool(m.get("l2_cold", True))
+        norm = _ev_sanitize_finite(
+            {
+                "baseline_us": round(base_us, 3) if base_us is not None else None,
+                "candidate_us": round(cand_us, 3) if cand_us is not None else None,
+                "delta_us": round(delta_us, 3) if delta_us is not None else None,
+                "speedup_pct": round(spd_pct, 4) if spd_pct is not None else None,
+                "eff_bw_gbps": round(eff_bw, 2) if eff_bw is not None else None,
+                "l2_cold": l2_cold,
+            }
+        )
+        if explicit_pass is False:
+            return False, _ev_clean(m.get("reason") or "microbench_explicit_fail"), norm, True
+        if spd_pct is not None:
+            ok = spd_pct > policy.min_microbench_speedup_pct
+            reason = "ok" if ok else f"microbench_speedup={spd_pct:.3f}%<={policy.min_microbench_speedup_pct:.3f}%"
+            return ok, reason, norm, True
+        if delta_us is not None:
+            ok = delta_us < 0.0
+            reason = "ok" if ok else f"microbench_delta_us={delta_us:+.3f}>=0"
+            return ok, reason, norm, True
+        if explicit_pass is True:
+            return True, "ok", norm, True
+        return False, "missing_microbench_evidence", norm, False
+
+    if st == "spill":
+        spill_bytes = _ev_opt_int(m.get("spill_bytes"))
+        if spill_bytes is None:
+            ss = _ev_opt_int(m.get("spill_store_bytes"))
+            sl = _ev_opt_int(m.get("spill_load_bytes"))
+            if ss is not None or sl is not None:
+                spill_bytes = (ss or 0) + (sl or 0)
+        stack_bytes = _ev_opt_int(m.get("stack_bytes")) or 0
+        nonzero_spills = _ev_opt_int(
+            m.get("total_nonzero_spills") if m.get("total_nonzero_spills") is not None else m.get("nonzero_spills")
+        )
+        max_regs = _ev_opt_int(m.get("regs_per_thread") or m.get("max_regs"))
+        arches: list[str] = []
+        for k, v in m.items():
+            if isinstance(v, Mapping) and str(k).startswith("sm_"):
+                arches.append(str(k))
+                a_nz = _ev_opt_int(v.get("nonzero_spills") or v.get("spilling_entries")) or 0
+                nonzero_spills = (nonzero_spills or 0) + a_nz
+                a_sb = _ev_opt_int(v.get("spill_bytes"))
+                if a_sb is None:
+                    a_sb = (_ev_opt_int(v.get("spill_store_bytes")) or 0) + (_ev_opt_int(v.get("spill_load_bytes")) or 0)
+                spill_bytes = (spill_bytes or 0) + a_sb
+                stack_bytes += _ev_opt_int(v.get("stack_bytes")) or 0
+                a_rg = _ev_opt_int(v.get("max_regs") or v.get("regs_per_thread"))
+                if a_rg is not None:
+                    max_regs = a_rg if max_regs is None else max(max_regs, a_rg)
+        if spill_bytes is None:
+            spill_bytes = 0 if (nonzero_spills == 0 or m.get("all_zero_spills") is True or m.get("passed") is True) else -1
+        if nonzero_spills is None:
+            nonzero_spills = 1 if spill_bytes > 0 else 0
+        norm = _ev_sanitize_finite(
+            {
+                "spill_bytes": spill_bytes if spill_bytes >= 0 else None,
+                "stack_bytes": stack_bytes,
+                "nonzero_spills": nonzero_spills,
+                "max_regs": max_regs,
+                "arches": sorted(set(arches)),
+            }
+        )
+        if spill_bytes < 0:
+            return False, "missing_ptxas_spill_evidence", norm, False
+        ok = (
+            (not policy.require_zero_spills or (spill_bytes == 0 and nonzero_spills == 0 and stack_bytes == 0))
+            and m.get("passed") is not False
+            and m.get("all_zero_spills") is not False
+        )
+        reason = "ok" if ok else f"ptxas_spill_detected(spill={spill_bytes}B,stack={stack_bytes}B,nonzero={nonzero_spills})"
+        return ok, reason, norm, True
+
+    if st == "sanitizer":
+        mem_e = _ev_opt_int(m.get("memcheck_errors"))
+        race_e = _ev_opt_int(m.get("racecheck_errors"))
+        sync_e = _ev_opt_int(m.get("synccheck_errors"))
+        tot_e = _ev_opt_int(m.get("total_errors"))
+        if tot_e is None and any(x is not None for x in (mem_e, race_e, sync_e)):
+            tot_e = (mem_e or 0) + (race_e or 0) + (sync_e or 0)
+        norm = _ev_sanitize_finite(
+            {
+                "memcheck_errors": mem_e,
+                "racecheck_errors": race_e,
+                "synccheck_errors": sync_e,
+                "total_errors": tot_e,
+            }
+        )
+        if m.get("passed") is False or (tot_e is not None and tot_e > 0):
+            return False, f"sanitizer_errors={tot_e if tot_e is not None else 'failed'}", norm, True
+        if m.get("passed") is True or (tot_e is not None and tot_e == 0):
+            return True, "ok", norm, True
+        return False, "missing_sanitizer_evidence", norm, False
+
+    if st == "kld":
+        from .sensor_forensics import compute_logit_parity
+
+        if m.get("ref_logprobs") is not None and m.get("cand_logprobs") is not None:
+            lp = compute_logit_parity(
+                m["ref_logprobs"],
+                m["cand_logprobs"],
+                tie_break_kl_max=policy.max_kl_div,
+                tie_break_lp_max=policy.max_abs_logprob_diff,
+                top1_safe_min=policy.min_top1_agreement,
+            )
+            ok = bool(lp["passed"])
+            reason = "ok" if ok else f"logit_parity_{lp['classification']}(kl={lp['kl_div']},max_lp={lp['max_abs_logprob_diff']},nan={lp['nan_detected']})"
+            return ok, reason, lp, True
+
+        max_lp = _ev_opt_float(m.get("max_abs_logprob_diff"))
+        kl_div = _ev_opt_float(
+            m.get("kl_div") if m.get("kl_div") is not None else (m.get("KL_div") if m.get("KL_div") is not None else m.get("max_kl_div"))
+        )
+        top1 = _ev_opt_float(
+            m.get("top1_agreement") if m.get("top1_agreement") is not None else m.get("top1_match_rate")
+        )
+        nan_det = bool(m.get("nan_detected", False)) or ((_ev_opt_int(m.get("nan_count")) or 0) > 0)
+        cls = _ev_clean(m.get("classification") or "")
+        norm = _ev_sanitize_finite(
+            {
+                "max_abs_logprob_diff": round(max_lp, 8) if max_lp is not None else None,
+                "kl_div": round(kl_div, 10) if kl_div is not None else None,
+                "top1_agreement": round(top1, 6) if top1 is not None else None,
+                "nan_detected": nan_det,
+                "classification": cls or None,
+            }
+        )
+        if nan_det or cls == "QUANT_OR_KERNEL_DRIFT" or m.get("passed") is False:
+            return False, f"kld_parity_fail(kl={kl_div},max_lp={max_lp},top1={top1},nan={nan_det})", norm, True
+        if all(x is None for x in (max_lp, kl_div, top1)) and m.get("passed") is not True:
+            return False, "missing_kld_parity_evidence", norm, False
+        lp_ok = (max_lp is None) or (max_lp <= policy.max_abs_logprob_diff)
+        kl_ok = (kl_div is None) or (kl_div <= policy.max_kl_div)
+        t1_ok = (top1 is None) or (top1 >= policy.min_top1_agreement)
+        ok = lp_ok and kl_ok and t1_ok
+        reason = "ok" if ok else f"kld_tolerance_exceeded(kl={kl_div},max_lp={max_lp},top1={top1})"
+        return ok, reason, norm, True
+
+    # Stage 5: ab_ba (Conservation Law 1 + Law 2 + counterbalanced AB/BA stats)
+    from .stats_gate import analyze_paired_ab
+
+    base_arr = m.get("baseline_samples") or m.get("off_samples")
+    cand_arr = m.get("candidate_samples") or m.get("on_samples")
+    if isinstance(base_arr, list) and isinstance(cand_arr, list) and len(base_arr) >= 2 and len(base_arr) == len(cand_arr):
+        orders = m.get("pair_orders") if isinstance(m.get("pair_orders"), list) else None
+        rep = analyze_paired_ab(
+            base_arr,
+            cand_arr,
+            pair_orders=orders,
+            higher_is_better=bool(m.get("higher_is_better", True)),
+        )
+        n_pairs = int(rep.n_pairs)
+        delta_pct = float(rep.mean_delta_pct)
+        p_perm = float(rep.perm_p_two_sided)
+        ci_lo = float(rep.t_ci95_low_pct)
+        ci_hi = float(rep.t_ci95_high_pct)
+        pos_bias = bool((rep.position_bias or {}).get("position_bias_warning", False))
+        drift_warn = bool(rep.drift_warning)
+        confound_warn = bool((rep.telemetry_correlation or {}).get("confound_warning", False)) or bool(m.get("confound_warning", False))
+    else:
+        n_pairs = _ev_opt_int(m.get("n_pairs")) or 0
+        delta_pct = _ev_opt_float(m.get("mean_delta_pct") if m.get("mean_delta_pct") is not None else m.get("delta_pct"))
+        p_perm = _ev_opt_float(
+            m.get("p_perm")
+            if m.get("p_perm") is not None
+            else (m.get("p_perm_one_sided") if m.get("p_perm_one_sided") is not None else m.get("perm_p_two_sided"))
+        )
+        ci_lo = _ev_opt_float(m.get("ci95_low_pct") if m.get("ci95_low_pct") is not None else m.get("t_ci95_low_pct"))
+        ci_hi = _ev_opt_float(m.get("ci95_high_pct") if m.get("ci95_high_pct") is not None else m.get("t_ci95_high_pct"))
+        pos_bias = bool(m.get("position_bias_warning", False))
+        drift_warn = bool(m.get("drift_warning", False))
+        confound_warn = bool(m.get("confound_warning", False))
+
+    resid_pct = _ev_opt_float(m.get("unexplained_residual_pct"))
+    vmswap_kb = _ev_opt_int(m.get("vmswap_kb") if m.get("vmswap_kb") is not None else m.get("max_vmswap_kb"))
+    majflt = _ev_opt_int(m.get("majflt"))
+    gpu_j_tok = _ev_opt_float(m.get("gpu_j_per_tok"))
+    host_j_tok = _ev_opt_float(m.get("host_j_per_tok"))
+
+    norm = _ev_sanitize_finite(
+        {
+            "n_pairs": n_pairs,
+            "mean_delta_pct": round(delta_pct, 4) if delta_pct is not None else None,
+            "p_perm": round(p_perm, 6) if p_perm is not None else None,
+            "ci95_low_pct": round(ci_lo, 4) if ci_lo is not None else None,
+            "ci95_high_pct": round(ci_hi, 4) if ci_hi is not None else None,
+            "position_bias_warning": pos_bias,
+            "drift_warning": drift_warn,
+            "confound_warning": confound_warn,
+            "unexplained_residual_pct": round(resid_pct, 4) if resid_pct is not None else None,
+            "vmswap_kb": vmswap_kb,
+            "majflt": majflt,
+            "gpu_j_per_tok": round(gpu_j_tok, 6) if gpu_j_tok is not None else None,
+            "host_j_per_tok": round(host_j_tok, 6) if host_j_tok is not None else None,
+        }
+    )
+
+    if resid_pct is not None and resid_pct > policy.residual_warn_pct:
+        return False, f"conservation_violation(residual={resid_pct:.3f}%>{policy.residual_warn_pct:.3f}%)", norm, False
+    if vmswap_kb is not None and vmswap_kb > 0 and policy.require_zero_vmswap:
+        return False, f"vmswap_nonzero({vmswap_kb}kB)", norm, False
+    if majflt is not None and majflt > 0 and policy.require_zero_majflt:
+        return False, f"majflt_nonzero({majflt})", norm, False
+    if pos_bias or drift_warn or confound_warn:
+        return False, f"ab_confounded(pos_bias={pos_bias},drift={drift_warn},confound={confound_warn})", norm, False
+    if n_pairs < policy.min_ab_pairs:
+        return False, f"ab_insufficient_pairs(n_pairs={n_pairs}<{policy.min_ab_pairs})", norm, False
+    if delta_pct is None or p_perm is None:
+        return False, "missing_ab_ba_metrics", norm, False
+
+    if (
+        delta_pct > policy.min_ab_speedup_pct
+        and p_perm_passes(p_perm, max_p_perm=policy.max_p_perm)
+        and (ci_lo is None or ci_lo > 0.0)
+    ):
+        return True, "STAT_WIN", norm, False
+    if delta_pct < 0.0:
+        return False, f"ab_regression(delta={delta_pct:+.3f}%,p_perm={p_perm:.4f})", norm, True
+    return False, f"ab_neutral_or_non_significant(delta={delta_pct:+.3f}%,p_perm={p_perm:.4f})", norm, True
+
+
+class HypothesisEvolutionLedger:
+    """Persistent closed-loop hypothesis evolution ledger with anti-retest falsification memory."""
+
+    def __init__(
+        self,
+        *,
+        ledger_name: str = "evolution_ledger",
+        policy: EvolutionGatePolicy | None = None,
+        known_falsifications_path: str | Path | None = None,
+    ) -> None:
+        self.ledger_name = _ev_clean(ledger_name) or "evolution_ledger"
+        self.policy = policy or EvolutionGatePolicy()
+        self.known_falsifications_path = Path(known_falsifications_path) if known_falsifications_path else None
+        self.created_utc = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        self.hypotheses: dict[str, HypothesisRecord] = {}
+        self.order: list[str] = []
+        self.blocked_retests: list[dict[str, Any]] = []
+
+    def check_falsified(
+        self,
+        *,
+        model: str,
+        regime: str,
+        target_site: str,
+        mutation_family: str,
+        hypothesis: str = "",
+        keywords: Sequence[str] = (),
+        flags: Sequence[str] = (),
+        kv_dtype: str | None = None,
+    ) -> dict[str, Any]:
+        """Check whether an optimization path is already falsified locally or in known_falsifications.json."""
+        from .falsification_ledger import check_known_falsifications
+
+        key = normalize_hypothesis_key(model, regime, target_site, mutation_family)
+        sig = compute_hypothesis_signature(model, regime, target_site, mutation_family, keywords)
+        m_low = _ev_clean(model).lower()
+        r_low = key.split("|", 3)[1]
+        t_low = _ev_clean(target_site).lower()
+        f_low = _ev_clean(mutation_family).lower()
+
+        local_matches: list[dict[str, Any]] = []
+        for hid in self.order:
+            rec = self.hypotheses[hid]
+            if rec.status != "FALSIFIED":
+                continue
+            rm, rr, rt, rf = rec.hypothesis_key.split("|", 3)
+            exact = (rec.hypothesis_key == key) or (rec.signature_hash == sig)
+            wildcard = (
+                (rm in ("*", m_low))
+                and (rr in ("*", r_low))
+                and (rt in ("*", t_low))
+                and (rf in ("*", f_low))
+            )
+            if exact or wildcard:
+                local_matches.append(
+                    {
+                        "source": "evolution_ledger",
+                        "ref_id": rec.hyp_id,
+                        "hypothesis_key": rec.hypothesis_key,
+                        "reason": rec.falsified_reason or "previously_falsified",
+                        "evidence": rec.falsified_evidence or "",
+                    }
+                )
+
+        search_text = " ".join(
+            p for p in (_ev_clean(target_site), _ev_clean(mutation_family), _ev_clean(hypothesis), " ".join(_ev_clean(k) for k in keywords)) if p
+        )
+        reg_check = check_known_falsifications(
+            proposal_text=search_text,
+            flags=list(flags),
+            kv_dtype=kv_dtype,
+            registry_path=self.known_falsifications_path,
+        )
+        registry_matches: list[dict[str, Any]] = []
+        for hit in reg_check.get("matches") or []:
+            registry_matches.append(
+                {
+                    "source": "known_falsifications",
+                    "ref_id": hit.get("id"),
+                    "title": hit.get("title"),
+                    "reason": hit.get("measured_evidence"),
+                    "recommended_alternative": hit.get("recommended_alternative"),
+                }
+            )
+
+        all_matches = local_matches + registry_matches
+        return _ev_sanitize_finite(
+            {
+                "blocked": len(all_matches) > 0,
+                "hypothesis_key": key,
+                "signature_hash": sig,
+                "source": all_matches[0]["source"] if all_matches else None,
+                "matches": all_matches,
+            }
+        )
+
+    def propose(
+        self,
+        *,
+        hyp_id: str,
+        model: str,
+        regime: str,
+        target_site: str,
+        mutation_family: str,
+        hypothesis: str,
+        recoverable_us_est: float = 0.0,
+        wall_us_baseline: float = 0.0,
+        keywords: Sequence[str] = (),
+        flags: Sequence[str] = (),
+        kv_dtype: str | None = None,
+        allow_retest: bool = False,
+        notes: str = "",
+    ) -> dict[str, Any]:
+        """Register a new optimization hypothesis after enforcing anti-retest falsification checks."""
+        clean_id = _ev_clean(hyp_id)
+        if not clean_id:
+            raise ValueError("hyp_id must be non-empty")
+        if clean_id in self.hypotheses:
+            raise ValueError(f"Duplicate hyp_id already in ledger: {clean_id!r}")
+
+        chk = self.check_falsified(
+            model=model,
+            regime=regime,
+            target_site=target_site,
+            mutation_family=mutation_family,
+            hypothesis=hypothesis,
+            keywords=keywords,
+            flags=flags,
+            kv_dtype=kv_dtype,
+        )
+        if chk["blocked"] and not allow_retest:
+            attempt = {
+                "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "hyp_id": clean_id,
+                "hypothesis_key": chk["hypothesis_key"],
+                "source": chk["source"],
+                "matches": chk["matches"],
+            }
+            self.blocked_retests.append(attempt)
+            return _ev_sanitize_finite(
+                {
+                    "accepted": False,
+                    "hyp_id": clean_id,
+                    "status": "BLOCKED_FALSIFIED",
+                    "falsification_check": chk,
+                }
+            )
+
+        rec = HypothesisRecord(
+            hyp_id=clean_id,
+            model=model,
+            regime=regime,
+            target_site=target_site,
+            mutation_family=mutation_family,
+            hypothesis=hypothesis,
+            recoverable_us_est=recoverable_us_est,
+            wall_us_baseline=wall_us_baseline,
+            keywords=tuple(keywords),
+            status="PROPOSED",
+            current_stage="proposed",
+            stages_passed={s: False for s in EVOLUTION_STAGES},
+            notes=notes,
+        )
+        self.hypotheses[rec.hyp_id] = rec
+        self.order.append(rec.hyp_id)
+        return _ev_sanitize_finite(
+            {
+                "accepted": True,
+                "hyp_id": rec.hyp_id,
+                "status": rec.status,
+                "hypothesis_key": rec.hypothesis_key,
+                "signature_hash": rec.signature_hash,
+                "falsification_check": chk,
+            }
+        )
+
+    def advance(
+        self,
+        hyp_id: str,
+        stage: str,
+        metrics: Mapping[str, Any],
+        *,
+        notes: str = "",
+        strict_order: bool = True,
+        policy: EvolutionGatePolicy | None = None,
+    ) -> dict[str, Any]:
+        """Advance a hypothesis through microbench -> spill -> sanitizer -> kld -> ab_ba."""
+        clean_id = _ev_clean(hyp_id)
+        if clean_id not in self.hypotheses:
+            raise KeyError(f"Unknown hyp_id: {clean_id!r}")
+        rec = self.hypotheses[clean_id]
+        if rec.status in ("KEPT", "FALSIFIED", "REVERTED"):
+            raise ValueError(f"Hypothesis {clean_id!r} is already terminal ({rec.status})")
+
+        st = stage.lower().strip()
+        if st not in EVOLUTION_STAGES:
+            raise ValueError(f"Unknown evolution stage {stage!r}; expected one of {EVOLUTION_STAGES}")
+
+        idx = EVOLUTION_STAGES.index(st)
+        if strict_order and idx > 0:
+            missing_prev = [prev for prev in EVOLUTION_STAGES[:idx] if not rec.stages_passed.get(prev, False)]
+            if missing_prev:
+                raise ValueError(
+                    f"Cannot advance {clean_id!r} to stage {st!r} before prerequisite stage(s) pass: {missing_prev}"
+                )
+
+        pol = policy or self.policy
+        passed, reason, norm_metrics, falsifies = _evaluate_stage_gate(st, metrics, pol)
+        now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        tr = StageTransition(
+            stage=st,
+            passed=passed,
+            timestamp_utc=now,
+            metrics=norm_metrics,
+            reason=reason,
+            notes=_ev_clean(notes),
+        )
+        rec.transitions.append(asdict(tr))
+        rec.current_stage = st
+        rec.updated_utc = now
+
+        rerun_required = False
+        if passed:
+            rec.stages_passed[st] = True
+            if st == "ab_ba":
+                rec.status = "KEPT"
+            else:
+                rec.status = "IN_PROGRESS"
+        else:
+            rec.stages_passed[st] = False
+            if falsifies:
+                rec.status = "FALSIFIED"
+                rec.falsified_reason = f"{st}: {reason}"
+                rec.falsified_evidence = json.dumps(norm_metrics, separators=(",", ":"), ensure_ascii=True)
+            else:
+                rec.status = "IN_PROGRESS"
+                rerun_required = True
+
+        next_stage = None
+        if rec.status == "IN_PROGRESS":
+            for cand_st in EVOLUTION_STAGES:
+                if not rec.stages_passed.get(cand_st, False):
+                    next_stage = cand_st
+                    break
+
+        return _ev_sanitize_finite(
+            {
+                "hyp_id": rec.hyp_id,
+                "stage": st,
+                "stage_passed": passed,
+                "reason": reason,
+                "status": rec.status,
+                "rerun_required": rerun_required,
+                "next_stage": next_stage,
+                "stages_passed": dict(rec.stages_passed),
+                "metrics": norm_metrics,
+            }
+        )
+
+    def mark_falsified(
+        self,
+        hyp_id: str,
+        *,
+        reason: str,
+        evidence: str = "",
+        model: str | None = None,
+        regime: str | None = None,
+        target_site: str | None = None,
+        mutation_family: str | None = None,
+        hypothesis: str | None = None,
+        keywords: Sequence[str] = (),
+    ) -> dict[str, Any]:
+        """Explicitly mark a hypothesis or optimization path as FALSIFIED to prevent re-testing."""
+        clean_id = _ev_clean(hyp_id)
+        now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        if clean_id in self.hypotheses:
+            rec = self.hypotheses[clean_id]
+        else:
+            if not (model and target_site and mutation_family):
+                raise KeyError(
+                    f"Unknown hyp_id {clean_id!r}; pass model, target_site, and mutation_family to register a new falsification"
+                )
+            rec = HypothesisRecord(
+                hyp_id=clean_id,
+                model=model,
+                regime=regime or "Plain B=1",
+                target_site=target_site,
+                mutation_family=mutation_family,
+                hypothesis=hypothesis or reason,
+                keywords=tuple(keywords),
+                stages_passed={s: False for s in EVOLUTION_STAGES},
+            )
+            self.hypotheses[clean_id] = rec
+            self.order.append(clean_id)
+
+        rec.status = "FALSIFIED"
+        rec.falsified_reason = _ev_clean(reason) or "falsified"
+        rec.falsified_evidence = _ev_clean(evidence)
+        rec.updated_utc = now
+        return _ev_sanitize_finite(
+            {
+                "hyp_id": rec.hyp_id,
+                "status": rec.status,
+                "hypothesis_key": rec.hypothesis_key,
+                "signature_hash": rec.signature_hash,
+                "falsified_reason": rec.falsified_reason,
+                "falsified_evidence": rec.falsified_evidence,
+            }
+        )
+
+    def save_jsonl(self, path: str | Path) -> Path:
+        """Persist ledger atomically to JSONL (strict finite JSON, cross-OS safe)."""
+        p = Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        lines: list[str] = [
+            json.dumps(
+                _ev_sanitize_finite(
+                    {
+                        "type": "evolution_ledger_header",
+                        "schema": EVOLUTION_LEDGER_SCHEMA,
+                        "ledger_name": self.ledger_name,
+                        "created_utc": self.created_utc,
+                        "policy": asdict(self.policy),
+                        "order": self.order,
+                    }
+                ),
+                allow_nan=False,
+            )
+        ]
+        for hid in self.order:
+            rec = self.hypotheses[hid]
+            lines.append(
+                json.dumps(
+                    _ev_sanitize_finite({"type": "hypothesis", **asdict(rec)}),
+                    allow_nan=False,
+                )
+            )
+        for blk in self.blocked_retests:
+            lines.append(
+                json.dumps(
+                    _ev_sanitize_finite({"type": "blocked_retest", **blk}),
+                    allow_nan=False,
+                )
+            )
+        tmp = p.with_suffix(p.suffix + ".tmp")
+        tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        tmp.replace(p)
+        return p
+
+    @classmethod
+    def load_jsonl(
+        cls,
+        path: str | Path,
+        *,
+        known_falsifications_path: str | Path | None = None,
+    ) -> "HypothesisEvolutionLedger":
+        """Load a persisted HypothesisEvolutionLedger from JSONL (creates empty ledger if file absent)."""
+        p = Path(path)
+        ledger = cls(known_falsifications_path=known_falsifications_path)
+        if not p.exists():
+            return ledger
+        order_from_header: list[str] = []
+        for raw in p.read_text(encoding="utf-8").splitlines():
+            s = raw.strip()
+            if not s:
+                continue
+            obj = json.loads(s)
+            tp = obj.pop("type", "")
+            if tp == "evolution_ledger_header":
+                ledger.ledger_name = str(obj.get("ledger_name") or ledger.ledger_name)
+                ledger.created_utc = str(obj.get("created_utc") or ledger.created_utc)
+                pol_raw = obj.get("policy")
+                if isinstance(pol_raw, Mapping):
+                    valid_fields = set(EvolutionGatePolicy.__dataclass_fields__.keys())
+                    ledger.policy = EvolutionGatePolicy(**{k: v for k, v in pol_raw.items() if k in valid_fields})
+                order_from_header = [str(x) for x in (obj.get("order") or [])]
+            elif tp == "hypothesis":
+                if isinstance(obj.get("keywords"), list):
+                    obj["keywords"] = tuple(obj["keywords"])
+                rec = HypothesisRecord(**obj)
+                ledger.hypotheses[rec.hyp_id] = rec
+                if rec.hyp_id not in ledger.order:
+                    ledger.order.append(rec.hyp_id)
+            elif tp == "blocked_retest":
+                ledger.blocked_retests.append(obj)
+        if order_from_header:
+            merged_order = [hid for hid in order_from_header if hid in ledger.hypotheses]
+            for hid in ledger.order:
+                if hid not in merged_order:
+                    merged_order.append(hid)
+            ledger.order = merged_order
+        return ledger
+
+    def summary(self, *, valley_queue: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        """Build a full JSON-serializable summary of hypothesis evolution progress and falsification memory."""
+        recs = [self.hypotheses[hid] for hid in self.order if hid in self.hypotheses]
+        counts = {st: 0 for st in ("PROPOSED", "IN_PROGRESS", "KEPT", "REVERTED", "FALSIFIED")}
+        for r in recs:
+            if r.status in counts:
+                counts[r.status] += 1
+
+        kept = [asdict(r) for r in recs if r.status == "KEPT"]
+        falsified = [
+            {
+                "hyp_id": r.hyp_id,
+                "model": r.model,
+                "regime": r.regime,
+                "target_site": r.target_site,
+                "mutation_family": r.mutation_family,
+                "hypothesis_key": r.hypothesis_key,
+                "reason": r.falsified_reason,
+                "evidence": r.falsified_evidence,
+            }
+            for r in recs
+            if r.status == "FALSIFIED"
+        ]
+        active = [
+            {
+                "hyp_id": r.hyp_id,
+                "model": r.model,
+                "regime": r.regime,
+                "target_site": r.target_site,
+                "mutation_family": r.mutation_family,
+                "status": r.status,
+                "current_stage": r.current_stage,
+                "recoverable_us_est": r.recoverable_us_est,
+                "stages_passed": dict(r.stages_passed),
+            }
+            for r in recs
+            if r.status in ("PROPOSED", "IN_PROGRESS")
+        ]
+
+        return _ev_sanitize_finite(
+            {
+                "schema": EVOLUTION_LEDGER_SCHEMA,
+                "ledger_name": self.ledger_name,
+                "created_utc": self.created_utc,
+                "policy": asdict(self.policy),
+                "required_stage_order": list(EVOLUTION_STAGES),
+                "total_hypotheses": len(recs),
+                "counts": counts,
+                "blocked_retests_prevented": len(self.blocked_retests),
+                "kept_hypotheses": kept,
+                "active_hypotheses": active,
+                "falsified_paths": falsified,
+                "blocked_retest_log": list(self.blocked_retests),
+                "hypotheses": [asdict(r) for r in recs],
+                "valley_queue": dict(valley_queue) if valley_queue is not None else None,
+            }
+        )
+
+
+def rank_valley_targets(
+    inputs: Sequence[str | Path | Mapping[str, Any]],
+    *,
+    ledger: HypothesisEvolutionLedger | str | Path | None = None,
+    target_util: float = 0.92,
+    top_n: int = 20,
+    default_regime: str | None = None,
+    known_falsifications_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Rank #1..#N recoverable microsecond valleys across models/regimes and filter falsified paths."""
+    from .fleet_audit import FleetGatePolicy, audit_fleet
+
+    ev_ledger: HypothesisEvolutionLedger
+    if isinstance(ledger, HypothesisEvolutionLedger):
+        ev_ledger = ledger
+    elif ledger is not None:
+        ev_ledger = HypothesisEvolutionLedger.load_jsonl(
+            ledger, known_falsifications_path=known_falsifications_path
+        )
+    else:
+        ev_ledger = HypothesisEvolutionLedger(known_falsifications_path=known_falsifications_path)
+
+    # Allow passing an already-synthesized audit_fleet report directly
+    fleet_entries: list[dict[str, Any]] = []
+    raw_for_audit: list[str | Path | Mapping[str, Any]] = []
+    for item in inputs:
+        if isinstance(item, Mapping) and item.get("schema") == "rooflab_fleet_audit_v1":
+            fleet_entries.extend(item.get("entries") or [])
+        elif isinstance(item, (str, Path)) and Path(item).is_file():
+            try:
+                loaded = json.loads(Path(item).read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                loaded = None
+            if isinstance(loaded, Mapping) and loaded.get("schema") == "rooflab_fleet_audit_v1":
+                fleet_entries.extend(loaded.get("entries") or [])
+            else:
+                raw_for_audit.append(item)
+        else:
+            raw_for_audit.append(item)
+
+    if raw_for_audit:
+        pol = FleetGatePolicy(target_util=target_util)
+        fleet_rep = audit_fleet(raw_for_audit, policy=pol, default_regime=default_regime)
+        fleet_entries.extend(fleet_rep.get("entries") or [])
+
+    candidates: list[dict[str, Any]] = []
+    for e in fleet_entries:
+        model = _ev_clean(e.get("model") or "unknown")
+        regime = _ev_clean(e.get("regime") or "Plain B=1")
+        cv = e.get("conservation_valleys") if isinstance(e.get("conservation_valleys"), Mapping) else {}
+        if not cv.get("present"):
+            continue
+        wall_us = _ev_opt_float(cv.get("wall_us")) or 0.0
+        has_cliff = (int(cv.get("tail_wave_cliff_count") or 0) > 0)
+
+        for op in cv.get("top_valley_offenders") or []:
+            rec_us = _ev_opt_float(op.get("recoverable_us_at_target")) or 0.0
+            if rec_us <= 0.0:
+                continue
+            site = _ev_clean(op.get("name") or op.get("op_type") or "op")
+            op_type = _ev_clean(op.get("op_type") or site)
+            band = _ev_clean(op.get("valley_band") or "UNKNOWN")
+            op_tw = op.get("tail_wave") if isinstance(op.get("tail_wave"), Mapping) else {}
+            op_cliff = bool(op_tw.get("tail_wave_cliff", False))
+            fam = _suggest_mutation_family(site, op_type, band, op_cliff)
+            pct_wall = (100.0 * rec_us / wall_us) if wall_us > 0.0 else 0.0
+            ceil_x = (wall_us / max(1e-6, wall_us - rec_us)) if wall_us > rec_us else None
+            score = rec_us * (1.05 if op_cliff else 1.0)
+            candidates.append(
+                {
+                    "model": model,
+                    "regime": regime,
+                    "target_site": site,
+                    "op_type": op_type,
+                    "valley_band": band,
+                    "suggested_family": fam,
+                    "recoverable_us": round(rec_us, 3),
+                    "wall_us": round(wall_us, 3) if wall_us > 0 else None,
+                    "pct_wall_recoverable": round(pct_wall, 2),
+                    "est_speedup_ceiling_x": round(ceil_x, 4) if ceil_x is not None else None,
+                    "eff_gbps": _ev_opt_float(op.get("eff_gbps")),
+                    "stream_util_pct": _ev_opt_float(op.get("stream_util_pct")),
+                    "tail_wave_cliff": op_cliff,
+                    "priority_score": round(score, 3),
+                    "conservation_violation": bool(cv.get("conservation_violation", False)),
+                }
+            )
+
+        fb = cv.get("five_bar_decomposition_us")
+        if isinstance(fb, Mapping):
+            t_host = _ev_opt_float(fb.get("T_host_sync_d2h_us")) or 0.0
+            if t_host >= 5.0:
+                pct_wall = (100.0 * t_host / wall_us) if wall_us > 0.0 else 0.0
+                ceil_x = (wall_us / max(1e-6, wall_us - t_host)) if wall_us > t_host else None
+                candidates.append(
+                    {
+                        "model": model,
+                        "regime": regime,
+                        "target_site": "T_host_sync_d2h",
+                        "op_type": "HOST_SYNC_D2H",
+                        "valley_band": "DEAD_VALLEY_LT10",
+                        "suggested_family": "host_sync_zero_d2h",
+                        "recoverable_us": round(t_host, 3),
+                        "wall_us": round(wall_us, 3) if wall_us > 0 else None,
+                        "pct_wall_recoverable": round(pct_wall, 2),
+                        "est_speedup_ceiling_x": round(ceil_x, 4) if ceil_x is not None else None,
+                        "eff_gbps": 0.0,
+                        "stream_util_pct": 0.0,
+                        "tail_wave_cliff": False,
+                        "priority_score": round(t_host, 3),
+                        "conservation_violation": bool(cv.get("conservation_violation", False)),
+                    }
+                )
+            t_gr = _ev_opt_float(fb.get("T_graph_launch_tax_us")) or 0.0
+            if t_gr >= 25.0:
+                pct_wall = (100.0 * t_gr / wall_us) if wall_us > 0.0 else 0.0
+                ceil_x = (wall_us / max(1e-6, wall_us - t_gr)) if wall_us > t_gr else None
+                candidates.append(
+                    {
+                        "model": model,
+                        "regime": regime,
+                        "target_site": "T_graph_launch_tax",
+                        "op_type": "GRAPH_LAUNCH_TAX",
+                        "valley_band": "DEAD_VALLEY_LT10",
+                        "suggested_family": "graph_launch_collapse",
+                        "recoverable_us": round(t_gr, 3),
+                        "wall_us": round(wall_us, 3) if wall_us > 0 else None,
+                        "pct_wall_recoverable": round(pct_wall, 2),
+                        "est_speedup_ceiling_x": round(ceil_x, 4) if ceil_x is not None else None,
+                        "eff_gbps": 0.0,
+                        "stream_util_pct": 0.0,
+                        "tail_wave_cliff": has_cliff,
+                        "priority_score": round(t_gr, 3),
+                        "conservation_violation": bool(cv.get("conservation_violation", False)),
+                    }
+                )
+
+    candidates.sort(
+        key=lambda c: (-c["priority_score"], -c["recoverable_us"], c["model"], c["regime"], c["target_site"])
+    )
+
+    next_targets: list[dict[str, Any]] = []
+    blocked_targets: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
+
+    for cand in candidates:
+        hkey = normalize_hypothesis_key(
+            cand["model"], cand["regime"], cand["target_site"], cand["suggested_family"]
+        )
+        if hkey in seen_keys:
+            continue
+        seen_keys.add(hkey)
+
+        chk = ev_ledger.check_falsified(
+            model=cand["model"],
+            regime=cand["regime"],
+            target_site=cand["target_site"],
+            mutation_family=cand["suggested_family"],
+            hypothesis=f"{cand['op_type']} {cand['target_site']} {cand['suggested_family']}",
+        )
+        cand["hypothesis_key"] = hkey
+        cand["blocked_falsified"] = bool(chk["blocked"])
+        if chk["blocked"]:
+            first = chk["matches"][0]
+            cand["falsified_source"] = first.get("source")
+            cand["falsified_ref_id"] = first.get("ref_id")
+            cand["falsified_reason"] = first.get("reason")
+            blocked_targets.append(cand)
+        else:
+            cand["rank"] = len(next_targets) + 1
+            next_targets.append(cand)
+
+    limit = max(1, int(top_n))
+    return _ev_sanitize_finite(
+        {
+            "schema": VALLEY_QUEUE_SCHEMA,
+            "generated_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "target_util": round(float(target_util), 4),
+            "total_candidates_evaluated": len(seen_keys),
+            "actionable_count": len(next_targets),
+            "blocked_falsified_count": len(blocked_targets),
+            "number_one_target": next_targets[0] if next_targets else None,
+            "next_targets": next_targets[:limit],
+            "blocked_targets": blocked_targets[:limit],
+        }
+    )
+
+
+def evolution_report_to_json(report: Mapping[str, Any]) -> str:
+    """Serialize evolution ledger or valley queue report to strict finite JSON (`allow_nan=False`)."""
+    return json.dumps(_ev_sanitize_finite(report), indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+
+
+def render_evolution_markdown(report: Mapping[str, Any]) -> str:
+    """Render clean GitHub-Flavored Markdown for either an evolution ledger or valley queue (zero em/en-dashes)."""
+    lines: list[str] = []
+    schema = report.get("schema")
+
+    if schema == VALLEY_QUEUE_SCHEMA:
+        lines.append("# Rooflab Evolution Next-Target Valley Queue")
+        lines.append("")
+        lines.append(
+            f"- **Actionable Targets:** `{report.get('actionable_count', 0)}` "
+            f"(blocked falsified paths: `{report.get('blocked_falsified_count', 0)}`, "
+            f"target util: `{int(round(float(report.get('target_util', 0.92)) * 100))}%` STREAM)"
+        )
+        t1 = report.get("number_one_target")
+        if isinstance(t1, Mapping):
+            lines.append(
+                f"- **#1 Ranked Target:** `{_ev_clean(t1.get('model'))}` [{_ev_clean(t1.get('regime'))}] "
+                f"`{_ev_clean(t1.get('target_site'))}` (`{t1.get('recoverable_us')} us/tok` recoverable, "
+                f"family `{_ev_clean(t1.get('suggested_family'))}`)"
+            )
+        lines.append("")
+        lines.append("## Ranked Next-Target Queue")
+        lines.append("")
+        lines.append("| Rank | Model | Regime | Target Site | Family | Band | Recov (us) | Wall % | Ceil (x) |")
+        lines.append("| ---: | :--- | :--- | :--- | :--- | :--- | ---: | ---: | ---: |")
+        for t in report.get("next_targets") or []:
+            cx = f"{t['est_speedup_ceiling_x']:.3f}x" if t.get("est_speedup_ceiling_x") is not None else "-"
+            lines.append(
+                f"| {t.get('rank')} | `{_ev_clean(t.get('model'))}` | {_ev_clean(t.get('regime'))} | "
+                f"`{_ev_clean(t.get('target_site'))}` | `{_ev_clean(t.get('suggested_family'))}` | "
+                f"`{_ev_clean(t.get('valley_band'))}` | {t.get('recoverable_us', 0.0):.1f} | "
+                f"{t.get('pct_wall_recoverable', 0.0):.1f}% | {cx} |"
+            )
+        lines.append("")
+        blocked = report.get("blocked_targets") or []
+        if blocked:
+            lines.append("## Blocked Falsified Paths (Skipped Automatically)")
+            lines.append("")
+            for b in blocked:
+                lines.append(
+                    f"- `{_ev_clean(b.get('model'))}` [{_ev_clean(b.get('regime'))}] "
+                    f"`{_ev_clean(b.get('target_site'))}` (`{_ev_clean(b.get('suggested_family'))}`): "
+                    f"blocked by `{_ev_clean(b.get('falsified_source'))}` (`{_ev_clean(b.get('falsified_ref_id'))}`): "
+                    f"{_ev_clean(b.get('falsified_reason'))}"
+                )
+            lines.append("")
+        return "\n".join(lines)
+
+    # Full Hypothesis Evolution Ledger report
+    counts = report.get("counts") or {}
+    lines.append(f"# Rooflab Evolution Ledger: {_ev_clean(report.get('ledger_name') or 'evolution_ledger')}")
+    lines.append("")
+    lines.append(
+        f"- **Hypotheses:** `{report.get('total_hypotheses', 0)}` total | "
+        f"`{counts.get('KEPT', 0)}` KEPT | `{counts.get('IN_PROGRESS', 0)}` IN_PROGRESS | "
+        f"`{counts.get('PROPOSED', 0)}` PROPOSED | `{counts.get('FALSIFIED', 0)}` FALSIFIED | "
+        f"`{report.get('blocked_retests_prevented', 0)}` re-tests blocked"
+    )
+    lines.append("- **Required Stage Pipeline:** `microbench -> spill -> sanitizer -> kld -> ab_ba -> KEPT`")
+    lines.append("")
+
+    hyps = report.get("hypotheses") or []
+    if hyps:
+        lines.append("## Hypothesis Stage Matrix")
+        lines.append("")
+        lines.append("| ID | Model | Regime | Target | Family | Status | Micro | Spill | San | KLD | AB/BA |")
+        lines.append("| :--- | :--- | :--- | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: |")
+        for h in hyps:
+            sp = h.get("stages_passed") or {}
+            def _mark(st_key: str) -> str:
+                if sp.get(st_key):
+                    return "PASS"
+                for tr in reversed(h.get("transitions") or []):
+                    if tr.get("stage") == st_key:
+                        return "FAIL"
+                return "-"
+            lines.append(
+                f"| `{_ev_clean(h.get('hyp_id'))}` | `{_ev_clean(h.get('model'))}` | {_ev_clean(h.get('regime'))} | "
+                f"`{_ev_clean(h.get('target_site'))}` | `{_ev_clean(h.get('mutation_family'))}` | "
+                f"`{_ev_clean(h.get('status'))}` | {_mark('microbench')} | {_mark('spill')} | "
+                f"{_mark('sanitizer')} | {_mark('kld')} | {_mark('ab_ba')} |"
+            )
+        lines.append("")
+
+    falsified = report.get("falsified_paths") or []
+    if falsified:
+        lines.append("## Falsified Paths (Do Not Re-Test)")
+        lines.append("")
+        for f in falsified:
+            lines.append(
+                f"- `{_ev_clean(f.get('hyp_id'))}` (`{_ev_clean(f.get('hypothesis_key'))}`): "
+                f"{_ev_clean(f.get('reason'))}"
+            )
+        lines.append("")
+
+    vq = report.get("valley_queue")
+    if isinstance(vq, Mapping):
+        lines.append(render_evolution_markdown(vq))
+
+    return "\n".join(lines)
+
+
+def render_evolution_ascii(report: Mapping[str, Any], *, max_width: int = 78) -> str:
+    """Render <= 78-col pure-ASCII box summary of evolution ledger or valley queue."""
+    from .sensor_forensics import _box_lines
+
+    if report.get("schema") == VALLEY_QUEUE_SCHEMA:
+        rows: list[str] = [
+            f"Targets   : actionable={report.get('actionable_count', 0)} | blocked_falsified={report.get('blocked_falsified_count', 0)}",
+            "---",
+            f"{'#':<3} {'Model':<20} {'Regime':<11} {'Target':<20} {'Recov':>9}",
+        ]
+        for t in (report.get("next_targets") or [])[:10]:
+            rows.append(
+                f"{str(t.get('rank', '-')):<3} {_ev_clean(t.get('model', ''))[:20]:<20} "
+                f"{_ev_clean(t.get('regime', ''))[:11]:<11} {_ev_clean(t.get('target_site', ''))[:20]:<20} "
+                f"{float(t.get('recoverable_us', 0.0)):>7.1f}us"
+            )
+        return _box_lines("ROOFLAB EVOLUTION NEXT-TARGET VALLEY QUEUE", rows, max_width=max_width)
+
+    counts = report.get("counts") or {}
+    rows = [
+        f"Ledger    : {_ev_clean(report.get('ledger_name') or 'evolution_ledger')}",
+        f"Counts    : total={report.get('total_hypotheses', 0)} KEPT={counts.get('KEPT', 0)} "
+        f"ACTIVE={counts.get('IN_PROGRESS', 0) + counts.get('PROPOSED', 0)} FALS={counts.get('FALSIFIED', 0)}",
+        f"AntiRetest: blocked_retests_prevented={report.get('blocked_retests_prevented', 0)}",
+        "---",
+        f"{'ID':<12} {'Model':<18} {'Target':<18} {'Status':<11} {'Stage':<10}",
+    ]
+    for h in (report.get("hypotheses") or [])[:12]:
+        rows.append(
+            f"{_ev_clean(h.get('hyp_id', ''))[:12]:<12} {_ev_clean(h.get('model', ''))[:18]:<18} "
+            f"{_ev_clean(h.get('target_site', ''))[:18]:<18} {_ev_clean(h.get('status', ''))[:11]:<11} "
+            f"{_ev_clean(h.get('current_stage', ''))[:10]:<10}"
+        )
+    vq = report.get("valley_queue")
+    if isinstance(vq, Mapping) and isinstance(vq.get("number_one_target"), Mapping):
+        t1 = vq["number_one_target"]
+        rows.append("---")
+        rows.append(
+            f"#1 Next   : {_ev_clean(t1.get('model'))} [{_ev_clean(t1.get('regime'))}] "
+            f"{_ev_clean(t1.get('target_site'))} ({t1.get('recoverable_us')} us)"
+        )
+    return _box_lines("ROOFLAB CLOSED-LOOP HYPOTHESIS EVOLUTION LEDGER", rows, max_width=max_width)
+

@@ -102,6 +102,11 @@ class TestZeroNumpyConstraint(unittest.TestCase):
             import rooflab.engine_adapters as ea
             import rooflab.tier_b_probe as tb
 
+            # Reloading rebinds every class object; restore the original module namespaces
+            # afterwards so isinstance checks in later tests still see the imported classes.
+            for mod in (ea, tb):
+                self.addCleanup(vars(mod).update, dict(vars(mod)))
+
             importlib.reload(ea)
             importlib.reload(tb)
             self.assertEqual(tuple(ea.list_engine_adapters()), ENGINE_NAMES)

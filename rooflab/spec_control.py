@@ -74,6 +74,313 @@ def expected_unique_experts_cc(n_experts: int, k_active: int, batch_b: int, gamm
     return float(k_active) + (1.0 - g_corr) * max(0.0, u_unif - float(k_active))
 
 
+def _zipf_expert_inclusion_probs(n_experts: int, k_active: int, zipf_s: float) -> list[float]:
+    """E1: Water-filled per-token inclusion probabilities q_e = min(1, lam * p_e) summing to k_active."""
+    e_cnt = max(0, int(n_experts))
+    k_act = max(0, min(e_cnt, int(k_active)))
+    if e_cnt <= 0 or k_act <= 0:
+        return []
+    if k_act >= e_cnt:
+        return [1.0] * e_cnt
+    s_val = max(0.0, float(zipf_s))
+    raw = [(e + 1.0) ** (-s_val) for e in range(e_cnt)]
+    z = sum(raw)
+    p = [r / z for r in raw]
+    if float(k_act) * p[0] <= 1.0 + 1e-15:
+        return [min(1.0, float(k_act) * pe) for pe in p]
+
+    q = [0.0] * e_cnt
+    rem = float(k_act)
+    active = list(range(e_cnt))
+    while active:
+        w = sum(p[i] for i in active)
+        if w <= 0.0:
+            break
+        lam = rem / w
+        capped = [i for i in active if lam * p[i] >= 1.0 - 1e-15]
+        if not capped:
+            for i in active:
+                q[i] = min(1.0, lam * p[i])
+            break
+        for i in capped:
+            q[i] = 1.0
+        rem -= float(len(capped))
+        capped_set = set(capped)
+        active = [i for i in active if i not in capped_set]
+    return q
+
+
+def _validate_empirical_counts(
+    empirical_counts: Sequence[int | float],
+    expert_count: int,
+    experts_active: int,
+    batch_obs: int,
+) -> list[float]:
+    """Validate empirical per-expert counts per Contract 3.2: len==E, 0<=c_e<=B_obs, sum==B_obs*k."""
+    counts = [float(x) for x in empirical_counts]
+    if len(counts) != expert_count:
+        raise ValueError(f"empirical_counts length {len(counts)} != expert_count {expert_count}")
+    if batch_obs <= 0:
+        raise ValueError(f"batch_obs must be > 0, got {batch_obs}")
+    for idx, c in enumerate(counts):
+        if not math.isfinite(c) or c < -1e-9 or c > float(batch_obs) + 1e-9:
+            raise ValueError(f"empirical_counts[{idx}]={c} outside [0, {batch_obs}]")
+    expected_sum = float(batch_obs * experts_active)
+    actual_sum = sum(counts)
+    if abs(actual_sum - expected_sum) > 1e-6 * max(1.0, expected_sum):
+        raise ValueError(
+            f"empirical_counts sum {actual_sum} != batch_obs*experts_active {expected_sum}"
+        )
+    return [max(0.0, min(1.0, c / float(batch_obs))) for c in counts]
+
+
+def _binomial_tail_table(batch_b: int, q: float) -> list[float]:
+    """E2: Exact Binomial tail S(m) = P(X >= m) for m = 1..B via pmf recurrence."""
+    b = max(1, int(batch_b))
+    if q <= 0.0:
+        return [0.0] * b
+    if q >= 1.0:
+        return [1.0] * b
+    f = [0.0] * (b + 1)
+    if b <= 256 or q < 0.999999:
+        pmf = (1.0 - q) ** b
+        if pmf > 0.0:
+            ratio = q / (1.0 - q)
+            for j in range(b + 1):
+                f[j] = pmf
+                if j < b:
+                    pmf *= ((b - j) / (j + 1)) * ratio
+        else:
+            log_q = math.log(q)
+            log_1mq = math.log1p(-q)
+            lg_b1 = math.lgamma(b + 1)
+            for j in range(b + 1):
+                log_p = lg_b1 - math.lgamma(j + 1) - math.lgamma(b - j + 1) + j * log_q + (b - j) * log_1mq
+                f[j] = math.exp(log_p) if log_p > -745.0 else 0.0
+    s_vec = [0.0] * b
+    run = 0.0
+    for m in range(b, 0, -1):
+        run += f[m]
+        s_vec[m - 1] = min(1.0, max(0.0, run))
+    return s_vec
+
+
+def _eval_e1_to_e5(
+    batch_b: int,
+    expert_count: int,
+    experts_active: int,
+    q_probs: Sequence[float],
+    *,
+    sm_count: int,
+    ctas_per_expert: int,
+    tile_tokens: int | None,
+    blocks_per_sm: int,
+    kappa_tail: float,
+    beta_col: float,
+    static_partition: bool,
+    chunk_inner: int,
+) -> dict[str, Any]:
+    """Evaluate exact Weave E2-E5 metrics for a batch B and inclusion vector q_probs."""
+    b = max(1, int(batch_b))
+    e_cnt = max(1, int(expert_count))
+    k_act = max(1, min(e_cnt, int(experts_active)))
+    sms = max(1, int(sm_count))
+    g_x = max(1, int(ctas_per_expert))
+    bps = max(1, int(blocks_per_sm))
+    c_width = None if (tile_tokens is None or int(tile_tokens) >= b) else max(1, int(tile_tokens))
+
+    tail_tables = [_binomial_tail_table(b, q) for q in q_probs]
+    u_indep = sum(s_vec[0] for s_vec in tail_tables)
+    if c_width is None:
+        n_pairs = u_indep
+    else:
+        n_chunks = int(math.ceil(float(b) / float(c_width)))
+        n_pairs = sum(s_vec[r * c_width] for s_vec in tail_tables for r in range(n_chunks))
+    d_dup = max(0.0, n_pairs - u_indep)
+    pair_mult = n_pairs / max(1e-12, u_indep)
+
+    l_lo = sum(1.0 - math.prod(max(0.0, 1.0 - s_vec[m]) for s_vec in tail_tables) for m in range(b))
+    l_hi = sum(min(1.0, sum(s_vec[m] for s_vec in tail_tables)) for m in range(b))
+    l_lo_floor = float(max(1, int(math.ceil(float(b * k_act) / float(e_cnt)))))
+    l_lo = max(l_lo_floor, min(float(b), l_lo))
+    l_hi = max(l_lo, min(float(b), l_hi))
+
+    ctas = float(g_x) * n_pairs
+    w_cap = float(sms * bps)
+    n_w = max(1, int(math.ceil(ctas / max(1.0, w_cap))))
+    if c_width is None:
+        n_w += max(0, int(math.ceil(l_lo / float(max(1, int(chunk_inner))))) - 1)
+    wave_eff = min(1.0, ctas / max(1e-12, float(n_w) * w_cap))
+    wave_mult = 1.0 + max(0.0, float(kappa_tail)) * (1.0 / max(1e-12, wave_eff) - 1.0)
+
+    b_col = max(0.0, float(beta_col))
+    cbar = float(b * k_act) / max(1e-12, n_pairs)
+    c_hot = min(l_lo, float(c_width)) if c_width is not None else l_lo
+    w_weight = 1.0 if static_partition else (1.0 / float(n_w))
+    strag_mult = 1.0 + max(0.0, (1.0 + b_col * c_hot) / (1.0 + b_col * cbar) - 1.0) * w_weight
+    raw_p = pair_mult * strag_mult * wave_mult
+    return {
+        "u_indep": u_indep,
+        "n_pairs": n_pairs,
+        "d_dup": d_dup,
+        "pair_mult": pair_mult,
+        "l_lo": l_lo,
+        "l_hi": l_hi,
+        "n_w": n_w,
+        "wave_eff": wave_eff,
+        "wave_mult": wave_mult,
+        "cbar": cbar,
+        "c_hot": c_hot,
+        "strag_mult": strag_mult,
+        "raw_p": raw_p,
+    }
+
+
+def expected_max_expert_load(
+    batch_b: int,
+    expert_count: int,
+    experts_active: int,
+    zipf_s: float = 0.0,
+    *,
+    empirical_counts: Sequence[int | float] | None = None,
+    empirical_batch_b: int | None = None,
+) -> float:
+    """E4 lower-bound expected maximum tokens routed to any single MoE expert across B tokens."""
+    b = max(1, int(batch_b))
+    e_cnt = max(1, int(expert_count))
+    k_act = max(0, min(e_cnt, int(experts_active)))
+    if empirical_counts is not None:
+        b_obs = int(empirical_batch_b) if empirical_batch_b is not None else b
+        q_probs = _validate_empirical_counts(empirical_counts, e_cnt, max(1, k_act), b_obs)
+        if b_obs == b:
+            return max(float(x) for x in empirical_counts)
+    elif k_act <= 0:
+        return 0.0
+    else:
+        if b <= 1:
+            return 1.0
+        if e_cnt <= 1:
+            return float(b)
+        q_probs = _zipf_expert_inclusion_probs(e_cnt, k_act, zipf_s)
+
+    if k_act <= 0:
+        return 0.0
+    if b <= 1:
+        return 1.0
+    tail_tables = [_binomial_tail_table(b, q) for q in q_probs]
+    l_lo = sum(1.0 - math.prod(max(0.0, 1.0 - s_vec[m]) for s_vec in tail_tables) for m in range(b))
+    l_floor = float(max(1, int(math.ceil(float(b * k_act) / float(e_cnt)))))
+    return max(l_floor, min(float(b), l_lo))
+
+
+def compute_moe_skew_tail_factor(
+    batch_b: int,
+    expert_count: int,
+    experts_active: int,
+    sm_count: int = 82,
+    ctas_per_expert: int = 16,
+    *,
+    zipf_s: float = 0.0,
+    empirical_counts: Sequence[int | float] | None = None,
+    empirical_batch_b: int | None = None,
+    gamma: float = 0.31,
+    tile_tokens: int | None = 8,
+    blocks_per_sm: int = 2,
+    kappa_tail: float = 0.0,
+    beta_col: float = 0.025,
+    static_partition: bool = False,
+    chunk_inner: int = 8,
+) -> dict[str, Any]:
+    """Weave E1-E5 MoE routing-skew, pair-duplication, and straggler model (continuous at s=0)."""
+    from .dag_solver import xshare_skewed_occupancy
+
+    b = max(1, int(batch_b))
+    e_cnt = max(1, int(expert_count))
+    k_act = max(1, min(e_cnt, int(experts_active)))
+    sms = max(1, int(sm_count))
+    ctas = max(1, int(ctas_per_expert))
+    s_val = max(0.0, float(zipf_s))
+
+    used_emp = empirical_counts is not None
+    if used_emp:
+        b_obs = int(empirical_batch_b) if empirical_batch_b is not None else b
+        q_probs = _validate_empirical_counts(empirical_counts, e_cnt, k_act, b_obs)  # type: ignore[arg-type]
+    else:
+        q_probs = _zipf_expert_inclusion_probs(e_cnt, k_act, s_val)
+
+    e_kw = dict(
+        sm_count=sms,
+        ctas_per_expert=ctas,
+        tile_tokens=tile_tokens,
+        blocks_per_sm=blocks_per_sm,
+        kappa_tail=kappa_tail,
+        beta_col=beta_col,
+        static_partition=static_partition,
+        chunk_inner=chunk_inner,
+    )
+    ev_b = _eval_e1_to_e5(b, e_cnt, k_act, q_probs, **e_kw)
+    ev_1 = _eval_e1_to_e5(1, e_cnt, k_act, q_probs, **e_kw)
+    p_rel = float(ev_b["raw_p"]) / max(1e-12, float(ev_1["raw_p"]))
+
+    if used_emp:
+        u_eff = float(sum(1 for c in empirical_counts if float(c) > 0.0)) if int(empirical_batch_b or b) == b else float(ev_b["u_indep"])  # type: ignore[arg-type]
+        u_xshare = u_eff
+        tail_factor = p_rel
+        p_rel_unif = 1.0
+    else:
+        u_eff = expected_unique_experts_cc(e_cnt, k_act, b, gamma=gamma)
+        xsh = xshare_skewed_occupancy(
+            b,
+            expert_count=e_cnt,
+            experts_active=k_act,
+            expert_probs=q_probs,
+            gamma_temporal=gamma,
+        )
+        u_xshare = float(xsh["e_eff"])
+        q_unif = _zipf_expert_inclusion_probs(e_cnt, k_act, 0.0)
+        ev_b0 = _eval_e1_to_e5(b, e_cnt, k_act, q_unif, **e_kw)
+        ev_10 = _eval_e1_to_e5(1, e_cnt, k_act, q_unif, **e_kw)
+        p_rel_unif = float(ev_b0["raw_p"]) / max(1e-12, float(ev_10["raw_p"]))
+        tail_factor = max(1.0, p_rel / max(1e-12, p_rel_unif))
+
+    penalty_pct = max(0.0, (tail_factor - 1.0) * 100.0)
+    raw_penalty_pct = max(0.0, (p_rel - 1.0) * 100.0)
+    rec_sched = "dynamic_tile_stealing" if penalty_pct >= 1.5 else "static_cta"
+    net_xshare_ratio = (u_xshare / max(1e-12, u_eff)) * p_rel
+
+    return {
+        "batch_size": b,
+        "expert_count": e_cnt,
+        "experts_active": k_act,
+        "zipf_s": round(s_val, 6),
+        "sm_count": sms,
+        "ctas_per_expert": ctas,
+        "tile_tokens": tile_tokens,
+        "u_eff": round(u_eff, 4),
+        "u_eff_skewed": round(float(ev_b["u_indep"]), 4),
+        "u_eff_xshare": round(u_xshare, 4),
+        "n_pairs": round(float(ev_b["n_pairs"]), 6),
+        "d_dup": round(float(ev_b["d_dup"]), 6),
+        "pair_mult": round(float(ev_b["pair_mult"]), 6),
+        "l_lo": round(float(ev_b["l_lo"]), 4),
+        "l_hi": round(float(ev_b["l_hi"]), 4),
+        "mean_expert_tokens": round(float(ev_b["cbar"]), 4),
+        "max_expert_tokens": round(float(ev_b["l_lo"]), 4),
+        "sm_waves_static": int(ev_b["n_w"]),
+        "wave_quantization_eff": round(float(ev_b["wave_eff"]), 4),
+        "strag_mult": round(float(ev_b["strag_mult"]), 6),
+        "wave_mult": round(float(ev_b["wave_mult"]), 6),
+        "p_rel": round(p_rel, 6),
+        "p_rel_unif": round(p_rel_unif, 6),
+        "tail_factor": round(tail_factor, 6),
+        "straggler_wave_penalty_pct": round(penalty_pct, 4),
+        "raw_straggler_penalty_pct": round(raw_penalty_pct, 4),
+        "net_xshare_cost_ratio": round(net_xshare_ratio, 6),
+        "recommended_schedule": rec_sched,
+        "used_empirical_counts": used_emp,
+    }
+
+
 class EwmaAcceptanceEstimator:
     """Online EWMA estimator of per-position draft acceptance alpha_i(t)."""
 
@@ -146,10 +453,22 @@ class SpecControlResult:
 def make_moe_verify_cost_fn(
     *, t_verify_base_ms: float, expert_count: int = 0, experts_active: int = 0,
     expert_time_share: float = 0.0, gamma: float = 0.31, per_token_overhead_frac: float = 0.02,
+    skew_zipf_s: float = 0.0, sm_count: int = 82, ctas_per_expert: int = 16,
+    tile_tokens: int | None = 8, empirical_counts: Sequence[int | float] | None = None,
+    empirical_batch_b: int | None = None, blocks_per_sm: int = 2,
+    kappa_tail: float = 0.0, beta_col: float = 0.025, static_partition: bool = False,
+    apply_xshare_dedup: bool = False,
 ) -> Callable[[int], float]:
     base = max(1e-6, float(t_verify_base_ms))
     share = max(0.0, min(1.0, float(expert_time_share)))
     is_moe = expert_count > 1 and experts_active > 0 and share > 0.0
+    skew_s = max(0.0, float(skew_zipf_s))
+    b_obs_eff = empirical_batch_b
+    if is_moe and empirical_counts is not None:
+        if b_obs_eff is None:
+            tot_c = sum(float(x) for x in empirical_counts)
+            b_obs_eff = max(1, int(round(tot_c / float(experts_active))))
+        _validate_empirical_counts(empirical_counts, expert_count, experts_active, int(b_obs_eff))
 
     def _cost(batch_b: int) -> float:
         b = max(1, int(batch_b))
@@ -158,8 +477,27 @@ def make_moe_verify_cost_fn(
         ovh = 1.0 + max(0.0, per_token_overhead_frac) * (b - 1)
         if not is_moe:
             return base * ovh
-        u_eff = expected_unique_experts_cc(expert_count, experts_active, b, gamma=gamma)
-        return base * ((1.0 - share) + share * (u_eff / float(experts_active))) * ovh
+        sk = compute_moe_skew_tail_factor(
+            b,
+            expert_count,
+            experts_active,
+            sm_count=sm_count,
+            ctas_per_expert=ctas_per_expert,
+            zipf_s=skew_s,
+            empirical_counts=empirical_counts,
+            empirical_batch_b=b_obs_eff,
+            gamma=gamma,
+            tile_tokens=tile_tokens,
+            blocks_per_sm=blocks_per_sm,
+            kappa_tail=kappa_tail,
+            beta_col=beta_col,
+            static_partition=static_partition,
+        )
+        u_eff = float(sk["u_eff_xshare"]) if apply_xshare_dedup else expected_unique_experts_cc(
+            expert_count, experts_active, b, gamma=gamma
+        )
+        tail_mult = float(sk["tail_factor"])
+        return base * ((1.0 - share) + share * (u_eff / float(experts_active)) * tail_mult) * ovh
 
     return _cost
 
@@ -509,11 +847,25 @@ def make_silicon_verify_cost_fn(
     expert_time_share: float = 0.0,
     gamma: float = 0.31,
     per_token_overhead_frac: float = 0.02,
+    skew_zipf_s: float = 0.0,
+    sm_count: int | None = None,
+    ctas_per_expert: int = 16,
+    tile_tokens: int | None = 8,
+    empirical_counts: Sequence[int | float] | None = None,
+    empirical_batch_b: int | None = None,
+    blocks_per_sm: int = 2,
+    kappa_tail: float = 0.0,
+    beta_col: float = 0.025,
+    static_partition: bool = False,
+    apply_xshare_dedup: bool = False,
 ) -> Callable[[int], float]:
     """Build MoE/dense verify cost function incorporating Layer-0 v2 split LogGP launch overhead."""
     from .dag_solver import loggp_control_us
 
     ctrl_ms = loggp_control_us(n_gpu_launches, model, use_cuda_graph=use_cuda_graph) / 1000.0
+    eff_sms = int(sm_count) if (sm_count is not None and int(sm_count) > 0) else (
+        int(getattr(model, "gpu_sm_count", 0) or 0) or 82
+    )
     base_fn = make_moe_verify_cost_fn(
         t_verify_base_ms=max(1e-6, float(t_verify_base_ms)),
         expert_count=expert_count,
@@ -521,6 +873,17 @@ def make_silicon_verify_cost_fn(
         expert_time_share=expert_time_share,
         gamma=gamma,
         per_token_overhead_frac=per_token_overhead_frac,
+        skew_zipf_s=skew_zipf_s,
+        sm_count=eff_sms,
+        ctas_per_expert=ctas_per_expert,
+        tile_tokens=tile_tokens,
+        empirical_counts=empirical_counts,
+        empirical_batch_b=empirical_batch_b,
+        blocks_per_sm=blocks_per_sm,
+        kappa_tail=kappa_tail,
+        beta_col=beta_col,
+        static_partition=static_partition,
+        apply_xshare_dedup=apply_xshare_dedup,
     )
 
     def _cost(batch_b: int) -> float:

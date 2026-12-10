@@ -80,6 +80,7 @@ class SiliconModel:
     small_op_floor_us: float | None = None
     eta_q_anchors: tuple[tuple[str, int, float], ...] = ()
     gpu_arch: str = ""
+    routing_skew_zipf: float = 0.0
 
     @classmethod
     def from_silicon_json(cls, source: dict[str, Any] | str | Path) -> "SiliconModel":
@@ -193,6 +194,7 @@ class SiliconModel:
             small_op_floor_us=small_op_v,
             eta_q_anchors=eta_anchors,
             gpu_arch=arch_low if raw.get("gpu_available") else "",
+            routing_skew_zipf=max(0.0, float(raw.get("routing_skew_zipf") or 0.0)),
         )
 
     @classmethod
@@ -1371,6 +1373,54 @@ def predict_long_context_kv_scan_us(
     }
 
 
+def predict_moe_routing_skew_step(
+    model: SiliconModel,
+    *,
+    batch_size: int = 1,
+    expert_count: int = 128,
+    experts_active: int = 8,
+    ctas_per_expert: int = 16,
+    zipf_s: float | None = None,
+    empirical_counts: Sequence[int | float] | None = None,
+    empirical_batch_b: int | None = None,
+    gamma: float = 0.31,
+    sm_count: int | None = None,
+    tile_tokens: int | None = 8,
+    blocks_per_sm: int = 2,
+    kappa_tail: float = 0.0,
+    beta_col: float = 0.025,
+    static_partition: bool = False,
+    moe_time_share: float = 0.65,
+) -> dict[str, Any]:
+    """Predict Weave E1-E5 MoE routing-skew straggler tail-wave penalty for a decode/verify batch."""
+    from .spec_control import compute_moe_skew_tail_factor
+
+    eff_sms = int(sm_count) if (sm_count is not None and int(sm_count) > 0) else (
+        int(model.gpu_sm_count) if int(model.gpu_sm_count) > 0 else 82
+    )
+    eff_zipf = float(model.routing_skew_zipf) if zipf_s is None else max(0.0, float(zipf_s))
+    res = compute_moe_skew_tail_factor(
+        batch_size,
+        expert_count,
+        experts_active,
+        sm_count=eff_sms,
+        ctas_per_expert=ctas_per_expert,
+        zipf_s=eff_zipf,
+        empirical_counts=empirical_counts,
+        empirical_batch_b=empirical_batch_b,
+        gamma=gamma,
+        tile_tokens=tile_tokens,
+        blocks_per_sm=blocks_per_sm,
+        kappa_tail=kappa_tail,
+        beta_col=beta_col,
+        static_partition=static_partition,
+    )
+    share = max(0.0, min(1.0, float(moe_time_share)))
+    res["moe_time_share"] = round(share, 4)
+    res["e2e_step_penalty_pct"] = round(float(res["straggler_wave_penalty_pct"]) * share, 4)
+    return res
+
+
 def predict_hybrid_step(
     model: SiliconModel, *, gpu_bytes: float, cpu_bytes: float, pcie_act_bytes: float = 0.0,
     n_pcie_xfers: int = 0, dma_upload_bytes: float = 0.0, n_dma_uploads: int = 0,
@@ -1387,6 +1437,11 @@ def predict_hybrid_step(
     verify_batch_scratch_mib: float = 0.0,
     layer_dims: Sequence[Any] | None = None,
     apply_tail_wave: bool = False,
+    routing_skew_zipf: float | None = None,
+    experts_active: int = 8,
+    ctas_per_expert: int = 16,
+    empirical_expert_counts: Sequence[int | float] | None = None,
+    moe_time_share: float = 0.65,
 ) -> dict[str, Any]:
     """Predict coupled hybrid CPU+GPU step time using System Model v3.1/v3.2/v3.3 Layer-0/1 physics."""
     bw_gpu_solo, bw_cpu_solo = model.bw_gpu_gbps, model.bw_cpu_gbps
@@ -1445,8 +1500,23 @@ def predict_hybrid_step(
             t_gpu_comp = (gpu_flops / 1e12) / max(0.05, peak_eff_tops) * 1e6
     t_kv_gpu = max(0.0, float(kv_scan.get("t_gpu_kv_us", 0.0))) if kv_scan else 0.0
     t_kv_cpu = max(0.0, float(kv_scan.get("t_cpu_kv_us", 0.0))) if kv_scan else 0.0
-    t_gpu = max(t_gpu_mem, t_gpu_comp) + t_gpu_small + t_kv_gpu
-    t_gpu_uncontended = max(t_gpu_mem_solo, t_gpu_comp) + t_gpu_small + t_kv_gpu
+    eff_skew = max(0.0, float(model.routing_skew_zipf) if routing_skew_zipf is None else float(routing_skew_zipf))
+    skew_res: dict[str, Any] | None = None
+    t_gpu_skew = 0.0
+    if (eff_skew > 0.0 or empirical_expert_counts is not None or routing_skew_zipf is not None) and n_experts > 1:
+        skew_res = predict_moe_routing_skew_step(
+            model,
+            batch_size=b_int,
+            expert_count=n_experts,
+            experts_active=experts_active,
+            ctas_per_expert=ctas_per_expert,
+            zipf_s=eff_skew,
+            empirical_counts=empirical_expert_counts,
+            moe_time_share=moe_time_share,
+        )
+        t_gpu_skew = t_gpu_mem * max(0.0, min(1.0, float(moe_time_share))) * max(0.0, float(skew_res["tail_factor"]) - 1.0)
+    t_gpu = max(t_gpu_mem, t_gpu_comp) + t_gpu_small + t_kv_gpu + t_gpu_skew
+    t_gpu_uncontended = max(t_gpu_mem_solo, t_gpu_comp) + t_gpu_small + t_kv_gpu + t_gpu_skew
 
     # 2. CPU-MoE B_k20 loaded-latency knee + split barrier + AVX2 prefill compute roofline
     eff_barrier_us = (
@@ -1534,7 +1604,7 @@ def predict_hybrid_step(
     overlapped = (
         t_gpu_serial + max(t_gpu_shadow, t_cpu_eff) + t_pcie_tot + exposed_dma + t_copy_wgt + t_ctrl + t_tdp
     ) if overlap_gpu_cpu else serial
-    return {
+    out = {
         "t_gpu_us": round(t_gpu, 3), "t_gpu_mem_us": round(t_gpu_mem, 3),
         "t_gpu_comp_us": round(t_gpu_comp, 3), "t_gpu_small_us": round(t_gpu_small, 3),
         "t_kv_scan_gpu_us": round(t_kv_gpu, 3), "t_kv_scan_cpu_us": round(t_kv_cpu, 3),
@@ -1564,6 +1634,14 @@ def predict_hybrid_step(
         "omp_barrier_us_used": round(eff_barrier_us, 3),
         "small_op_floor_us_used": round(t_per_sm_used, 3),
     }
+    if skew_res is not None:
+        out["t_gpu_skew_us"] = round(t_gpu_skew, 3)
+        out["u_eff"] = float(skew_res["u_eff"])
+        out["max_expert_tokens"] = float(skew_res["max_expert_tokens"])
+        out["straggler_wave_penalty_pct"] = float(skew_res["straggler_wave_penalty_pct"])
+        out["recommended_schedule"] = str(skew_res["recommended_schedule"])
+        out["moe_routing_skew"] = skew_res
+    return out
 
 
 def dag_report_to_ascii(result: dict[str, Any], title: str = "LAWS 2-3 DAG SOLVER", max_width: int = 74) -> str:

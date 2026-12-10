@@ -1,0 +1,585 @@
+{
+  "schema_id": "rooflab.hw_im.v1.0",
+  "schema_version": "1.0.0",
+  "created_date": "2026-12-09",
+  "description": "Canonical 6-layer multi-silicon Hardware/Chip Information Model (CPU, dGPU, Unified-Memory APU, NPU) for rooflab with strict provenance tracking and indirect black-box bounding rules.",
+  "provenance_enum": [
+    "MEASURED_LIVE",
+    "INFERRED_MICROBENCH",
+    "VENDOR_SPEC",
+    "PRIOR",
+    "UNOBSERVABLE"
+  ],
+  "observability_status_enum": [
+    "MEASURED_LIVE",
+    "PARTIAL",
+    "MODELLED_ONLY",
+    "MISSING_PROBE",
+    "VENDOR_BLACKBOX"
+  ],
+  "layer_catalog": {
+    "layer0_topology_isa": {
+      "title": "Layer 0: Silicon Topology, ISA & Microarchitecture",
+      "attributes": [
+        {"name": "arch_id", "unit": "enum/str", "applies_to": ["CPU", "dGPU", "APU", "NPU"], "orion_status": "PARTIAL", "how_to_measure_or_infer": "CPUID/MIDR (cpuinfo), cudaDeviceProp (sm_XX), rocminfo (gfxXXXX), sysctl (Apple), /dev/accel + xrt-smi (NPU missing)."},
+        {"name": "compute_unit_count", "unit": "count", "applies_to": ["CPU", "dGPU", "APU", "NPU"], "orion_status": "PARTIAL", "how_to_measure_or_infer": "Physical cores (thread_siblings_list), SMs (multiProcessorCount), RDNA CUs/WGPs (rocminfo/Vulkan), Apple GPU cores (ioreg), NPU AIE/VPU tiles (xrt-smi/sysfs)."},
+        {"name": "heterogeneous_core_clusters", "unit": "list[obj]", "applies_to": ["CPU", "APU"], "orion_status": "MISSING_PROBE", "how_to_measure_or_infer": "Linux /sys/devices/system/cpu/cpu*/cpu_capacity + cpufreq/cpuinfo_max_freq (Intel P/E/LP-E, ARM big.LITTLE, Zen 5/5c); macOS sysctl hw.perflevel*."},
+        {"name": "chiplet_topology_map", "unit": "graph/list", "applies_to": ["CPU", "dGPU", "APU", "NPU"], "orion_status": "MISSING_PROBE", "how_to_measure_or_infer": "CPU: die_id, cluster_id, cache/index3/shared_cpu_list, node*/distance. GPU: GPC/TPC/SE/SA count. NPU: AIE column x row grid."},
+        {"name": "isa_extensions", "unit": "list[enum]", "applies_to": ["CPU", "dGPU", "APU", "NPU"], "orion_status": "PARTIAL", "how_to_measure_or_infer": "CPUID flags (AVX2, AVX512F, VNNI, BF16, AMX_TILE, NEON, I8MM, SME); GPU (dp4a, mma.sync, wgmma, v_wmma, v_mfma, simdgroup_matrix); NPU (INT8, W4A16, BF16, MXFP)."},
+        {"name": "vector_simd_width_bits", "unit": "bits", "applies_to": ["CPU", "dGPU", "APU", "NPU"], "orion_status": "MODELLED_ONLY", "how_to_measure_or_infer": "ISA spec + microbench throughput ratio (128/256/512-bit CPU SIMD; 32-lane warp / 32 or 64-lane wavefront; 256-1024-bit NPU vector lane)."},
+        {"name": "warp_or_wave_size", "unit": "threads", "applies_to": ["dGPU", "APU"], "orion_status": "MODELLED_ONLY", "how_to_measure_or_infer": "cudaDeviceProp.warpSize (32), HIP warpSize (32 RDNA / 64 CDNA), Metal threadExecutionWidth (32)."},
+        {"name": "schedulers_per_cu", "unit": "count", "applies_to": ["dGPU", "APU"], "orion_status": "MODELLED_ONLY", "how_to_measure_or_infer": "Arch spec validated via instruction-issue throughput microbench (FFMA/IADD3 latency vs throughput)."},
+        {"name": "issue_slots_per_cycle_per_pipe", "unit": "inst/clk", "applies_to": ["CPU", "dGPU", "APU"], "orion_status": "PARTIAL", "how_to_measure_or_infer": "layer-probe measures cycles_fma_per_op & alpha_fma_vs_add_shfl (CUDA only); extend to INT/DP4A/LSU/SFU/F2F/Tensor pipes across CUDA/HIP/Metal/CPU."},
+        {"name": "matrix_unit_peak_tops_by_dtype", "unit": "TFLOPS/TOPS", "applies_to": ["CPU", "dGPU", "APU", "NPU"], "orion_status": "MISSING_PROBE", "how_to_measure_or_infer": "Empirical GEMM saturation microbench per (dtype_a, dtype_b, accum) (FP16/BF16/FP8/INT8/FP4, FP16 vs FP32 accum) on CPU AMX/VNNI, GPU Tensor/WMMA/MFMA, NPU MAC array."},
+        {"name": "matrix_tile_granularity_mnk", "unit": "tuple[int]", "applies_to": ["CPU", "dGPU", "APU", "NPU"], "orion_status": "MISSING_PROBE", "how_to_measure_or_infer": "ISA spec (16x8x16, 64x64x16, 16x16x16 WMMA, AMX 16x64B) or black-box shape-sweep cliff test (M,N,K = k-1, k, k+1) on NPUs/Metal."},
+        {"name": "quant_unpack_alu_efficiency", "unit": "ratio", "applies_to": ["CPU", "dGPU", "APU", "NPU"], "orion_status": "PARTIAL", "how_to_measure_or_infer": "Probe 5b Cold-L2 eta_q(B) microbench (CUDA Q4_0/Q8_0/Q4_K/Q6_K only); extend to IQ4_XS/IQ3_S/Q5_K/NVFP4/MXFP4 + CPU/HIP/Metal/NPU kernels."},
+        {"name": "f2f_and_sfu_rate_ratio", "unit": "ratio", "applies_to": ["dGPU", "APU"], "orion_status": "MODELLED_ONLY", "how_to_measure_or_infer": "Isolated loop microbench measuring FP16<->FP32 conversion (F2F) and transcendental (EX2/RCP/RSQ) throughput relative to FP32 FMA."},
+        {"name": "reg_file_size_per_cu", "unit": "bytes", "applies_to": ["dGPU", "APU"], "orion_status": "PARTIAL", "how_to_measure_or_infer": "cudaDevAttrMaxRegistersPerMultiprocessor (256 KiB), HIP/AMDGCN VGPR+SGPR limits (rocminfo), Metal occupancy query."},
+        {"name": "reg_alloc_granularity", "unit": "regs/warp", "applies_to": ["dGPU", "APU"], "orion_status": "MODELLED_ONLY", "how_to_measure_or_infer": "cudaOccupancyMaxActiveBlocksPerMultiprocessor step-sweep across kernels with r = 24..128 regs or AMDGCN granularity metadata."},
+        {"name": "max_warps_and_blocks_per_cu", "unit": "count", "applies_to": ["dGPU", "APU"], "orion_status": "PARTIAL", "how_to_measure_or_infer": "layer-probe occupancy_matrix via cudaOccupancyMaxActiveBlocksPerMultiprocessor (CUDA only); replicate on HIP/Vulkan/Metal."},
+        {"name": "reg_file_bank_conflict_penalty", "unit": "cycles", "applies_to": ["dGPU", "APU"], "orion_status": "VENDOR_BLACKBOX", "how_to_measure_or_infer": "Indirect: targeted SASS/AMDGCN microbench reading same-bank vs distinct-bank register operands + ncu stall_wait / stall_short_scoreboard."},
+        {"name": "hw_block_and_warp_scheduler_policy", "unit": "enum/dist", "applies_to": ["dGPU", "APU"], "orion_status": "VENDOR_BLACKBOX", "how_to_measure_or_infer": "Indirect: record (cta_id, %smid, t_start, t_end) via %%globaltimer under 1-stream and 2-stream launches to measure CTA launch rate, SM skew, and leftover co-scheduling."},
+        {"name": "cta_straggler_skew_ratio", "unit": "ratio", "applies_to": ["dGPU", "APU"], "orion_status": "MISSING_PROBE", "how_to_measure_or_infer": "Per-CTA %%globaltimer (max_cta_us / median_cta_us, p99/p50) instrumented inside GEMV/MoE/ColBound/FA kernels."},
+        {"name": "npu_supported_op_coverage_map", "unit": "map[op->bool]", "applies_to": ["NPU"], "orion_status": "MISSING_PROBE", "how_to_measure_or_infer": "Automated canary suite executing single-op graphs (MatMul, RMSNorm, RoPE, Softmax, TopK, SiLU, Q4_K dequant) measuring wall time + CPU utilization to detect silent CPU fallback."}
+      ]
+    },
+    "layer1_onchip_memory": {
+      "title": "Layer 1: On-Chip Memory, Caches & Scratchpads",
+      "attributes": [
+        {"name": "l1d_size_per_core_or_cu", "unit": "KiB", "applies_to": ["CPU", "dGPU", "APU"], "orion_status": "PARTIAL", "how_to_measure_or_infer": "CPU: cache/index0/size + Probe 1a ladder. GPU: layer-probe L1 __ldg cliff (L1_cliff_mb, CUDA only)."},
+        {"name": "l1_latency_ns", "unit": "ns", "applies_to": ["CPU", "dGPU", "APU"], "orion_status": "PARTIAL", "how_to_measure_or_infer": "Probe 1a (CPU) & Probe 5c (CUDA GPU) Sattolo pointer-chase at 4-16 KiB working set; missing on HIP/Metal."},
+        {"name": "l1_bandwidth_gbps", "unit": "GB/s", "applies_to": ["CPU", "dGPU", "APU"], "orion_status": "PARTIAL", "how_to_measure_or_infer": "layer-probe L1_bw_gbps (__ldg at 32-128 KiB, CUDA only); add AVX/NEON L1 streaming probe for CPU and HIP/Metal probes for APU/ROCm."},
+        {"name": "smem_or_lds_capacity_per_cu", "unit": "KiB", "applies_to": ["dGPU", "APU"], "orion_status": "PARTIAL", "how_to_measure_or_infer": "cudaDevAttrMaxSharedMemoryPerMultiprocessor & Optin (CUDA); rocminfo LDS/CU (64 KiB RDNA, 128 KiB/WGP); Metal maxThreadgroupMemoryLength."},
+        {"name": "smem_or_lds_bank_width_and_conflicts", "unit": "bytes/pct", "applies_to": ["dGPU", "APU"], "orion_status": "MISSING_PROBE", "how_to_measure_or_infer": "Strided SMEM/LDS microbench (stride=1..32 words) + ncu l1tex__data_bank_conflicts_pipe_lsu_mem_shared / rocprofv3 SQ_LDS_BANK_CONFLICT."},
+        {"name": "npu_sram_l1_l2_capacity_mib", "unit": "MiB", "applies_to": ["NPU"], "orion_status": "MISSING_PROBE", "how_to_measure_or_infer": "Spec (xrt-smi AIE local + MemTile SRAM) or parametric black-box GEMM working-set sweep (16 KiB..64 MiB) locating sram_cliff_mib."},
+        {"name": "npu_sram_bandwidth_gbps", "unit": "GB/s", "applies_to": ["NPU"], "orion_status": "MISSING_PROBE", "how_to_measure_or_infer": "Resident-in-SRAM elementwise/copy microbench (or MLIR-AIE cycle-timed DMA transfer on XDNA2)."},
+        {"name": "l2_cache_size_mib", "unit": "MiB", "applies_to": ["CPU", "dGPU", "APU"], "orion_status": "PARTIAL", "how_to_measure_or_infer": "CPU: cache/index2/size + Probe 1a. CUDA: cudaDevAttrL2CacheSize + layer-probe L2_cliff_mb. APU must separate GPU L2 (e.g. 4 MiB gfx1151) from MALL/SLC (32 MiB)."},
+        {"name": "l2_bandwidth_and_latency", "unit": "GB/s, ns", "applies_to": ["CPU", "dGPU", "APU"], "orion_status": "PARTIAL", "how_to_measure_or_infer": "Probe 5a/5c + layer-probe (L2_bw_gbps, CUDA only); add R+W L2 BW, single-SM vs full-chip L2 BW, and HIP/Metal probes."},
+        {"name": "l2_sector_and_line_size_bytes", "unit": "bytes", "applies_to": ["CPU", "dGPU", "APU"], "orion_status": "MODELLED_ONLY", "how_to_measure_or_infer": "coherency_line_size (CPU 64/128 B); GPU sector size (32 B Volta+, 128 B Pascal, 64 B RDNA) verified via strided coalescing + ncu sectors/request ratio."},
+        {"name": "l2_cache_hint_behavior", "unit": "map[hint->GB/s]", "applies_to": ["dGPU", "APU"], "orion_status": "PARTIAL", "how_to_measure_or_infer": "layer-probe measures __ldg vs __ldcg vs __ldcs (CUDA only); add write-evict (st.cs) and AMD GLC/SLC/NT cache-hint sweep."},
+        {"name": "l2_persisting_window_max_mib", "unit": "MiB", "applies_to": ["dGPU"], "orion_status": "MISSING_PROBE", "how_to_measure_or_infer": "cudaDevAttrMaxPersistingL2CacheSize + cudaAccessPolicyWindow retention microbench."},
+        {"name": "l3_cache_per_ccd_and_total_mib", "unit": "MiB", "applies_to": ["CPU", "APU"], "orion_status": "PARTIAL", "how_to_measure_or_infer": "Parse ALL cpu*/cache/index3/{size,shared_cpu_list} (fixing single-CCD cpu0 bug) + multi-thread L3 working-set sweep."},
+        {"name": "slc_or_mall_capacity_and_bw", "unit": "MiB, GB/s", "applies_to": ["APU", "dGPU"], "orion_status": "MISSING_PROBE", "how_to_measure_or_infer": "Working-set sweep (1..128 MiB) from iGPU, CPU, and concurrent CPU+iGPU to measure AMD MALL (32 MiB) / Infinity Cache / Apple SLC cliff, BW, latency, and cross-engine eviction."},
+        {"name": "l2_slice_hash_and_camping_penalty", "unit": "ratio", "applies_to": ["dGPU", "APU"], "orion_status": "VENDOR_BLACKBOX", "how_to_measure_or_infer": "Indirect: power-of-2 stride sweep (256 B..16 MiB) across aligned buffers measuring partition/slice camping dips + ncu per-LTS-slice counters."},
+        {"name": "icache_and_const_cache_miss_tax", "unit": "pct/cycles", "applies_to": ["CPU", "dGPU", "APU"], "orion_status": "MISSING_PROBE", "how_to_measure_or_infer": "perf (L1-icache-load-misses), ncu (stall_imc_miss / stall_no_instruction), plus unrolled-loop footprint sweep."},
+        {"name": "cpu_lfb_mlp_concurrency", "unit": "lines/core", "applies_to": ["CPU", "APU"], "orion_status": "MISSING_PROBE", "how_to_measure_or_infer": "Single-core pointer-chase sweep with M = 1..20 independent chains to locate exact LFB saturation knee."},
+        {"name": "hw_prefetcher_policy_and_amplification", "unit": "ratio", "applies_to": ["CPU", "dGPU", "APU"], "orion_status": "VENDOR_BLACKBOX", "how_to_measure_or_infer": "Indirect: sequential vs strided vs random read BW ratio + perf OFFCORE_REQ_PREFETCH vs DEMAND_RD or ncu DRAM bytes / software bytes ratio."},
+        {"name": "cache_coherence_domain_and_snoop_ns", "unit": "enum, ns", "applies_to": ["CPU", "APU", "NPU"], "orion_status": "MISSING_PROBE", "how_to_measure_or_infer": "Core-to-core atomic ping-pong latency matrix (intra-CCD vs inter-CCD vs cross-socket); CPU-write -> GPU/NPU-read coherence latency on UMA (SVM/Shared/ATS)."},
+        {"name": "tlb_l1_l2_reach_and_page_walk_ns", "unit": "MiB, ns", "applies_to": ["CPU", "dGPU", "APU"], "orion_status": "PARTIAL", "how_to_measure_or_infer": "CPU: Probe 1b measures 4 KiB vs 2 MiB THP at 64 MiB. GPU/APU: extend GPU pointer-chase to 512 MiB..4 GiB to locate GMMU/IOMMU TLB walk cliff."}
+      ]
+    },
+    "layer2_external_memory": {
+      "title": "Layer 2: External Memory Subsystem",
+      "attributes": [
+        {"name": "memory_technology_and_signaling", "unit": "enum", "applies_to": ["CPU", "dGPU", "APU", "NPU"], "orion_status": "PARTIAL", "how_to_measure_or_infer": "DMI/SMBIOS for DDR4/DDR5/LPDDR5X; NVML/PCI ID/die table for GDDR5/GDDR6/GDDR6X (PAM4)/GDDR7 (PAM3)/HBM2e/HBM3e."},
+        {"name": "bus_width_and_channels", "unit": "bits, count", "applies_to": ["CPU", "dGPU", "APU"], "orion_status": "PARTIAL", "how_to_measure_or_infer": "CUDA cudaDevAttrGlobalMemoryBusWidth; add CPU DIMM/channel/sub-channel & AMD/Apple bus width live discovery."},
+        {"name": "theoretical_wire_peak_gbps", "unit": "GB/s", "applies_to": ["CPU", "dGPU", "APU"], "orion_status": "PARTIAL", "how_to_measure_or_infer": "2 * active_mem_clk * (bus_width / 8) verified against active P0/P2 NVML clock; add active DDR/LPDDR5X/ROCm/Apple wire peak formula."},
+        {"name": "sustained_ro_stream_gbps", "unit": "GB/s", "applies_to": ["CPU", "dGPU", "APU", "NPU"], "orion_status": "PARTIAL", "how_to_measure_or_infer": "Probe 1c (CPU), Probe 5a / layer-probe / ORION_CUDA_GSTEP_PROF (CUDA GPU); add HIP/Vulkan/Metal/NPU and asymmetric CPU-vs-iGPU APU probing."},
+        {"name": "sustained_wo_and_nt_store_gbps", "unit": "GB/s", "applies_to": ["CPU", "dGPU", "APU"], "orion_status": "PARTIAL", "how_to_measure_or_infer": "Probe 1c/5a measure temporal writes; add explicit CPU NT-store (_mm256_stream/_mm512_stream) vs temporal RFO crossover and GPU st.cs probe."},
+        {"name": "sustained_rw_mix_curve_gbps", "unit": "map[ratio->GB/s]", "applies_to": ["CPU", "dGPU", "APU"], "orion_status": "MISSING_PROBE", "how_to_measure_or_infer": "Sweep R:W ratio {100:0, 90:10, 75:25, 67:33, 50:50, 25:75, 0:100} at >= 8*LLC to capture tRTW/tWTR turnaround roof (BW_ro vs BW_rw)."},
+        {"name": "strided_and_random_bw_gbps", "unit": "map[stride->GB/s]", "applies_to": ["CPU", "dGPU", "APU"], "orion_status": "PARTIAL", "how_to_measure_or_infer": "Probe 1d (64 B..16 KiB CPU) & Probe 5b (1..32 floats CUDA); add GPU large-stride bank-conflict & non-CUDA probes."},
+        {"name": "unloaded_dram_latency_ns", "unit": "ns", "applies_to": ["CPU", "dGPU", "APU"], "orion_status": "PARTIAL", "how_to_measure_or_infer": "Probe 1a (CPU) & Probe 5c (CUDA GPU) Sattolo pointer-chase above >= 4*LLC; add HIP/Metal/NPU."},
+        {"name": "loaded_latency_mva_knee", "unit": "GB/s, ns, lines", "applies_to": ["CPU", "dGPU", "APU"], "orion_status": "PARTIAL", "how_to_measure_or_infer": "Probe 1e closed-loop MVA fit (L_0, B_sat, N_eff, B_knee_20pct/50pct) on CPU; extend to GPU/APU shared IMC."},
+        {"name": "dram_row_hit_vs_conflict_ns", "unit": "ns, frac", "applies_to": ["CPU", "APU"], "orion_status": "PARTIAL", "how_to_measure_or_infer": "Probe 1f DRAMA (t_row_hit_ns, t_row_conflict_ns, row_conflict_delta_ns) on bare-metal x86_64; add ARM64 and GPU DRAM row-conflict probe."},
+        {"name": "dram_timing_params_trcd_trp_trfc_tfaw", "unit": "ns", "applies_to": ["CPU", "dGPU", "APU"], "orion_status": "VENDOR_BLACKBOX", "how_to_measure_or_infer": "Indirect: DRAMA delta bounds tRP + tRCD; long-window p99.9 latency spikes bound tRFC refresh stalls (~3-6% duty cycle)."},
+        {"name": "dram_write_rfo_factor", "unit": "ratio", "applies_to": ["CPU", "APU"], "orion_status": "MODELLED_ONLY", "how_to_measure_or_infer": "Measure directly via uncore_imc (cas_count_read + cas_count_write) / software write bytes or amd_umc counters instead of hardcoded 2.0."},
+        {"name": "ecc_or_pam4_edc_retry_overhead", "unit": "pct/count", "applies_to": ["CPU", "dGPU", "APU"], "orion_status": "MISSING_PROBE", "how_to_measure_or_infer": "CPU: /sys/devices/system/edac/mc*/ce_count. Datacenter GPU: NVML ECC. Consumer GDDR6X PAM4: infer via RO-STREAM BW vs Field-82 temp ramp (55-104 C)."},
+        {"name": "dram_controller_reorder_queue_depth", "unit": "entries", "applies_to": ["CPU", "dGPU", "APU"], "orion_status": "VENDOR_BLACKBOX", "how_to_measure_or_infer": "Indirect: closed-loop MVA N_eff_lines bounds aggregate in-flight lines; GPU W_min sweep bounds aggregate MLP."},
+        {"name": "usable_capacity_and_carveout_mib", "unit": "MiB", "applies_to": ["CPU", "dGPU", "APU"], "orion_status": "MEASURED_LIVE", "how_to_measure_or_infer": "/proc/meminfo, cudaMemGetInfo/NVML MemoryInfo_v2, drm VRAM+GTT + ttm.pages_limit, macOS hw.memsize + iogpu.wired_limit_mb."}
+      ]
+    },
+    "layer3_interconnects": {
+      "title": "Layer 3: Interconnect, Bus & DMA Fabrics",
+      "attributes": [
+        {"name": "pcie_link_gen_and_width_active_vs_max", "unit": "gen, lanes", "applies_to": ["dGPU"], "orion_status": "MEASURED_LIVE", "how_to_measure_or_infer": "Probe 2 active-window sysfs read (current/max_link_speed/width) + NVML Curr/MaxPcieLink* (guards against P8 idle Gen1 ASPM trap)."},
+        {"name": "pcie_mps_and_mrrs_bytes", "unit": "bytes", "applies_to": ["dGPU"], "orion_status": "PARTIAL", "how_to_measure_or_infer": "PCIe DevCtl MPS/MRRS when CAP_SYS_ADMIN; unprivileged users bound via TLP wire efficiency."},
+        {"name": "pcie_alpha_beta_h2d_d2h_duplex", "unit": "us, GB/s", "applies_to": ["dGPU"], "orion_status": "PARTIAL", "how_to_measure_or_infer": "Probe 2 WLS alpha + s/beta for pinned & pageable H2D/D2H/Duplex (CUDA only); add ROCm/HIP and TB3/USB4 tunnel-overhead tagging."},
+        {"name": "pcie_bar1_size_and_rebar_enabled", "unit": "MiB, bool", "applies_to": ["dGPU"], "orion_status": "MEASURED_LIVE", "how_to_measure_or_infer": "nvmlDeviceGetBAR1MemoryInfo & sysfs resource0/resource2 check for AMD dGPUs."},
+        {"name": "pcie_replay_and_aer_errors", "unit": "count", "applies_to": ["dGPU"], "orion_status": "MEASURED_LIVE", "how_to_measure_or_infer": "NVML nvmlDeviceGetPcieReplayCounter + Linux sysfs aer_dev_{correctable,nonfatal,fatal}."},
+        {"name": "dma_async_copy_engine_count", "unit": "count", "applies_to": ["dGPU", "APU", "NPU"], "orion_status": "PARTIAL", "how_to_measure_or_infer": "cudaDevAttrAsyncEngineCount (CUDA); add AMD SDMA engine count and NPU Shim-DMA channel count."},
+        {"name": "coupled_imc_dma_contention_factors", "unit": "ratio", "applies_to": ["dGPU"], "orion_status": "PARTIAL", "how_to_measure_or_infer": "Probe 3 (k_cpu_dma, k_dma_cpu, k_cpu_d2h, k_d2h_cpu) + Probe 3b 5-entry overlap tensor (CUDA only); add ROCm/HIP."},
+        {"name": "uma_multi_engine_overlap_tensor", "unit": "matrix[ratio]", "applies_to": ["APU", "NPU"], "orion_status": "MISSING_PROBE", "how_to_measure_or_infer": "Simultaneous duration-matched contention matrix across {CPU, iGPU, NPU} measuring E_mem, k_cpu_igpu, k_igpu_cpu, k_npu_igpu on shared LPDDR5X."},
+        {"name": "cpu_to_iod_fabric_bw_and_clk", "unit": "GB/s, MHz", "applies_to": ["CPU", "APU"], "orion_status": "MISSING_PROBE", "how_to_measure_or_infer": "AMD Infinity Fabric (FCLK/UCLK/GMI3), Intel Ring/Mesh/UPI, Apple Fabric, NVIDIA NVLink-C2C: sysfs/SMU clocks + amd_df PMU + asymmetric CPU-vs-iGPU solo STREAM ratio."},
+        {"name": "multi_gpu_p2p_topology_and_bw", "unit": "matrix[GB/s]", "applies_to": ["dGPU"], "orion_status": "PARTIAL", "how_to_measure_or_infer": "nvidia-smi topo -p2p r (link type only); add live P2P/NVLink/xGMI BW & latency probe."},
+        {"name": "uva_hmm_ats_page_fault_latency_us", "unit": "us", "applies_to": ["dGPU", "APU"], "orion_status": "MISSING_PROBE", "how_to_measure_or_infer": "Microbench touching unmigrated cudaMallocManaged / ROCm HMM / GB10 ATS pages on GPU vs CPU."},
+        {"name": "iommu_mode_and_iotlb_penalty_pct", "unit": "enum, pct", "applies_to": ["dGPU", "APU", "NPU"], "orion_status": "PARTIAL", "how_to_measure_or_infer": "Parse kernel cmdline iommu mode + live random-DMA/GTT IOTLB walk latency probe."},
+        {"name": "npu_dma_dram_bw_and_bd_overhead_us", "unit": "GB/s, us", "applies_to": ["NPU"], "orion_status": "MISSING_PROBE", "how_to_measure_or_infer": "NPU zero-compute copy/add microbench sweeping transfer size (4 KiB..64 MiB) to fit t_dma = alpha_bd_us + bytes / beta_npu_dram_gbps."},
+        {"name": "storage_nvme_read_and_mmap_bw", "unit": "GB/s", "applies_to": ["CPU", "dGPU", "APU"], "orion_status": "MODELLED_ONLY", "how_to_measure_or_infer": "Read-only O_DIRECT / page-cache cold-load probe to model model-load and streaming cliffs accurately."}
+      ]
+    },
+    "layer4_power_thermal_dvfs": {
+      "title": "Layer 4: Power, Thermal, Clocks & DVFS Dynamics",
+      "attributes": [
+        {"name": "power_limits_tdp_pl1_pl2_stapm_w", "unit": "W, s", "applies_to": ["CPU", "dGPU", "APU", "NPU"], "orion_status": "PARTIAL", "how_to_measure_or_infer": "Intel RAPL PL1/PL2/tau, NVML PowerManagementLimit; add AMD STAPM/PPT Fast/PPT Slow/TDC/EDC and Apple SoC power cap."},
+        {"name": "live_power_by_rail_w", "unit": "W", "applies_to": ["CPU", "dGPU", "APU", "NPU"], "orion_status": "PARTIAL", "how_to_measure_or_infer": "NVML PowerUsage, Linux DRM hwmon/power1_average, Intel RAPL domains; add per-rail AMD SMU (VDDCR_VDD/GFX/SOC), macOS powermetrics, and NPU rail."},
+        {"name": "hardware_energy_accumulator_mj", "unit": "mJ", "applies_to": ["CPU", "dGPU", "APU"], "orion_status": "PARTIAL", "how_to_measure_or_infer": "NVML nvmlDeviceGetTotalEnergyConsumption + Intel RAPL energy_uj + AMD hwmon/energy1_input; add Apple IOReport and NPU energy."},
+        {"name": "active_vs_max_clocks_mhz", "unit": "MHz", "applies_to": ["CPU", "dGPU", "APU", "NPU"], "orion_status": "PARTIAL", "how_to_measure_or_infer": "NVML SM/MEM clocks + p2_mem_clamped, CPU scaling_cur_freq; add APERF/MPERF effective CPU clock, AMD SCLK/MCLK/FCLK/UCLK, Apple P/E/GPU clocks, NPU clock."},
+        {"name": "isa_and_core_count_clock_license_map", "unit": "map->MHz", "applies_to": ["CPU", "APU"], "orion_status": "MISSING_PROBE", "how_to_measure_or_infer": "Sustained soak (>= 2*tau) across {1..N_phys} cores x {Scalar, AVX2, AVX-512, AMX} logging APERF/MPERF MHz."},
+        {"name": "pstate_and_p2_mem_clamp_state", "unit": "enum, bool", "applies_to": ["dGPU", "APU"], "orion_status": "PARTIAL", "how_to_measure_or_infer": "NVML PerformanceState + p2_mem_clamped; add AMD power_dpm_force_performance_level / DPM state inspection."},
+        {"name": "temp_sensors_die_hotspot_vram_c", "unit": "C", "applies_to": ["CPU", "dGPU", "APU"], "orion_status": "PARTIAL", "how_to_measure_or_infer": "NVML GPU die + Field 82 memory junction, CPU coretemp/k10temp; add GPU hotspot, VRM, AMD edge/junction/mem hwmon, macOS thermal pressure."},
+        {"name": "throttle_reason_bitmask_and_violations_ns", "unit": "mask, ns", "applies_to": ["CPU", "dGPU", "APU"], "orion_status": "PARTIAL", "how_to_measure_or_infer": "NVML ClocksEventReasons (0x04 SwPowerCap vs 0x08 vs 0xE0) + ViolationStatus ns; add CPU thermal_throttle sysfs & AMD SMU throttle status."},
+        {"name": "shared_tdp_clock_retention_matrix", "unit": "ratio", "applies_to": ["CPU", "dGPU", "APU", "NPU"], "orion_status": "PARTIAL", "how_to_measure_or_infer": "Probe 6 soak scaled to >= max(35s, 1.5*PL1_tau) (90-120s STAPM on APUs) across solo and co-running engine pairs."},
+        {"name": "thermal_time_constants_tau_s", "unit": "s", "applies_to": ["CPU", "dGPU", "APU"], "orion_status": "PARTIAL", "how_to_measure_or_infer": "fit_cooldown_single_exp for fast tau_cool; add heat-up tau_heat & chassis soak equilibrium."},
+        {"name": "dvfs_power_class_sensitivity", "unit": "MHz/W", "applies_to": ["dGPU", "APU"], "orion_status": "VENDOR_BLACKBOX", "how_to_measure_or_infer": "Indirect: measure steady-state SM/CU/core clock across 3 power classes (low-W GEMV, mid-W FA, max-W Tensor/MMQ) to fit f_clk(P_workload)."}
+      ]
+    },
+    "layer5_runtime_os": {
+      "title": "Layer 5: Software/Runtime Command & OS Execution Layer",
+      "attributes": [
+        {"name": "host_enqueue_submit_latency_os_us", "unit": "us", "applies_to": ["dGPU", "APU", "NPU"], "orion_status": "PARTIAL", "how_to_measure_or_infer": "Probe 4a (o_s_stream_us, CUDA only); add Vulkan vkQueueSubmit, HIP hipLaunchKernel, Metal MTLCommandBuffer commit, and NPU ioctl submit."},
+        {"name": "device_dispatch_gap_stream_vs_graph_us", "unit": "us/node", "applies_to": ["dGPU", "APU", "NPU"], "orion_status": "PARTIAL", "how_to_measure_or_infer": "Probe 4a/4c (g_stream_us, o_s_graph_us, g_graph_us via K={1,8,64,128}, CUDA only); add HIP Graph, Vulkan cmdbuf, Metal ICB, NPU command-list."},
+        {"name": "wide_grid_drain_to_zero_boundary_us", "unit": "us/boundary", "applies_to": ["dGPU", "APU"], "orion_status": "MISSING_PROBE", "how_to_measure_or_infer": "Measure K back-to-back dependent N_SM-wide minimal kernels inside a Graph (T_graph_wide(K) - T_graph_1x1(K)) to isolate full-chip drain + relaunch bubble."},
+        {"name": "graph_instantiate_and_update_us", "unit": "us", "applies_to": ["dGPU", "APU"], "orion_status": "MISSING_PROBE", "how_to_measure_or_infer": "Microbench cudaGraphInstantiate / cudaGraphExecUpdate across N = 64..1024 nodes to bound dynamic-shape/speculative-K graph switch cost."},
+        {"name": "graph_vram_cliff_floor_mib", "unit": "MiB", "applies_to": ["dGPU"], "orion_status": "MODELLED_ONLY", "how_to_measure_or_infer": "Probe actual per-graph VRAM footprint via cudaMemGetInfo delta across node counts around ORION_W3_GRAPH_MIN_FREE_MIB (144 MiB)."},
+        {"name": "device_barrier_and_fence_latency_us", "unit": "us", "applies_to": ["dGPU", "APU"], "orion_status": "PARTIAL", "how_to_measure_or_infer": "layer-probe (threadfence_us, atomic_grid_barrier_us, CUDA only) & cross_stream_event_sync_us; add in-graph fork-join event node latency."},
+        {"name": "host_sync_and_d2h_flag_rt_us", "unit": "us", "applies_to": ["dGPU", "APU", "NPU"], "orion_status": "PARTIAL", "how_to_measure_or_infer": "Probe 4e/4f (stream_sync_host_rt_us, pinned_4b_d2h_flag_us, CUDA only); add UMA CPU<->iGPU & host<->NPU fence round-trip probe."},
+        {"name": "small_op_non_gemm_floor_us", "unit": "us/op", "applies_to": ["dGPU", "APU"], "orion_status": "PARTIAL", "how_to_measure_or_infer": "Probe 4b (small_op_floor_us on rmsnorm/rope/silu, CUDA only); replicate on HIP/Vulkan/Metal."},
+        {"name": "npu_graph_compile_and_fallback_split_us", "unit": "ms, us", "applies_to": ["NPU"], "orion_status": "MISSING_PROBE", "how_to_measure_or_infer": "Measure cold/warm graph compile ms (xclbin/OpenVINO/CoreML/QNN) + latency delta of 1-subgraph vs 2-subgraph forced CPU-fallback split."},
+        {"name": "cpu_thread_barrier_hot_vs_cold_us", "unit": "us", "applies_to": ["CPU", "APU"], "orion_status": "PARTIAL", "how_to_measure_or_infer": "OMP_BARRIER_PROBE_CPP measures hot-spin barrier only; add 50 ms idle-gap cold wakeup probe (captures C-state + futex wakeup ~90 us)."},
+        {"name": "os_cpu_governor_and_cstate_exit_us", "unit": "enum, us", "applies_to": ["CPU", "APU"], "orion_status": "PARTIAL", "how_to_measure_or_infer": "Read scaling_governor on ALL CPUs + cpuidle/state*/{latency,disable} + platform_profile."},
+        {"name": "os_sched_preemption_and_steal", "unit": "pct, count", "applies_to": ["CPU", "APU"], "orion_status": "MEASURED_LIVE", "how_to_measure_or_infer": "/proc/<pid>/schedstat (wait_ratio_pct), ru_nivcsw, /proc/stat KVM steal ticks, /proc/pressure/cpu PSI."},
+        {"name": "os_irq_affinity_and_core0_load", "unit": "irq/s", "applies_to": ["CPU", "APU"], "orion_status": "MISSING_PROBE", "how_to_measure_or_infer": "Parse /proc/interrupts delta per CPU core across execution window to detect Core-0 NVMe/TB3/GPU IRQ storms."},
+        {"name": "os_memory_hygiene_swap_thp_faults", "unit": "kB, count, enum", "applies_to": ["CPU", "dGPU", "APU"], "orion_status": "MEASURED_LIVE", "how_to_measure_or_infer": "/proc/<pid>/status (VmRSS, VmSwap == 0), /proc/<pid>/stat (minflt, majflt == 0), THP mode + /proc/self/smaps AnonHugePages."},
+        {"name": "hw_timer_resolution_and_clock_align_ns", "unit": "ns", "applies_to": ["CPU", "dGPU", "APU"], "orion_status": "PARTIAL", "how_to_measure_or_infer": "Probe 4g (globaltimer_step_ns, e.g. 1024 ns on sm_86, + mapped-memory host-GPU RTT alignment, CUDA only); add HIP/Vulkan/Metal equivalents."}
+      ]
+    }
+  },
+  "remediation_roadmap": [
+    {"rank": 1, "title": "Portable Non-CUDA Silicon Probe (HIP/Vulkan/Metal) + Asymmetric APU Roofs & Separate L2 vs MALL/SLC", "target_modules": ["csrc/orion_hw_probe.cu", "hw_probe.py", "layer_model.py", "roofline_probe.py", "dag_solver.py", "vn_framework.py"], "expected_accuracy_impact": "Cuts APU & non-CUDA prediction error from 25-50% (priors) to <5-8%."},
+    {"rank": 2, "title": "Hardware PMU Ingestion Bridge (ncu PmSampling + rocprofv3 + Linux perf Core/Uncore IMC/DF)", "target_modules": ["pmu_bridge.py", "sensor_forensics.py", "orion_gstep_render.py", "step_audit.py"], "expected_accuracy_impact": "Eliminates 10-25% misattribution between L2-cached ops, DRAM amplification, and ALU/LSU stalls."},
+    {"rank": 3, "title": "Multi-Regime Memory Roof (R:W curve) + Inter-Node L2 Residency + Wide-Grid Drain & 2-Stream Overlap", "target_modules": ["csrc/orion_hw_probe.cu", "orion_gstep_render.py", "layer_model.py", "dag_solver.py"], "expected_accuracy_impact": "Tightens per-step bandwidth-gap conservation from 8-15% to <1-3%."},
+    {"rank": 4, "title": "Live-Bound Instruction Roofline + Expanded QUANT_KERNEL_SPECS (IQ4_XS/IQ3_S/Q5_K/FP4) & Per-CTA Skew", "target_modules": ["instruction_roofline.py", "dag_solver.py", "csrc/orion_hw_probe.cu"], "expected_accuracy_impact": "Fixes 10-30% errors on IQ3_S/IQ4_XS/NVFP4 models and boost/P2 clock drift."},
+    {"rank": 5, "title": "First-Class NPU Discovery, Parametric Black-Box Probe & Scratchpad Dataflow Model", "target_modules": ["npu_probe.py", "vn_framework.py", "roofline_probe.py", "kits/strix_halo/strix_halo_xray.py"], "expected_accuracy_impact": "Moves NPU prediction from 100% blind to <15% error; unlocks Vision/Prefill-NPU planning."},
+    {"rank": 6, "title": "CPU Topology (NUMA/CCD/Split-L3), ISA Frequency-License Ladder, NT-Store & Empirical CPU Compute Probe", "target_modules": ["csrc/orion_hw_probe.cu", "hw_probe.py", "layer_model.py", "dag_solver.py"], "expected_accuracy_impact": "Cuts CPU-only & hybrid CPU-MoE residual by 15-35% on Zen 5, EPYC, and Xeon AMX hosts."},
+    {"rank": 7, "title": "Closed-Loop Thermal / Power-Envelope (PL1 Tau / STAPM / GDDR6X PAM4) Transient Calibration", "target_modules": ["hw_probe.py", "hw_probe_v2.py", "sensor_forensics.py", "dag_solver.py"], "expected_accuracy_impact": "Eliminates 5-18% transient-vs-steady-state drift between short benches and sustained serving."},
+    {"rank": 8, "title": "OS / Command-Processor Tail-Latency Suite (Cold C-State, GPU-TLB, Graph Update) & step-audit Decoupling", "target_modules": ["csrc/orion_hw_probe.cu", "step_audit.py", "doctor.py", "sensor_forensics.py"], "expected_accuracy_impact": "Closes 3-12% ITL p95/p99 and hybrid-split host-gap residuals; restores step-audit portability."}
+  ],
+  "profiles": {
+    "orion_rtx3090_e5_1650v4": {
+      "metadata": {
+        "profile_id": "orion_rtx3090_e5_1650v4",
+        "display_name": "Workstation Orion (Xeon E5-1650 v4 + RTX 3090 eGPU TB3)",
+        "captured_utc": "2026-12-09T23:00:00Z",
+        "host_os": "linux",
+        "virtualization": "bare_metal",
+        "silicon_classes_present": ["CPU", "dGPU"],
+        "memory_domain": "discrete_pcie"
+      },
+      "engines": [
+        {
+          "engine_id": "cpu0",
+          "silicon_class": "CPU",
+          "vendor": "intel",
+          "attached_memory_pool_id": "host_ddr4",
+          "layer0_topology_isa": {
+            "arch_id": "x86_64_broadwell_ep",
+            "compute_unit_count": 6,
+            "logical_threads": 12,
+            "isa_extensions": ["AVX2", "FMA3", "F16C", "BMI2"],
+            "vector_simd_width_bits": 256,
+            "chiplet_topology": {"n_chiplets_or_ccds": 1, "n_numa_nodes": 1},
+            "matrix_units": {"present": false, "tile_granularity_mnk": null, "sustained_tops_by_dtype": {}}
+          },
+          "layer1_onchip_memory": {
+            "l1d": {"size_per_cu_kib": 32.0, "line_or_sector_bytes": 64, "latency_ns": {"value": 1.2, "unit": "ns", "provenance": "VENDOR_SPEC"}},
+            "l2_private_or_engine": {"size_mib": 0.25, "sector_bytes": 64, "latency_ns": {"value": 3.5, "unit": "ns", "provenance": "VENDOR_SPEC"}},
+            "l3_or_shared_llc": {"kind": "CPU_L3_UNIFIED", "per_slice_mib": 15.0, "total_mib": 15.0, "shared_across_engines": ["cpu0"]}
+          },
+          "layer5_command_path": {
+            "runtime_backend": "OPENMP_CPU",
+            "cpu_barrier_hot_spin_us": {"value": 4.0, "unit": "us", "provenance": "INFERRED_MICROBENCH"},
+            "cpu_barrier_cold_cstate_us": {"value": 90.0, "unit": "us", "provenance": "MEASURED_LIVE"}
+          }
+        },
+        {
+          "engine_id": "dgpu0",
+          "silicon_class": "dGPU",
+          "vendor": "nvidia",
+          "attached_memory_pool_id": "gpu_gddr6x",
+          "layer0_topology_isa": {
+            "arch_id": "sm_86",
+            "model_name": "NVIDIA GeForce RTX 3090 (GA102)",
+            "compute_unit_count": 82,
+            "isa_extensions": ["dp4a", "mma.sync.m16n8k16", "mma.sync.m16n8k32.s8", "cp.async"],
+            "vector_simd_width_bits": 1024,
+            "warp_or_wave_size": 32,
+            "schedulers_per_cu": 4,
+            "reg_file_bytes_per_cu": 262144,
+            "max_warps_per_cu": 48,
+            "max_blocks_per_cu": 16,
+            "measured_boost_clock_mhz": {"value": 1860.0, "unit": "MHz", "provenance": "MEASURED_LIVE"},
+            "matrix_units": {
+              "present": true,
+              "tile_granularity_mnk": [16, 8, 32],
+              "sustained_tops_by_dtype": {
+                "fp16_fp32acc": {"value": 71.0, "unit": "TFLOPS", "provenance": "VENDOR_SPEC"},
+                "fp16_fp16acc": {"value": 142.0, "unit": "TFLOPS", "provenance": "VENDOR_SPEC"},
+                "int8_s32acc": {"value": 284.0, "unit": "TOPS", "provenance": "VENDOR_SPEC"}
+              }
+            }
+          },
+          "layer1_onchip_memory": {
+            "l1d": {"size_per_cu_kib": 128.0, "line_or_sector_bytes": 32},
+            "scratchpad_smem_lds_sram": {"kind": "SMEM", "capacity_per_cu_kib": 100.0, "bank_width_bytes": 4},
+            "l2_private_or_engine": {
+              "size_mib": 6.0,
+              "sector_bytes": 32,
+              "empirical_cliff_mib": {"value": 5.5, "unit": "MiB", "provenance": "MEASURED_LIVE"},
+              "bandwidth_ro_gbps": {"value": 2950.0, "unit": "GB/s", "provenance": "MEASURED_LIVE"}
+            },
+            "l3_or_shared_llc": {"kind": "NONE", "per_slice_mib": 0.0, "total_mib": 0.0, "shared_across_engines": []}
+          },
+          "layer5_command_path": {
+            "runtime_backend": "CUDA",
+            "o_s_graph_us": {"value": 12.0, "unit": "us", "provenance": "MEASURED_LIVE"},
+            "g_graph_us": {"value": 1.22, "unit": "us", "provenance": "MEASURED_LIVE"},
+            "wide_grid_drain_boundary_us": {"value": 3.0, "unit": "us", "provenance": "INFERRED_MICROBENCH"},
+            "hw_timer_tick_ns": {"value": 1024.0, "unit": "ns", "provenance": "MEASURED_LIVE"},
+            "graph_vram_cliff_floor_mib": {"value": 144.0, "unit": "MiB", "provenance": "MEASURED_LIVE"}
+          }
+        }
+      ],
+      "memory_pools": [
+        {
+          "pool_id": "host_ddr4",
+          "technology": "DDR4",
+          "signaling": "NRZ",
+          "ecc_mode": "none",
+          "total_capacity_mib": 32768.0,
+          "usable_capacity_mib": 31744.0,
+          "bus_width_bits": 256,
+          "channels": 4,
+          "sub_channels_per_channel": 1,
+          "theoretical_wire_peak_gbps": {"value": 68.3, "unit": "GB/s", "provenance": "VENDOR_SPEC"},
+          "engine_access_roofs": [
+            {
+              "engine_id": "cpu0",
+              "sustained_ro_gbps": {"value": 42.5, "unit": "GB/s", "provenance": "MEASURED_LIVE"},
+              "sustained_copy_gbps": {"value": 26.2, "unit": "GB/s", "provenance": "MEASURED_LIVE"},
+              "sustained_wo_nt_stream_gbps": {"value": 10.86, "unit": "GB/s", "provenance": "MEASURED_LIVE"},
+              "rw_mix_curve_gbps": {
+                "100:0": {"value": 42.5, "unit": "GB/s", "provenance": "MEASURED_LIVE"},
+                "50:50": {"value": 26.2, "unit": "GB/s", "provenance": "MEASURED_LIVE"}
+              }
+            }
+          ]
+        },
+        {
+          "pool_id": "gpu_gddr6x",
+          "technology": "GDDR6X",
+          "signaling": "PAM4",
+          "ecc_mode": "gddr6x_edc_retry",
+          "total_capacity_mib": 24576.0,
+          "usable_capacity_mib": 24124.0,
+          "bus_width_bits": 384,
+          "channels": 12,
+          "sub_channels_per_channel": 1,
+          "theoretical_wire_peak_gbps": {"value": 936.1, "unit": "GB/s", "provenance": "VENDOR_SPEC"},
+          "p2_clamped_wire_peak_gbps": {"value": 912.1, "unit": "GB/s", "provenance": "MEASURED_LIVE"},
+          "engine_access_roofs": [
+            {
+              "engine_id": "dgpu0",
+              "sustained_ro_gbps": {"value": 899.4, "unit": "GB/s", "provenance": "MEASURED_LIVE"},
+              "top_kernel_ro_gbps": {"value": 909.0, "unit": "GB/s", "provenance": "MEASURED_LIVE"},
+              "sustained_rw_copy_gbps": {"value": 882.6, "unit": "GB/s", "provenance": "MEASURED_LIVE"},
+              "rw_mix_curve_gbps": {
+                "100:0": {"value": 899.4, "unit": "GB/s", "provenance": "MEASURED_LIVE"},
+                "50:50": {"value": 882.6, "unit": "GB/s", "provenance": "MEASURED_LIVE"}
+              },
+              "unloaded_latency_ns": {"value": 310.0, "unit": "ns", "provenance": "INFERRED_MICROBENCH"}
+            }
+          ]
+        }
+      ],
+      "layer3_interconnects": {
+        "links": [
+          {
+            "link_id": "tb3_pcie_host_dgpu0",
+            "src_pool_or_engine": "host_ddr4",
+            "dst_pool_or_engine": "gpu_gddr6x",
+            "transport": "TB3_PCIE",
+            "zero_copy_coherent": false,
+            "active_gen": 3,
+            "max_gen": 4,
+            "active_lanes": 4,
+            "max_lanes": 16,
+            "pinned_h2d_beta_gbps": {"value": 3.21, "unit": "GB/s", "provenance": "MEASURED_LIVE"},
+            "pinned_d2h_beta_gbps": {"value": 3.05, "unit": "GB/s", "provenance": "MEASURED_LIVE"},
+            "notes": "Thunderbolt 3 Gen3 x4 enclosure caps model load (~15s for 20 GiB) and hybrid offload; decode logits D2H negligible."
+          }
+        ]
+      },
+      "layer4_power_thermal_dvfs": {
+        "power_domains": [
+          {
+            "domain_id": "dgpu0",
+            "engines_in_domain": ["dgpu0"],
+            "tdp_or_pl1_w": 350.0,
+            "energy_counter_source": "NVML_MJ",
+            "p2_mem_clamp_observed": true
+          },
+          {
+            "domain_id": "cpu_pkg",
+            "engines_in_domain": ["cpu0"],
+            "tdp_or_pl1_w": 140.0,
+            "energy_counter_source": "INTEL_RAPL_UJ"
+          }
+        ]
+      }
+    },
+    "strix_halo_128g_gfx1151": {
+      "metadata": {
+        "profile_id": "strix_halo_128g_gfx1151",
+        "display_name": "AMD Ryzen AI Max+ 395 (Strix Halo 128 GiB LPDDR5X-8000 UMA + XDNA2 NPU)",
+        "captured_utc": "2026-12-09T23:00:00Z",
+        "host_os": "linux",
+        "virtualization": "bare_metal",
+        "silicon_classes_present": ["CPU", "APU", "NPU"],
+        "memory_domain": "unified_memory"
+      },
+      "engines": [
+        {
+          "engine_id": "cpu0",
+          "silicon_class": "CPU",
+          "vendor": "amd",
+          "attached_memory_pool_id": "soc_lpddr5x_uma",
+          "layer0_topology_isa": {
+            "arch_id": "x86_64_zen5",
+            "compute_unit_count": 16,
+            "logical_threads": 32,
+            "isa_extensions": ["AVX2", "AVX512F", "AVX512_VNNI", "AVX512_BF16"],
+            "vector_simd_width_bits": 512,
+            "chiplet_topology": {"n_chiplets_or_ccds": 2, "n_numa_nodes": 1}
+          },
+          "layer1_onchip_memory": {
+            "l1d": {"size_per_cu_kib": 48.0, "line_or_sector_bytes": 64},
+            "l2_private_or_engine": {"size_mib": 1.0, "sector_bytes": 64},
+            "l3_or_shared_llc": {"kind": "CPU_L3_SPLIT_CCD", "per_slice_mib": 32.0, "total_mib": 64.0, "shared_across_engines": ["cpu0"]}
+          }
+        },
+        {
+          "engine_id": "igpu0",
+          "silicon_class": "APU_IGPU",
+          "vendor": "amd",
+          "attached_memory_pool_id": "soc_lpddr5x_uma",
+          "layer0_topology_isa": {
+            "arch_id": "gfx1151",
+            "compute_unit_count": 40,
+            "isa_extensions": ["v_wmma_f16", "v_wmma_bf16", "v_wmma_i8", "dp4a"],
+            "vector_simd_width_bits": 1024,
+            "warp_or_wave_size": 32
+          },
+          "layer1_onchip_memory": {
+            "l1d": {"size_per_cu_kib": 32.0, "line_or_sector_bytes": 64},
+            "scratchpad_smem_lds_sram": {"kind": "LDS", "capacity_per_cu_kib": 64.0, "bank_width_bytes": 4},
+            "l2_private_or_engine": {"size_mib": 4.0, "sector_bytes": 64},
+            "l3_or_shared_llc": {"kind": "AMD_MALL", "per_slice_mib": 32.0, "total_mib": 32.0, "shared_across_engines": ["igpu0"]}
+          }
+        },
+        {
+          "engine_id": "npu0",
+          "silicon_class": "NPU",
+          "vendor": "amd",
+          "attached_memory_pool_id": "soc_lpddr5x_uma",
+          "layer0_topology_isa": {
+            "arch_id": "xdna2_aie2p",
+            "compute_unit_count": 32,
+            "isa_extensions": ["INT8", "BF16", "BFP16_MXFP"],
+            "matrix_units": {
+              "present": true,
+              "sustained_tops_by_dtype": {
+                "int8_peak_spec": {"value": 50.0, "unit": "TOPS", "provenance": "VENDOR_SPEC"}
+              }
+            }
+          },
+          "layer1_onchip_memory": {
+            "scratchpad_smem_lds_sram": {
+              "kind": "NPU_SRAM",
+              "aggregate_capacity_mib": 5.0,
+              "sram_spill_cliff_mib": {"value": 4.5, "unit": "MiB", "provenance": "PRIOR"}
+            }
+          }
+        }
+      ],
+      "memory_pools": [
+        {
+          "pool_id": "soc_lpddr5x_uma",
+          "technology": "LPDDR5X",
+          "signaling": "NRZ",
+          "ecc_mode": "on_die_ecc",
+          "total_capacity_mib": 131072.0,
+          "usable_capacity_mib": 114688.0,
+          "bus_width_bits": 256,
+          "channels": 8,
+          "sub_channels_per_channel": 2,
+          "theoretical_wire_peak_gbps": {"value": 256.0, "unit": "GB/s", "provenance": "VENDOR_SPEC"},
+          "engine_access_roofs": [
+            {
+              "engine_id": "cpu0",
+              "sustained_ro_gbps": {"value": 125.0, "unit": "GB/s", "provenance": "PRIOR"},
+              "notes": "Asymmetric Zen 5 dual-CCD GMI3 fabric cap (~110-140 GB/s), strictly below iGPU LPDDR5X ceiling."
+            },
+            {
+              "engine_id": "igpu0",
+              "sustained_ro_gbps": {"value": 225.0, "unit": "GB/s", "provenance": "PRIOR"},
+              "notes": "Direct IOD access to 256-bit LPDDR5X-8000 (~215-240 GB/s)."
+            },
+            {
+              "engine_id": "npu0",
+              "sustained_ro_gbps": {"value": 65.0, "unit": "GB/s", "provenance": "PRIOR"},
+              "notes": "Shim-DMA DRAM port ceiling (far below iGPU full bus; must be measured via NPU copy microbench)."
+            }
+          ]
+        }
+      ],
+      "layer3_interconnects": {
+        "links": [
+          {
+            "link_id": "uma_cpu_igpu_handoff",
+            "src_pool_or_engine": "cpu0",
+            "dst_pool_or_engine": "igpu0",
+            "transport": "INFINITY_FABRIC",
+            "zero_copy_coherent": true,
+            "handoff_fence_us": {"value": 25.0, "unit": "us", "provenance": "PRIOR"},
+            "notes": "Non-zero command-buffer commit + doorbell + coherence fence overhead on Linux ROCm/Vulkan."
+          }
+        ]
+      },
+      "layer4_power_thermal_dvfs": {
+        "power_domains": [
+          {
+            "domain_id": "soc_unified",
+            "engines_in_domain": ["cpu0", "igpu0", "npu0"],
+            "tdp_or_pl1_w": 120.0,
+            "stapm_limit_w": 120.0,
+            "pl1_or_stapm_tau_s": 90.0,
+            "energy_counter_source": "AMD_HWMON_UJ"
+          }
+        ]
+      }
+    },
+    "apple_m4_max_128g": {
+      "metadata": {
+        "profile_id": "apple_m4_max_128g",
+        "display_name": "Apple M4 Max (16C CPU + 40C AGX GPU + 16C ANE, 128 GiB LPDDR5X UMA)",
+        "captured_utc": "2026-12-09T23:00:00Z",
+        "host_os": "darwin",
+        "virtualization": "bare_metal",
+        "silicon_classes_present": ["CPU", "APU", "NPU"],
+        "memory_domain": "unified_memory"
+      },
+      "engines": [
+        {
+          "engine_id": "cpu0",
+          "silicon_class": "CPU",
+          "vendor": "apple",
+          "attached_memory_pool_id": "soc_lpddr5x_uma",
+          "layer0_topology_isa": {"arch_id": "arm64_apple_m4", "compute_unit_count": 16, "isa_extensions": ["NEON", "SME", "AMX_APPLE"]}
+        },
+        {
+          "engine_id": "igpu0",
+          "silicon_class": "APU_IGPU",
+          "vendor": "apple",
+          "attached_memory_pool_id": "soc_lpddr5x_uma",
+          "layer0_topology_isa": {"arch_id": "apple_agx_m4_max", "compute_unit_count": 40, "warp_or_wave_size": 32},
+          "layer1_onchip_memory": {
+            "l2_private_or_engine": {"size_mib": 4.0, "sector_bytes": 64},
+            "l3_or_shared_llc": {"kind": "APPLE_SLC", "per_slice_mib": 48.0, "total_mib": 48.0, "shared_across_engines": ["cpu0", "igpu0", "npu0"]}
+          }
+        },
+        {
+          "engine_id": "npu0",
+          "silicon_class": "NPU",
+          "vendor": "apple",
+          "attached_memory_pool_id": "soc_lpddr5x_uma",
+          "layer0_topology_isa": {"arch_id": "apple_ane_m4", "compute_unit_count": 16, "matrix_units": {"present": true, "sustained_tops_by_dtype": {"int8_peak_spec": {"value": 38.0, "unit": "TOPS", "provenance": "VENDOR_SPEC"}}}},
+          "layer1_onchip_memory": {"scratchpad_smem_lds_sram": {"kind": "NPU_SRAM", "aggregate_capacity_mib": 24.0, "sram_spill_cliff_mib": {"value": 20.0, "unit": "MiB", "provenance": "PRIOR"}}}
+        }
+      ],
+      "memory_pools": [
+        {
+          "pool_id": "soc_lpddr5x_uma",
+          "technology": "LPDDR5X",
+          "signaling": "NRZ",
+          "ecc_mode": "on_die_ecc",
+          "total_capacity_mib": 131072.0,
+          "usable_capacity_mib": 98304.0,
+          "bus_width_bits": 512,
+          "channels": 16,
+          "sub_channels_per_channel": 2,
+          "theoretical_wire_peak_gbps": {"value": 546.0, "unit": "GB/s", "provenance": "VENDOR_SPEC"},
+          "engine_access_roofs": [
+            {"engine_id": "cpu0", "sustained_ro_gbps": {"value": 280.0, "unit": "GB/s", "provenance": "PRIOR"}},
+            {"engine_id": "igpu0", "sustained_ro_gbps": {"value": 490.0, "unit": "GB/s", "provenance": "PRIOR"}},
+            {"engine_id": "npu0", "sustained_ro_gbps": {"value": 150.0, "unit": "GB/s", "provenance": "PRIOR"}}
+          ]
+        }
+      ],
+      "layer3_interconnects": {
+        "links": [
+          {"link_id": "apple_fabric_uma", "src_pool_or_engine": "cpu0", "dst_pool_or_engine": "igpu0", "transport": "APPLE_FABRIC", "zero_copy_coherent": true, "handoff_fence_us": {"value": 20.0, "unit": "us", "provenance": "PRIOR"}}
+        ]
+      },
+      "layer4_power_thermal_dvfs": {
+        "power_domains": [{"domain_id": "soc_unified", "engines_in_domain": ["cpu0", "igpu0", "npu0"], "tdp_or_pl1_w": 95.0, "energy_counter_source": "APPLE_POWERMETRICS"}]
+      }
+    },
+    "nvidia_gb10_dgx_spark_128g": {
+      "metadata": {
+        "profile_id": "nvidia_gb10_dgx_spark_128g",
+        "display_name": "NVIDIA GB10 / DGX Spark (Grace ARM64 + sm_121 Blackwell UMA, 128 GiB LPDDR5X)",
+        "captured_utc": "2026-12-09T23:00:00Z",
+        "host_os": "linux",
+        "virtualization": "bare_metal",
+        "silicon_classes_present": ["CPU", "APU"],
+        "memory_domain": "unified_memory"
+      },
+      "engines": [
+        {
+          "engine_id": "cpu0",
+          "silicon_class": "CPU",
+          "vendor": "arm",
+          "attached_memory_pool_id": "soc_lpddr5x_uma",
+          "layer0_topology_isa": {"arch_id": "arm64_grace_gb10", "compute_unit_count": 20, "isa_extensions": ["NEON", "SVE2", "I8MM"]}
+        },
+        {
+          "engine_id": "igpu0",
+          "silicon_class": "APU_IGPU",
+          "vendor": "nvidia",
+          "attached_memory_pool_id": "soc_lpddr5x_uma",
+          "layer0_topology_isa": {"arch_id": "sm_121", "compute_unit_count": 48, "warp_or_wave_size": 32, "isa_extensions": ["mma.sync", "nvfp4", "fp8", "cp.async"]},
+          "layer1_onchip_memory": {
+            "l2_private_or_engine": {"size_mib": 24.0, "sector_bytes": 32},
+            "l3_or_shared_llc": {"kind": "NONE", "per_slice_mib": 0.0, "total_mib": 0.0, "shared_across_engines": []}
+          }
+        }
+      ],
+      "memory_pools": [
+        {
+          "pool_id": "soc_lpddr5x_uma",
+          "technology": "LPDDR5X",
+          "signaling": "NRZ",
+          "ecc_mode": "on_die_ecc",
+          "total_capacity_mib": 131072.0,
+          "usable_capacity_mib": 118784.0,
+          "bus_width_bits": 256,
+          "channels": 8,
+          "sub_channels_per_channel": 2,
+          "theoretical_wire_peak_gbps": {"value": 273.0, "unit": "GB/s", "provenance": "VENDOR_SPEC"},
+          "engine_access_roofs": [
+            {"engine_id": "cpu0", "sustained_ro_gbps": {"value": 160.0, "unit": "GB/s", "provenance": "PRIOR"}},
+            {"engine_id": "igpu0", "sustained_ro_gbps": {"value": 240.0, "unit": "GB/s", "provenance": "PRIOR"}}
+          ]
+        }
+      ],
+      "layer3_interconnects": {
+        "links": [
+          {"link_id": "nvlink_c2c_uma", "src_pool_or_engine": "cpu0", "dst_pool_or_engine": "igpu0", "transport": "NVLINK_C2C", "zero_copy_coherent": true, "handoff_fence_us": {"value": 15.0, "unit": "us", "provenance": "PRIOR"}}
+        ]
+      },
+      "layer4_power_thermal_dvfs": {
+        "power_domains": [{"domain_id": "soc_unified", "engines_in_domain": ["cpu0", "igpu0"], "tdp_or_pl1_w": 170.0, "energy_counter_source": "NVML_MJ"}]
+      }
+    }
+  }
+}

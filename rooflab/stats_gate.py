@@ -34,6 +34,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 from .amd_gpu_metrics import read_amd_gpu_metrics
+from .gate_policy import DEFAULT_GATE_POLICY, GatePolicy, p_perm_passes
 from .live_monitor import TelemetrySampler, correlate_telemetry
 
 
@@ -504,6 +505,8 @@ def analyze_paired_ab(
     position_bias_warn_pct: float = 1.0,
     telemetry_samples: Sequence[Mapping[str, Any]] | None = None,
     iter_windows_ms: Sequence[tuple[float, float]] | None = None,
+    policy: GatePolicy | None = None,
+    max_p_perm: float | None = None,
 ) -> PairedABStats:
     """Compute rigorous uncertainty bounds and verdict for paired alternating AB/BA runs."""
     off = _as_finite_float_list(
@@ -645,12 +648,26 @@ def analyze_paired_ab(
 
     confound_warning = bool(tel_corr and tel_corr.get("confound_warning"))
 
-    # Decision classification (telemetry confound and thermal drift veto apparent wins)
+    # Decision classification (telemetry confound, drift, and p_perm all guard STAT_WIN)
+    if max_p_perm is not None:
+        eff_max_p_perm = float(max_p_perm)
+    elif policy is not None:
+        eff_max_p_perm = float(policy.max_p_perm)
+    elif n >= DEFAULT_GATE_POLICY.min_pairs:
+        eff_max_p_perm = float(DEFAULT_GATE_POLICY.max_p_perm)
+    else:
+        # For small exploratory pair counts (n=2..5), still forbid losses inside STAT_WIN
+        eff_max_p_perm = 2.0 / float(1 << n)
+
     if confound_warning:
         verdict = "VOID_CONFOUND"
     elif drift_warning:
         verdict = "DRIFT_CONTAMINATED"
-    elif t_lo > 0.0 and (noise_floor_pct is None or mean_d > noise_floor_pct):
+    elif (
+        t_lo > 0.0
+        and (noise_floor_pct is None or mean_d > noise_floor_pct)
+        and p_perm_passes(perm_p, max_p_perm=eff_max_p_perm)
+    ):
         verdict = "STAT_WIN"
     elif t_hi < 0.0 and (noise_floor_pct is None or abs(mean_d) > noise_floor_pct):
         verdict = "STAT_REGRESSION"
@@ -719,7 +736,7 @@ def analyze_paired_ab(
         t_ci95_high_pct=round(t_hi, 3),
         boot_ci95_low_pct=round(boot_lo, 3),
         boot_ci95_high_pct=round(boot_hi, 3),
-        perm_p_two_sided=round(perm_p, 4),
+        perm_p_two_sided=round(perm_p, 6),
         observed_mde95_pct=round(effective_mde, 3),
         calibrated_noise_floor_pct=round(noise_floor_pct, 3) if noise_floor_pct is not None else None,
         thermal_drift_off_pct_per_pair=round(drift_per_pair, 3),
@@ -2283,6 +2300,93 @@ def build_balanced_ab_schedule(
         "n_ab_first": n_ab,
         "n_ba_first": n_ba,
         "first_arm_balance_ratio": round(bal_ratio, 4),
+        "first_arm_balanced": balanced,
+        "first_arm_imbalance_warning": not balanced,
+        "linear_trend_balance_score": round(linear_score, 4),
+        "warning": warning_msg,
+    }
+
+
+def build_min_reload_schedule(
+    n_pairs: int = 6,
+    *,
+    start_with: str = "AB",
+) -> dict[str, Any]:
+    """Generate a 100% counterbalanced alternating schedule that groups adjacent identical arms.
+
+    Strict alternating pairs AB/BA/AB/BA/AB/BA execute as A|BB|AA|BB|AA|BB|A:
+      - N=6 requires 7 model loads instead of 12 (41.7% fewer reloads on TB3/PCIe-x4).
+      - Exact 50/50 first-arm balance when n_pairs is even (n_ab == n_ba).
+      - Every grouped load carries explicit (pair_idx, side) visit descriptors so callers
+        still flush L2, reset KV/GDN state, and warm up cleanly between visits.
+    """
+    n = int(n_pairs)
+    if n < 1:
+        raise ValueError("n_pairs must be >= 1")
+    first = _normalize_pair_order(start_with)
+    second = "BA" if first == "AB" else "AB"
+    orders = [first if (i % 2 == 0) else second for i in range(n)]
+    arm_pairs = [("OFF", "ON") if o == "AB" else ("ON", "OFF") for o in orders]
+
+    flat_visits: list[dict[str, Any]] = []
+    for p_idx, (ord_tok, pair_sides) in enumerate(zip(orders, arm_pairs)):
+        for slot_idx, side in enumerate(pair_sides):
+            flat_visits.append({
+                "pair": p_idx,
+                "order": ord_tok,
+                "slot": "first" if slot_idx == 0 else "second",
+                "side": side,
+                "arm_letter": "A" if side == "OFF" else "B",
+            })
+
+    grouped_runs: list[dict[str, Any]] = []
+    for visit in flat_visits:
+        if grouped_runs and grouped_runs[-1]["side"] == visit["side"]:
+            grouped_runs[-1]["visits"].append(visit)
+            grouped_runs[-1]["arm_letters"] += visit["arm_letter"]
+        else:
+            grouped_runs.append({
+                "load_idx": len(grouped_runs),
+                "side": visit["side"],
+                "arm_letters": visit["arm_letter"],
+                "visits": [visit],
+            })
+
+    n_ab = sum(1 for o in orders if o == "AB")
+    n_ba = n - n_ab
+    balanced = bool(n_ab == n_ba)
+    naive_loads = 2 * n
+    n_loads = len(grouped_runs)
+    loads_saved = naive_loads - n_loads
+    reduction_pct = round((float(loads_saved) / float(naive_loads)) * 100.0, 2) if naive_loads > 0 else 0.0
+    mid = 0.5 * float(n - 1)
+    linear_score = sum((1.0 if o == "AB" else -1.0) * (float(i) - mid) for i, o in enumerate(orders))
+
+    warning_msg: str | None = None
+    if not balanced:
+        dominant = "OFF" if n_ab > n_ba else "ON"
+        max_cnt = max(n_ab, n_ba)
+        warning_msg = (
+            f"Odd n_pairs={n} creates first-arm imbalance ({n_ab} AB vs {n_ba} BA; "
+            f"{dominant} runs first {max_cnt}/{n} times). Prefer even n_pairs=6."
+        )
+
+    return {
+        "n_pairs": n,
+        "min_reload": True,
+        "orders": orders,
+        "arm_pairs": arm_pairs,
+        "schedule_str": "/".join(orders),
+        "load_sequence": [g["arm_letters"] for g in grouped_runs],
+        "load_sequence_str": "|".join(g["arm_letters"] for g in grouped_runs),
+        "grouped_runs": grouped_runs,
+        "n_loads": n_loads,
+        "naive_loads": naive_loads,
+        "loads_saved": loads_saved,
+        "reload_reduction_pct": reduction_pct,
+        "n_ab_first": n_ab,
+        "n_ba_first": n_ba,
+        "first_arm_balance_ratio": round(float(min(n_ab, n_ba)) / float(max(1, max(n_ab, n_ba))), 4),
         "first_arm_balanced": balanced,
         "first_arm_imbalance_warning": not balanced,
         "linear_trend_balance_score": round(linear_score, 4),

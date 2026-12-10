@@ -331,6 +331,50 @@ def cmd_ledger(args: argparse.Namespace) -> int:
         rec = append_entry(args.path, entry, enforce_invariants=not args.no_enforce)
         print(json.dumps(rec, indent=2, ensure_ascii=False, allow_nan=False))
         return 0
+    if args.ledger_cmd == "events-verify":
+        from .event_store import verify_event_store
+
+        res = verify_event_store(
+            args.path,
+            must_exist=not args.allow_missing,
+            min_events=args.min_events,
+            expect_head=args.expect_head,
+        )
+        print(json.dumps(res, indent=2, allow_nan=False))
+        return 0 if res["ok"] else 1
+    if args.ledger_cmd == "events-import":
+        from .event_store import import_legacy_stores, verify_event_store
+
+        imp = import_legacy_stores(
+            args.ledger,
+            args.backlog,
+            args.falsifications,
+            args.out_events,
+            force=args.force,
+        )
+        ver = verify_event_store(args.out_events)
+        print(json.dumps({"import": imp, "verify": ver}, indent=2, allow_nan=False))
+        return 0 if ver["ok"] else 1
+    if args.ledger_cmd == "events-export":
+        from .event_store import (
+            load_events,
+            project_backlog,
+            project_falsifications,
+            project_perf_ledger_md,
+        )
+
+        events = load_events(args.path)
+        if args.format == "backlog":
+            out_txt = json.dumps(project_backlog(events), indent=2, ensure_ascii=True, allow_nan=False) + "\n"
+        elif args.format == "falsifications":
+            out_txt = json.dumps(project_falsifications(events), indent=2, ensure_ascii=True, allow_nan=False) + "\n"
+        else:
+            out_txt = project_perf_ledger_md(events)
+        if args.out:
+            _atomic_write_text(args.out, out_txt, mode=0o644)
+        else:
+            print(out_txt, end="" if out_txt.endswith("\n") else "\n")
+        return 0
     return 2
 
 
@@ -721,6 +765,7 @@ def cmd_test_shard(args: argparse.Namespace) -> int:
 
 
 def cmd_gate(args: argparse.Namespace) -> int:
+    from .gate_policy import DEFAULT_GATE_POLICY, evaluate_gate_verdict
     from .test_runner import run_oneshot_gate, split_shell_cmd
 
     if args.cmd:
@@ -763,7 +808,42 @@ def cmd_gate(args: argparse.Namespace) -> int:
         deterministic_moe_commit=bool(getattr(args, "deterministic_moe_commit", False)) and not args.no_deterministic_moe_commit,
         separate_parity_arm=not bool(getattr(args, "inline_parity", False)),
         use_nvml_capi=not bool(getattr(args, "no_nvml_capi", False)),
+        min_reload=bool(getattr(args, "min_reload", True)),
+        policy=(DEFAULT_GATE_POLICY if int(args.pairs) >= DEFAULT_GATE_POLICY.min_pairs else None),
     )
+    if isinstance(rep.get("stats"), dict):
+        st = rep["stats"]
+        pb = rep.get("position_bias") or {}
+        wu = rep.get("warmup") or {}
+        tc = st.get("telemetry_correlation") if isinstance(st.get("telemetry_correlation"), dict) else {}
+        rep["gate_policy_verdict"] = evaluate_gate_verdict(
+            n_pairs=int(rep.get("pairs_executed") or 0),
+            mean_delta_pct=st.get("mean_delta_pct"),
+            p_perm=st.get("p_perm", st.get("perm_p_two_sided")),
+            ci_low_pct=st.get("ci_95_low_pct", st.get("t_ci95_low_pct")),
+            ci_high_pct=st.get("ci_95_high_pct", st.get("t_ci95_high_pct")),
+            noise_floor_pct=args.noise_floor,
+            confound_warning=bool(st.get("confound_warning", False) or tc.get("confound_warning", False)),
+            drift_warning=bool(st.get("drift_warning", False)),
+            position_bias_contaminated=bool(pb.get("schedule_imbalance_contaminated", False)),
+            parity_ok=bool(rep.get("parity_exact", True)) if args.check_parity else True,
+            vmswap_kb=int(rep.get("max_swap_delta_kb") or 0),
+            majflt_delta=int(rep.get("max_majflt_delta") or 0),
+            warmup_executed=bool(wu.get("executed", False)),
+            policy=DEFAULT_GATE_POLICY,
+        ).to_dict()
+    if getattr(args, "events_path", None):
+        from .event_store import record_gate_report_to_events
+
+        rep["recorded_event"] = record_gate_report_to_events(
+            args.events_path,
+            rep,
+            slice_id=str(getattr(args, "slice_id", None) or args.label),
+            model=str(getattr(args, "model", None) or "unknown"),
+            hypothesis=str(getattr(args, "hypothesis", None) or args.label),
+            kill_switch=str(args.kill_switch or "manual"),
+            hardware_profile=str(getattr(args, "hardware", None) or "auto"),
+        )
     if args.json:
         _atomic_write_text(args.json, json.dumps(rep, indent=2, allow_nan=False), mode=0o644)
     if args.md and rep.get("markdown"):
@@ -964,10 +1044,17 @@ def cmd_cuda_bench(args: argparse.Namespace) -> int:
 
 def cmd_evolve(args: argparse.Namespace) -> int:
     from .evolve import (
+        EVOLUTION_STAGES,
         EvolutionCandidate,
+        EvolutionGatePolicy,
+        HypothesisEvolutionLedger,
         archive_summary,
+        evolution_report_to_json,
         init_archive,
+        rank_valley_targets,
         record_candidate,
+        render_evolution_ascii,
+        render_evolution_markdown,
         select_diverse_parents,
     )
 
@@ -1016,6 +1103,162 @@ def cmd_evolve(args: argparse.Namespace) -> int:
     if args.ev_cmd == "status":
         print(json.dumps(archive_summary(args.archive), indent=2))
         return 0
+    if args.ev_cmd == "rank":
+        report = rank_valley_targets(
+            args.inputs,
+            ledger=args.ledger,
+            target_util=float(args.target_util),
+            top_n=int(args.top),
+            default_regime=args.regime,
+        )
+        jtxt = evolution_report_to_json(report)
+        mtxt = render_evolution_markdown(report)
+        if getattr(args, "out", None):
+            _atomic_write_text(args.out, jtxt, mode=0o644)
+        if getattr(args, "md_out", None):
+            _atomic_write_text(args.md_out, mtxt, mode=0o644)
+        if getattr(args, "json", False):
+            print(jtxt, end="")
+        elif getattr(args, "md", False):
+            print(mtxt, end="")
+        else:
+            print(render_evolution_ascii(report), end="")
+        return 0
+    if args.ev_cmd == "propose":
+        ledger = HypothesisEvolutionLedger.load_jsonl(args.ledger)
+        kws = [k.strip() for k in str(args.keywords or "").split(",") if k.strip()]
+        flags = [f.strip() for f in str(args.flags or "").split(",") if f.strip()]
+        res = ledger.propose(
+            hyp_id=args.id,
+            model=args.model,
+            regime=args.regime,
+            target_site=args.target,
+            mutation_family=args.family,
+            hypothesis=args.hypothesis,
+            recoverable_us_est=float(args.recoverable_us),
+            wall_us_baseline=float(args.wall_us),
+            keywords=kws,
+            flags=flags,
+            allow_retest=bool(args.allow_retest),
+            notes=args.notes,
+        )
+        ledger.save_jsonl(args.ledger)
+        print(evolution_report_to_json(res), end="")
+        return 0 if res["accepted"] else 2
+    if args.ev_cmd == "advance":
+        ledger = HypothesisEvolutionLedger.load_jsonl(args.ledger)
+        metrics: dict[str, Any] = {}
+        if args.metrics_json:
+            metrics.update(json.loads(Path(args.metrics_json).read_text(encoding="utf-8")))
+        if args.passed:
+            metrics["passed"] = True
+        elif args.failed:
+            metrics["passed"] = False
+        for flag_attr, key_name in (
+            ("speedup_pct", "speedup_pct"),
+            ("delta_us", "delta_us"),
+            ("eff_bw_gbps", "eff_bw_gbps"),
+            ("spill_bytes", "spill_bytes"),
+            ("stack_bytes", "stack_bytes"),
+            ("regs", "regs_per_thread"),
+            ("memcheck_errors", "memcheck_errors"),
+            ("racecheck_errors", "racecheck_errors"),
+            ("synccheck_errors", "synccheck_errors"),
+            ("kl_div", "kl_div"),
+            ("max_lp_diff", "max_abs_logprob_diff"),
+            ("top1", "top1_agreement"),
+            ("n_pairs", "n_pairs"),
+            ("p_perm", "p_perm"),
+            ("delta_pct", "mean_delta_pct"),
+            ("residual_pct", "unexplained_residual_pct"),
+            ("vmswap_kb", "vmswap_kb"),
+        ):
+            val = getattr(args, flag_attr, None)
+            if val is not None:
+                metrics[key_name] = val
+        if getattr(args, "nan_detected", False):
+            metrics["nan_detected"] = True
+        if getattr(args, "position_bias_warning", False):
+            metrics["position_bias_warning"] = True
+        if getattr(args, "drift_warning", False):
+            metrics["drift_warning"] = True
+        if getattr(args, "confound_warning", False):
+            metrics["confound_warning"] = True
+        pol = EvolutionGatePolicy(
+            max_kl_div=float(args.max_kl),
+            max_abs_logprob_diff=float(args.max_lp_tol),
+            min_top1_agreement=float(args.min_top1),
+            min_ab_pairs=int(args.min_ab_pairs),
+            max_p_perm=float(args.max_p_perm),
+        )
+        res = ledger.advance(
+            args.id,
+            args.stage,
+            metrics,
+            notes=args.notes,
+            strict_order=not bool(args.no_strict_order),
+            policy=pol,
+        )
+        ledger.save_jsonl(args.ledger)
+        print(evolution_report_to_json(res), end="")
+        return 0 if res["stage_passed"] else 2
+    if args.ev_cmd == "falsify":
+        ledger = HypothesisEvolutionLedger.load_jsonl(args.ledger)
+        kws = [k.strip() for k in str(args.keywords or "").split(",") if k.strip()]
+        res = ledger.mark_falsified(
+            args.id,
+            reason=args.reason,
+            evidence=args.evidence,
+            model=args.model,
+            regime=args.regime,
+            target_site=args.target,
+            mutation_family=args.family,
+            hypothesis=args.hypothesis,
+            keywords=kws,
+        )
+        ledger.save_jsonl(args.ledger)
+        print(evolution_report_to_json(res), end="")
+        return 0
+    if args.ev_cmd == "check-falsified":
+        ledger = HypothesisEvolutionLedger.load_jsonl(args.ledger)
+        kws = [k.strip() for k in str(args.keywords or "").split(",") if k.strip()]
+        flags = [f.strip() for f in str(args.flags or "").split(",") if f.strip()]
+        res = ledger.check_falsified(
+            model=args.model,
+            regime=args.regime,
+            target_site=args.target,
+            mutation_family=args.family,
+            hypothesis=args.hypothesis,
+            keywords=kws,
+            flags=flags,
+        )
+        print(evolution_report_to_json(res), end="")
+        return 2 if res["blocked"] else 0
+    if args.ev_cmd == "report":
+        ledger = HypothesisEvolutionLedger.load_jsonl(args.ledger)
+        vq = None
+        if args.inputs:
+            vq = rank_valley_targets(
+                args.inputs,
+                ledger=ledger,
+                target_util=float(args.target_util),
+                top_n=int(args.top),
+            )
+        rep = ledger.summary(valley_queue=vq)
+        jtxt = evolution_report_to_json(rep)
+        mtxt = render_evolution_markdown(rep)
+        if getattr(args, "out", None):
+            _atomic_write_text(args.out, jtxt, mode=0o644)
+        if getattr(args, "md_out", None):
+            _atomic_write_text(args.md_out, mtxt, mode=0o644)
+        if getattr(args, "json", False):
+            print(jtxt, end="")
+        elif getattr(args, "md", False):
+            print(mtxt, end="")
+        else:
+            print(render_evolution_ascii(rep), end="")
+        return 0
+    _ = EVOLUTION_STAGES
     return 1
 
 
@@ -1257,6 +1500,8 @@ def cmd_dag_solve(args: argparse.Namespace) -> int:
             bt_verify_split=args.bt_verify_split,
         )
     layer_dims = _parse_layer_dims_arg(getattr(args, "layer_dims", None), default_quant=getattr(args, "quant_type", None))
+    raw_emp_dag = getattr(args, "empirical_counts", None)
+    emp_counts_dag = _parse_float_list(raw_emp_dag) if raw_emp_dag else None
     res = predict_hybrid_step(
         model,
         gpu_bytes=args.gpu_mib * 1024.0 * 1024.0,
@@ -1280,6 +1525,10 @@ def cmd_dag_solve(args: argparse.Namespace) -> int:
         verify_batch_scratch_mib=float(getattr(args, "verify_batch_scratch_mib", 0.0)),
         layer_dims=layer_dims,
         apply_tail_wave=bool(getattr(args, "apply_tail_wave", False)),
+        routing_skew_zipf=getattr(args, "routing_skew_zipf", None),
+        experts_active=int(getattr(args, "active_experts", 8)),
+        ctas_per_expert=int(getattr(args, "ctas_per_expert", 16)),
+        empirical_expert_counts=emp_counts_dag,
     )
     if kv_scan is not None:
         res["kv_scan"] = kv_scan
@@ -1334,13 +1583,35 @@ def cmd_cache_replay(args: argparse.Namespace) -> int:
 
 
 def cmd_spec_control(args: argparse.Namespace) -> int:
-    from .spec_control import make_moe_verify_cost_fn, solve_optimal_k, spec_result_to_dict
+    from .spec_control import (
+        compute_moe_skew_tail_factor,
+        make_moe_verify_cost_fn,
+        solve_optimal_k,
+        spec_result_to_dict,
+    )
+
+    skew_zipf = float(getattr(args, "skew_zipf", 0.0) or 0.0)
+    sm_count = int(getattr(args, "sm_count", 82) or 82)
+    ctas_per_expert = int(getattr(args, "ctas_per_expert", 16) or 16)
+    tile_tokens_raw = getattr(args, "tile_tokens", 8)
+    tile_tokens = None if (tile_tokens_raw is not None and int(tile_tokens_raw) <= 0) else (
+        int(tile_tokens_raw) if tile_tokens_raw is not None else None
+    )
+    apply_xshare = bool(getattr(args, "apply_xshare_dedup", False))
+    raw_emp = getattr(args, "empirical_counts", None)
+    emp_counts = _parse_float_list(raw_emp) if raw_emp else None
 
     v_fn = make_moe_verify_cost_fn(
         t_verify_base_ms=args.t_verify_base,
         expert_count=args.experts,
         experts_active=args.active_experts,
         expert_time_share=args.expert_share,
+        skew_zipf_s=skew_zipf,
+        sm_count=sm_count,
+        ctas_per_expert=ctas_per_expert,
+        tile_tokens=tile_tokens,
+        empirical_counts=emp_counts,
+        apply_xshare_dedup=apply_xshare,
     )
     sol = solve_optimal_k(
         t_verify_base_ms=args.t_verify_base,
@@ -1351,7 +1622,20 @@ def cmd_spec_control(args: argparse.Namespace) -> int:
         overlap_frac=args.overlap,
         rollback_ms=args.rollback_ms,
     )
-    print(json.dumps(spec_result_to_dict(sol), indent=2))
+    payload = spec_result_to_dict(sol)
+    if (skew_zipf > 0.0 or emp_counts is not None) and args.experts > 1 and args.active_experts > 0:
+        eval_b = max(2, sol.optimal_k + 1)
+        payload["skew_diagnostics"] = compute_moe_skew_tail_factor(
+            eval_b,
+            args.experts,
+            args.active_experts,
+            sm_count=sm_count,
+            ctas_per_expert=ctas_per_expert,
+            zipf_s=skew_zipf,
+            empirical_counts=emp_counts,
+            tile_tokens=tile_tokens,
+        )
+    print(json.dumps(payload, indent=2))
     return 0
 
 
@@ -2499,6 +2783,268 @@ def cmd_calibration(args: argparse.Namespace) -> int:
     return 2
 
 
+def cmd_sensors(args: argparse.Namespace) -> int:
+    from .sensor_forensics import probe_all_sensors, render_sensors_ascii
+
+    report = probe_all_sensors(
+        device_index=int(args.device_index),
+        pid=args.pid,
+        pci_bus_id=args.pci_bus_id,
+    )
+    rendered = json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+    if getattr(args, "out", None):
+        _atomic_write_text(args.out, rendered, mode=0o644)
+    if getattr(args, "json", False):
+        print(rendered, end="")
+    else:
+        print(render_sensors_ascii(report), end="")
+    if getattr(args, "strict", False) and not report.get("healthy", True):
+        return 2
+    return 0
+
+
+def cmd_valleys(args: argparse.Namespace) -> int:
+    from .sensor_forensics import compute_bandwidth_valleys, load_valley_profile, render_valleys_ascii
+
+    loaded = load_valley_profile(
+        args.profile,
+        stream_gbps_override=args.stream_gbps,
+        wall_us_override=args.wall_us,
+        sm_count_override=args.sm_count,
+    )
+    report = compute_bandwidth_valleys(
+        loaded["ops"],
+        loaded["wall_us"],
+        loaded["stream_gbps"],
+        target_util=float(args.target_util),
+        residual_warn_pct=float(args.residual_warn_pct),
+        sm_count=loaded["sm_count"],
+        decomposition_us=loaded["decomposition_us"],
+        itl_samples_ms=loaded["itl_samples_ms"],
+        host_sync_us=loaded["host_sync_us"],
+    )
+    rendered = json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+    if getattr(args, "out", None):
+        _atomic_write_text(args.out, rendered, mode=0o644)
+    if getattr(args, "json", False):
+        print(rendered, end="")
+    else:
+        print(render_valleys_ascii(report), end="")
+    if getattr(args, "strict", False) and report.get("conservation_violation", False):
+        return 2
+    return 0
+
+
+def cmd_trace_audit(args: argparse.Namespace) -> int:
+    from .trace_audit import (
+        audit_trace_file,
+        render_trace_audit_ascii,
+        trace_audit_to_json,
+    )
+
+    warmup_arg: int | str = 0 if getattr(args, "all_tokens", False) else args.warmup
+    report = audit_trace_file(
+        args.trace,
+        stream_gbps=args.stream_gbps,
+        profile=args.profile,
+        wall_us=args.wall_us,
+        target_util=float(args.target_util),
+        residual_warn_pct=float(args.residual_warn_pct),
+        warmup=warmup_arg,
+        token_idx=args.token_idx,
+        top_k=int(args.top_k),
+    )
+    rendered = trace_audit_to_json(report)
+    if getattr(args, "out", None):
+        _atomic_write_text(args.out, rendered, mode=0o644)
+    if getattr(args, "json", False):
+        print(rendered, end="")
+    else:
+        print(render_trace_audit_ascii(report), end="")
+    if getattr(args, "strict", False) and (report.get("conservation") or {}).get("residual_warning", False):
+        return 2
+    return 0
+
+
+def cmd_audit_fleet(args: argparse.Namespace) -> int:
+    from .fleet_audit import (
+        FleetGatePolicy,
+        audit_fleet,
+        fleet_audit_to_json,
+        render_fleet_audit_ascii,
+        render_fleet_audit_markdown,
+    )
+
+    policy = FleetGatePolicy(
+        target_util=float(args.target_util),
+        residual_warn_pct=float(args.residual_warn_pct),
+        max_kl_div=float(args.max_kl),
+        max_abs_logprob_diff=float(args.max_lp_diff),
+        min_top1_agreement=float(args.min_top1),
+        min_ab_pairs=int(args.min_ab_pairs),
+        max_p_perm=float(args.max_p_perm),
+        min_speedup_pct=float(args.min_speedup_pct),
+        require_sanitizer_clean=bool(args.require_sanitizer),
+        require_ab_win=bool(args.require_ab_win),
+        require_all_gates=bool(args.require_all_gates),
+        strict_bus_hygiene=bool(args.strict_bus_hygiene),
+    )
+    report = audit_fleet(
+        args.inputs,
+        policy=policy,
+        default_regime=args.regime,
+        merge_same_key=not bool(args.no_merge),
+        label=args.label,
+    )
+    rendered_json = fleet_audit_to_json(report)
+    rendered_md = render_fleet_audit_markdown(report)
+    if getattr(args, "out", None):
+        _atomic_write_text(args.out, rendered_json, mode=0o644)
+    if getattr(args, "md_out", None):
+        _atomic_write_text(args.md_out, rendered_md, mode=0o644)
+    if getattr(args, "json", False):
+        print(rendered_json, end="")
+    elif getattr(args, "md", False):
+        print(rendered_md, end="")
+    else:
+        print(render_fleet_audit_ascii(report), end="")
+    if getattr(args, "strict", False) and not report.get("overall_passed", False):
+        return 2
+    return 0
+
+
+def cmd_hw_model(args: argparse.Namespace) -> int:
+    from .hw_info_model import (
+        audit_observability_gaps,
+        export_to_layer_model_dict,
+        get_engine_roofs,
+        get_profile,
+        list_profiles,
+        render_markdown_summary,
+        validate_profile,
+    )
+
+    hw_path = getattr(args, "file", None)
+    action = args.hw_action
+    if action == "list":
+        rows = list_profiles(hw_path)
+        if args.json:
+            print(json.dumps(rows, indent=2))
+        else:
+            for r in rows:
+                print(
+                    f"{r['profile_id']:28s} | {r['memory_domain']:14s} | "
+                    f"engines={','.join(r['engines'])} | {r['display_name']}"
+                )
+        return 0
+    if action == "show":
+        prof = export_to_layer_model_dict(args.profile, hw_path) if args.flat else get_profile(args.profile, hw_path)
+        print(json.dumps(prof, indent=2))
+        return 0
+    if action == "roofs":
+        res = get_engine_roofs(args.profile, args.engine, rw_ratio=args.rw_ratio, path=hw_path)
+        print(json.dumps(res, indent=2))
+        return 0
+    if action == "gaps":
+        rep = audit_observability_gaps(
+            silicon_class=args.silicon_class,
+            status_filter=args.status,
+            path=hw_path,
+        )
+        if args.json:
+            print(json.dumps(rep, indent=2))
+        else:
+            print(
+                f"HW-IM v1.0 Observability ({rep['silicon_class_filter']} / {rep['status_filter']}): "
+                f"total={rep['total_attributes']} | counts={rep['status_counts']}"
+            )
+            for item in rep["items"]:
+                print(f"  [{item['orion_status']:15s}] {item['layer']}.{item['name']} ({','.join(item['applies_to'])})")
+        return 0
+    if action == "validate":
+        pids = [args.profile] if args.profile else [r["profile_id"] for r in list_profiles(hw_path)]
+        results = [validate_profile(pid, hw_path) for pid in pids]
+        if args.json:
+            print(json.dumps(results, indent=2))
+        else:
+            for r in results:
+                tag = "PASS" if r["valid"] else "FAIL"
+                print(f"[{tag}] {r['profile_id']}: errors={r['n_errors']}, prior_warnings={r['n_prior_warnings']}")
+                for e in r["errors"]:
+                    print(f"  ERROR: {e}")
+        return 0 if all(r["valid"] for r in results) else 2
+    if action == "export-md":
+        md = render_markdown_summary(profile_id=args.profile, path=hw_path)
+        if args.out:
+            Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+            Path(args.out).write_text(md, encoding="utf-8")
+            print(f"rooflab hw-model export-md OK: {args.out}")
+        else:
+            print(md)
+        return 0
+    raise ValueError(f"Unknown hw-model action: {action}")
+
+
+def cmd_step_audit(args: argparse.Namespace) -> int:
+    from .step_audit import run_step_audit, run_step_diff
+    from .step_diff import render_step_diff_markdown
+
+    if getattr(args, "diff", None):
+        path_a, path_b = args.diff
+        diff = run_step_diff(
+            path_a,
+            path_b,
+            out_md=args.out_md,
+            out_json=args.out_json,
+        )
+        if args.json:
+            print(json.dumps(diff, indent=2))
+        else:
+            print(render_step_diff_markdown(diff), end="")
+        if getattr(args, "strict", False) and not diff.get("passed", False):
+            return 2
+        return 0
+
+    if not args.input or not args.out_md:
+        raise ValueError("step-audit requires <input> --out-md <md> unless --diff <A.json> <B.json> is used")
+
+    extra_env = {}
+    for item in (args.extra_env or []):
+        if "=" in item:
+            k, v = item.split("=", 1)
+            extra_env[k] = v
+
+    res = run_step_audit(
+        args.input,
+        out_md=args.out_md,
+        out_png=args.out_png,
+        out_json=args.out_json,
+        out_summary_json=args.out_summary_json,
+        model_name=args.name,
+        live_tps=float(args.live_tps or 0.0),
+        n_predict=int(args.n_predict),
+        n_prompt=int(args.n_prompt),
+        kv_dtype=str(args.kv_dtype),
+        mode=str(args.mode),
+        cuda_device=str(args.cuda_device),
+        runner=args.runner,
+        lock_file=str(args.lock),
+        timeout_s=int(args.timeout),
+        vlm_xray=args.vlm_xray,
+        p0_mem_mhz=float(args.p0_mem_mhz),
+        l2_bw_gbps=float(args.l2_bw_gbps),
+        extra_env=extra_env or None,
+    )
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        if res.get("out_png"):
+            print(f"rooflab step-audit OK: md={res['out_md']} png={res['out_png']}")
+        else:
+            print(f"rooflab step-audit OK: md={res['out_md']}")
+    return 0
+
+
 def cmd_turnkey(args: argparse.Namespace) -> int:
     from .turnkey import (
         build_turnkey_plan,
@@ -2690,6 +3236,21 @@ def build_parser() -> argparse.ArgumentParser:
     la.add_argument("--followup-budget", type=int, help="Bounded followup slices (1..4) required for VALLEY_STAGED")
     la.add_argument("--resolves-valley", help="Prior VALLEY_STAGED slice_id resolved or reverted by this entry")
     la.add_argument("--no-enforce", action="store_true")
+    lev = lsub.add_parser("events-verify", help="Verify hash-chained events.chained.jsonl integrity")
+    lev.add_argument("path")
+    lev.add_argument("--min-events", type=int, default=1, help="Minimum required events (default: 1)")
+    lev.add_argument("--expect-head", help="Optional expected head entry_hash")
+    lev.add_argument("--allow-missing", action="store_true", help="Allow missing event store when min-events=0")
+    lei = lsub.add_parser("events-import", help="Import legacy ledger, backlog, and falsifications into events.chained.jsonl")
+    lei.add_argument("out_events")
+    lei.add_argument("--ledger", required=True, help="Path to orion_runs.chained.jsonl")
+    lei.add_argument("--backlog", required=True, help="Path to orion_backlog.json")
+    lei.add_argument("--falsifications", required=True, help="Path to known_falsifications.json")
+    lei.add_argument("--force", action="store_true", help="Overwrite existing destination event store")
+    lee = lsub.add_parser("events-export", help="Project events.chained.jsonl to perf-ledger, backlog, or falsifications")
+    lee.add_argument("path")
+    lee.add_argument("--format", choices=["perf-ledger", "backlog", "falsifications"], default="perf-ledger")
+    lee.add_argument("--out", help="Optional output file path")
     pl.set_defaults(func=cmd_ledger)
 
     pnc = sub.add_parser("negctl", help="Planted-bug negative-control test verifier and strict env-flag auditor")
@@ -2848,7 +3409,9 @@ def build_parser() -> argparse.ArgumentParser:
     pg.add_argument("--noise-floor", type=float, help="Calibrated A/A noise floor in percent")
     pg.add_argument("--check-parity", action="store_true", help="Enforce 100 pct bit-exact stdout parity")
     pg.add_argument("--parity-regex", help="Optional regex extracting token output region for parity hash")
-    pg.add_argument("--vram-cap", type=float, default=3900.0)
+    pg.add_argument("--vram-cap", type=float, default=0.0, help="VRAM cap in MiB (0 = auto-detect, default: 0.0)")
+    pg.add_argument("--min-reload", dest="min_reload", action="store_true", default=True, help="Use min-reload AB/BA grouping (default: True)")
+    pg.add_argument("--no-min-reload", dest="min_reload", action="store_false", help="Disable min-reload grouping")
     pg.add_argument("--allow-no-vram", action="store_true", help="Allow CPU-only runs without GPU VRAM telemetry")
     pg.add_argument("--max-majflt", type=int, help="Optional hard cap on per-run major page fault delta")
     pg.add_argument(
@@ -2892,6 +3455,11 @@ def build_parser() -> argparse.ArgumentParser:
     pg.add_argument("--timeout", type=float, default=300.0)
     pg.add_argument("--md", action="store_true")
     pg.add_argument("--json")
+    pg.add_argument("--events-path", help="Optional events.chained.jsonl path to record the gate verdict automatically")
+    pg.add_argument("--slice-id", help="Slice ID used when --events-path records the gate")
+    pg.add_argument("--model", help="Target model name recorded with --events-path")
+    pg.add_argument("--hypothesis", help="Hypothesis string recorded with --events-path")
+    pg.add_argument("--hardware", default="auto", help="Hardware profile recorded with --events-path (default: auto)")
     pg.set_defaults(func=cmd_gate)
 
     from .cuda_microbench import ARCH_LIMITS
@@ -2985,6 +3553,100 @@ def build_parser() -> argparse.ArgumentParser:
     evs.add_argument("-k", type=int, default=3)
     evst = evsub.add_parser("status")
     evst.add_argument("archive")
+
+    evrk = evsub.add_parser("rank", help="Rank #1 recoverable microsecond valleys across models/regimes, filtering falsified paths")
+    evrk.add_argument("inputs", nargs="+", help="One or more fleet audit, valley profile, or forensics JSON files/dirs")
+    evrk.add_argument("--ledger", default=None, help="Optional evolution ledger JSONL to filter locally falsified paths")
+    evrk.add_argument("--regime", default=None, help="Default regime when omitted in input")
+    evrk.add_argument("--target-util", type=float, default=0.92, help="Target STREAM utilization (default: 0.92)")
+    evrk.add_argument("--top", type=int, default=20, help="Max ranked targets to include (default: 20)")
+    evrk.add_argument("--json", action="store_true", help="Print strict finite JSON queue to stdout")
+    evrk.add_argument("--md", action="store_true", help="Print Markdown queue to stdout")
+    evrk.add_argument("--out", default=None, help="Optional path to save strict finite JSON queue")
+    evrk.add_argument("--md-out", default=None, help="Optional path to save Markdown queue")
+
+    evpr = evsub.add_parser("propose", help="Propose a new optimization hypothesis after falsification pre-flight check")
+    evpr.add_argument("ledger", help="Path to evolution ledger JSONL")
+    evpr.add_argument("--id", required=True, help="Unique hypothesis ID")
+    evpr.add_argument("--model", required=True, help="Target model name")
+    evpr.add_argument("--regime", default="Plain B=1", help="Target regime (default: Plain B=1)")
+    evpr.add_argument("--target", required=True, help="Target valley site / op name")
+    evpr.add_argument("--family", required=True, help="Optimization mutation family")
+    evpr.add_argument("--hypothesis", required=True, help="Concise testable hypothesis description")
+    evpr.add_argument("--recoverable-us", type=float, default=0.0, help="Estimated recoverable us/tok")
+    evpr.add_argument("--wall-us", type=float, default=0.0, help="Baseline step wall time in us/tok")
+    evpr.add_argument("--keywords", default="", help="Optional comma-separated keywords for falsification checks")
+    evpr.add_argument("--flags", default="", help="Optional comma-separated CLI/env flags for falsification checks")
+    evpr.add_argument("--allow-retest", action="store_true", help="Override falsification block explicitly")
+    evpr.add_argument("--notes", default="")
+
+    evad = evsub.add_parser("advance", help="Advance a hypothesis through microbench -> spill -> sanitizer -> kld -> ab_ba")
+    evad.add_argument("ledger", help="Path to evolution ledger JSONL")
+    evad.add_argument("--id", required=True, help="Hypothesis ID")
+    evad.add_argument("--stage", required=True, choices=["microbench", "spill", "sanitizer", "kld", "ab_ba"])
+    evad.add_argument("--metrics-json", default=None, help="Optional JSON file containing stage metrics")
+    evad.add_argument("--passed", action="store_true", help="Explicitly pass boolean gate")
+    evad.add_argument("--failed", action="store_true", help="Explicitly fail boolean gate")
+    evad.add_argument("--speedup-pct", type=float, default=None)
+    evad.add_argument("--delta-us", type=float, default=None)
+    evad.add_argument("--eff-bw-gbps", type=float, default=None)
+    evad.add_argument("--spill-bytes", type=int, default=None)
+    evad.add_argument("--stack-bytes", type=int, default=None)
+    evad.add_argument("--regs", type=int, default=None)
+    evad.add_argument("--memcheck-errors", type=int, default=None)
+    evad.add_argument("--racecheck-errors", type=int, default=None)
+    evad.add_argument("--synccheck-errors", type=int, default=None)
+    evad.add_argument("--kl-div", type=float, default=None)
+    evad.add_argument("--max-lp-diff", type=float, default=None)
+    evad.add_argument("--top1", type=float, default=None)
+    evad.add_argument("--nan-detected", action="store_true")
+    evad.add_argument("--n-pairs", type=int, default=None)
+    evad.add_argument("--p-perm", type=float, default=None)
+    evad.add_argument("--delta-pct", type=float, default=None)
+    evad.add_argument("--residual-pct", type=float, default=None)
+    evad.add_argument("--vmswap-kb", type=int, default=None)
+    evad.add_argument("--position-bias-warning", action="store_true")
+    evad.add_argument("--drift-warning", action="store_true")
+    evad.add_argument("--confound-warning", action="store_true")
+    evad.add_argument("--max-kl", type=float, default=1e-4)
+    evad.add_argument("--max-lp-tol", type=float, default=1e-2)
+    evad.add_argument("--min-top1", type=float, default=0.95)
+    evad.add_argument("--min-ab-pairs", type=int, default=6)
+    evad.add_argument("--max-p-perm", type=float, default=0.03125)
+    evad.add_argument("--no-strict-order", action="store_true", help="Allow out-of-order stage recording")
+    evad.add_argument("--notes", default="")
+
+    evfa = evsub.add_parser("falsify", help="Record a falsified hypothesis or path to block future re-tests")
+    evfa.add_argument("ledger", help="Path to evolution ledger JSONL")
+    evfa.add_argument("--id", required=True, help="Hypothesis ID")
+    evfa.add_argument("--reason", required=True, help="Why the hypothesis was falsified")
+    evfa.add_argument("--evidence", default="", help="Measured evidence summary")
+    evfa.add_argument("--model", default=None)
+    evfa.add_argument("--regime", default=None)
+    evfa.add_argument("--target", default=None)
+    evfa.add_argument("--family", default=None)
+    evfa.add_argument("--hypothesis", default=None)
+    evfa.add_argument("--keywords", default="")
+
+    evcf = evsub.add_parser("check-falsified", help="Check whether a target path is already falsified (exits 2 if blocked)")
+    evcf.add_argument("ledger", help="Path to evolution ledger JSONL")
+    evcf.add_argument("--model", required=True)
+    evcf.add_argument("--regime", default="Plain B=1")
+    evcf.add_argument("--target", required=True)
+    evcf.add_argument("--family", required=True)
+    evcf.add_argument("--hypothesis", default="")
+    evcf.add_argument("--keywords", default="")
+    evcf.add_argument("--flags", default="")
+
+    evrp = evsub.add_parser("report", help="Render JSON/Markdown/ASCII evolution log and optional next-target valley queue")
+    evrp.add_argument("ledger", help="Path to evolution ledger JSONL")
+    evrp.add_argument("--inputs", nargs="*", default=None, help="Optional fleet/valley JSON inputs to attach ranked next-target queue")
+    evrp.add_argument("--target-util", type=float, default=0.92)
+    evrp.add_argument("--top", type=int, default=20)
+    evrp.add_argument("--json", action="store_true")
+    evrp.add_argument("--md", action="store_true")
+    evrp.add_argument("--out", default=None)
+    evrp.add_argument("--md-out", default=None)
     pev.set_defaults(func=cmd_evolve)
 
     pep = sub.add_parser("export-patches", help="Export PII-free grouped llama.cpp patches + kill-switch manifest")
@@ -3072,6 +3734,10 @@ def build_parser() -> argparse.ArgumentParser:
     pdg.add_argument("--verify-batch-scratch-mib", type=float, default=0.0, help="Transient verify-batch VRAM scratch MiB")
     pdg.add_argument("--moe-router-syncs", type=int, default=0, help="Opt-in MoE router D2H+sync+H2D boundary count")
     pdg.add_argument("--experts", type=int, default=128, help="MoE expert count for slot_map H2D sizing (default: 128)")
+    pdg.add_argument("--active-experts", type=int, default=8, help="Active MoE experts per token (default: 8)")
+    pdg.add_argument("--ctas-per-expert", type=int, default=16, help="Static CTAs launched per active expert (default: 16)")
+    pdg.add_argument("--routing-skew-zipf", type=float, default=None, help="Optional Weave Zipf skew s >= 0 for MoE straggler wave model")
+    pdg.add_argument("--empirical-counts", help="Optional comma-separated empirical per-expert token counts")
     pdg.add_argument("--ctx-len", type=int, default=0, help="Opt-in context length L for analytical O(L) KV scan")
     pdg.add_argument("--kv-layers-gpu", type=int, default=0, help="Global KV layers resident on GPU")
     pdg.add_argument("--kv-layers-cpu", type=int, default=0, help="Global KV layers resident on CPU (Hybrid-ISWA)")
@@ -3106,6 +3772,12 @@ def build_parser() -> argparse.ArgumentParser:
     psc.add_argument("--experts", type=int, default=0)
     psc.add_argument("--active-experts", type=int, default=0)
     psc.add_argument("--expert-share", type=float, default=0.0)
+    psc.add_argument("--skew-zipf", type=float, default=0.0, help="Weave Zipf skew exponent s >= 0 (0.0 preserves exact legacy behavior)")
+    psc.add_argument("--sm-count", type=int, default=82, help="GPU SM count for straggler wave quantization (default: 82)")
+    psc.add_argument("--ctas-per-expert", type=int, default=16, help="Static CTAs per active expert g_x (default: 16)")
+    psc.add_argument("--tile-tokens", type=int, default=8, help="MMQ chunk width C (default: 8; <=0 for unchunked None)")
+    psc.add_argument("--empirical-counts", help="Optional comma-separated empirical per-expert token counts")
+    psc.add_argument("--apply-xshare-dedup", action="store_true", help="Reconcile skewed U_eff(s) DRAM dedup via XShare occupancy")
     psc.set_defaults(func=cmd_spec_control)
 
     phw = sub.add_parser(
@@ -3559,6 +4231,79 @@ def build_parser() -> argparse.ArgumentParser:
     prep.add_argument("--out", default=None, help="Optional path to save combined JSON report")
     prep.set_defaults(func=cmd_report)
 
+    psens = sub.add_parser(
+        "sensors",
+        help="Read-only NVML hardware energy (mJ), Intel RAPL (uJ), PCIe AER, schedstat, and capability probe",
+    )
+    psens.add_argument("--device-index", type=int, default=0, help="Target NVIDIA GPU index for NVML probe (default: 0)")
+    psens.add_argument("--pid", type=int, default=None, help="Optional target process PID for schedstat/VmSwap/faults (default: self)")
+    psens.add_argument("--pci-bus-id", default=None, help="Optional PCIe bus ID (e.g. 0000:01:00.0) for Linux AER counter lookup")
+    psens.add_argument("--strict", action="store_true", help="Exit 2 if any hardware or bus hygiene alert is active")
+    psens.add_argument("--json", action="store_true", help="Print strict finite JSON sensor report to stdout")
+    psens.add_argument("--out", default=None, help="Optional path to save strict finite JSON sensor report")
+    psens.set_defaults(func=cmd_sensors)
+
+    pval = sub.add_parser(
+        "valleys",
+        help="Time-resolved Bandwidth-Valley Duty Cycle, Tail-Wave SM check, and <1.0%% microsecond conservation audit",
+    )
+    pval.add_argument("profile", help="Path to JSON or JSONL step profile containing ops, wall_us, and stream_gbps")
+    pval.add_argument("--stream-gbps", type=float, default=None, help="Override measured STREAM bandwidth ceiling (GB/s)")
+    pval.add_argument("--wall-us", type=float, default=None, help="Override measured step wall time (us)")
+    pval.add_argument("--target-util", type=float, default=0.92, help="Target STREAM utilization for recoverable us/tok (default: 0.92)")
+    pval.add_argument("--residual-warn-pct", type=float, default=1.0, help="Max allowed |unexplained_residual_us|/wall_us pct (default: 1.0)")
+    pval.add_argument("--sm-count", type=int, default=None, help="Optional device SM count for Tail-Wave quantization check")
+    pval.add_argument("--strict", action="store_true", help="Exit 2 if conservation_violation is True")
+    pval.add_argument("--json", action="store_true", help="Print strict finite JSON valley report to stdout")
+    pval.add_argument("--out", default=None, help="Optional path to save strict finite JSON valley report")
+    pval.set_defaults(func=cmd_valleys)
+
+    pta = sub.add_parser(
+        "trace-audit",
+        help="Dark-microsecond conservation budget, bandwidth-valley duty cycle, and fusion sequence audit for JSONL traces",
+    )
+    pta.add_argument("trace", help="Path to profiler JSONL trace file")
+    pta.add_argument("--stream-gbps", type=float, default=None, help="Override measured STREAM bandwidth ceiling (GB/s)")
+    pta.add_argument("--profile", default=None, help="Optional hardware profile for STREAM bandwidth (e.g. rtx3090, rtx4090, rtx5090)")
+    pta.add_argument("--wall-us", type=float, default=None, help="Optional external measured step wall time (us) to check conservation residual")
+    pta.add_argument("--target-util", type=float, default=0.92, help="Target STREAM utilization for recoverable us/tok (default: 0.92)")
+    pta.add_argument("--residual-warn-pct", type=float, default=1.0, help="Flag residual_warning when |residual|/T_wall >= pct (default: 1.0)")
+    pta.add_argument("--warmup", default="auto", help="Warmup tokens to skip: 'auto' or integer count (default: auto)")
+    pta.add_argument("--all-tokens", action="store_true", help="Include all tokens in the trace without skipping warmup tokens")
+    pta.add_argument("--token-idx", type=int, default=None, help="Audit a single specific token_idx from the trace")
+    pta.add_argument("--top-k", type=int, default=10, help="Number of top op categories and fusion sequences to emit (default: 10)")
+    pta.add_argument("--strict", action="store_true", help="Exit 2 if conservation residual_warning is True")
+    pta.add_argument("--json", action="store_true", help="Print strict finite JSON audit report to stdout")
+    pta.add_argument("--out", default=None, help="Optional path to save strict finite JSON audit report")
+    pta.set_defaults(func=cmd_trace_audit)
+
+    paf = sub.add_parser(
+        "audit-fleet",
+        help="1-command multi-model x multi-regime conservation, energy, parity, spill, and AB/BA fleet scorecard",
+    )
+    paf.add_argument("inputs", nargs="+", help="One or more JSON manifests, audit reports, or directories of JSON files")
+    paf.add_argument("--regime", default=None, help="Default regime when omitted in input (Plain B=1, Speculative, Long-Ctx, Concurrency)")
+    paf.add_argument("--label", default=None, help="Optional human-readable scorecard title")
+    paf.add_argument("--target-util", type=float, default=0.92, help="Target STREAM utilization for recoverable us/tok (default: 0.92)")
+    paf.add_argument("--residual-warn-pct", type=float, default=1.0, help="Max allowed |unexplained_residual_us|/wall_us pct (default: 1.0)")
+    paf.add_argument("--max-kl", type=float, default=1e-4, help="Max allowed KL divergence for Logit-KLD parity (default: 1e-4)")
+    paf.add_argument("--max-lp-diff", type=float, default=1e-2, help="Max allowed abs logprob diff for parity (default: 1e-2)")
+    paf.add_argument("--min-top1", type=float, default=0.95, help="Min allowed top-1 agreement rate (default: 0.95)")
+    paf.add_argument("--min-ab-pairs", type=int, default=6, help="Min counterbalanced AB/BA pairs for STAT_WIN (default: 6)")
+    paf.add_argument("--max-p-perm", type=float, default=0.03125, help="Max permutation p-value for STAT_WIN (default: 0.03125)")
+    paf.add_argument("--min-speedup-pct", type=float, default=0.0, help="Min positive speedup pct for STAT_WIN (default: 0.0)")
+    paf.add_argument("--require-sanitizer", action="store_true", help="Fail entry if compute-sanitizer data is missing or has errors")
+    paf.add_argument("--require-ab-win", action="store_true", help="Fail entry unless AB/BA gate reaches STAT_WIN")
+    paf.add_argument("--require-all-gates", action="store_true", help="Fail entry if any conservation/energy/parity/ptxas gate is missing")
+    paf.add_argument("--strict-bus-hygiene", action="store_true", help="Treat P2 clamp, PCIe downgrade/replays, power cap, and thermal throttle as blocking failures")
+    paf.add_argument("--no-merge", action="store_true", help="Do not merge entries sharing the same (model, regime) key")
+    paf.add_argument("--strict", action="store_true", help="Exit 2 whenever overall_passed is False")
+    paf.add_argument("--json", action="store_true", help="Print strict finite JSON fleet scorecard to stdout")
+    paf.add_argument("--md", action="store_true", help="Print GitHub-Flavored Markdown fleet scorecard to stdout")
+    paf.add_argument("--out", default=None, help="Optional path to save strict finite JSON scorecard")
+    paf.add_argument("--md-out", default=None, help="Optional path to save Markdown scorecard")
+    paf.set_defaults(func=cmd_audit_fleet)
+
     def _add_turnkey_args(tp: argparse.ArgumentParser) -> None:
         tp.add_argument("model", nargs="?", default=None, help="Path to local .gguf model file (optional with --list-recipes or --config)")
         tp.add_argument("--bin", dest="bin_path", default=None, help="Path to llama-server binary (default: auto-detect)")
@@ -3589,6 +4334,72 @@ def build_parser() -> argparse.ArgumentParser:
         help="Generate (dry-run default) or launch (--exec) an optimized llama-server for a GGUF model",
     )
     _add_turnkey_args(prun)
+
+    phw = sub.add_parser(
+        "hw-model",
+        help="Query, validate, and export the canonical 6-layer HW-IM v1.0 multi-silicon information model (CPU/dGPU/APU/NPU)",
+    )
+    phw.add_argument("--file", default=None, help="Optional custom hw_info_model_v1.json path")
+    hw_sub = phw.add_subparsers(dest="hw_action", required=True)
+
+    phw_list = hw_sub.add_parser("list", help="List registered silicon profiles")
+    phw_list.add_argument("--json", action="store_true")
+    phw_list.set_defaults(func=cmd_hw_model)
+
+    phw_show = hw_sub.add_parser("show", help="Show a silicon profile JSON (or flat layer-model export)")
+    phw_show.add_argument("profile", help="Profile ID (e.g. orion_rtx3090_e5_1650v4, strix_halo_128g_gfx1151)")
+    phw_show.add_argument("--flat", action="store_true", help="Emit flat layer_model/dag_solver adapter dict")
+    phw_show.set_defaults(func=cmd_hw_model)
+
+    phw_roofs = hw_sub.add_parser("roofs", help="Resolve provenance-tagged ceilings for a specific engine")
+    phw_roofs.add_argument("profile", help="Profile ID")
+    phw_roofs.add_argument("engine", help="Engine ID (e.g. cpu0, dgpu0, igpu0, npu0)")
+    phw_roofs.add_argument("--rw-ratio", default="100:0", help="R:W ratio key (e.g. 100:0, 50:50)")
+    phw_roofs.set_defaults(func=cmd_hw_model)
+
+    phw_gaps = hw_sub.add_parser("gaps", help="Audit observability coverage across CPU, dGPU, APU, NPU")
+    phw_gaps.add_argument("--class", dest="silicon_class", choices=["CPU", "dGPU", "APU", "NPU"], default=None)
+    phw_gaps.add_argument("--status", choices=["MEASURED_LIVE", "PARTIAL", "MODELLED_ONLY", "MISSING_PROBE", "VENDOR_BLACKBOX"], default=None)
+    phw_gaps.add_argument("--json", action="store_true")
+    phw_gaps.set_defaults(func=cmd_hw_model)
+
+    phw_val = hw_sub.add_parser("validate", help="Validate HW-IM v1.0 physical invariants on one or all profiles")
+    phw_val.add_argument("profile", nargs="?", default=None, help="Optional single profile ID")
+    phw_val.add_argument("--json", action="store_true")
+    phw_val.set_defaults(func=cmd_hw_model)
+
+    phw_md = hw_sub.add_parser("export-md", help="Export HW-IM v1.0 Markdown summary report")
+    phw_md.add_argument("--profile", default=None, help="Optional profile ID for flat adapter block")
+    phw_md.add_argument("--out", default=None, help="Optional output Markdown file path")
+    phw_md.set_defaults(func=cmd_hw_model)
+
+    psa = sub.add_parser(
+        "step-audit",
+        help="Live in-graph per-step %%globaltimer bandwidth audit + deterministic MD/PNG report (zero manual offsets)",
+    )
+    psa.add_argument("input", nargs="?", default=None, help="Path to a .gguf model (live capture), a single gstep .json, or a fleet manifest .json")
+    psa.add_argument("--diff", nargs=2, metavar=("A_JSON", "B_JSON"), default=None, help="Compare two GSTEP JSON captures for fusion drop-offs, BW cliffs, and regressions")
+    psa.add_argument("--out-md", default=None, help="Output path for machine-generated Markdown report")
+    psa.add_argument("--out-png", default=None, help="Optional output path for machine-generated PNG chart (requires rooflab[viz])")
+    psa.add_argument("--strict", action="store_true", help="Exit 2 if --diff detects fusion drop-off, BW cliff, or regression")
+    psa.add_argument("--out-json", default=None, help="Optional output path for raw ORION_CUDA_GSTEP_PROF JSON")
+    psa.add_argument("--out-summary-json", default=None, help="Optional output path for Baustein conservation summary JSON")
+    psa.add_argument("--name", default=None, help="Optional display name for single model capture")
+    psa.add_argument("--live-tps", type=float, default=0.0, help="Optional external live greedy tok/s")
+    psa.add_argument("--n-predict", type=int, default=40, help="Decode tokens to run during capture (default: 40)")
+    psa.add_argument("--n-prompt", type=int, default=32, help="Prompt tokens for llama-bench capture (default: 32)")
+    psa.add_argument("--kv-dtype", default="q8_0", help="KV cache dtype for llama-bench capture (default: q8_0)")
+    psa.add_argument("--mode", default="greedy", help="Sampler mode for legacy runner capture (default: greedy)")
+    psa.add_argument("--cuda-device", default="1", help="CUDA_VISIBLE_DEVICES index under PCI_BUS_ID (default: 1)")
+    psa.add_argument("--runner", default=None, help="Optional runner binary path (default: llama-bench / llama-server on PATH)")
+    psa.add_argument("--lock", default="/tmp/orion_rtx3090.lock", help="GPU flock file (default: /tmp/orion_rtx3090.lock)")
+    psa.add_argument("--timeout", type=int, default=120, help="Capture timeout in seconds (default: 120)")
+    psa.add_argument("--vlm-xray", default=None, help="Optional chandra_vlm_xray.json for Vision/Prefill Baustein metrics")
+    psa.add_argument("--p0-mem-mhz", type=float, default=0.0, help="Optional P0 memory clock MHz override")
+    psa.add_argument("--l2-bw-gbps", type=float, default=2950.0, help="L2 read-only bandwidth ceiling GB/s (default: 2950.0)")
+    psa.add_argument("--extra-env", action="append", default=[], help="Extra KEY=VAL env vars for live capture")
+    psa.add_argument("--json", action="store_true", help="Print JSON summary to stdout")
+    psa.set_defaults(func=cmd_step_audit)
 
     return p
 

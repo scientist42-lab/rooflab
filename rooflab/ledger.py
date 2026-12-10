@@ -20,6 +20,7 @@ import math
 import os
 import re
 import tempfile
+import warnings
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -99,7 +100,12 @@ def compute_entry_hash(record: dict[str, Any]) -> str:
     return hashlib.sha256(_canonical_payload(record)).hexdigest()
 
 
-def check_invariants(record: dict[str, Any], *, require_exempt_reason: bool = False) -> list[str]:
+def check_invariants(
+    record: dict[str, Any],
+    *,
+    require_exempt_reason: bool = False,
+    require_measured_vram: bool = False,
+) -> list[str]:
     """Validate rooflab multi-hardware hard invariants on a single ledger record."""
     if not isinstance(record, dict):
         return [f"Ledger entry must be a JSON object (got {type(record).__name__})"]
@@ -160,6 +166,10 @@ def check_invariants(record: dict[str, Any], *, require_exempt_reason: bool = Fa
             if peak is None or cap is None or peak < 0 or cap <= 0 or peak > cap:
                 errors.append(
                     f"{verdict} entry {slice_id} exceeded or corrupted VRAM cap ({raw_peak!r} > {record.get('vram_cap_mib')!r} MiB)"
+                )
+            elif require_measured_vram and peak == 0:
+                errors.append(
+                    f"{verdict} entry {slice_id} has peak_vram_mib=0 (unmeasured VRAM disallowed in strict mode)"
                 )
         parity = str(record.get("parity_status", ""))
         if parity not in ("BIT_EXACT", "KLD_PASS", "BIT_EXACT_4OF5"):
@@ -236,6 +246,16 @@ def append_entry(path: str | Path, entry: LedgerEntry, enforce_invariants: bool 
         rec_preview["metadata"] = dict(rec_preview["metadata"])
     if not rec_preview.get("timestamp_utc"):
         rec_preview["timestamp_utc"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    hw_prof_l = str(rec_preview.get("hardware_profile") or "").strip().lower()
+    is_cpu_only = ("cpu" in hw_prof_l) or bool(rec_preview["metadata"].get("cpu_only", False))
+    peak_i = _safe_int(rec_preview.get("peak_vram_mib"))
+    if rec_preview.get("verdict") in ("KEPT", "VALLEY_STAGED") and not is_cpu_only and (peak_i is None or peak_i <= 0):
+        rec_preview["metadata"]["peak_vram_unmeasured"] = True
+        warnings.warn(
+            f"Ledger {rec_preview.get('verdict')} entry {rec_preview.get('slice_id')} has unmeasured "
+            f"peak_vram_mib={rec_preview.get('peak_vram_mib')!r}; marked metadata.peak_vram_unmeasured=True.",
+            stacklevel=2,
+        )
     if enforce_invariants:
         errs = check_invariants(rec_preview, require_exempt_reason=True)
         if errs:
@@ -377,6 +397,7 @@ def verify_ledger(
         entries.append(obj)
 
     expected_prev = GENESIS_HASH
+    ledger_warnings: list[str] = []
     for idx, rec in enumerate(entries):
         if rec.get("seq") != idx:
             issues.append(f"Entry {idx}: seq mismatch (got {rec.get('seq')!r})")
@@ -392,6 +413,15 @@ def verify_ledger(
                 f"Entry {idx}: entry_hash tampered (expected {recomputed[:12]}, got {str(rec.get('entry_hash'))[:12]})"
             )
         issues.extend(check_invariants(rec))
+        verdict_u = str(rec.get("verdict", ""))
+        hw_prof_l = str(rec.get("hardware_profile") or "").strip().lower()
+        meta_r = rec.get("metadata") if isinstance(rec.get("metadata"), dict) else {}
+        is_cpu = ("cpu" in hw_prof_l) or bool(meta_r.get("cpu_only", False))
+        p_vram = _safe_int(rec.get("peak_vram_mib"))
+        if verdict_u in ("KEPT", "VALLEY_STAGED") and not is_cpu and (p_vram is None or p_vram <= 0):
+            ledger_warnings.append(
+                f"Entry {idx} ({rec.get('slice_id')}): peak_vram_mib={rec.get('peak_vram_mib')!r} unmeasured"
+            )
         expected_prev = str(rec.get("entry_hash", ""))
 
     if len(entries) < int(min_entries):
@@ -410,6 +440,7 @@ def verify_ledger(
         "entry_count": len(entries),
         "head_hash": head_hash,
         "issues": issues,
+        "warnings": ledger_warnings,
         "unresolved_valleys": unresolved_valleys,
     }
 

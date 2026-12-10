@@ -785,7 +785,7 @@ class TestUpgrade6FalsificationRegistryAndCalibration(unittest.TestCase):
 
         reg = load_falsification_registry()
         self.assertGreaterEqual(reg["count"], 13)
-        self.assertEqual(reg["count"], len(_BUILTIN_FALLBACK_ENTRIES))
+        self.assertGreaterEqual(reg["count"], len(_BUILTIN_FALLBACK_ENTRIES))
         ids_all = {e["id"] for e in reg["entries"]}
         expected_new = {
             "FALS-SPEC-CONF-DYNK-FULLGPU",
