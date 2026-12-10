@@ -535,6 +535,32 @@ class TestTurnkeyCmdAndRun(unittest.TestCase):
         )
         self.assertEqual(rc_direct, 17)
 
+        # 6. PID-1 Docker path flushes stdout/stderr and replaces process via os.execvpe
+        class _ExecSentinel(BaseException):
+            pass
+
+        exec_calls: list[tuple[str, list[str], dict[str, str]]] = []
+
+        def _fake_execvpe(file: str, argv: list[str], env: dict[str, str]) -> None:
+            exec_calls.append((file, list(argv), dict(env)))
+            raise _ExecSentinel()
+
+        with (
+            mock.patch("rooflab.turnkey.os.getpid", return_value=1),
+            mock.patch("rooflab.turnkey.os.execvpe", side_effect=_fake_execvpe),
+            mock.patch.object(sys.stdout, "flush", wraps=sys.stdout.flush) as mock_out_flush,
+            mock.patch.object(sys.stderr, "flush", wraps=sys.stderr.flush) as mock_err_flush,
+        ):
+            with self.assertRaises(_ExecSentinel):
+                execute_turnkey_plan(plan, exec_cmd=True, base_env={"ORION_TEST": "1"})
+
+        self.assertGreaterEqual(mock_out_flush.call_count, 1)
+        self.assertGreaterEqual(mock_err_flush.call_count, 1)
+        self.assertEqual(len(exec_calls), 1)
+        self.assertEqual(exec_calls[0][0], str(fake_bin))
+        self.assertEqual(exec_calls[0][1][0], str(fake_bin))
+        self.assertEqual(exec_calls[0][2].get("ORION_TEST"), "1")
+
     def test_cli_cmd_json_and_zero_numpy_isolation(self) -> None:
         model_path = _write_synthetic_gguf(
             self.tmp_dir / "zero-numpy-ple-mtp.gguf",
