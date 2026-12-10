@@ -2503,20 +2503,47 @@ def cmd_turnkey(args: argparse.Namespace) -> int:
     from .turnkey import (
         build_turnkey_plan,
         execute_turnkey_plan,
+        list_turnkey_recipes,
+        load_turnkey_ini_config,
         render_turnkey_plan,
+        render_turnkey_recipes,
         turnkey_plan_to_json,
     )
 
+    if getattr(args, "list_recipes", False):
+        recipes = list_turnkey_recipes()
+        if getattr(args, "json", False):
+            print(json.dumps({"count": len(recipes), "recipes": recipes}, indent=2, allow_nan=False))
+        else:
+            print(render_turnkey_recipes(recipes, version=__version__))
+        return 0
+
+    model_arg = getattr(args, "model", None)
+    cfg_arg = getattr(args, "config_path", None)
+    sec_arg = getattr(args, "config_section", None)
+    if not model_arg and cfg_arg:
+        _, ini_vals = load_turnkey_ini_config(cfg_arg, section=sec_arg)
+        model_arg = ini_vals.get("model")
+    if not model_arg:
+        raise ValueError("Missing model path. Pass a local .gguf path, --config with model=, or --list-recipes.")
+
     is_run = getattr(args, "cmd", "") == "run"
     will_exec = bool(getattr(args, "exec_cmd", False)) and not bool(getattr(args, "dry_run", False))
+    kv_arg = getattr(args, "kv_dtype", None)
     plan = build_turnkey_plan(
-        args.model,
+        model_arg,
         bin_path=getattr(args, "bin_path", None),
         ctx=getattr(args, "ctx", None),
         port=int(getattr(args, "port", 8080)),
         host=str(getattr(args, "host", "127.0.0.1")),
         profile=str(getattr(args, "profile", "auto")),
-        kv_dtype=str(getattr(args, "kv_dtype", "q8_0")),
+        kv_dtype=str(kv_arg or "q8_0"),
+        kv_dtype_explicit=kv_arg is not None,
+        recipe=getattr(args, "recipe", None),
+        config_path=cfg_arg,
+        config_section=sec_arg,
+        draft_path=getattr(args, "draft_path", None),
+        ple_path=getattr(args, "ple_path", None),
     )
     if getattr(args, "json", False):
         print(turnkey_plan_to_json(plan))
@@ -3533,13 +3560,19 @@ def build_parser() -> argparse.ArgumentParser:
     prep.set_defaults(func=cmd_report)
 
     def _add_turnkey_args(tp: argparse.ArgumentParser) -> None:
-        tp.add_argument("model", help="Path to local .gguf model file")
+        tp.add_argument("model", nargs="?", default=None, help="Path to local .gguf model file (optional with --list-recipes or --config)")
         tp.add_argument("--bin", dest="bin_path", default=None, help="Path to llama-server binary (default: auto-detect)")
-        tp.add_argument("--ctx", type=int, default=None, help="Override context window length (default: auto VRAM-safe)")
+        tp.add_argument("--recipe", default=None, help="Apply a built-in verified model/VRAM recipe (see --list-recipes)")
+        tp.add_argument("--list-recipes", action="store_true", default=False, help="List all built-in model/VRAM recipes and exit")
+        tp.add_argument("--config", dest="config_path", default=None, help="Load launch settings from a llama-server .ini recipe file")
+        tp.add_argument("--section", dest="config_section", default=None, help="Section name inside --config .ini file (default: first section)")
+        tp.add_argument("--draft", dest="draft_path", default=None, help="Optional lossless speculative drafter GGUF (-md)")
+        tp.add_argument("--ple", dest="ple_path", default=None, help="Optional Q8_0/BF16 per-layer embedding/engram table shard (--ple)")
+        tp.add_argument("--ctx", type=int, default=None, help="Override context window length (default: recipe or auto VRAM-safe)")
         tp.add_argument("--host", default="127.0.0.1", help="Bind host for llama-server (default: 127.0.0.1)")
         tp.add_argument("--port", type=int, default=8080, help="Bind port for llama-server (default: 8080)")
         tp.add_argument("--profile", default="auto", help="Hardware profile or silicon JSON (default: auto)")
-        tp.add_argument("--kv-dtype", choices=["q8_0", "f16", "q4_0"], default="q8_0", help="KV cache dtype (default: q8_0)")
+        tp.add_argument("--kv-dtype", choices=["q8_0", "f16", "q4_0"], default=None, help="KV cache dtype (default: recipe or q8_0)")
         tp.add_argument("--dry-run", action="store_true", default=False, help="Print command and rationale only without executing")
         tp.add_argument("--exec", dest="exec_cmd", action="store_true", default=False, help="Execute llama-server via subprocess after checking --bin")
         tp.add_argument("--json", action="store_true", default=False, help="Print strict finite JSON launch plan to stdout")

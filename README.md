@@ -65,14 +65,27 @@ Example terminal output (`rooflab live --demo --once --no-color`):
 ╰──────────────────────────────────────────────────────────────────────╯
 ```
 
-### 2. Optional `llama.cpp` CUDA kernel stack (Linux `sm_80` to `sm_120`)
+### 2. Optional `llama.cpp` CUDA kernel stack (Docker or Linux binary, `sm_80` to `sm_120`)
 
-On top of the engine-agnostic CLI, `rooflab` ships verified 0-spill CUDA kernels for RTX 3000/4000/5000, L4, A100, and H100 as a prebuilt Linux binary or a 4-command source build. Same native GGUFs, no re-quantizing, 0% quality loss.
+On top of the engine-agnostic CLI, `rooflab` ships verified 0-spill CUDA kernels for RTX 3000/4000/5000, L4, A100, and H100 as a **1-command Docker image**, a prebuilt Linux tarball, or a 4-command source build. Same standard `.gguf` files, no proprietary format conversion, `0%` quality loss.
+
+**Option A -- 1-Command Docker (GHCR, zero compiling):**
+
+```bash
+docker run --rm --gpus all -p 8080:8080 --ulimit memlock=-1 \
+  -v "$PWD/models:/models:ro" -v rooflab-cache:/cache \
+  ghcr.io/scientist42-lab/rooflab-llamacpp:cuda \
+  /models/gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf
+```
+
+*(See [docs/DOCKER.md](docs/DOCKER.md) for recipes, `--ple` engram overrides, multi-GPU pinning, and Docker Compose.)*
+
+**Option B -- Prebuilt Linux Binary Tarball:**
 
 ```bash
 curl -fsSL -O https://github.com/scientist42-lab/rooflab/releases/download/v0.6.2/rooflab-llamacpp-v0.6.2-linux-x86_64-cuda-sm80-120.tar.gz
 tar -xzf rooflab-llamacpp-v0.6.2-linux-x86_64-cuda-sm80-120.tar.gz && cd rooflab-llamacpp-v0.6.2-linux-x86_64-cuda-sm80-120
-rooflab run /path/to/model.gguf --bin ./llama-server --exec
+rooflab run --recipe gemma4-26b-24gb /path/to/model.gguf --bin ./llama-server --exec
 ```
 
 Build from source instead:
@@ -83,7 +96,7 @@ bash scripts/apply_patches.sh ./llama.cpp
 bash scripts/build_cuda.sh ./llama.cpp
 ```
 
-See [docs/RTX3090_PRESETS.md](docs/RTX3090_PRESETS.md) for per-model presets and [docs/ROLLBACK_AND_RELEASE_RUNBOOK.md](docs/ROLLBACK_AND_RELEASE_RUNBOOK.md) for runtime kill-switches and rollback.
+See [docs/models/README.md](docs/models/README.md) (`16 / 24 / 32 / 128 GB` model recipes & `configs/models/`), [docs/RTX3090_PRESETS.md](docs/RTX3090_PRESETS.md), and [docs/ROLLBACK_AND_RELEASE_RUNBOOK.md](docs/ROLLBACK_AND_RELEASE_RUNBOOK.md) for runtime kill-switches and rollback.
 
 ---
 
@@ -131,6 +144,8 @@ Across 4 NVIDIA GPUs (plain `Gemma-4-26B` `UD-Q4_K_XL`): RTX 5090 `269 -> 454 to
 
 ## Documentation
 
+- [docs/DOCKER.md](docs/DOCKER.md) - 1-command GHCR CUDA container (`ghcr.io/scientist42-lab/rooflab-llamacpp:cuda`), Compose, and local SHA-256 build
+- [docs/models/README.md](docs/models/README.md) - Per-model recipes (`16 / 24 / 32 / 128 GB`) and `.ini` configs (`configs/models/`) for `Qwen4-35B`, `Gemma-4-26B`, `Qwen3.6-35B`, `Qwen3.8-27B`, `Inkling-2-Mini`, `LFM2.5-24B`, and `Chandra-OCR-2`
 - [STRIX_HALO_AUDIT_REPORT.md](STRIX_HALO_AUDIT_REPORT.md) - AMD Strix Halo (`gfx1151`, 128 GiB UMA) Layer-0 telemetry, Vulkan vs ROCm audit, and Phase 0-7B verified benchmarks
 - [docs/BENCHMARKS.md](docs/BENCHMARKS.md) - Full 9-model, 4-GPU, 11-GPU atlas, `vLLM` comparison, parity proofs, and methodology
 - [docs/CLI_REFERENCE.md](docs/CLI_REFERENCE.md) - Full CLI reference (`cmd`, `run`, `fit`, `doctor`, `probe`, `live`, `xray`, `stats ab`, `bench-api`)

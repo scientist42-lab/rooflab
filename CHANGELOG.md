@@ -6,15 +6,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
-## [0.6.3] - 2026-12-09
+## [0.6.3] - 2026-12-10
 
 ### Added
+- **1-Command Turnkey CUDA Docker Image (`docker/Dockerfile.cuda`, `docker/entrypoint.sh`, `docker/compose.yaml`, `.github/workflows/docker-cuda.yml`, `docs/DOCKER.md`):**
+  - Packages the SHA-256-verified portable `0`-spill `llama.cpp` CUDA binary bundle (`sm_80..120`, bundled CUDA `12.8.93` runtime + cuBLAS, `$ORIGIN` RPATH) alongside the zero-dependency `rooflab` CLI and built-in `/etc/rooflab/configs` on minimal Ubuntu `24.04` (`1.11 GB` compressed).
+  - Supports 1-command GGUF auto-launch (`docker run ... /models/model.gguf`), recipe/config serving, direct `llama-server`/`llama-bench`/`rooflab` execution, automatic `ORION_DISABLE_R2_SM86=1` guard on `sm_86`, and automated GHCR publishing (`ghcr.io/scientist42-lab/rooflab-llamacpp:cuda`).
+- **Per-Model Recipes, `.ini` Configs & `rooflab cmd/run` Upgrades (`rooflab/data/model_recipes.json`, `configs/models/*.ini`, `docs/models/`):**
+  - Added 18 verified recipes across `16 / 24 / 32 / 128 GB` memory tiers (`NVIDIA CUDA` + `AMD Strix Halo UMA`) and sober per-model guides for `Qwen4-35B-A3B`, `Gemma-4-26B-A4B`, `Qwen3.6-35B-A3B`, `Qwen3.8-27B`, `Inkling-2-Mini`, `LFM2.5-24B-A2B`, and `Chandra-OCR-2`.
+  - Extended `rooflab cmd` and `rooflab run` with `--recipe`, `--list-recipes`, `--config`, `--section`, `--draft`, `--ple` (higher-precision `Q8_0`/`BF16` engram table override at `0` extra GPU VRAM), and automatic `--no-mmap` on AMD Strix Halo UMA.
+- **`v0.7.0` Qwen4-35B Gate & PLE Precision Audit (`docs/QWEN4_V070_GATE.md`, `scripts/bench_qwen4_v070_gate.py`):**
+  - Added pure-stdlib counterbalanced `N=6 AB/BA` Stock-vs-Candidate + `--ple` precision (`IQ4_NL` vs `Q8_0` vs `BF16`) benchmark gate script with NVML energy, `VmSwap == 0 kB`, and `majflt` tracking.
 - **PyPI Packaging & Trusted Publishing (`.github/workflows/publish-pypi.yml`):**
   - Added automated GitHub Actions OIDC Trusted Publishing workflow (`python -m build`, `twine check --strict`, zero-dependency isolated wheel smoke test, `pypa/gh-action-pypi-publish`) so `pip install rooflab` installs cleanly on Python 3.10+ with zero third-party dependencies.
 - **AMD Strix Halo (`gfx1151`) Zero-Sudo Silicon Telemetry & Phases 0-7B Audit (`rooflab/amd_gpu_metrics.py`, `rooflab/csrc/orion_hw_probe.cu`, `STRIX_HALO_AUDIT_REPORT.md`):**
   - Added native zero-sudo AMD SMU `gpu_metrics_v3_0` + 48-bit `amd_df` DRAM bandwidth telemetry, full HIP probe support, and audited 7 Vulkan/ROCm/spec patches + `Q4_0` Gemma draft across Phases 0-7B (`237.5 GB/s` DRAM Stream-NT, `3.04x` `32 MiB` MALL cliff, Qwen3.6 Cold `81.8 -> 104.4 t/s`, Gemma-4 LABD Edit `140.3 -> 196.2 t/s`).
 
 ### Fixed
+- **Pure-Stdlib CI Parity (`tests/test_arc_upgrades.py`, `rooflab/falsification_ledger.py`):**
+  - Converted `tests/test_arc_upgrades.py` from `pytest` to pure stdlib `unittest` and synced the 3 cross-hardware Arc/Orion falsification entries into `_BUILTIN_FALLBACK_ENTRIES` (`16/16` parity with `known_falsifications.json`).
 - **Audit-3 `doctor`, `discover`, and `xray` Hardening (`tests/test_audit3_roof_and_doctor_fixes.py`):**
   - Idle NVIDIA P8 states return `UNKNOWN` / `PROBE_REQUIRED` instead of vacuous `PASS` or false `NO-GO`, multi-GPU discovery selects the target/highest-VRAM GPU, Field 82 unavailability distinguishes Ampere+/GDDR6X/HBM vs Pascal, `xray --model` preserves exact GGUF `lm_head` / `tied_embeddings` / `n_ssm_layers` / `loop_count`, and macOS CI timing tests are hardened against runner jitter.
 

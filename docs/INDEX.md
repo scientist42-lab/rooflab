@@ -8,10 +8,12 @@ Role-based navigation across all **rooflab** guides, architecture decision recor
 
 ### 1. New Users (2-Minute Quickstart)
 1. [README.md](../README.md) -- Quickstart, core benchmark table, and honest caveats.
-2. [BENCHMARKS.md](BENCHMARKS.md) -- Full 9-model, 4-GPU, 11-GPU atlas, `vLLM` comparison, parity proofs, and methodology.
-3. [HOW_IT_WORKS.md](HOW_IT_WORKS.md) -- 2-minute overview of the Logistics + Timing + Workbench physics engine.
-4. [CLI_REFERENCE.md](CLI_REFERENCE.md) -- Complete CLI subcommand and flag reference (`cmd`, `run`, `fit`, `doctor`, `discover`, `probe`, `autopilot`, `bench-api`, `ocr-bench`, `live`, `explain`, `xray`, `compare`, `card`, `stats`, `ledger`).
-5. [PYTHON_API.md](PYTHON_API.md) -- Verified public Python API reference for all `60` exports in `rooflab/__init__.py` with runnable stdlib examples.
+2. [DOCKER.md](DOCKER.md) -- 1-command GHCR CUDA container (`ghcr.io/scientist42-lab/rooflab-llamacpp:cuda`), Compose, and local SHA-256 build.
+3. [models/README.md](models/README.md) -- Per-model launch recipes across `16 / 24 / 32 / 128 GB` (`Qwen4-35B`, `Gemma-4-26B`, `Qwen3.6-35B`, `Qwen3.8-27B`, `Inkling-2-Mini`, `LFM2.5-24B`, `Chandra-OCR-2`).
+4. [BENCHMARKS.md](BENCHMARKS.md) -- Full 9-model, 4-GPU, 11-GPU atlas, `vLLM` comparison, parity proofs, and methodology.
+5. [HOW_IT_WORKS.md](HOW_IT_WORKS.md) -- 2-minute overview of the Logistics + Timing + Workbench physics engine.
+6. [CLI_REFERENCE.md](CLI_REFERENCE.md) -- Complete CLI subcommand and flag reference (`cmd`, `run`, `fit`, `doctor`, `discover`, `probe`, `autopilot`, `bench-api`, `ocr-bench`, `live`, `explain`, `xray`, `compare`, `card`, `stats`, `ledger`).
+7. [PYTHON_API.md](PYTHON_API.md) -- Verified public Python API reference for all `60` exports in `rooflab/__init__.py` with runnable stdlib examples.
 
 ### 2. Hardware Operators (RTX 3090 / 4090 / 5090, Strix Halo, Apple Metal, Laptops)
 1. [RTX3090_PRESETS.md](RTX3090_PRESETS.md) -- Copy-pasteable `llama-server` commands for RTX 3090 (`Gemma-4-26B F16/Q8_0/128K`, `Qwen3.8-35B/27B MTP`, `Gemma-4-E2B/E4B`, `Chandra-OCR-2`, `Inkling-2-Mini`) + P0/TDP hygiene + runtime kill-switches.
@@ -52,6 +54,8 @@ Role-based navigation across all **rooflab** guides, architecture decision recor
 | Document | Category | Summary |
 | :--- | :--- | :--- |
 | [INDEX.md](INDEX.md) | Hub | Role-based documentation map (this file) |
+| [DOCKER.md](DOCKER.md) | Quickstart | 1-command GHCR CUDA container (`sm_80..120`) and Compose setup |
+| [models/README.md](models/README.md) | Recipes | Per-model launch guides (`16 / 24 / 32 / 128 GB`) and `.ini` configs |
 | [BENCHMARKS.md](BENCHMARKS.md) | Benchmarks | Full 9-model, 4-GPU, 11-GPU atlas, `vLLM` comparison, and parity proofs |
 | [../STRIX_HALO_AUDIT_REPORT.md](../STRIX_HALO_AUDIT_REPORT.md) | Benchmark / Audit | AMD Strix Halo (`gfx1151`, 128 GiB UMA) Layer-0 telemetry, Vulkan vs ROCm, and Phase 0-6 verified benchmarks |
 | [PYTHON_API.md](PYTHON_API.md) | Reference | Verified signatures, invariants, and runnable examples for all `60` `rooflab` exports |

@@ -589,6 +589,93 @@ class TestTurnkeyCmdAndRun(unittest.TestCase):
         self.assertTrue(parsed_json["features"]["has_lazy_ple"])
         self.assertTrue(parsed_json["features"]["has_1l_mtp"])
 
+    def test_recipes_config_ple_and_draft_flags(self) -> None:
+        from rooflab.turnkey import get_turnkey_recipe, list_turnkey_recipes, load_turnkey_ini_config
+
+        recipes = list_turnkey_recipes()
+        self.assertGreaterEqual(len(recipes), 15)
+        ids = {r["id"] for r in recipes}
+        self.assertTrue({"qwen4-35b-24gb", "gemma4-26b-24gb-mtp", "qwen36-35b-128gb-uma", "qwen38-27b-24gb"}.issubset(ids))
+        for rec in recipes:
+            cfg_p = REPO_ROOT / str(rec["config_file"])
+            doc_p = REPO_ROOT / str(rec["doc_path"])
+            self.assertTrue(cfg_p.is_file(), f"Missing config_file for {rec['id']}: {cfg_p}")
+            self.assertTrue(doc_p.is_file(), f"Missing doc_path for {rec['id']}: {doc_p}")
+            sec, cfg_dict = load_turnkey_ini_config(cfg_p, section=str(rec["config_section"]))
+            self.assertEqual(sec, rec["config_section"])
+            self.assertIn("model", cfg_dict)
+
+        q4_rec = get_turnkey_recipe("qwen4-35b-24gb")
+        self.assertEqual(q4_rec["spec_draft_n_max"], 1)
+
+        # CLI --list-recipes works with zero model argument
+        buf_list = io.StringIO()
+        with redirect_stdout(buf_list):
+            rc_list = main(["run", "--list-recipes", "--json"])
+        self.assertEqual(rc_list, 0)
+        listed = json.loads(buf_list.getvalue())
+        self.assertEqual(listed["count"], len(recipes))
+
+        # Recipe + --ple + --draft + explicit --ctx override
+        q4_model = _write_synthetic_gguf(
+            self.tmp_dir / "qwen4-test.gguf",
+            arch="qwen4exp",
+            name="Qwen4-35B-A3B-Test",
+            n_layers=40,
+            n_exp=256,
+            k_act=8,
+            tensor_bytes_mib=18000.0,
+            include_ple=True,
+            ple_mib=10240.0,
+        )
+        ple_file = self.tmp_dir / "engram-Q8_0.gguf_file"
+        ple_file.write_bytes(b"PLE")
+        draft_file = self.tmp_dir / "drafter.gguf"
+        draft_file.write_bytes(b"DFT")
+
+        plan_q4 = build_turnkey_plan(
+            q4_model,
+            profile="rtx3090",
+            recipe="qwen4-35b-24gb",
+            ple_path=str(ple_file),
+            ctx=32768,
+        )
+        self.assertEqual(plan_q4.recipe_id, "qwen4-35b-24gb")
+        self.assertEqual(plan_q4.ctx_selected, 32768)
+        self.assertIn("--lazy-mode auto", plan_q4.shell_command)
+        self.assertIn("--ple", plan_q4.argv)
+        self.assertIn("--spec-type", plan_q4.argv)
+        self.assertEqual(plan_q4.argv[plan_q4.argv.index("--spec-draft-n-max") + 1], "1")
+        self.assertEqual(plan_q4.env_vars.get("ORION_DISABLE_R2_SM86"), "1")
+
+        # Strix Halo UMA recipe must emit --no-mmap and --draft
+        plan_uma = build_turnkey_plan(
+            q4_model,
+            profile="strix-halo",
+            recipe="gemma4-26b-128gb-uma",
+            draft_path=str(draft_file),
+        )
+        self.assertIn("--no-mmap", plan_uma.argv)
+        self.assertIn("-md", plan_uma.argv)
+        self.assertIn("-ngld", plan_uma.argv)
+
+        # --config .ini file loading with explicit section
+        ini_path = self.tmp_dir / "custom.ini"
+        ini_path.write_text(
+            "version = 1\n[*]\ncache-type-k = f16\nubatch-size = 512\n\n"
+            f"[test-sec]\nmodel = {q4_model}\nctx-size = 12288\nparallel = 4\n",
+            encoding="utf-8",
+        )
+        buf_cfg = io.StringIO()
+        with redirect_stdout(buf_cfg):
+            rc_cfg = main(["cmd", "--config", str(ini_path), "--section", "test-sec", "--profile", "rtx4090", "--json"])
+        self.assertEqual(rc_cfg, 0)
+        cfg_plan = json.loads(buf_cfg.getvalue())
+        self.assertEqual(cfg_plan["ctx_selected"], 12288)
+        self.assertEqual(cfg_plan["kv_dtype"], "f16")
+        self.assertIn("--parallel", cfg_plan["argv"])
+        self.assertEqual(cfg_plan["config_source"], "custom.ini[test-sec]")
+
 
 if __name__ == "__main__":
     unittest.main()

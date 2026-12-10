@@ -1,0 +1,34 @@
+services:
+  rooflab-server:
+    image: ghcr.io/scientist42-lab/rooflab-llamacpp:cuda
+    container_name: rooflab-llamacpp
+    restart: unless-stopped
+    ports:
+      - "${ROOFLAB_PORT:-8080}:8080"
+    environment:
+      CUDA_DEVICE_ORDER: PCI_BUS_ID
+      NVIDIA_VISIBLE_DEVICES: "${NVIDIA_VISIBLE_DEVICES:-all}"
+    volumes:
+      - "${MODELS_DIR:-./models}:/models:ro"
+      - rooflab-cache:/cache
+    # Default: turnkey auto-launch for a mounted GGUF (reads header in <0.1s,
+    # auto-applies Lazy-PLE, 1L-MTP, Q8_0 KV, FlashAttention, and sm_86 guards).
+    # Override MODEL_FILE in your shell or .env, or swap to:
+    #   command: ["llama-server", "--models-preset", "/etc/rooflab/configs/rtx-3090/models.ini.template", "--host", "0.0.0.0", "--port", "8080"]
+    command:
+      - "serve"
+      - "/models/${MODEL_FILE:-gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf}"
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+volumes:
+  rooflab-cache:

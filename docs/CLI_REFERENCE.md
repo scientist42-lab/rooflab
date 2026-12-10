@@ -13,16 +13,22 @@ Reads any local GGUF v2/v3 header in `< 0.1s` (`0 MiB` VRAM, pure stdlib `struct
 
 ```bash
 rooflab cmd /path/to/model.gguf
-rooflab run /path/to/model.gguf --ctx 16384 --port 8080 --dry-run
-rooflab run /path/to/model.gguf --bin ./llama-server --exec
+rooflab run --list-recipes
+rooflab run --recipe qwen4-35b-24gb /path/to/model.gguf --ple /path/to/engram-Q8_0.gguf_file --dry-run
+rooflab run --config configs/models/gemma-4-26b-a4b.ini --section gemma4-26b-24gb-mtp /path/to/model.gguf --draft /path/to/drafter.gguf --bin ./llama-server --exec
 ```
 
-- `model`: Path to local `.gguf` file (auto-discovers multi-shard `-00001-of-0000N.gguf` siblings).
+- `model`: Path to local `.gguf` file (auto-discovers multi-shard `-00001-of-0000N.gguf` siblings; optional with `--list-recipes` or `--config` carrying `model = ...`).
+- `--recipe ID`: Apply a built-in verified model/VRAM recipe across `16 / 24 / 32 / 128 GB` (`qwen4-35b-24gb`, `gemma4-26b-24gb-mtp`, `qwen36-35b-128gb-uma`, etc.).
+- `--list-recipes`: Print all built-in recipes (text table or `--json`) and exit.
+- `--config PATH`, `--section NAME`: Load launch settings from a standard `llama-server` `.ini` config file (`configs/models/*.ini`).
+- `--draft PATH`: Attach an optional lossless external speculative drafter GGUF (`-md`, `-ngld 99`).
+- `--ple PATH`: Attach an optional higher-precision `Q8_0` or `BF16` per-layer embedding/engram shard (`--ple`) in host RAM (`0` extra GPU VRAM).
 - `--bin PATH`: Path to `llama-server` binary (checked before execution when `--exec` is set).
-- `--ctx N`: Override context window length (default: auto-selected within VRAM and native context limits).
+- `--ctx N`: Override context window length (default: recipe or auto-selected within VRAM and native context limits).
 - `--host HOST`, `--port PORT`: Server bind host and port (defaults: `127.0.0.1`, `8080`).
 - `--profile PROFILE`: Target hardware profile (`auto`, `rtx3090`, `rtx4090`, `rtx5090`, `sm_90`, `p52`, `strix-halo`, `apple`, `cpu`, or silicon JSON path; default: `auto`).
-- `--kv-dtype {q8_0,f16,q4_0}`: KV cache dtype (default: `q8_0`).
+- `--kv-dtype {q8_0,f16,q4_0}`: KV cache dtype (default: recipe or `q8_0`).
 - `--dry-run`: Print command and rationale without executing (safe default on both `cmd` and `run`).
 - `--exec`: Execute `llama-server` via `subprocess` after verifying `--bin` exists.
 - `--json`: Print strict finite JSON launch plan (`allow_nan=False`).

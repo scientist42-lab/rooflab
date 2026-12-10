@@ -1,0 +1,85 @@
+# syntax=docker/dockerfile:1.7
+# Turnkey 0-spill CUDA llama.cpp + rooflab CLI container (NVIDIA sm_80..sm_120).
+# Uses the prebuilt portable Linux binary bundle (bundled CUDA 12.8.93 runtime + cuBLAS,
+# $ORIGIN RPATH, x86-64-v3, LLAMA_OPENSSL=OFF) on minimal Ubuntu 24.04 so no CUDA Toolkit
+# base image is required -- only an NVIDIA host driver supporting CUDA 12.8+.
+
+ARG BASE_IMAGE=ubuntu:24.04
+
+FROM ${BASE_IMAGE} AS fetcher
+
+ARG ROOFLAB_RELEASE_TAG=v0.6.2
+ARG ROOFLAB_TARBALL_URL=https://github.com/scientist42-lab/rooflab/releases/download/v0.6.2/rooflab-llamacpp-v0.6.2-linux-x86_64-cuda-sm80-120.tar.gz
+ARG ROOFLAB_TARBALL_SHA256=377582c4fc095fde62bdc6382592a3e8760242ffb96bb26380da7127c8cf9185
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates curl tar gzip \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /stage
+RUN curl -fsSL --retry 3 --retry-delay 2 "${ROOFLAB_TARBALL_URL}" -o /tmp/rooflab-llamacpp.tar.gz \
+    && echo "${ROOFLAB_TARBALL_SHA256}  /tmp/rooflab-llamacpp.tar.gz" | sha256sum -c - \
+    && mkdir -p /opt/rooflab/bin \
+    && tar -xzf /tmp/rooflab-llamacpp.tar.gz --strip-components=1 -C /opt/rooflab/bin \
+    && rm -f /tmp/rooflab-llamacpp.tar.gz \
+    && chmod 0755 /opt/rooflab/bin/llama-server /opt/rooflab/bin/llama-cli /opt/rooflab/bin/llama-bench
+
+FROM ${BASE_IMAGE} AS runtime
+
+ARG ROOFLAB_RELEASE_TAG=v0.6.2
+ARG ROOFLAB_VERSION=0.6.3
+
+LABEL org.opencontainers.image.title="rooflab-llamacpp" \
+      org.opencontainers.image.description="Turnkey 0-spill CUDA llama.cpp (sm_80..sm_120) + zero-dep rooflab CLI for standard GGUFs" \
+      org.opencontainers.image.source="https://github.com/scientist42-lab/rooflab" \
+      org.opencontainers.image.url="https://github.com/scientist42-lab/rooflab" \
+      org.opencontainers.image.documentation="https://github.com/scientist42-lab/rooflab/blob/main/docs/DOCKER.md" \
+      org.opencontainers.image.licenses="MIT" \
+      org.opencontainers.image.version="${ROOFLAB_VERSION}" \
+      io.rooflab.llamacpp.release="${ROOFLAB_RELEASE_TAG}" \
+      io.rooflab.cuda.architectures="sm_80,sm_86,sm_89,sm_90,sm_120"
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    NVIDIA_VISIBLE_DEVICES=all \
+    NVIDIA_DRIVER_CAPABILITIES=compute,utility \
+    CUDA_DEVICE_ORDER=PCI_BUS_ID \
+    ROOFLAB_LLAMA_BIN=/opt/rooflab/bin/llama-server \
+    ROOFLAB_CONFIGS_DIR=/etc/rooflab/configs \
+    HOME=/tmp \
+    LLAMA_CACHE=/cache \
+    PATH="/opt/rooflab/bin:/usr/local/bin:${PATH}"
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates \
+      curl \
+      libgomp1 \
+      python3 \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /models /cache /etc/rooflab/configs /opt/rooflab/py \
+    && chmod 1777 /cache
+
+# Prebuilt portable CUDA binaries + bundled CUDA 12.8.93 runtime/cuBLAS ($ORIGIN RPATH)
+COPY --from=fetcher /opt/rooflab/bin /opt/rooflab/bin
+
+# Zero-dependency rooflab Python package + turnkey recipes (no pip/setuptools in runtime image)
+COPY rooflab /opt/rooflab/py/rooflab
+COPY configs /etc/rooflab/configs
+COPY docker/entrypoint.sh /usr/local/bin/rooflab-entrypoint
+
+RUN chmod 0755 /usr/local/bin/rooflab-entrypoint \
+    && printf '#!/usr/bin/env python3\nimport sys\nsys.path.insert(0, "/opt/rooflab/py")\nfrom rooflab.cli import main\nraise SystemExit(main())\n' \
+       > /usr/local/bin/rooflab \
+    && chmod 0755 /usr/local/bin/rooflab \
+    && python3 -c 'import sys; sys.path.insert(0, "/opt/rooflab/py"); import rooflab; print("rooflab", rooflab.__version__)' \
+    && test -x /opt/rooflab/bin/llama-server \
+    && test -x /opt/rooflab/bin/llama-bench \
+    && test -x /opt/rooflab/bin/llama-cli
+
+EXPOSE 8080
+
+HEALTHCHECK --interval=15s --timeout=5s --start-period=30s --retries=5 \
+  CMD curl -fsS http://127.0.0.1:8080/health >/dev/null || exit 1
+
+WORKDIR /models
+ENTRYPOINT ["/usr/local/bin/rooflab-entrypoint"]
+CMD ["--help"]

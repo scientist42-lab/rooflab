@@ -50,10 +50,16 @@ __all__ = [
     "TurnkeyWarning",
     "build_turnkey_plan",
     "execute_turnkey_plan",
+    "get_turnkey_recipe",
     "inspect_gguf_turnkey",
+    "list_turnkey_recipes",
+    "load_turnkey_ini_config",
     "render_turnkey_plan",
+    "render_turnkey_recipes",
     "turnkey_plan_to_json",
 ]
+
+_DEFAULT_RECIPES_PATH = Path(__file__).resolve().parent / "data" / "model_recipes.json"
 
 _EXTRA_DATACENTER_PROFILES: dict[str, dict[str, Any]] = {
     "a100": {
@@ -203,9 +209,123 @@ class TurnkeyPlan:
     multiline_command: str
     rationales: list[TurnkeyFlagRationale] = field(default_factory=list)
     warnings: list[TurnkeyWarning] = field(default_factory=list)
+    recipe_id: str | None = None
+    config_source: str | None = None
+    draft_path: str | None = None
+    ple_path: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+def list_turnkey_recipes(path: str | Path | None = None) -> list[dict[str, Any]]:
+    """Return built-in verified model launch recipes from package data."""
+    target = Path(path) if path is not None else _DEFAULT_RECIPES_PATH
+    if not target.is_file():
+        return []
+    raw = json.loads(target.read_text(encoding="utf-8"))
+    recipes = raw.get("recipes") if isinstance(raw, dict) else raw
+    if not isinstance(recipes, list):
+        return []
+    return [dict(r) for r in recipes if isinstance(r, dict) and r.get("id")]
+
+
+def get_turnkey_recipe(recipe_id: str, path: str | Path | None = None) -> dict[str, Any]:
+    """Look up a single built-in recipe by ID (case-insensitive)."""
+    needle = str(recipe_id or "").strip().lower()
+    if not needle:
+        raise ValueError("Recipe ID must not be empty")
+    recipes = list_turnkey_recipes(path)
+    for rec in recipes:
+        if str(rec.get("id") or "").strip().lower() == needle:
+            return rec
+    avail = ", ".join(str(r.get("id")) for r in recipes)
+    raise KeyError(f"Unknown recipe {recipe_id!r}. Available recipes: {avail}")
+
+
+def load_turnkey_ini_config(
+    config_path: str | Path,
+    *,
+    section: str | None = None,
+) -> tuple[str, dict[str, str]]:
+    """Parse a llama-server models.ini / recipe .ini file (pure stdlib, supports [*] defaults)."""
+    p = Path(config_path)
+    if not p.is_file():
+        raise FileNotFoundError(f"Config file not found: {p}")
+
+    defaults: dict[str, str] = {}
+    sections: dict[str, dict[str, str]] = {}
+    cur_sec: str | None = None
+
+    for raw_line in p.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or line.startswith(";"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            cur_sec = line[1:-1].strip()
+            if cur_sec != "*" and cur_sec not in sections:
+                sections[cur_sec] = {}
+            continue
+        if "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        key = k.strip().lower()
+        val = v.strip()
+        if cur_sec is None:
+            if key != "version":
+                defaults[key] = val
+        elif cur_sec == "*":
+            defaults[key] = val
+        else:
+            sections[cur_sec][key] = val
+
+    if not sections:
+        return "*", dict(defaults)
+
+    if section is not None and str(section).strip():
+        want = str(section).strip()
+        if want in sections:
+            merged = dict(defaults)
+            merged.update(sections[want])
+            return want, merged
+        low_map = {k.lower(): k for k in sections}
+        if want.lower() in low_map:
+            real = low_map[want.lower()]
+            merged = dict(defaults)
+            merged.update(sections[real])
+            return real, merged
+        avail = ", ".join(sections.keys())
+        raise KeyError(f"Section {want!r} not found in {p.name}. Available sections: {avail}")
+
+    first_sec = next(iter(sections.keys()))
+    merged = dict(defaults)
+    merged.update(sections[first_sec])
+    return first_sec, merged
+
+
+def render_turnkey_recipes(recipes: Sequence[Mapping[str, Any]], *, version: str = "") -> str:
+    """Render built-in model recipes as a concise ASCII table."""
+    ver_tag = f" (v{version})" if version else ""
+    lines = [
+        "=" * 78,
+        f"ROOFLAB VERIFIED MODEL RECIPES{ver_tag}",
+        "=" * 78,
+        f"{'RECIPE ID':<26} {'TIER':<6} {'BACKEND':<7} {'MODEL FAMILY':<18} {'QUANT / NOTES'}",
+        "-" * 78,
+    ]
+    for r in recipes:
+        rid = str(r.get("id") or "")
+        tier = f"{int(r.get('vram_tier_gb') or 0)}GB"
+        backend = str(r.get("backend") or "cuda")
+        fam = str(r.get("model_family") or "")
+        quant = str(r.get("recommended_quant") or "")
+        if len(quant) > 42:
+            quant = quant[:39] + "..."
+        lines.append(f"{rid:<26} {tier:<6} {backend:<7} {fam:<18} {quant}")
+    lines.append("-" * 78)
+    lines.append("Usage: rooflab run --recipe <RECIPE_ID> /path/to/model.gguf [--exec]")
+    lines.append("   or: rooflab cmd --config configs/models/<model>.ini --section <SECTION> /path/to/model.gguf")
+    return "\n".join(lines)
 
 
 def _assert_finite(obj: Any) -> None:
@@ -465,19 +585,83 @@ def build_turnkey_plan(
     host: str = "127.0.0.1",
     profile: str | Path | FitHardwareEnvelope = "auto",
     kv_dtype: str = "q8_0",
+    kv_dtype_explicit: bool = False,
+    recipe: str | None = None,
+    config_path: str | Path | None = None,
+    config_section: str | None = None,
+    draft_path: str | None = None,
+    ple_path: str | None = None,
     cmd_runner: Callable[..., Any] | None = None,
     which_fn: Callable[[str], str | None] | None = None,
     nvml_probe_fn: Callable[[int], Mapping[str, Any] | None] | None = None,
     system_name: str | None = None,
 ) -> TurnkeyPlan:
     """Inspect a GGUF header + target hardware and construct a turnkey launch plan."""
-    if ctx is not None and int(ctx) < 256:
-        raise ValueError(f"--ctx must be >= 256, got {ctx}")
+    recipe_cfg: dict[str, Any] = {}
+    recipe_id_used: str | None = None
+    if recipe is not None and str(recipe).strip():
+        recipe_cfg = get_turnkey_recipe(str(recipe).strip())
+        recipe_id_used = str(recipe_cfg["id"])
+
+    ini_cfg: dict[str, str] = {}
+    config_source: str | None = None
+    if config_path is not None and str(config_path).strip():
+        sec_name, ini_cfg = load_turnkey_ini_config(config_path, section=config_section)
+        config_source = f"{Path(config_path).name}[{sec_name}]"
+
+    # Merge optional recipe/config defaults (explicit CLI arguments always win)
+    eff_ctx = ctx
+    if eff_ctx is None:
+        if ini_cfg.get("ctx-size"):
+            eff_ctx = int(ini_cfg["ctx-size"])
+        elif recipe_cfg.get("ctx"):
+            eff_ctx = int(recipe_cfg["ctx"])
+
+    eff_kv = kv_dtype
+    if not kv_dtype_explicit:
+        if ini_cfg.get("cache-type-k"):
+            eff_kv = str(ini_cfg["cache-type-k"]).strip().lower()
+        elif recipe_cfg.get("kv_dtype"):
+            eff_kv = str(recipe_cfg["kv_dtype"]).strip().lower()
+
+    eff_draft = draft_path if (draft_path is not None and str(draft_path).strip()) else ini_cfg.get("model-draft")
+    eff_ple = ple_path if (ple_path is not None and str(ple_path).strip()) else ini_cfg.get("ple")
+    eff_ubatch = int(ini_cfg["ubatch-size"]) if ini_cfg.get("ubatch-size") else (
+        int(recipe_cfg["ubatch"]) if recipe_cfg.get("ubatch") else None
+    )
+    eff_batch = int(ini_cfg["batch-size"]) if ini_cfg.get("batch-size") else (
+        int(recipe_cfg["batch"]) if recipe_cfg.get("batch") else None
+    )
+    eff_no_mmap = (
+        str(ini_cfg.get("no-mmap", "")).strip().lower() in ("1", "true", "yes", "on")
+        or bool(recipe_cfg.get("no_mmap", False))
+    )
+    eff_parallel = int(ini_cfg["parallel"]) if ini_cfg.get("parallel") else None
+    eff_spec_type = ini_cfg.get("spec-type") or recipe_cfg.get("spec_type")
+    eff_spec_n_max = (
+        int(ini_cfg["spec-draft-n-max"])
+        if ini_cfg.get("spec-draft-n-max") is not None
+        else (int(recipe_cfg["spec_draft_n_max"]) if recipe_cfg.get("spec_draft_n_max") is not None else None)
+    )
+    eff_spec_n_min = (
+        int(ini_cfg["spec-draft-n-min"])
+        if ini_cfg.get("spec-draft-n-min") is not None
+        else (int(recipe_cfg["spec_draft_n_min"]) if recipe_cfg.get("spec_draft_n_min") is not None else None)
+    )
+    eff_spec_p_min = (
+        str(ini_cfg["spec-draft-p-min"])
+        if ini_cfg.get("spec-draft-p-min") is not None
+        else (str(recipe_cfg["spec_draft_p_min"]) if recipe_cfg.get("spec_draft_p_min") is not None else None)
+    )
+    eff_env_extra = dict(recipe_cfg.get("env_vars") or {})
+
+    if eff_ctx is not None and int(eff_ctx) < 256:
+        raise ValueError(f"--ctx must be >= 256, got {eff_ctx}")
     if int(port) < 1 or int(port) > 65535:
         raise ValueError(f"--port must be in 1..65535, got {port}")
-    kv_norm = str(kv_dtype or "q8_0").strip().lower()
+    kv_norm = str(eff_kv or "q8_0").strip().lower()
     if kv_norm not in ("q8_0", "f16", "q4_0"):
-        raise ValueError(f"Unsupported --kv-dtype {kv_dtype!r}; choose q8_0, f16, or q4_0")
+        raise ValueError(f"Unsupported --kv-dtype {eff_kv!r}; choose q8_0, f16, or q4_0")
 
     spec, features = inspect_gguf_turnkey(model_path)
     env, gpu_arch = _resolve_turnkey_hardware(
@@ -489,7 +673,7 @@ def build_turnkey_plan(
     )
     fit = evaluate_model_fit(spec, env, kv_dtype=kv_norm)
 
-    ctx_selected = int(ctx) if ctx is not None else _choose_auto_ctx(spec, fit)
+    ctx_selected = int(eff_ctx) if eff_ctx is not None else _choose_auto_ctx(spec, fit)
     kv_est_mib = round(float(spec.estimate_kv_mib(ctx_selected, kv_dtype=kv_norm)), 2)
 
     # With Lazy-PLE enabled, lookup-only per-layer embeddings stream on demand instead
@@ -583,7 +767,7 @@ def build_turnkey_plan(
             )
         )
 
-    if ctx is not None and spec.native_ctx > 0 and ctx_selected > spec.native_ctx:
+    if eff_ctx is not None and spec.native_ctx > 0 and ctx_selected > spec.native_ctx:
         warnings.append(
             TurnkeyWarning(
                 code="CTX_EXCEEDS_NATIVE",
@@ -607,6 +791,16 @@ def build_turnkey_plan(
                 kind="env",
             )
         )
+    for ek, ev in eff_env_extra.items():
+        if str(ek) not in env_vars:
+            env_vars[str(ek)] = str(ev)
+            rationales.append(
+                TurnkeyFlagRationale(
+                    flag=f"{ek}={ev}",
+                    rationale=f"Recipe {recipe_id_used or 'config'} environment setting.",
+                    kind="env",
+                )
+            )
 
     bin_display, bin_resolved, bin_found = _resolve_binary(bin_path, which_fn=which_fn)
     argv: list[str] = [bin_display]
@@ -679,6 +873,53 @@ def build_turnkey_plan(
             )
         )
 
+    if eff_ple:
+        argv.extend(["--ple", str(eff_ple)])
+        rationales.append(
+            TurnkeyFlagRationale(
+                flag=f"--ple {_quote_arg(str(eff_ple))}",
+                rationale="Overrides per-layer n-gram/engram table shard in host RAM (e.g. Q8_0 or BF16 PLE at 0 extra VRAM).",
+            )
+        )
+
+    if eff_no_mmap or env.topology == "uma_amd_apu":
+        argv.append("--no-mmap")
+        rationales.append(
+            TurnkeyFlagRationale(
+                flag="--no-mmap",
+                rationale="Disables mmap to prevent Linux UMA GTT page-fault / swap traps (mandatory on AMD Strix Halo).",
+            )
+        )
+
+    if eff_batch is not None:
+        argv.extend(["-b", str(eff_batch)])
+        rationales.append(
+            TurnkeyFlagRationale(
+                flag=f"-b {eff_batch}",
+                rationale=f"Recipe logical batch size ({eff_batch} tokens).",
+            )
+        )
+
+    if eff_ubatch is not None:
+        argv.extend(["-ub", str(eff_ubatch)])
+        rationales.append(
+            TurnkeyFlagRationale(
+                flag=f"-ub {eff_ubatch}",
+                rationale=f"Recipe physical ubatch size ({eff_ubatch}; avoids sm_86 ubatch=2048 MoE cliffs).",
+            )
+        )
+
+    if eff_draft:
+        argv.extend(["-md", str(eff_draft)])
+        if not is_cpu_only:
+            argv.extend(["-ngld", "99"])
+        rationales.append(
+            TurnkeyFlagRationale(
+                flag=f"-md {_quote_arg(str(eff_draft))}",
+                rationale="Attaches lossless external speculative drafter model (0% target quality loss).",
+            )
+        )
+
     if not is_cpu_only:
         argv.append("--backend-sampling")
         rationales.append(
@@ -688,12 +929,53 @@ def build_turnkey_plan(
             )
         )
 
-    if features.has_1l_mtp:
+    if eff_spec_type:
+        argv.extend(["--spec-type", str(eff_spec_type)])
+        rationales.append(
+            TurnkeyFlagRationale(
+                flag=f"--spec-type {eff_spec_type}",
+                rationale=f"Enables verified lossless speculative strategy ({recipe_id_used or config_source or 'config'}).",
+            )
+        )
+        if eff_spec_n_max is not None:
+            argv.extend(["--spec-draft-n-max", str(eff_spec_n_max)])
+            rationales.append(
+                TurnkeyFlagRationale(
+                    flag=f"--spec-draft-n-max {eff_spec_n_max}",
+                    rationale=f"Sets verified max draft steps K={eff_spec_n_max}.",
+                )
+            )
+        if eff_spec_n_min is not None:
+            argv.extend(["--spec-draft-n-min", str(eff_spec_n_min)])
+            rationales.append(
+                TurnkeyFlagRationale(
+                    flag=f"--spec-draft-n-min {eff_spec_n_min}",
+                    rationale=f"Sets minimum draft steps K_min={eff_spec_n_min}.",
+                )
+            )
+        if eff_spec_p_min is not None:
+            argv.extend(["--spec-draft-p-min", str(eff_spec_p_min)])
+            rationales.append(
+                TurnkeyFlagRationale(
+                    flag=f"--spec-draft-p-min {eff_spec_p_min}",
+                    rationale="Sets draft probability floor for speculative decoding.",
+                )
+            )
+    elif features.has_1l_mtp:
         argv.extend(["--spec-draft-n-max", "1"])
         rationales.append(
             TurnkeyFlagRationale(
                 flag="--spec-draft-n-max 1",
                 rationale=f"Detected 1L-MTP model ({features.mtp_reason}); enables lossless 1-step inline MTP drafting.",
+            )
+        )
+
+    if eff_parallel is not None and eff_parallel > 1:
+        argv.extend(["--parallel", str(eff_parallel)])
+        rationales.append(
+            TurnkeyFlagRationale(
+                flag=f"--parallel {eff_parallel}",
+                rationale=f"Configures {eff_parallel} concurrent serving slots.",
             )
         )
 
@@ -760,6 +1042,10 @@ def build_turnkey_plan(
         multiline_command=multiline_command,
         rationales=rationales,
         warnings=warnings,
+        recipe_id=recipe_id_used,
+        config_source=config_source,
+        draft_path=str(eff_draft) if eff_draft else None,
+        ple_path=str(eff_ple) if eff_ple else None,
     )
 
 
@@ -785,6 +1071,9 @@ def render_turnkey_plan(
         f"Inspect  : Header={f.parse_time_ms:.2f} ms (0 MiB VRAM) | Lazy-PLE={ple_tag} | 1L-MTP={mtp_tag}",
         f"Placement: {plan.placement_mode} | Est VRAM: {plan.est_vram_required_mib:.0f} MiB | KV ({plan.kv_dtype}): {plan.kv_est_mib:.1f} MiB",
     ]
+    if plan.recipe_id or plan.config_source:
+        src_bits = [b for b in (f"recipe={plan.recipe_id}" if plan.recipe_id else "", f"config={plan.config_source}" if plan.config_source else "") if b]
+        lines.append(f"Recipe   : {' | '.join(src_bits)}")
     if plan.warnings:
         lines.append("")
         lines.append("Warnings:")
