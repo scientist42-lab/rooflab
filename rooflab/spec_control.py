@@ -237,9 +237,19 @@ class SpeculativeKController:
         latency_ewma_eta: float = 0.25,
         huber_clip_frac: float = 0.40,
         shift_unclamp_streak: int = 3,
+        pre_captured_ks: Sequence[int] | None = None,
+        graph_switch_penalty_ms: float = 0.0,
     ) -> None:
         self.k_max = max(1, int(k_max))
+        self.pre_captured_ks: tuple[int, ...] | None = (
+            tuple(sorted({max(0, min(self.k_max, int(k))) for k in pre_captured_ks}))
+            if pre_captured_ks is not None
+            else None
+        )
+        self.graph_switch_penalty_ms = max(0.0, float(graph_switch_penalty_ms))
         self.current_k = max(0, min(self.k_max, int(initial_k)))
+        if self.pre_captured_ks and self.current_k not in self.pre_captured_ks:
+            self.current_k = min(self.pre_captured_ks, key=lambda k: abs(k - self.current_k))
         self.t_verify_base_ms = max(1e-6, float(t_verify_base_ms))
         self.t_draft_step_ms = max(0.0, float(t_draft_step_ms))
         self.hysteresis_margin_pct = max(0.0, float(hysteresis_margin_pct))
@@ -429,23 +439,59 @@ class SpeculativeKController:
             rollback_ms=self.rollback_ms,
         )
         cur_row = next((r for r in sol.curve if int(r["k"]) == self.current_k), sol.curve[0])
-        gain_pct = 100.0 * (cur_row["tpot_ms"] - sol.tpot_optimal_ms) / max(1e-9, cur_row["tpot_ms"])
+        allowed_rows = (
+            [r for r in sol.curve if int(r["k"]) in self.pre_captured_ks]
+            if self.pre_captured_ks
+            else list(sol.curve)
+        )
+        best_row = min(allowed_rows, key=lambda r: r["tpot_ms"]) if allowed_rows else cur_row
+        cand_k = int(best_row["k"])
+        # Amortize CUDA-graph reallocation / switch penalty across min_dwell_steps rounds
+        dwell_tokens = max(1.0, float(self.min_dwell_steps) * max(1.0, best_row["expected_tokens"]))
+        switch_pen_per_tok = (self.graph_switch_penalty_ms / dwell_tokens) if cand_k != self.current_k else 0.0
+        eff_cand_tpot = best_row["tpot_ms"] + switch_pen_per_tok
+        gain_pct = 100.0 * (cur_row["tpot_ms"] - eff_cand_tpot) / max(1e-9, cur_row["tpot_ms"])
         changed = False
-        if sol.optimal_k != self.current_k and self._steps_at_k >= self.min_dwell_steps:
-            if (sol.optimal_k < self.current_k and cur_row["tpot_ms"] > sol.tpot_plain_ms) or gain_pct >= self.hysteresis_margin_pct:
-                self.current_k, self._steps_at_k, changed = sol.optimal_k, 0, True
+        if cand_k != self.current_k and self._steps_at_k >= self.min_dwell_steps:
+            if (cand_k < self.current_k and cur_row["tpot_ms"] > sol.tpot_plain_ms and eff_cand_tpot < cur_row["tpot_ms"]) or gain_pct >= self.hysteresis_margin_pct:
+                self.current_k, self._steps_at_k, changed = cand_k, 0, True
         return {
             "current_k": self.current_k,
-            "recommended_k": sol.optimal_k,
+            "recommended_k": cand_k,
             "changed": changed,
             "alpha_ewma": sol.alpha_effective,
-            "tpot_ms": sol.tpot_optimal_ms if changed else cur_row["tpot_ms"],
+            "tpot_ms": best_row["tpot_ms"] if changed else cur_row["tpot_ms"],
             "expected_speedup": sol.expected_speedup,
             "closed_loop_active": self._closed_loop_active,
             "live_t_verify_ms": round(eff_base_ms, 4),
             "live_t_draft_step_ms": round(eff_draft_ms, 4),
             "pav_verify_table_ms": self.live_verify_cost_table(),
+            "graph_switch_penalty_ms": self.graph_switch_penalty_ms,
         }
+
+
+def should_draft_at_batch(
+    spec_step_ms: float,
+    plain_step_ms: float,
+    expected_tokens_per_row: float,
+    *,
+    safety_margin_pct: float = 2.0,
+) -> dict[str, Any]:
+    """Measured wall-clock DraftPolicy check: enable drafting iff spec_ms * (1 + margin) <= E[tau] * plain_ms."""
+    s_ms = max(1e-9, float(spec_step_ms))
+    p_ms = max(1e-9, float(plain_step_ms))
+    etau = max(1.0, float(expected_tokens_per_row))
+    margin = max(0.0, float(safety_margin_pct)) / 100.0
+    tpot_spec = s_ms / etau
+    speedup = p_ms / tpot_spec
+    enable = (s_ms * (1.0 + margin)) <= (etau * p_ms)
+    return {
+        "enable_draft": bool(enable),
+        "tpot_plain_ms": round(p_ms, 4),
+        "tpot_spec_ms": round(tpot_spec, 4),
+        "expected_speedup": round(speedup, 4),
+        "safety_margin_pct": round(float(safety_margin_pct), 2),
+    }
 
 
 def spec_result_to_dict(res: SpecControlResult) -> dict[str, Any]:

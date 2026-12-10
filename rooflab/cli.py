@@ -300,6 +300,12 @@ def cmd_ledger(args: argparse.Namespace) -> int:
             meta["exempt_reason"] = args.exempt_reason
         if getattr(args, "parity_exception_note", None):
             meta["parity_exception_note"] = args.parity_exception_note
+        if getattr(args, "enabler_invariant", None):
+            meta["enabler_invariant"] = args.enabler_invariant
+        if getattr(args, "followup_budget", None) is not None:
+            meta["followup_budget_slices"] = int(args.followup_budget)
+        if getattr(args, "resolves_valley", None):
+            meta["resolves_valley_slice"] = args.resolves_valley
         entry = LedgerEntry(
             seq=0,
             timestamp_utc="",
@@ -325,6 +331,31 @@ def cmd_ledger(args: argparse.Namespace) -> int:
         rec = append_entry(args.path, entry, enforce_invariants=not args.no_enforce)
         print(json.dumps(rec, indent=2, ensure_ascii=False, allow_nan=False))
         return 0
+    return 2
+
+
+def cmd_negctl(args: argparse.Namespace) -> int:
+    from .negctl import audit_env_flags, load_env_schema_json, run_negctl
+
+    if args.negctl_cmd == "run":
+        res = run_negctl(
+            args.repo_dir,
+            args.test_cmd,
+            args.patches,
+            timeout_s=float(args.timeout),
+        )
+        print(json.dumps(res, indent=2, ensure_ascii=True, allow_nan=False))
+        return 0 if res["ok"] else 1
+    if args.negctl_cmd == "audit-env":
+        schema = load_env_schema_json(args.schema) if args.schema else None
+        prefixes = tuple(x.strip() for x in args.prefixes.split(",") if x.strip())
+        res = audit_env_flags(
+            schema=schema,
+            prefixes=prefixes or ("ORION_", "ROOFLAB_"),
+            strict_unknown=not args.allow_unknown,
+        )
+        print(json.dumps(res, indent=2, ensure_ascii=True, allow_nan=False))
+        return 0 if res["ok"] else 1
     return 2
 
 
@@ -2614,7 +2645,7 @@ def build_parser() -> argparse.ArgumentParser:
     la.add_argument("--model", required=True)
     la.add_argument("--hypothesis", required=True)
     la.add_argument("--kill-switch", required=True)
-    la.add_argument("--verdict", required=True, choices=["KEPT", "REVERTED", "DISPROVEN", "IN_REVIEW"])
+    la.add_argument("--verdict", required=True, choices=["KEPT", "VALLEY_STAGED", "REVERTED", "DISPROVEN", "IN_REVIEW"])
     la.add_argument("--ab-won", type=int, default=0)
     la.add_argument("--ab-total", type=int, default=0)
     la.add_argument("--pp-delta", type=float)
@@ -2628,8 +2659,24 @@ def build_parser() -> argparse.ArgumentParser:
     la.add_argument("--notes", default="")
     la.add_argument("--exempt-reason", help="Explicit justification when exempting a KEPT entry from >=3/3 A/B wins")
     la.add_argument("--parity-exception-note", help="Explicit note required when --parity BIT_EXACT_4OF5")
+    la.add_argument("--enabler-invariant", help="Measured enabler jump required for --verdict VALLEY_STAGED")
+    la.add_argument("--followup-budget", type=int, help="Bounded followup slices (1..4) required for VALLEY_STAGED")
+    la.add_argument("--resolves-valley", help="Prior VALLEY_STAGED slice_id resolved or reverted by this entry")
     la.add_argument("--no-enforce", action="store_true")
     pl.set_defaults(func=cmd_ledger)
+
+    pnc = sub.add_parser("negctl", help="Planted-bug negative-control test verifier and strict env-flag auditor")
+    ncsub = pnc.add_subparsers(dest="negctl_cmd", required=True)
+    ncr = ncsub.add_parser("run", help="Verify tests pass clean and catch every planted-bug .patch in isolation")
+    ncr.add_argument("--repo-dir", required=True, help="Source directory to test in isolated temp copies")
+    ncr.add_argument("--test-cmd", required=True, help="Test command string (e.g. 'pytest -q tests/test_kv.py')")
+    ncr.add_argument("--patches", nargs="+", required=True, help="One or more .patch files or directories of .patch files")
+    ncr.add_argument("--timeout", type=float, default=120.0, help="Per-run timeout in seconds")
+    nce = ncsub.add_parser("audit-env", help="Fail loudly on unknown/misspelled ORION_*/ROOFLAB_* flags or invalid values")
+    nce.add_argument("--schema", help="Optional JSON schema mapping flag names to allowed values/types")
+    nce.add_argument("--prefixes", default="ORION_,ROOFLAB_", help="Comma-separated env variable prefixes to audit")
+    nce.add_argument("--allow-unknown", action="store_true", help="Warn instead of failing on unknown flag names")
+    pnc.set_defaults(func=cmd_negctl)
 
     pw = sub.add_parser("wave", help="Inspect queued optimization wave manifests")
     wsub = pw.add_subparsers(dest="wave_cmd", required=True)

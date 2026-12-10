@@ -43,7 +43,7 @@ class LedgerEntry:
     target_model: str
     hypothesis: str
     kill_switch: str
-    verdict: str  # KEPT, REVERTED, DISPROVEN, IN_REVIEW
+    verdict: str  # KEPT, VALLEY_STAGED, REVERTED, DISPROVEN, IN_REVIEW
     ab_pairs_won: int
     ab_pairs_total: int
     pp_delta_pct: float | None
@@ -117,7 +117,7 @@ def check_invariants(record: dict[str, Any], *, require_exempt_reason: bool = Fa
             errors.append(f"Forbidden dash character U+{ord(bad):04X} found in entry {slice_id}")
 
     verdict = str(record.get("verdict", ""))
-    if verdict not in ("KEPT", "REVERTED", "DISPROVEN", "IN_REVIEW"):
+    if verdict not in ("KEPT", "VALLEY_STAGED", "REVERTED", "DISPROVEN", "IN_REVIEW"):
         errors.append(f"Invalid verdict: {verdict!r}")
 
     raw_meta = record.get("metadata")
@@ -137,10 +137,10 @@ def check_invariants(record: dict[str, Any], *, require_exempt_reason: bool = Fa
             f"total={record.get('ab_pairs_total')!r} (require 0 <= won <= total)"
         )
 
-    if verdict == "KEPT":
+    if verdict in ("KEPT", "VALLEY_STAGED"):
         swap_kb = _safe_int(record.get("vm_swap_kb"))
         if swap_kb is None or swap_kb != 0:
-            errors.append(f"KEPT entry {slice_id} violated vm_swap_kb == 0 ({record.get('vm_swap_kb')!r})")
+            errors.append(f"{verdict} entry {slice_id} violated vm_swap_kb == 0 ({record.get('vm_swap_kb')!r})")
         hw_prof_l = str(record.get("hardware_profile") or "").strip().lower()
         is_cpu_only = ("cpu" in hw_prof_l) or bool(meta.get("cpu_only", False))
         raw_peak = record.get("peak_vram_mib")
@@ -149,50 +149,63 @@ def check_invariants(record: dict[str, Any], *, require_exempt_reason: bool = Fa
         if is_cpu_only:
             if cap is None or cap < 0:
                 errors.append(
-                    f"KEPT entry {slice_id} exceeded or corrupted VRAM cap ({raw_peak!r} > {record.get('vram_cap_mib')!r} MiB)"
+                    f"{verdict} entry {slice_id} exceeded or corrupted VRAM cap ({raw_peak!r} > {record.get('vram_cap_mib')!r} MiB)"
                 )
             elif raw_peak is not None:
                 if peak is None or peak < 0 or peak > cap:
                     errors.append(
-                        f"KEPT entry {slice_id} exceeded or corrupted VRAM cap ({raw_peak!r} > {record.get('vram_cap_mib')!r} MiB)"
+                        f"{verdict} entry {slice_id} exceeded or corrupted VRAM cap ({raw_peak!r} > {record.get('vram_cap_mib')!r} MiB)"
                     )
         else:
             if peak is None or cap is None or peak < 0 or cap <= 0 or peak > cap:
                 errors.append(
-                    f"KEPT entry {slice_id} exceeded or corrupted VRAM cap ({raw_peak!r} > {record.get('vram_cap_mib')!r} MiB)"
+                    f"{verdict} entry {slice_id} exceeded or corrupted VRAM cap ({raw_peak!r} > {record.get('vram_cap_mib')!r} MiB)"
                 )
         parity = str(record.get("parity_status", ""))
         if parity not in ("BIT_EXACT", "KLD_PASS", "BIT_EXACT_4OF5"):
-            errors.append(f"KEPT entry {slice_id} lacks valid parity ({parity!r})")
+            errors.append(f"{verdict} entry {slice_id} lacks valid parity ({parity!r})")
         if parity == "KLD_PASS":
             kld = _safe_finite_float(record.get("kld_delta"))
             if kld is None or kld < 0.0 or kld > 0.01:
                 errors.append(
-                    f"KEPT entry {slice_id} KLD delta must be finite in [0.0, 0.01] (got {record.get('kld_delta')!r})"
+                    f"{verdict} entry {slice_id} KLD delta must be finite in [0.0, 0.01] (got {record.get('kld_delta')!r})"
                 )
         if parity == "BIT_EXACT_4OF5":
             exc_note = str(meta.get("parity_exception_note", "") or "").strip()
             if not exc_note:
                 errors.append(
-                    f"KEPT entry {slice_id} uses BIT_EXACT_4OF5 without metadata.parity_exception_note"
+                    f"{verdict} entry {slice_id} uses BIT_EXACT_4OF5 without metadata.parity_exception_note"
                 )
-        exempt = bool(meta.get("exempt_ab_pairs", False))
-        if exempt:
-            exempt_reason = str(meta.get("exempt_reason", "") or "").strip()
-            if require_exempt_reason:
-                if not exempt_reason:
-                    errors.append(
-                        f"KEPT entry {slice_id} sets metadata.exempt_ab_pairs=True without metadata.exempt_reason"
-                    )
-            else:
-                legacy_just = str(meta.get("imported_from", "") or "").strip() or str(record.get("notes", "") or "").strip()
-                if not exempt_reason and not legacy_just:
-                    errors.append(
-                        f"KEPT entry {slice_id} sets metadata.exempt_ab_pairs=True without metadata.exempt_reason"
-                    )
+        if verdict == "VALLEY_STAGED":
+            enabler = str(meta.get("enabler_invariant", "") or "").strip()
+            if not enabler:
+                errors.append(
+                    f"VALLEY_STAGED entry {slice_id} requires non-empty metadata.enabler_invariant"
+                )
+            budget = _safe_int(meta.get("followup_budget_slices"))
+            if budget is None or budget < 1 or budget > 4:
+                errors.append(
+                    f"VALLEY_STAGED entry {slice_id} requires metadata.followup_budget_slices int in [1, 4] "
+                    f"(got {meta.get('followup_budget_slices')!r})"
+                )
         else:
-            if won is None or tot is None or tot < 3 or won < 3:
-                errors.append(f"KEPT entry {slice_id} requires >=3/3 A/B wins (got {won}/{tot})")
+            exempt = bool(meta.get("exempt_ab_pairs", False))
+            if exempt:
+                exempt_reason = str(meta.get("exempt_reason", "") or "").strip()
+                if require_exempt_reason:
+                    if not exempt_reason:
+                        errors.append(
+                            f"KEPT entry {slice_id} sets metadata.exempt_ab_pairs=True without metadata.exempt_reason"
+                        )
+                else:
+                    legacy_just = str(meta.get("imported_from", "") or "").strip() or str(record.get("notes", "") or "").strip()
+                    if not exempt_reason and not legacy_just:
+                        errors.append(
+                            f"KEPT entry {slice_id} sets metadata.exempt_ab_pairs=True without metadata.exempt_reason"
+                        )
+            else:
+                if won is None or tot is None or tot < 3 or won < 3:
+                    errors.append(f"KEPT entry {slice_id} requires >=3/3 A/B wins (got {won}/{tot})")
 
     return errors
 
@@ -391,12 +404,51 @@ def verify_ledger(
         if not exp or (got != exp and not (len(exp) >= 10 and got.startswith(exp))):
             issues.append(f"Head hash mismatch: expected {expect_head!r}, got {head_hash!r}")
 
+    unresolved_valleys = check_valley_expiry(entries)
     return {
         "ok": len(issues) == 0,
         "entry_count": len(entries),
         "head_hash": head_hash,
         "issues": issues,
+        "unresolved_valleys": unresolved_valleys,
     }
+
+
+def check_valley_expiry(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Detect VALLEY_STAGED entries that have not been crossed (KEPT) or reverted within followup_budget_slices."""
+    unresolved: list[dict[str, Any]] = []
+    for idx, rec in enumerate(entries):
+        if str(rec.get("verdict", "")) != "VALLEY_STAGED":
+            continue
+        sid = str(rec.get("slice_id", ""))
+        meta = rec.get("metadata") if isinstance(rec.get("metadata"), dict) else {}
+        budget = _safe_int(meta.get("followup_budget_slices")) or 2
+        resolved = False
+        subsequent = 0
+        for later in entries[idx + 1 :]:
+            later_meta = later.get("metadata") if isinstance(later.get("metadata"), dict) else {}
+            later_verdict = str(later.get("verdict", ""))
+            resolves = str(later_meta.get("resolves_valley_slice", "") or "").strip()
+            same_model = str(later.get("target_model", "")) == str(rec.get("target_model", ""))
+            if resolves == sid and later_verdict in ("KEPT", "REVERTED"):
+                resolved = True
+                break
+            if same_model and later_verdict in ("KEPT", "REVERTED"):
+                subsequent += 1
+                if later_verdict == "KEPT" and not resolves:
+                    resolved = True
+                    break
+        if not resolved:
+            unresolved.append({
+                "seq": idx,
+                "slice_id": sid,
+                "target_model": str(rec.get("target_model", "")),
+                "enabler_invariant": str(meta.get("enabler_invariant", "")),
+                "followup_budget_slices": budget,
+                "subsequent_slices": subsequent,
+                "expired": subsequent >= budget,
+            })
+    return unresolved
 
 
 def sanitize_dashes(text: str) -> str:

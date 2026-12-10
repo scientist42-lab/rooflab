@@ -246,6 +246,63 @@
       ],
       "measured_evidence": "Standalone CUDA-Graph L2-cold microbench on RTX 3090 (sm_86, 0 spills) measured 12.77 -> 13.54..17.38 us (+6.0%..+36.1% slower) for SMEM-LUT / joint / L1 / 4-warp IQ3_S SwiGLU variants because baseline IQ3_S SwiGLU already saturates 635 GB/s; SMEM staging adds barrier/instruction latency without reducing DRAM traffic.",
       "recommended_alternative": "Keep baseline SoA-32 IQ3_S SwiGLU and target wave-imbalanced tail kernels (e.g. strided IQ3_S MoE Down) or launch-count super-fusion."
+    },
+    {
+      "id": "FALS-1KERNEL-HC-OCCUPANCY-SPILL",
+      "category": "cuda_kernel",
+      "status": "DISPROVEN",
+      "title": "Monolithic 1-kernel Hyper-Connections fusion (down|inject + up|mix)",
+      "match_keywords": [
+        "1kernel_hc",
+        "single_kernel_hc",
+        "hc_monolithic_fusion",
+        "hc_down_up_1kernel",
+        "resin_m_hc_fused"
+      ],
+      "match_all_keywords": [
+        ["hyper-connection", "1-kernel"],
+        ["hc", "down", "up", "single kernel"],
+        ["hc_mixed", "single kernel"]
+      ],
+      "measured_evidence": "Independently disproven on H200 (17.3..27.7 us vs 3-launch 13.6..17.0 us; +30.6% batch regression) and RTX 3090 sm_86 (+57..+139 us slower at M=1): monolithic HC fusion hits 255 regs / 1-wave occupancy collapse.",
+      "recommended_alternative": "Keep a compact 2-kernel HC split (or homogeneous small-CTA triplet) with explicit row-count handoff to IMMA/cuBLAS above small-M."
+    },
+    {
+      "id": "FALS-SMALL-DRAFT-HEAD-SHORTLIST",
+      "category": "lm_head_pruning",
+      "status": "DISPROVEN",
+      "title": "Vocab shortlist truncation (K=65536) on small draft LM heads (<= 48 MiB)",
+      "match_keywords": [
+        "small_draft_shortlist",
+        "shortlist_e4b_mtp",
+        "truncate_small_mtp_head"
+      ],
+      "match_all_keywords": [
+        ["shortlist", "mtp-e4b"],
+        ["shortlist", "48 mib"],
+        ["65536", "mtp-gemma-4-e4b"]
+      ],
+      "measured_evidence": "Live RTX 3090 speculative gate on Gemma-4-E4B + mtp-gemma-4-E4B-it-Q4_0 proved full 262K Q4_0 head is only 36 MiB (~46 us); truncating to K=65536 lost ~15.5% acceptance (-27 t/s) to save <20 us.",
+      "recommended_alternative": "Auto-bypass vocab shortlist when external draft output.weight <= 48 MiB; apply K=65536 shortlist only to large draft heads (>= 100 MiB, e.g. 515 MiB Q8_0 -> 72 MiB Q4_0)."
+    },
+    {
+      "id": "FALS-HOPPER-PDL-ON-SM86",
+      "category": "cuda_kernel",
+      "status": "DISPROVEN",
+      "title": "Porting Hopper sm_90+ PDL (gdc_wait) or M=48 BN=128 serving tiles to single-GPU sm_86 B=1..8",
+      "match_keywords": [
+        "hopper_pdl_sm86",
+        "gdc_wait_sm86",
+        "w2_bn_128_sm86",
+        "chunk_36864_sm86"
+      ],
+      "match_all_keywords": [
+        ["pdl", "sm_86"],
+        ["gdc_wait", "rtx 3090"],
+        ["bn=128", "sm_86", "b=1"]
+      ],
+      "measured_evidence": "Programmatic Dependent Launch (cudaGridDependencySynchronize / gdc_wait) requires sm_90+ (Hopper/Blackwell), and multi-tenant M=48 BN=128 FP8 serving tiles regress single-user sm_86 INT8 IMMA B=1..8 decode via wave quantization and register pressure.",
+      "recommended_alternative": "On sm_86, use CUDA 12.8 Graph Conditional IF/WHILE fast-skip (~10 us) and small-M SoA-IMMA (B<=4..12) with cuBLAS/MMQ fallback above."
     }
   ]
 }
