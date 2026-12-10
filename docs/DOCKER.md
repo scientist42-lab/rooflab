@@ -27,6 +27,8 @@ Passing a `.gguf` path (or `serve /models/...`) runs `rooflab run --host 0.0.0.0
 2. Detects the container GPU architecture and usable VRAM.
 3. Automatically enables `-fa on`, `-ctk q8_0 -ctv q8_0`, `--backend-sampling`, `--lazy-mode auto` (for PLE models like `Qwen4-35B-A3B`), `--spec-draft-n-max 1` (for inline 1L-MTP models), and `ORION_DISABLE_R2_SM86=1` (on `sm_86`).
 
+> **Security Note (`0.0.0.0:8080` without auth):** `llama-server` does not enable API authentication by default. For local workstation use, bind the published port strictly to localhost (`-p 127.0.0.1:8080:8080`) or pass `--host 127.0.0.1`. If exposing beyond localhost, pass `--api-key <secret>` or terminate TLS + auth behind a reverse proxy.
+
 Test the running OpenAI-compatible endpoint:
 
 ```bash

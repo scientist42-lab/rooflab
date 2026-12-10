@@ -19,6 +19,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import time
 from dataclasses import asdict, dataclass, field
@@ -1103,6 +1104,9 @@ def render_turnkey_plan(
     return "\n".join(lines)
 
 
+_ORIG_SUBPROCESS_RUN = subprocess.run
+
+
 def execute_turnkey_plan(
     plan: TurnkeyPlan,
     *,
@@ -1123,6 +1127,27 @@ def execute_turnkey_plan(
     exec_argv = [plan.binary_resolved] + list(plan.argv[1:])
     merged_env = dict(os.environ if base_env is None else base_env)
     merged_env.update(plan.env_vars)
+
+    # Preserve test hooks (`runner` or mocked `subprocess.run`), but when running
+    # directly as container PID 1, replace Python via os.execvpe so SIGTERM reaches llama-server.
+    if runner is None and subprocess.run is _ORIG_SUBPROCESS_RUN:
+        if os.getpid() == 1:
+            os.execvpe(exec_argv[0], exec_argv, merged_env)
+        proc_p = subprocess.Popen(exec_argv, env=merged_env)
+        prev_term = signal.getsignal(signal.SIGTERM)
+        prev_int = signal.getsignal(signal.SIGINT)
+
+        def _forward_sig(signum: int, _frame: Any) -> None:
+            if proc_p.poll() is None:
+                proc_p.send_signal(signum)
+
+        try:
+            signal.signal(signal.SIGTERM, _forward_sig)
+            signal.signal(signal.SIGINT, _forward_sig)
+            return int(proc_p.wait())
+        finally:
+            signal.signal(signal.SIGTERM, prev_term)
+            signal.signal(signal.SIGINT, prev_int)
 
     run_fn = runner or subprocess.run
     proc = run_fn(exec_argv, env=merged_env, check=False)

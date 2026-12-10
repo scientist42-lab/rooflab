@@ -42,7 +42,7 @@ Shard 2 (`per_layer_token_embd.weight`) is a pure row-lookup table streamed from
 | Stock `llama.cpp` (`b12631`, 350 W) | Plain `B=1` | `128.25 t/s` | `1.00x` | `19.3 GiB` | `2,506.9` |
 | Stock `llama.cpp` (`b12631`, 350 W) | Inline MTP `K=3` *(default trap)* | `127.84 t/s` | `-0.3%` | `20.1 GiB` | `2,404.5` |
 | Stock `llama.cpp` (`b12631`, 350 W) | Inline MTP `K=1` (`rooflab` CLI fix) | **`147.07 t/s`** | **`+14.7%`** | `20.1 GiB` | `2,214.9` (`-11.6%`) |
-| `rooflab` `v0.7.0` Research Stack (local `orion/wave95-stream-push`, live gate in [QWEN4_V070_GATE.md](../QWEN4_V070_GATE.md)) | Plain `B=1` / `MTP` / `DFlash2` | See live same-harness `N=6 AB/BA` gate | See gate report | `~19.3 - 20.5 GiB` | Verified `0` swap, `0` spills |
+| `rooflab` `v0.7.0` Candidate Stack *(pending gate; see [QWEN4_V070_GATE.md](../QWEN4_V070_GATE.md))* | Plain `B=1` / `MTP` / `DFlash2` | Pending live same-harness `N=6 AB/BA` gate | Pending gate report | `~19.3 - 20.5 GiB` | Pending final `0` swap, `0` spills gate |
 
 *(Note: `v0.6.2` prebuilt CUDA binaries ship the `v0.6.0` kernel stack; full `Qwen4-35B` CUDA hyper-connection / `SoA-MMA` / GDN super-fusion kernels target the `v0.7.0` release once the full 5-arch `sm_80..120` `ptxas` + TBO audit finishes.)*
 

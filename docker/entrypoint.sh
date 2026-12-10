@@ -31,7 +31,7 @@ auto_sm86_guard() {
   fi
   if command -v nvidia-smi >/dev/null 2>&1; then
     local cc=""
-    cc="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n 1 | tr -d '[:space:]')"
+    cc="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n 1 | tr -d '[:space:]' || true)"
     if [[ "${cc}" == "8.6" ]]; then
       export ORION_DISABLE_R2_SM86=1
     fi

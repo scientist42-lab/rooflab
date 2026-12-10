@@ -6,7 +6,7 @@ This document tracks the `rooflab v0.7.0` readiness gate for **`Qwen/Qwen4-35B-A
 
 ## 1. Code-Level Proof: `Q8_0` & `BF16` PLE Tables Work Natively at `0` Extra VRAM
 
-Inspecting our `v0.7.0` `llama.cpp` research stack (`src/models/qwen4exp.cpp`, `src/llama-model.cpp`, `ggml/src/ggml-cuda/ggml-cuda.cu`, `common/arg.cpp`) confirms full zero-patch support for Unsloth's standalone `engram/*.gguf_file` shards (`IQ4_NL`, `Q5_1`, `Q8_0`, `BF16`):
+Inspecting the `v0.7.0` `llama.cpp` inference stack (`src/models/qwen4exp.cpp`, `src/llama-model.cpp`, `ggml/src/ggml-cuda/ggml-cuda.cu`, `common/arg.cpp`) confirms full zero-patch support for Unsloth's standalone `engram/*.gguf_file` shards (`IQ4_NL`, `Q5_1`, `Q8_0`, `BF16`):
 
 1. **CLI Shard Override (`common/arg.cpp`):** `--ple <path>` (alias for `--shard`) mounts any standalone engram table shard directly alongside `00001-of-00002.gguf` without modifying or renaming split headers.
 2. **Inline Host Gather (`src/models/qwen4exp.cpp`, `build_inp_ple()`):** Accepts every `ggml_type` with `ggml_get_type_traits(type)->to_float != nullptr` (`IQ4_NL`, `Q5_1`, `Q8_0`, `BF16`, `F32`) and keeps the table in host RAM (`0 B` extra GPU VRAM).
@@ -33,7 +33,7 @@ Inspecting our `v0.7.0` `llama.cpp` research stack (`src/models/qwen4exp.cpp`, `
 | Stock `llama.cpp` `b12631` Plain `B=1` (350 W) | `128.25 t/s` (`19.3 GiB` VRAM, `2,506.9 mJ/tok`) | Verified Day-1 audit (`v0.6.2` README) |
 | Stock `llama.cpp` `b12631` Inline MTP `K=3` *(default trap)* | `127.84 t/s` (`-0.3%` vs Plain) | Verified Day-1 audit |
 | Stock `llama.cpp` `b12631` Inline MTP `K=1` (`rooflab` CLI fix) | `147.07 t/s` (`+14.7%`, `-11.6% J/tok`) | Verified Day-1 audit |
-| `v0.7.0` Research Stack (`orion/wave95-stream-push`, local dev waves `W118..W122B`) | `220 - 223 t/s` Plain / `283.7 - 322.0 t/s` MTP / `345.1 t/s` DFlash2 | Local wave gates (`PERF_LEDGER.md`); requires 1 unified same-harness Stock-vs-Final `N=6 AB/BA` gate before public `v0.7.0` tag |
+| `rooflab` `v0.7.0` Candidate Stack *(pending gate)* | Pending same-harness `N=6 AB/BA` gate | Pre-release candidate; requires unified same-harness Stock-vs-Final `N=6 AB/BA` gate (`p_perm <= 0.03125`, `VmSwap = 0 kB`) before public `v0.7.0` tag |
 
 *(For reference, `ninfer-all` reports `173.7 t/s` Plain on RTX 3090 using smaller `GSQ-RCO IQ3_S` in a proprietary `.ninfer` format; `rooflab v0.7.0` stays on standard upstream `UD-IQ4_XS` GGUF.)*
 
@@ -52,11 +52,12 @@ Run the automated same-harness gate script (`scripts/bench_qwen4_v070_gate.py`) 
      --gpu-index 1 --pairs 6 \
      --out data/qwen4_v070_same_harness_gate.json
    ```
-2. **Live PLE Precision Gate (`IQ4_NL` vs `Q8_0` vs `BF16` via `--ple`):**
+2. **Live PLE Precision Gate (`IQ4_NL` vs `Q8_0` vs `BF16` via `llama-server --ple`):**
    ```bash
    python3 scripts/bench_qwen4_v070_gate.py \
      --model /path/to/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
      --cand-bin /path/to/v070/llama-bench \
+     --server-bin /path/to/v070/llama-server \
      --ple-arms IQ4_NL=default,Q8_0=/path/to/Qwen4-35B-A3B-engram-Q8_0.gguf_file \
      --gpu-index 1 --pairs 6 \
      --out data/qwen4_v070_ple_precision_gate.json
