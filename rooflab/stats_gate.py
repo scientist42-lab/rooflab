@@ -967,8 +967,9 @@ def sample_telemetry() -> dict[str, Any]:
                     snap["gpu_vram_used_mib"] = _f(cols[4])
         except Exception:
             pass
-    if snap["gpu_power_w"] is None and snap["gpu_clock_sm_mhz"] is None and Path("/sys/class/drm").exists():
-        # Unprivileged AMD DRM/hwmon fallback (note: hwmon power1_average on APUs is PPT socket package power)
+    need_primary_amd = snap["gpu_power_w"] is None and snap["gpu_clock_sm_mhz"] is None
+    if Path("/sys/class/drm").exists():
+        # Unprivileged AMD DRM/hwmon & gpu_metrics_v3_0 sampler (works standalone and on dual-GPU APU+eGPU hosts)
         for card_dir in sorted(Path("/sys/class/drm").glob("card[0-9]*")):
             if "-" in card_dir.name:
                 continue
@@ -979,49 +980,50 @@ def sample_telemetry() -> dict[str, Any]:
                 continue
             if vendor != "0x1002":
                 continue
-            try:
-                vram_b = int((dev_dir / "mem_info_vram_used").read_text(encoding="utf-8").strip())
-                snap["gpu_vram_used_mib"] = round(vram_b / (1024.0 * 1024.0), 2)
-            except Exception:
-                pass
-            try:
-                gtt_b = int((dev_dir / "mem_info_gtt_used").read_text(encoding="utf-8").strip())
-                snap["gpu_gtt_used_mib"] = round(gtt_b / (1024.0 * 1024.0), 2)
-            except Exception:
-                pass
-            try:
-                snap["gpu_busy_percent"] = int((dev_dir / "gpu_busy_percent").read_text(encoding="utf-8").strip())
-            except Exception:
-                pass
-            try:
-                for line in (dev_dir / "pp_dpm_mclk").read_text(encoding="utf-8").splitlines():
-                    if "*" in line and "Mhz" in line:
-                        m_tok = line.split(":", 1)[-1].split("Mhz")[0].strip()
-                        snap["gpu_clock_mem_mhz"] = round(float(m_tok), 2)
-                        break
-            except Exception:
-                pass
-            hwmon_dir = dev_dir / "hwmon"
-            if hwmon_dir.exists():
-                for mon in sorted(hwmon_dir.glob("hwmon*")):
-                    try:
-                        fq = int((mon / "freq1_input").read_text(encoding="utf-8").strip())
-                        snap["gpu_clock_sm_mhz"] = round(fq / 1_000_000.0, 2)
-                    except Exception:
-                        pass
-                    try:
-                        tp = int((mon / "temp1_input").read_text(encoding="utf-8").strip())
-                        snap["gpu_temp_c"] = round(tp / 1000.0, 1)
-                    except Exception:
-                        pass
-                    for pfile in ("power1_average", "power1_input"):
-                        try:
-                            pw = int((mon / pfile).read_text(encoding="utf-8").strip())
-                            snap["gpu_power_w"] = round(pw / 1_000_000.0, 2)
+            if need_primary_amd:
+                try:
+                    vram_b = int((dev_dir / "mem_info_vram_used").read_text(encoding="utf-8").strip())
+                    snap["gpu_vram_used_mib"] = round(vram_b / (1024.0 * 1024.0), 2)
+                except Exception:
+                    pass
+                try:
+                    gtt_b = int((dev_dir / "mem_info_gtt_used").read_text(encoding="utf-8").strip())
+                    snap["gpu_gtt_used_mib"] = round(gtt_b / (1024.0 * 1024.0), 2)
+                except Exception:
+                    pass
+                try:
+                    snap["gpu_busy_percent"] = int((dev_dir / "gpu_busy_percent").read_text(encoding="utf-8").strip())
+                except Exception:
+                    pass
+                try:
+                    for line in (dev_dir / "pp_dpm_mclk").read_text(encoding="utf-8").splitlines():
+                        if "*" in line and "Mhz" in line:
+                            m_tok = line.split(":", 1)[-1].split("Mhz")[0].strip()
+                            snap["gpu_clock_mem_mhz"] = round(float(m_tok), 2)
                             break
+                except Exception:
+                    pass
+                hwmon_dir = dev_dir / "hwmon"
+                if hwmon_dir.exists():
+                    for mon in sorted(hwmon_dir.glob("hwmon*")):
+                        try:
+                            fq = int((mon / "freq1_input").read_text(encoding="utf-8").strip())
+                            snap["gpu_clock_sm_mhz"] = round(fq / 1_000_000.0, 2)
                         except Exception:
                             pass
-                    break
+                        try:
+                            tp = int((mon / "temp1_input").read_text(encoding="utf-8").strip())
+                            snap["gpu_temp_c"] = round(tp / 1000.0, 1)
+                        except Exception:
+                            pass
+                        for pfile in ("power1_average", "power1_input"):
+                            try:
+                                pw = int((mon / pfile).read_text(encoding="utf-8").strip())
+                                snap["gpu_power_w"] = round(pw / 1_000_000.0, 2)
+                                break
+                            except Exception:
+                                pass
+                        break
             gm = read_amd_gpu_metrics(dev_dir / "gpu_metrics")
             if gm is not None:
                 snap["amd_gpu_metrics_version"] = gm.get("metrics_version")
@@ -1031,9 +1033,9 @@ def sample_telemetry() -> dict[str, Any]:
                     snap["gpu_temp_c"] = gm.get("temperature_gfx_c") or gm.get("temperature_soc_c")
                 if snap["cpu_temp_c"] is None:
                     snap["cpu_temp_c"] = gm.get("temperature_soc_c")
-                if gm.get("gfxclk_mhz") is not None:
+                if need_primary_amd and gm.get("gfxclk_mhz") is not None:
                     snap["gpu_clock_sm_mhz"] = gm.get("gfxclk_mhz")
-                if gm.get("uclk_mhz") is not None:
+                if need_primary_amd and gm.get("uclk_mhz") is not None:
                     snap["gpu_clock_mem_mhz"] = gm.get("uclk_mhz")
                 if snap["gpu_power_w"] is None and gm.get("socket_power_w") is not None:
                     snap["gpu_power_w"] = gm.get("socket_power_w")
@@ -2469,6 +2471,158 @@ def check_first_arm_position_bias(
             else ("Position effect detected but cancelled by balanced 50/50 schedule." if bias_warn else "Position effect within threshold.")
         ),
     }
+
+
+def holm_bonferroni_adjust(p_values: Sequence[float], *, alpha: float = 0.05) -> dict[str, Any]:
+    """Step-down Holm-Bonferroni family-wise error control across multiple levers or workloads."""
+    m = len(p_values)
+    if m == 0:
+        return {"m": 0, "alpha": float(alpha), "adjusted_p": [], "rejected": []}
+    vals = [float(p) for p in p_values]
+    for p in vals:
+        if not math.isfinite(p) or p < 0.0 or p > 1.0:
+            raise ValueError(f"p-value must be finite in [0, 1], got {p}")
+    order = sorted(range(m), key=lambda i: vals[i])
+    adj = [0.0] * m
+    running_max = 0.0
+    for rank, idx in enumerate(order):
+        scaled = min(1.0, vals[idx] * float(m - rank))
+        running_max = max(running_max, scaled)
+        adj[idx] = round(running_max, 6)
+    rejected = [bool(p <= float(alpha)) for p in adj]
+    return {"m": m, "alpha": float(alpha), "adjusted_p": adj, "rejected": rejected}
+
+
+def cliffs_delta(
+    off_values: Sequence[float],
+    on_values: Sequence[float],
+    *,
+    higher_is_better: bool = True,
+) -> dict[str, Any]:
+    """Non-parametric Cliff's delta effect size in [-1, 1] with Romano (2006) magnitude bucket."""
+    off = [float(x) for x in off_values]
+    on = [float(x) for x in on_values]
+    if not off or not on:
+        raise ValueError("off_values and on_values must be non-empty")
+    gt = 0
+    lt = 0
+    for b in on:
+        for a in off:
+            if b > a:
+                gt += 1
+            elif b < a:
+                lt += 1
+    raw = (gt - lt) / float(len(off) * len(on))
+    delta = raw if higher_is_better else -raw
+    ad = abs(delta)
+    if ad < 0.147:
+        mag = "negligible"
+    elif ad < 0.33:
+        mag = "small"
+    elif ad < 0.474:
+        mag = "medium"
+    else:
+        mag = "large"
+    return {"delta": round(delta, 4), "magnitude": mag, "n_off": len(off), "n_on": len(on)}
+
+
+def summarize_op_bw_distribution(
+    ops: Sequence[Mapping[str, Any]],
+    *,
+    stream_gbps: float,
+) -> dict[str, Any]:
+    """Compute time-weighted op-bandwidth quantiles (p10/p25/p50/p75/p90) and valley duty cycles.
+
+    Replaces misleading single-number aggregate '% of STREAM' summaries. Each op dict provides
+    time ('cal_us' or 'us' or 'dur_us') and bytes ('bytes_phys' or 'bytes_rw' or 'bytes_rw_mb').
+    """
+    bw_roof = float(stream_gbps)
+    if not math.isfinite(bw_roof) or bw_roof <= 0.0:
+        raise ValueError(f"stream_gbps must be finite and > 0, got {stream_gbps}")
+
+    items: list[tuple[float, float]] = []  # (eff_bw_gbps, time_us)
+    tot_us = 0.0
+    tot_bytes = 0.0
+    for op in ops:
+        t_us = op.get("cal_us")
+        if t_us is None:
+            t_us = op.get("us")
+        if t_us is None:
+            t_us = op.get("dur_us")
+        if t_us is None:
+            continue
+        t_val = float(t_us)
+        if not math.isfinite(t_val) or t_val <= 0.0:
+            continue
+        if op.get("bytes_phys") is not None:
+            b_val = float(op["bytes_phys"])
+        elif op.get("bytes_rw") is not None:
+            b_val = float(op["bytes_rw"])
+        elif op.get("bytes_rw_mb") is not None:
+            b_val = float(op["bytes_rw_mb"]) * 1e6
+        else:
+            b_val = 0.0
+        eff_bw = (b_val / (t_val * 1e-6)) / 1e9
+        items.append((eff_bw, t_val))
+        tot_us += t_val
+        tot_bytes += b_val
+
+    if not items or tot_us <= 0.0:
+        return {
+            "n_ops": 0,
+            "stream_gbps": round(bw_roof, 2),
+            "total_us": 0.0,
+            "aggregate_stream_pct": None,
+            "bw_quantiles_gbps": {},
+            "valley_time_pct": {"dead_lt10": 0.0, "low_10_50": 0.0, "mid_50_75": 0.0, "high_ge75": 0.0},
+        }
+
+    items.sort(key=lambda x: x[0])
+
+    def _wquant(q: float) -> float:
+        target = q * tot_us
+        acc = 0.0
+        for bw, t in items:
+            acc += t
+            if acc >= target:
+                return round(bw, 2)
+        return round(items[-1][0], 2)
+
+    dead = sum(t for bw, t in items if bw < 0.10 * bw_roof)
+    low = sum(t for bw, t in items if 0.10 * bw_roof <= bw < 0.50 * bw_roof)
+    mid = sum(t for bw, t in items if 0.50 * bw_roof <= bw < 0.75 * bw_roof)
+    high = sum(t for bw, t in items if bw >= 0.75 * bw_roof)
+    agg_bw = (tot_bytes / (tot_us * 1e-6)) / 1e9
+
+    return {
+        "n_ops": len(items),
+        "stream_gbps": round(bw_roof, 2),
+        "total_us": round(tot_us, 2),
+        "aggregate_bw_gbps": round(agg_bw, 2),
+        "aggregate_stream_pct": round(100.0 * agg_bw / bw_roof, 2),
+        "bw_quantiles_gbps": {
+            "p10": _wquant(0.10),
+            "p25": _wquant(0.25),
+            "p50": _wquant(0.50),
+            "p75": _wquant(0.75),
+            "p90": _wquant(0.90),
+        },
+        "valley_time_pct": {
+            "dead_lt10": round(100.0 * dead / tot_us, 2),
+            "low_10_50": round(100.0 * low / tot_us, 2),
+            "mid_50_75": round(100.0 * mid / tot_us, 2),
+            "high_ge75": round(100.0 * high / tot_us, 2),
+        },
+    }
+
+
+def sample_nvml_energy_mj(device_index: int = 0) -> int | None:
+    """Read hardware total GPU energy accumulator (mJ) via NVML C-API without CUDA init."""
+    from .roofline_probe import probe_nvml_device_telemetry
+
+    tel = probe_nvml_device_telemetry(device_index=device_index)
+    val = tel.get("total_energy_mj")
+    return int(val) if isinstance(val, int) and val > 0 else None
 
 
 from .parity_gate import (  # noqa: E402,F401

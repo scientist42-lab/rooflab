@@ -3524,7 +3524,7 @@ def compute_deep_batch_diagnostics(
     pcie_table: list[dict[str, Any]] = []
     for b in (1, 8, 16):
         d2h_bytes = b * vocab_n * 4
-        d2h_us = round(float(d2h_bytes) / (bw_d2h * 1000.0), 2) if discrete_gpu else 0.0
+        d2h_us = round(float(d2h_bytes) / (bw_d2h * 1000.0), 3) if discrete_gpu else 0.0
         d2h_ms = round(d2h_us / 1000.0, 3)
         step_compute_us = base_step_us * (1.0 + 0.035 * float(b - 1))
         pct_tax = round(100.0 * d2h_us / max(1.0, step_compute_us + d2h_us), 2) if d2h_us > 0.0 else 0.0

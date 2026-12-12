@@ -1052,16 +1052,43 @@ def _check_nvidia_gpus(
                     )
                 )
             else:
-                checks.append(
-                    _make_check(
-                        f"{pfx}_p2_clamp",
-                        status="PASS",
-                        category="nvidia_gpu",
-                        title=f"{tag} P2 memory clock clamp",
-                        measured=f"{ps_lbl}{clk_note}",
-                        detail="Peak performance P-state active without P2 memory clock clamp.",
-                    )
+                gpu_util = _to_float(merged.get("gpu_util_pct"))
+                vram_used = _to_float(merged.get("vram_used_mib"))
+                idle_p0_snapshot = (
+                    gpu_util is not None
+                    and gpu_util < 5.0
+                    and (vram_used is None or vram_used < 256.0)
                 )
+                if idle_p0_snapshot:
+                    checks.append(
+                        _make_check(
+                            f"{pfx}_p2_clamp",
+                            status="WARN",
+                            category="nvidia_gpu",
+                            title=f"{tag} P2 memory clock clamp",
+                            measured=f"{ps_lbl} (idle snapshot util={gpu_util:.0f}%, unverified){clk_note}",
+                            detail=(
+                                "GPU was sampled in P0 while idle (utilization < 5%); NVIDIA Force-P2 "
+                                "memory clock clamping activates only under CUDA compute load. Re-verify "
+                                "P-state and clocks.current.memory during an active inference workload."
+                            ),
+                            fix_cmd=(
+                                f"nvidia-smi -i {idx} --query-gpu=pstate,clocks.current.memory,clocks.max.memory "
+                                "--format=csv -l 1  # verify P0 vs P2 under active CUDA load"
+                            ),
+                        )
+                    )
+                else:
+                    checks.append(
+                        _make_check(
+                            f"{pfx}_p2_clamp",
+                            status="PASS",
+                            category="nvidia_gpu",
+                            title=f"{tag} P2 memory clock clamp",
+                            measured=f"{ps_lbl}{clk_note}",
+                            detail="Peak performance P-state active without P2 memory clock clamp.",
+                        )
+                    )
         else:
             checks.append(
                 _make_check(

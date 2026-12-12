@@ -789,6 +789,9 @@ def classify_roofline_verdict(
             "reason": "No completed SSE streams; endpoint unreachable or timed out.",
             "scaling_ratio": None,
             "itl_p95_to_p50": None,
+            "itl_p95_to_p50_max": None,
+            "itl_p95_to_p50_by_c": {},
+            "bimodal_itl_warning": False,
             "ttft_ratio": None,
             "min_free_vram_mib": memory.get("min_free_vram_mib"),
         }
@@ -821,6 +824,21 @@ def classify_roofline_verdict(
         if effective_lo_p50 > 0.0
         else 1.0
     )
+    itl_jitter_by_c: dict[str, float] = {}
+    for lv in ordered:
+        lv_spec = bool(lv.speculative_burst_detected and lv.step_cycle_p50_ms > 0.0)
+        lv_p50 = lv.step_cycle_p50_ms if lv_spec else lv.itl_p50_ms
+        lv_p95 = lv.step_cycle_p95_ms if lv_spec else lv.itl_p95_ms
+        if lv_p50 > 0.0 and lv_p95 > 0.0:
+            itl_jitter_by_c[str(lv.concurrency)] = round(lv_p95 / max(1e-6, lv_p50), 3)
+    itl_jitter_max = max(itl_jitter_by_c.values()) if itl_jitter_by_c else itl_jitter
+    bimodal_itl_warn = bool(itl_jitter_max > 1.8)
+    _jitter_meta = {
+        "itl_p95_to_p50": itl_jitter,
+        "itl_p95_to_p50_max": itl_jitter_max,
+        "itl_p95_to_p50_by_c": itl_jitter_by_c,
+        "bimodal_itl_warning": bimodal_itl_warn,
+    }
 
     # 1. KV / CUDA-Graph VRAM cliff check
     if min_free is not None and float(min_free) < float(graph_vram_floor_mib):
@@ -831,7 +849,7 @@ def classify_roofline_verdict(
                 f"(< {graph_vram_floor_mib:.0f} MiB graph safety floor); trim KV/cache budget."
             ),
             "scaling_ratio": scaling_ratio,
-            "itl_p95_to_p50": itl_jitter,
+            **_jitter_meta,
             "ttft_ratio": ttft_ratio,
             "min_free_vram_mib": min_free,
         }
@@ -850,7 +868,7 @@ def classify_roofline_verdict(
                 f"(agg scale={scaling_ratio}, TTFT ratio={ttft_ratio}); KV paging or graph skip cliff."
             ),
             "scaling_ratio": scaling_ratio,
-            "itl_p95_to_p50": itl_jitter,
+            **_jitter_meta,
             "ttft_ratio": ttft_ratio,
             "min_free_vram_mib": min_free,
         }
@@ -865,7 +883,7 @@ def classify_roofline_verdict(
                 "indicates host scheduling, sampling, or kernel launch overhead."
             ),
             "scaling_ratio": scaling_ratio,
-            "itl_p95_to_p50": itl_jitter,
+            **_jitter_meta,
             "ttft_ratio": ttft_ratio,
             "min_free_vram_mib": min_free,
         }
@@ -880,7 +898,7 @@ def classify_roofline_verdict(
                     f"to C={c_hi.concurrency}: weight reads amortize cleanly across streams."
                 ),
                 "scaling_ratio": scaling_ratio,
-                "itl_p95_to_p50": itl_jitter,
+                **_jitter_meta,
                 "ttft_ratio": ttft_ratio,
                 "min_free_vram_mib": min_free,
             }
@@ -892,7 +910,7 @@ def classify_roofline_verdict(
                 "compute/slot-serialized ceiling reached."
             ),
             "scaling_ratio": scaling_ratio,
-            "itl_p95_to_p50": itl_jitter,
+            **_jitter_meta,
             "ttft_ratio": ttft_ratio,
             "min_free_vram_mib": min_free,
         }
@@ -905,7 +923,7 @@ def classify_roofline_verdict(
             "no VRAM cliff); pass --concurrency 1,2,4 to confirm batch scaling."
         ),
         "scaling_ratio": scaling_ratio,
-        "itl_p95_to_p50": itl_jitter,
+        **_jitter_meta,
         "ttft_ratio": ttft_ratio,
         "min_free_vram_mib": min_free,
     }

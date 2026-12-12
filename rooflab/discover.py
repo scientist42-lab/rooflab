@@ -2105,11 +2105,26 @@ def _refresh_nogo_summary(
     }
 
 
-def classify_headroom_status(measured_stream_pct: float | None) -> str:
-    """Classify measured throughput against 90%/70% live STREAM utilization thresholds."""
+def classify_headroom_status(
+    measured_stream_pct: float | None,
+    *,
+    is_speculative: bool = False,
+    batch_size: int = 1,
+) -> str:
+    """Classify measured throughput against 90%/70% live STREAM utilization thresholds.
+
+    Multi-token speculative or >105% single-pass ratios are never labeled AT_SILICON_WALL,
+    because dividing multi-token/pass throughput by a B=1 single-pass ceiling is unphysical.
+    """
     pct = _finite_float(measured_stream_pct)
     if pct is None:
         return "UNKNOWN"
+    if is_speculative and pct > 105.0:
+        return "REGIME_MISMATCH_SPECULATIVE"
+    if int(batch_size) > 1 and pct > 105.0:
+        return "REGIME_MISMATCH_BATCHED"
+    if pct > 105.0:
+        return "REGIME_MISMATCH_OVER_100PCT"
     if pct >= HEADROOM_WALL_PCT:
         return "AT_SILICON_WALL"
     if pct >= HEADROOM_PUSH_PCT:
@@ -2131,6 +2146,7 @@ def compute_measured_ceiling_target(
     prior_bw_gbps: float | None = None,
     active_bytes_estimated: bool = False,
     is_speculative: bool = False,
+    batch_size: int = 1,
     trace_bytes_read: float | int | None = None,
     fit_active_bytes: float | int | None = None,
 ) -> dict[str, Any]:
@@ -2191,6 +2207,8 @@ def compute_measured_ceiling_target(
             "signed_gap_to_95pct_us": None,
             "headroom_status": "UNKNOWN",
             "is_speculative": bool(is_speculative),
+            "batch_size": max(1, int(batch_size)),
+            "regime_warning": None,
             "prior_stale_ceiling_tps": round(prior_ceil, 2) if (prior_ceil is not None and prior_ceil > 0.0) else None,
             "prior_bw_gbps": round(prior_bw, 2) if (prior_bw is not None and prior_bw > 0.0) else None,
             "ceiling_reanchored": False,
@@ -2211,11 +2229,33 @@ def compute_measured_ceiling_target(
     target_95_us = stream_100_us / frac
     target_90_tps = 0.90 * stream_100_tps
 
+    eff_batch = max(1, int(batch_size))
+    regime_warning: str | None = None
     if eff_tps is not None and eff_tps > 0.0 and eff_us is not None and eff_us > 0.0:
         pct_stream = 100.0 * (eff_tps / stream_100_tps)
         signed_gap = eff_us - target_95_us
         gap_95_us = max(0.0, signed_gap)
-        status = classify_headroom_status(pct_stream)
+        status = classify_headroom_status(
+            pct_stream,
+            is_speculative=bool(is_speculative),
+            batch_size=eff_batch,
+        )
+        if status.startswith("REGIME_MISMATCH_"):
+            regime_warning = (
+                f"Measured {eff_tps:.2f} t/s is {pct_stream:.1f}% of plain B=1 single-pass STREAM "
+                f"ceiling ({stream_100_tps:.2f} t/s); this reflects multi-token/pass speculative or "
+                f"batched (B={eff_batch}) throughput and cannot be judged against a plain B=1 wall."
+            )
+        elif bool(is_speculative):
+            regime_warning = (
+                "Speculative mode enabled: compare against plain B=1 ceiling for reference only; "
+                "use spec_control / spec_xray for true speculative headroom."
+            )
+        elif eff_batch > 1:
+            regime_warning = (
+                f"Batched mode (B={eff_batch}): plain B=1 single-pass STREAM ceiling understates "
+                "multi-token amortized throughput and omits MoE unique-expert fan-out."
+            )
     else:
         pct_stream = None
         signed_gap = None
@@ -2233,7 +2273,11 @@ def compute_measured_ceiling_target(
     stale_flagged = bool(stale_ceil or stale_bw)
 
     if pct_stream is not None and gap_95_us is not None:
-        if status == "AT_SILICON_WALL":
+        if status.startswith("REGIME_MISMATCH_"):
+            note = regime_warning or (
+                f"Regime mismatch ({status}): {eff_tps:.2f} t/s vs plain B=1 ceiling {stream_100_tps:.2f} t/s."
+            )
+        elif status == "AT_SILICON_WALL":
             note = (
                 f"Anchored to {bw:.2f} GB/s ({stream_source}): {eff_tps:.2f} t/s = {pct_stream:.2f}% "
                 f"[AT_SILICON_WALL], gap to 95% ({target_95_tps:.2f} t/s) = {gap_95_us:.2f} us/tok."
@@ -2272,6 +2316,8 @@ def compute_measured_ceiling_target(
         "signed_gap_to_95pct_us": round(signed_gap, 2) if signed_gap is not None else None,
         "headroom_status": status,
         "is_speculative": bool(is_speculative),
+        "batch_size": eff_batch,
+        "regime_warning": _ascii_clean(regime_warning) if regime_warning else None,
         "prior_stale_ceiling_tps": round(prior_ceil, 2) if (prior_ceil is not None and prior_ceil > 0.0) else None,
         "prior_bw_gbps": round(prior_bw, 2) if (prior_bw is not None and prior_bw > 0.0) else None,
         "ceiling_reanchored": bool(reanchored),
@@ -2454,6 +2500,7 @@ def run_discover(
         prior_bw_gbps=prior_bw,
         active_bytes_estimated=act_mib_est,
         is_speculative=bool(is_speculative),
+        batch_size=max(1, int(batch_size)),
         trace_bytes_read=eff_trace_bytes,
         fit_active_bytes=eff_fit_active_bytes,
     )

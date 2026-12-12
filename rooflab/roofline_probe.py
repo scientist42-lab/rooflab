@@ -111,6 +111,9 @@ def probe_nvml_device_telemetry(
         "bar1_used_mib": None,
         "bar1_free_mib": None,
         "rebar_enabled": None,
+        "gpu_util_pct": None,
+        "mem_util_pct": None,
+        "total_energy_mj": None,
     }
     loader = lib_loader or ctypes.CDLL
     lib: Any = None
@@ -232,6 +235,30 @@ def probe_nvml_device_telemetry(
                 max_mw = ctypes.c_uint(0)
                 if cons_pl_fn(handle, ctypes.byref(min_mw), ctypes.byref(max_mw)) == 0 and int(max_mw.value) > 0:
                     out["max_power_limit_w"] = round(float(int(max_mw.value)) / 1000.0, 2)
+            except Exception:
+                pass
+
+        # 6. Instantaneous utilization rates (detect idle P0 snapshot vs active CUDA compute load)
+        util_fn = getattr(lib, "nvmlDeviceGetUtilizationRates", None)
+        if util_fn is not None:
+            try:
+                class _NvmlUtilization(ctypes.Structure):
+                    _fields_ = [("gpu", ctypes.c_uint), ("memory", ctypes.c_uint)]
+
+                u = _NvmlUtilization()
+                if util_fn(handle, ctypes.byref(u)) == 0:
+                    out["gpu_util_pct"] = float(int(u.gpu))
+                    out["mem_util_pct"] = float(int(u.memory))
+            except Exception:
+                pass
+
+        # 7. Hardware energy accumulator (mJ since driver load; Ampere+ / Volta+)
+        en_fn = getattr(lib, "nvmlDeviceGetTotalEnergyConsumption", None)
+        if en_fn is not None:
+            try:
+                en_mj = ctypes.c_ulonglong(0)
+                if en_fn(handle, ctypes.byref(en_mj)) == 0 and int(en_mj.value) > 0:
+                    out["total_energy_mj"] = int(en_mj.value)
             except Exception:
                 pass
     except Exception:

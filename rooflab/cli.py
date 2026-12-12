@@ -2686,6 +2686,32 @@ def cmd_discover(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_sanitizer(args: argparse.Namespace) -> int:
+    from .sanitizer_gate import DEFAULT_SANITIZER_TOOLS, run_sanitizer_gate, sanitizer_gate_to_json
+
+    tools = tuple(t.strip() for t in str(args.tools).split(",") if t.strip()) if getattr(args, "tools", None) else DEFAULT_SANITIZER_TOOLS
+    rep = run_sanitizer_gate(
+        args.cmd,
+        tools=tools,
+        sanitizer_bin=getattr(args, "sanitizer_bin", None),
+        timeout_s=float(getattr(args, "timeout_s", 600.0)),
+        allow_warnings=bool(getattr(args, "allow_warnings", False)),
+    )
+    payload = sanitizer_gate_to_json(rep)
+    if getattr(args, "out", None):
+        _atomic_write_text(args.out, payload, mode=0o644)
+    if getattr(args, "json", False):
+        print(payload, end="")
+    else:
+        print(f"ROOFLAB SANITIZER GATE | verdict={rep['verdict']}")
+        for r in rep.get("results") or ():
+            print(
+                f"  [{r['tool']}] passed={r['passed']} rc={r['returncode']} "
+                f"errors={r['errors']} hazards={r['hazards']} warnings={r['warnings']} ({r['elapsed_s']}s)"
+            )
+    return 0 if rep.get("ok") else 2
+
+
 def cmd_report(args: argparse.Namespace) -> int:
     from .discover import discover_to_json, load_json_strict, render_discover_markdown, run_discover
     from .doctor import render_doctor_ascii, run_doctor
@@ -2717,6 +2743,9 @@ def cmd_report(args: argparse.Namespace) -> int:
                 model_name=getattr(args, "model_name", None),
                 measured_tps=getattr(args, "measured_tps", None),
                 stream_gbps=getattr(args, "stream_gbps", None),
+                is_speculative=bool(getattr(args, "speculative", False)),
+                batch_size=int(getattr(args, "batch_size", 1) or 1),
+                bubble_trace_path=getattr(args, "bubble_trace", None),
                 run_recheck=True,
             )
         combined: dict[str, Any] = {
@@ -3402,7 +3431,7 @@ def build_parser() -> argparse.ArgumentParser:
     pg.add_argument("--cmd-off", help="Explicit baseline OFF command")
     pg.add_argument("--cmd-on", help="Explicit candidate ON command")
     pg.add_argument("--test-cmd", help="Optional pre-benchmark unit test command")
-    pg.add_argument("--pairs", type=int, default=4, help="Initial balanced AB/BA/BA/AB pairs (default: 4, warns on odd)")
+    pg.add_argument("--pairs", type=int, default=6, help="Initial balanced AB/BA pairs (default: 6, p_perm <= 0.03125; warns on odd)")
     pg.add_argument("--start-with", default="AB", help="Initial pair direction (AB or BA)")
     pg.add_argument("--adaptive-max", type=int, default=0, help="Auto-extend up to N pairs if underpowered")
     pg.add_argument("--metric-regex", help="Regex with capture group extracting numeric metric")
@@ -4226,11 +4255,27 @@ def build_parser() -> argparse.ArgumentParser:
     prep.add_argument("--model-name", default=None, help="Optional model name selector")
     prep.add_argument("--measured-tps", type=float, default=None, help="Measured decode throughput (tok/s) for dynamic STREAM ceiling headroom")
     prep.add_argument("--stream-gbps", type=float, default=None, help="Live measured STREAM bandwidth override (GB/s)")
+    prep.add_argument("--speculative", action="store_true", default=False, help="Mark measured throughput as speculative decode (prevents false AT_SILICON_WALL)")
+    prep.add_argument("--batch-size", type=int, default=1, help="Decode/verify batch size for measured throughput regime guard (default: 1)")
+    prep.add_argument("--bubble-trace", default=None, help="Optional bubble-trace JSONL path to verify actual wire bytes")
     prep.add_argument("--no-discover", action="store_true", default=False, help="Skip default Inside-Out 5-layer discover stage")
     prep.add_argument("--md", action="store_true", help="Print Markdown discover report")
     prep.add_argument("--json", action="store_true", help="Print combined strict finite JSON report")
     prep.add_argument("--out", default=None, help="Optional path to save combined JSON report")
     prep.set_defaults(func=cmd_report)
+
+    psan = sub.add_parser(
+        "sanitizer",
+        help="Run 3-tool NVIDIA compute-sanitizer gate (memcheck, racecheck, synccheck)",
+    )
+    psan.add_argument("--cmd", required=True, help="Target command string to execute under compute-sanitizer")
+    psan.add_argument("--tools", default="memcheck,racecheck,synccheck", help="Comma-separated sanitizer tools (default: memcheck,racecheck,synccheck)")
+    psan.add_argument("--sanitizer-bin", default=None, help="Explicit path to compute-sanitizer binary")
+    psan.add_argument("--timeout-s", type=float, default=600.0, help="Per-tool timeout in seconds (default: 600)")
+    psan.add_argument("--allow-warnings", action="store_true", default=False, help="Allow non-zero racecheck warnings if errors==0")
+    psan.add_argument("--json", action="store_true", help="Print strict finite JSON report to stdout")
+    psan.add_argument("--out", default=None, help="Optional path to save strict finite JSON report")
+    psan.set_defaults(func=cmd_sanitizer)
 
     psens = sub.add_parser(
         "sensors",
