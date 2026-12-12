@@ -380,25 +380,22 @@ def _nvml_mem_clock_restore_guidance(
     mem_clk: float | None,
     max_mem_clk: float | None,
 ) -> str:
-    """Return zero-dependency ctypes libnvidia-ml.so.1 memory clock restore & reset guidance."""
-    target_mhz = int(round(max_mem_clk)) if (max_mem_clk is not None and max_mem_clk > 0) else 0
+    """Return zero-dependency ctypes libnvidia-ml.so.1 Wayland-native P2 memory clock offset & reset guidance."""
     delta_mhz = (
         int(round(max_mem_clk - mem_clk))
         if (mem_clk is not None and max_mem_clk is not None and max_mem_clk > mem_clk)
         else 0
     )
-    offset_hint = delta_mhz * 2 if delta_mhz > 0 else 500
-    lock_call = (
-        f"nv.nvmlDeviceSetMemoryLockedClocks(h,{target_mhz},{target_mhz})"
-        if target_mhz > 0
-        else "nv.nvmlDeviceSetMemoryLockedClocks(h,MAX_MEM_MHZ,MAX_MEM_MHZ)"
-    )
+    # nvmlDeviceSetClockOffsets expects MHz offset on P2 (e.g. +250 MHz: 9501 -> 9751 MHz on RTX 3090).
+    # Note: nvmlDeviceSetMemoryLockedClocks and deprecated nvmlDeviceSetMemClkVfOffset remain P2-clamped on 580.x drivers.
+    offset_mhz = delta_mhz if delta_mhz > 0 else 250
     return (
-        f"ctypes libnvidia-ml.so.1 restore/reset (needs CAP_SYS_ADMIN/root if driver-locked): "
+        f"ctypes libnvidia-ml.so.1 Wayland-native P2 offset (needs CAP_SYS_ADMIN/root): "
         f"python3 -c 'import ctypes as c; nv=c.CDLL(\"libnvidia-ml.so.1\"); nv.nvmlInit_v2(); "
         f"h=c.c_void_p(); nv.nvmlDeviceGetHandleByIndex_v2({idx},c.byref(h)); "
-        f"{lock_call}; nv.nvmlDeviceSetMemClkVfOffset(h,{offset_hint}); nv.nvmlShutdown()' "
-        f"| reset: nvmlDeviceResetMemoryLockedClocks(h), nvmlDeviceSetMemClkVfOffset(h,0), or nvidia-smi -i {idx} -rmc"
+        f"class O(c.Structure): _fields_=[(\"v\",c.c_uint),(\"t\",c.c_uint),(\"p\",c.c_uint),(\"o\",c.c_int)]; "
+        f"o=O(16777232,2,2,{offset_mhz}); nv.nvmlDeviceSetClockOffsets(h,c.byref(o)); nv.nvmlShutdown()' "
+        f"| reset: nvmlDeviceSetClockOffsets(h, offset=0) or nvidia-smi -i {idx} -rmc"
     )
 
 

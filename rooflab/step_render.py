@@ -382,11 +382,21 @@ def load_model_data(
     scale_ovl = (tot_cal_us / sum_cal_us) if (sum_cal_us > tot_cal_us + 1e-6) else 1.0
     intra_launch_gap_us = max(0.0, tot_cal_us - sum_cal_us)
 
-    # Host / PCIe / dispatch gap strictly against graph wall span (never negative bogus %)
+    # Host / PCIe / dispatch gap strictly against graph wall span (never negative bogus %).
+    # If an explicit measured_host_gap_us is provided, preserve a true non-tautological residual;
+    # otherwise flag when positive wall deltas are absorbed into host_gap_us.
     raw_host_delta_us = step_wall_us - tot_cal_us
-    host_gap_us = max(0.0, raw_host_delta_us)
-    launch_host_total_us = intra_launch_gap_us + host_gap_us
-    graph_residual_us = min(0.0, raw_host_delta_us)  # only nonzero if external live_step < tot_cal_us
+    measured_host_gap = entry.get("measured_host_gap_us")
+    if measured_host_gap is not None:
+        host_gap_us = max(0.0, float(measured_host_gap))
+        launch_host_total_us = intra_launch_gap_us + host_gap_us
+        graph_residual_us = raw_host_delta_us - host_gap_us
+        host_gap_is_unattributed_residual = False
+    else:
+        host_gap_us = max(0.0, raw_host_delta_us)
+        launch_host_total_us = intra_launch_gap_us + host_gap_us
+        graph_residual_us = min(0.0, raw_host_delta_us)  # only nonzero if external live_step < tot_cal_us
+        host_gap_is_unattributed_residual = bool(raw_host_delta_us > 0.0)
 
     t_cur = 0.0
     enriched: List[Dict[str, Any]] = []
@@ -588,7 +598,9 @@ def load_model_data(
         "sum_cal_us": sum_cal_us,
         "stream_overlap_us": stream_overlap_us,
         "intra_launch_gap_us": intra_launch_gap_us,
+        "raw_host_delta_us": raw_host_delta_us,
         "host_gap_us": host_gap_us,
+        "host_gap_is_unattributed_residual": host_gap_is_unattributed_residual,
         "launch_host_total_us": launch_host_total_us,
         "graph_residual_us": graph_residual_us,
         "tot_log_mb": tot_log_mb,

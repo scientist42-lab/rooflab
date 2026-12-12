@@ -1255,9 +1255,9 @@ class TestScientificAndIntegrityFixesV43(unittest.TestCase):
         cmap = {c["id"]: c for c in rep["checks"]}
         self.assertEqual(cmap["nvidia_gpu0_p2_clamp"]["status"], "WARN")
         self.assertIn("libnvidia-ml.so.1", cmap["nvidia_gpu0_p2_clamp"]["fix_cmd"])
-        self.assertIn("nvmlDeviceSetMemoryLockedClocks", cmap["nvidia_gpu0_p2_clamp"]["fix_cmd"])
-        self.assertIn("nvmlDeviceSetMemClkVfOffset(h,500)", cmap["nvidia_gpu0_p2_clamp"]["fix_cmd"])
-        self.assertIn("nvmlDeviceResetMemoryLockedClocks", cmap["nvidia_gpu0_p2_clamp"]["fix_cmd"])
+        self.assertIn("nvmlDeviceSetClockOffsets", cmap["nvidia_gpu0_p2_clamp"]["fix_cmd"])
+        self.assertIn("O(16777232,2,2,250)", cmap["nvidia_gpu0_p2_clamp"]["fix_cmd"])
+        self.assertIn("nvidia-smi -i 0 -rmc", cmap["nvidia_gpu0_p2_clamp"]["fix_cmd"])
         self.assertEqual(cmap["nvidia_gpu0_power_limit"]["status"], "WARN")
         self.assertIn("300 W / 350 W default TDP", cmap["nvidia_gpu0_power_limit"]["measured"])
         self.assertIn("libnvidia-ml.so.1", cmap["nvidia_gpu0_power_limit"]["fix_cmd"])

@@ -17,7 +17,7 @@ SLICE_BUCKETS: dict[str, list[str]] = {
     "05_tests.patch": ["tests/"],
 }
 
-PII_SCRUB_PATTERNS: list[tuple[re.Pattern[str], str]] = [
+PII_PATH_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"/home/[A-Za-z0-9._-]+/ai-stack/inference/llama\.cpp"), "./llama.cpp"),
     (re.compile(r"/home/[A-Za-z0-9._-]+/ai-stack"), "./ai-stack"),
     (re.compile(r"/home/[A-Za-z0-9._-]+"), "$HOME"),
@@ -26,9 +26,14 @@ PII_SCRUB_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"/[r]oot/[A-Za-z0-9._/-]*"), "$HOME/"),
     (re.compile(r"/run/user/[0-9]+"), "/run/user/<uid>"),
     (re.compile(r"\.[g]emini/antigravity-cli/brain/[0-9a-fA-F-]+"), ".brain/<session>"),
+]
+
+PII_ADDED_ONLY_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"), "<redacted-email>"),
     (re.compile(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"), "<uuid>"),
 ]
+
+PII_SCRUB_PATTERNS: list[tuple[re.Pattern[str], str]] = PII_PATH_PATTERNS + PII_ADDED_ONLY_PATTERNS
 
 DASH_SCRUB_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\u2014"), " - "),
@@ -41,17 +46,21 @@ KILL_SWITCH_RE = re.compile(
 
 
 def scrub_patch_text(text: str) -> str:
-    """Scrub local PII paths across diff text and em/en-dashes on added (+) lines only.
+    """Scrub local user paths on diff headers/added lines, and emails/UUIDs/dashes on added (+) lines only.
 
-    Never rewrites dashes on removed (-) or context (' ') lines so `git apply`
-    matches upstream files byte-for-byte.
+    Never mutates removed (-) or context (' ') body lines so `git apply` matches upstream files byte-for-byte.
     """
     out_lines: list[str] = []
     for line in text.splitlines(keepends=True):
         cur = line
-        for pat, repl in PII_SCRUB_PATTERNS:
-            cur = pat.sub(repl, cur)
-        if cur.startswith("+") and not cur.startswith("+++ "):
+        is_header = cur.startswith("--- ") or cur.startswith("+++ ") or cur.startswith("diff --git ")
+        is_added = cur.startswith("+") and not cur.startswith("+++ ")
+        if is_header or is_added:
+            for pat, repl in PII_PATH_PATTERNS:
+                cur = pat.sub(repl, cur)
+        if is_added:
+            for pat, repl in PII_ADDED_ONLY_PATTERNS:
+                cur = pat.sub(repl, cur)
             for pat, repl in DASH_SCRUB_PATTERNS:
                 cur = pat.sub(repl, cur)
         out_lines.append(cur)

@@ -13,7 +13,10 @@ import json
 import os
 from pathlib import Path
 import re
-import resource
+try:
+    import resource
+except ImportError:
+    resource = None  # type: ignore[assignment]
 import shutil
 import subprocess
 import tempfile
@@ -215,7 +218,8 @@ def probe_gpu_clocks_nvidia_smi(gpu_index: str) -> Dict[str, Any]:
 
 
 def _enforce_no_core() -> None:
-    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    if resource is not None and hasattr(resource, "RLIMIT_CORE"):
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 
 
 def run_step_diff(

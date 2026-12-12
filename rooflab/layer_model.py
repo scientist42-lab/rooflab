@@ -282,6 +282,8 @@ class SiliconRoofs:
     topology: str = "discrete_gpu"
     arch: str = ""
     gpu_tflops_fp16: float = 0.0
+    gpu_tflops_fp16_f32acc: float = 0.0
+    gpu_tflops_fp16_f32acc_unlocked: float = 0.0
     cpu_gflops_avx2: float = 240.0
     gpu_l2_mib: float = 1.0
     cpu_l3_mib: float = 16.0
@@ -338,6 +340,8 @@ _FALLBACK_SILICON_PROFILES: dict[str, SiliconRoofs] = {
         topology="discrete_gpu",
         arch="sm_86",
         gpu_tflops_fp16=142.0,
+        gpu_tflops_fp16_f32acc=71.0,
+        gpu_tflops_fp16_f32acc_unlocked=136.5,
         cpu_gflops_avx2=450.0,
         gpu_l2_mib=6.0,
         cpu_l3_mib=32.0,
@@ -681,6 +685,19 @@ def _coerce_silicon_roofs_from_dict(
         else:
             gpu_tflops_fp16 = max(2.0, vram_gbps * 0.08)
 
+    gpu_tflops_fp16_f32acc = _first_present([flat.get("gpu_tflops_fp16_f32acc")])
+    gpu_tflops_fp16_f32acc_unlocked = _first_present([flat.get("gpu_tflops_fp16_f32acc_unlocked")])
+    if gpu_avail is False or vram_gib <= 0.0:
+        gpu_tflops_fp16_f32acc = 0.0
+        gpu_tflops_fp16_f32acc_unlocked = 0.0
+    else:
+        if gpu_tflops_fp16_f32acc is None:
+            gpu_tflops_fp16_f32acc = 71.0 if "sm_86" in arch.lower() else fallback.gpu_tflops_fp16_f32acc
+        if gpu_tflops_fp16_f32acc_unlocked is None:
+            gpu_tflops_fp16_f32acc_unlocked = (
+                136.5 if "sm_86" in arch.lower() else fallback.gpu_tflops_fp16_f32acc_unlocked
+            )
+
     phys_cores = int(_finite_float(host_meta.get("physical_cores") or der_cpu.get("physical_cores"), 6))
     cpu_gflops_avx2 = _first_present([
         flat.get("cpu_gflops_avx2"),
@@ -774,6 +791,8 @@ def _coerce_silicon_roofs_from_dict(
         topology=topology,
         arch=_ascii_safe(arch),
         gpu_tflops_fp16=max(0.0, float(gpu_tflops_fp16 or 0.0)),
+        gpu_tflops_fp16_f32acc=max(0.0, float(gpu_tflops_fp16_f32acc or 0.0)),
+        gpu_tflops_fp16_f32acc_unlocked=max(0.0, float(gpu_tflops_fp16_f32acc_unlocked or 0.0)),
         cpu_gflops_avx2=max(1.0, float(cpu_gflops_avx2)),
         gpu_l2_mib=max(0.0, float(gpu_l2_mib)),
         cpu_l3_mib=max(0.5, float(cpu_l3_mib)),
