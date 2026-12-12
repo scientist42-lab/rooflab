@@ -127,10 +127,22 @@
         "sm86_ldcg_q4_0"
       ],
       "match_all_keywords": [
-        ["__ldcg", "soa128"],
-        ["__ldcg", "soa-128"],
-        ["__ldcg", "q4_0"],
-        ["__ldcg", "sm_86"]
+        [
+          "__ldcg",
+          "soa128"
+        ],
+        [
+          "__ldcg",
+          "soa-128"
+        ],
+        [
+          "__ldcg",
+          "q4_0"
+        ],
+        [
+          "__ldcg",
+          "sm_86"
+        ]
       ],
       "measured_evidence": "Wave 4A RTX 3090 (sm_86) A/B profiling measured a -45 t/s self-regression on LFM2.5-24B when applying uncoalesced stride-36B asm volatile(ld.global.cg.u32) L1-bypass on Q4_0 SoA-128 weights (9x L2 transactions + serialization + L2 hit loss); warp-coalesced linear loads restored 398.2 t/s.",
       "recommended_alternative": "Use warp-coalesced vectorized loads (uint4 cached loads for weights; warp-coalesced linear __ldcg only when L2 coherence across grid.sync() is required) and reserve isolated __ldcg probes for L2 bandwidth audits."
@@ -148,8 +160,16 @@
         "lfm25-24b_dspark_lora"
       ],
       "match_all_keywords": [
-        ["lfm2.5", "dspark", "lora"],
-        ["lfm25", "dspark", "lora"]
+        [
+          "lfm2.5",
+          "dspark",
+          "lora"
+        ],
+        [
+          "lfm25",
+          "dspark",
+          "lora"
+        ]
       ],
       "measured_evidence": "Runpod H100 DSpark LoRA fine-tune on LFM2.5-24B (1,499 shards, step0=0.0, 0.00000 HF-to-GGUF NeoX parity) scored K9=4.6471 vs Stock LiquidAI DSpark 4.7267 (-0.0796, only 1/10 OOD domains improved) -> stock_retained.",
       "recommended_alternative": "Retain stock LiquidAI LFM2.5-24B DSpark drafter (K9=4.7267, 78.75% slot-0 top-1, 0.8737 AUROC) with 0% quality loss."
@@ -188,8 +208,16 @@
         "cauchy_schwarz_lm_head"
       ],
       "match_all_keywords": [
-        ["lm_head", "naive", "cauchy-schwarz"],
-        ["lm_head", "svd", "pruning"]
+        [
+          "lm_head",
+          "naive",
+          "cauchy-schwarz"
+        ],
+        [
+          "lm_head",
+          "svd",
+          "pruning"
+        ]
       ],
       "measured_evidence": "Naive row-wise/SVD Cauchy-Schwarz pruning without bitplane splitting achieves only 0.00%..1.56% raw skip because output_norm gamma acts as an inverse equalizer (corr=-0.5940). SUPERSEDED by ColBound Bitplane-First pruning (BitBound-4b + Wave-103 Bit5 Tier-2, q = (16*(u>>4)-120) + 4*(2*b3-1) + ((u&7)-4)), which proves +9.14% greedy and +8.35% gemma4_prod live E2E speedup on MedGemma-2-26B Q8_0 (524/524 bit-exact, 0 spills).",
       "recommended_alternative": "Use ColBound Bitplane-First (ORION_ENABLE_COLBOUND_LMHEAD=1, BitBound-4b + Wave-103 Bit5 Tier-2 for Q8_0 W6SM) instead of naive SVD/row-wise Cauchy-Schwarz pruning."
@@ -208,14 +236,46 @@
         "redundant_rmsnorm_cta"
       ],
       "match_all_keywords": [
-        ["rmsnorm", "per-cta", "prologue"],
-        ["rms_norm", "per-cta", "prologue"],
-        ["rmsnorm", "per_cta", "gemv"],
-        ["rms_norm", "per_cta", "gemv"],
-        ["rmsnorm", "prologue", "gemv"],
-        ["rms_norm", "prologue", "gemv"],
-        ["rmsnorm", "q8_1", "replicate"],
-        ["rms_norm", "q8_1", "replicate"]
+        [
+          "rmsnorm",
+          "per-cta",
+          "prologue"
+        ],
+        [
+          "rms_norm",
+          "per-cta",
+          "prologue"
+        ],
+        [
+          "rmsnorm",
+          "per_cta",
+          "gemv"
+        ],
+        [
+          "rms_norm",
+          "per_cta",
+          "gemv"
+        ],
+        [
+          "rmsnorm",
+          "prologue",
+          "gemv"
+        ],
+        [
+          "rms_norm",
+          "prologue",
+          "gemv"
+        ],
+        [
+          "rmsnorm",
+          "q8_1",
+          "replicate"
+        ],
+        [
+          "rms_norm",
+          "q8_1",
+          "replicate"
+        ]
       ],
       "measured_evidence": "Standalone CUDA-Graph L2-cold microbench on RTX 3090 (sm_86, 0 spills) measured 26.37 -> 35.26 us (+8.9 us / +33.7% slower) when replicating RMS_NORM->Q8_1 inside every GEMV CTA prologue instead of reading a single shared pre-quantized side_q8 vector.",
       "recommended_alternative": "Run a single shared RMSNorm->Q8_1 kernel (or fuse once into an upstream residual/router epilogue writing side_q8) instead of per-CTA GEMV prologues."
@@ -234,12 +294,36 @@
         "iq3s_grid_smem"
       ],
       "match_all_keywords": [
-        ["iq3_s", "swiglu", "smem"],
-        ["iq3s", "swiglu", "smem"],
-        ["iq3_s", "swiglu", "lut"],
-        ["iq3s", "swiglu", "lut"],
-        ["iq3_s", "smem", "lut"],
-        ["iq3s", "smem", "lut"]
+        [
+          "iq3_s",
+          "swiglu",
+          "smem"
+        ],
+        [
+          "iq3s",
+          "swiglu",
+          "smem"
+        ],
+        [
+          "iq3_s",
+          "swiglu",
+          "lut"
+        ],
+        [
+          "iq3s",
+          "swiglu",
+          "lut"
+        ],
+        [
+          "iq3_s",
+          "smem",
+          "lut"
+        ],
+        [
+          "iq3s",
+          "smem",
+          "lut"
+        ]
       ],
       "measured_evidence": "Standalone CUDA-Graph L2-cold microbench on RTX 3090 (sm_86, 0 spills) measured 12.77 -> 13.54..17.38 us (+6.0%..+36.1% slower) for SMEM-LUT / joint / L1 / 4-warp IQ3_S SwiGLU variants because baseline IQ3_S SwiGLU already saturates 635 GB/s; SMEM staging adds barrier/instruction latency without reducing DRAM traffic.",
       "recommended_alternative": "Keep baseline SoA-32 IQ3_S SwiGLU and target wave-imbalanced tail kernels (e.g. strided IQ3_S MoE Down) or launch-count super-fusion."
@@ -255,8 +339,16 @@
         "qwen35b_persistent_moe"
       ],
       "match_all_keywords": [
-        ["persistent", "moe", "grid_barrier"],
-        ["heterogeneous", "persistent", "fusion"]
+        [
+          "persistent",
+          "moe",
+          "grid_barrier"
+        ],
+        [
+          "heterogeneous",
+          "persistent",
+          "fusion"
+        ]
       ],
       "measured_evidence": "Wave-100 live RTX 3090 sm_86 gate regressed -9.6% to -20.6% (Qwen3.8-35B 326->261 t/s, Qwen4-35B 228->191.5 t/s): forcing 3 heterogeneous phases onto one lowest-common-denominator (grid, block, regs) plus software grid barriers (~1.5-2.0 us/L) costs more than hardware CUDA-Graph launch drain (~1.0 us/L).",
       "recommended_alternative": "Keep per-phase optimal grid/warp geometry in CUDA Graph; reserve persistent single-launch fusion for small homogeneous triplets like Wave-102 Qwen4 HC (68 CTAs, -156 launches/tok, +1.23%)."
@@ -272,8 +364,16 @@
         "gemma4_s1_unified"
       ],
       "match_all_keywords": [
-        ["gemma4", "stage-1", "1-stream"],
-        ["medgemma", "stage-1", "soa"]
+        [
+          "gemma4",
+          "stage-1",
+          "1-stream"
+        ],
+        [
+          "medgemma",
+          "stage-1",
+          "soa"
+        ]
       ],
       "measured_evidence": "Wave-103 exact 8-expert cold-L2 RTX 3090 microbenches proved all unified 1-stream schedules slower (62.81..67.37 us vs 61.43 us prod m2_v21, 816.2 GB/s), and full Zero-VRAM 128B-coalesced SoA across all 4 Stage-1 matrices neutral inside 2-stream overlap (61.43 -> 61.39 us = -1 us/tok) because m2_v21 already hides DGU+DD behind Router+MGU+P3 (-341 us vs 1-stream).",
       "recommended_alternative": "Keep 2-stream m2_v21 Stage-1 untouched; optimize LM_HEAD (ColBound Bit4->Bit5 Tier-2, +4.11% gemma4_prod) and speculative verification (M=4..16)."
@@ -291,9 +391,20 @@
         "resin_m_hc_fused"
       ],
       "match_all_keywords": [
-        ["hyper-connection", "1-kernel"],
-        ["hc", "down", "up", "single kernel"],
-        ["hc_mixed", "single kernel"]
+        [
+          "hyper-connection",
+          "1-kernel"
+        ],
+        [
+          "hc",
+          "down",
+          "up",
+          "single kernel"
+        ],
+        [
+          "hc_mixed",
+          "single kernel"
+        ]
       ],
       "measured_evidence": "Independently disproven across both H200 (Arc r20-1: 17.3..27.7 us vs 3-launch 13.6..17.0 us; DeepSeek-V4.1-Flash v6 +30.6% regression) and RTX 3090 sm_86 (Wave-120 Qwen4 M=1 hc_mixed +57..+139 us slower): monolithic HC fusion hits 255 regs / 1-wave occupancy collapse.",
       "recommended_alternative": "Keep a compact 2-kernel HC split (or 68-CTA homogeneous mega-triplet) with explicit row-count handoff to IMMA/cuBLAS above small-M."
@@ -309,9 +420,18 @@
         "truncate_small_mtp_head"
       ],
       "match_all_keywords": [
-        ["shortlist", "mtp-e4b"],
-        ["shortlist", "48 mib"],
-        ["65536", "mtp-gemma-4-e4b"]
+        [
+          "shortlist",
+          "mtp-e4b"
+        ],
+        [
+          "shortlist",
+          "48 mib"
+        ],
+        [
+          "65536",
+          "mtp-gemma-4-e4b"
+        ]
       ],
       "measured_evidence": "Wave-117 RTX 3090 gate on MedGemma-2-E4B + mtp-gemma-4-E4B-it-Q4_0 proved full 262K Q4_0 head is only 36 MiB (~46 us); truncating to K=65536 lost ~15.5% medical acceptance (-27 t/s) to save <20 us.",
       "recommended_alternative": "Auto-bypass vocab shortlist when external draft output.weight <= 48 MiB; apply K=65536 shortlist only to large draft heads (e.g. Qwen4 515 MiB Q8_0 -> 72 MiB Q4_0, +13.0% E2E)."
@@ -328,9 +448,19 @@
         "chunk_36864_sm86"
       ],
       "match_all_keywords": [
-        ["pdl", "sm_86"],
-        ["gdc_wait", "rtx 3090"],
-        ["bn=128", "sm_86", "b=1"]
+        [
+          "pdl",
+          "sm_86"
+        ],
+        [
+          "gdc_wait",
+          "rtx 3090"
+        ],
+        [
+          "bn=128",
+          "sm_86",
+          "b=1"
+        ]
       ],
       "measured_evidence": "Programmatic Dependent Launch (cudaGridDependencySynchronize / gdc_wait) requires sm_90+ (Hopper/Blackwell), and multi-tenant M=48 BN=128 FP8 serving tiles regress single-user sm_86 INT8 IMMA B=1..8 decode via wave quantization and register pressure.",
       "recommended_alternative": "On sm_86, use CUDA 12.8 Graph Conditional IF/WHILE fast-skip (~10 us) and small-M SoA-IMMA (B<=4..12) with cuBLAS/MMQ fallback above."
@@ -347,8 +477,14 @@
         "bitplane_3bit_lmhead"
       ],
       "match_all_keywords": [
-        ["colbound", "3-bit"],
-        ["colbound", "v4"]
+        [
+          "colbound",
+          "3-bit"
+        ],
+        [
+          "colbound",
+          "v4"
+        ]
       ],
       "measured_evidence": "Standalone CUDA-Graph cold-L2 microbench on RTX 3090 (sm_86, 128/128 0-ULP bit-exact): ColBound v4 3-bit bitplane ran 0.77x median vs ColBound v3 4-bit (0/128 wins) because 3-bit bound looseness preserves fewer skipped rows while adding extra decode arithmetic.",
       "recommended_alternative": "Retain ColBound v3 4-bit + Bit5 Tier-2 (ORION_ENABLE_COLBOUND_LMHEAD=1)."
@@ -364,8 +500,15 @@
         "p_min_host_softmax"
       ],
       "match_all_keywords": [
-        ["gemma4", "p_min"],
-        ["gemma4", "dynk", "softmax"]
+        [
+          "gemma4",
+          "p_min"
+        ],
+        [
+          "gemma4",
+          "dynk",
+          "softmax"
+        ]
       ],
       "measured_evidence": "10-domain Gemma-4-26B + qatopt-a045 sweep on RTX 3090 showed 0/20 p_min > 0 configs beat linear_k3 (415.75 t/s baseline vs 401.66 t/s fastest candidate n8_p30_dk1 = -3.39%): p_min > 0 bypasses 4-byte GPU argmax, forces host softmax + D2H copy + buffer reallocs.",
       "recommended_alternative": "Use fixed linear_k3 (or trained lossless Q4_0/Q8_0 MTP without p_min > 0 host softmax bypass)."
@@ -381,8 +524,16 @@
         "gemma4_ddtree"
       ],
       "match_all_keywords": [
-        ["gemma4", "tree", "is_mem_shared"],
-        ["gemma4", "tree", "shared_kv"]
+        [
+          "gemma4",
+          "tree",
+          "is_mem_shared"
+        ],
+        [
+          "gemma4",
+          "tree",
+          "shared_kv"
+        ]
       ],
       "measured_evidence": "Live probe on llama-server confirmed gemma4-assistant sets is_mem_shared=1, blocking multi-branch server speculative tree execution before decode parity.",
       "recommended_alternative": "Keep linear speculative decoding (K=3/4) on gemma4-assistant shared-KV models."
@@ -397,8 +548,16 @@
         "gemma4_v21_2376_q4"
       ],
       "match_all_keywords": [
-        ["gemma4", "dpace", "2376"],
-        ["gemma4", "v2.1", "q4_0"]
+        [
+          "gemma4",
+          "dpace",
+          "2376"
+        ],
+        [
+          "gemma4",
+          "v2.1",
+          "q4_0"
+        ]
       ],
       "measured_evidence": "Colab L4 high-mem Run (372 steps, feat_reg=0.0, 26/26 QAT norm cos=1.0) scored alpha=1.0 K=4 OOD E[tau]=3.607953 vs Stock Q4_0 (+0.001345, only 6/10 domains improved, failing >=8/10 OOD gate -> ABORTED_OOD_GATE): 2,376 trajs + LoRA r=32 is data/capacity-limited under Q4_0 quantization.",
       "recommended_alternative": "Retain Run-4 qatopt-a045 (+3.27% vs w5 on RTX 3090, 62.23% K=4) or scale dataset diversity and target full-rank/larger capacity before re-training."
@@ -413,8 +572,15 @@
         "hc_mega_retile_82cta"
       ],
       "match_all_keywords": [
-        ["qwen4", "hc", "retile"],
-        ["k_dsv4_hc_mega_68_kernel", "retile"]
+        [
+          "qwen4",
+          "hc",
+          "retile"
+        ],
+        [
+          "k_dsv4_hc_mega_68_kernel",
+          "retile"
+        ]
       ],
       "measured_evidence": "k_dsv4_hc_mega_68_kernel (w118b) is already active in Qwen4; an 82-CTA HC pre-retile saves <68 us/tok (<1.34% E2E), failing the >=1.5% pre-code ROI cutoff.",
       "recommended_alternative": "Target Qwen4 B=9..16 MoE expert dedup (W126-Q4-S1) and async PLE H2D/Gather (W126-Q4-PLE)."
@@ -429,8 +595,16 @@
         "vit_build_alloc_cache"
       ],
       "match_all_keywords": [
-        ["chandra", "vit", "plancache"],
-        ["vit", "build_ms", "alloc_ms"]
+        [
+          "chandra",
+          "vit",
+          "plancache"
+        ],
+        [
+          "vit",
+          "build_ms",
+          "alloc_ms"
+        ]
       ],
       "measured_evidence": "V0_vit_split profiling on RTX 3090 proved post-warmup graph build+alloc+reset overhead is only 0.455-0.516 ms (calls 2..5: build 0.165-0.189 ms, alloc 0.283-0.320 ms), while the real 21.377 ms tax (seq 1, 68.73 MiB) is pageable H2D tset_ms.",
       "recommended_alternative": "Use pinned H2D staging for ViT inp_raw (W125-1CB) and exact raw-file SHA-256 ViT embedding cache (W125-A2A)."
@@ -445,7 +619,11 @@
         "glance_over_sequoia"
       ],
       "match_all_keywords": [
-        ["chandra", "glance", "sequoia"]
+        [
+          "chandra",
+          "glance",
+          "sequoia"
+        ]
       ],
       "measured_evidence": "Pre-code mathematical and budget audit confirmed Sequoia heap selection is already Bayes-optimal for product marginals within the flat B=16 verification tree budget.",
       "recommended_alternative": "Use strictly causal W125-B2A Suffix-Graft (min_match=3, depth 11..15) inside the existing B=16 Sequoia DDTree."
@@ -460,8 +638,17 @@
         "moe_tile_steal_b2_8"
       ],
       "match_all_keywords": [
-        ["moe", "tile", "steal", "b=2"],
-        ["weave", "tile-stealing", "mmq"]
+        [
+          "moe",
+          "tile",
+          "steal",
+          "b=2"
+        ],
+        [
+          "weave",
+          "tile-stealing",
+          "mmq"
+        ]
       ],
       "measured_evidence": "MMQ_FEW_NCOLS=8 + M37 + Ampere hardware CTA dispatcher already balance B=2..8 MoE waves without software work-stealing atomics/barriers.",
       "recommended_alternative": "Target B=9..16 expert dedup (W126-Q4-S1) rather than software tile-stealing at B=2..8."
@@ -476,8 +663,16 @@
         "gemma4_stream_rebalance"
       ],
       "match_all_keywords": [
-        ["gemma4", "hilo", "stream"],
-        ["gemma4", "stream", "rebalance"]
+        [
+          "gemma4",
+          "hilo",
+          "stream"
+        ],
+        [
+          "gemma4",
+          "stream",
+          "rebalance"
+        ]
       ],
       "measured_evidence": "All streams share the same 936.1 GB/s (912.1 GB/s P2) GDDR6X memory controller; rebalancing work across concurrent streams cannot create additional DRAM bandwidth beyond existing 2-stream m2_v21 overlap.",
       "recommended_alternative": "Keep existing 2-stream m2_v21 schedule and focus on algorithmic/drafter reductions in total DRAM bytes."
@@ -492,8 +687,16 @@
         "looped_qwen4_l2_reuse"
       ],
       "match_all_keywords": [
-        ["looped", "qwen4", "sm86"],
-        ["looped", "qwen4", "l2"]
+        [
+          "looped",
+          "qwen4",
+          "sm86"
+        ],
+        [
+          "looped",
+          "qwen4",
+          "l2"
+        ]
       ],
       "measured_evidence": "Looped layers L12..27 span ~900 MiB of active weights >> 6 MiB RTX 3090 L2 cache, yielding 0% L2 reuse and regressing decode throughput -30%..-43%.",
       "recommended_alternative": "Do not rely on inter-layer L2 reuse for ~900 MiB layer blocks; use Qwen4 built-in MTP/DFlash drafters and W126-Q4-S1/PLE optimizations."
@@ -511,10 +714,22 @@
         "grid_epilogue_atomic"
       ],
       "match_all_keywords": [
-        ["last_cta", "atomic"],
-        ["last-cta", "atomic"],
-        ["threadfence", "epilogue"],
-        ["atomicadd", "epilogue"]
+        [
+          "last_cta",
+          "atomic"
+        ],
+        [
+          "last-cta",
+          "atomic"
+        ],
+        [
+          "threadfence",
+          "epilogue"
+        ],
+        [
+          "atomicadd",
+          "epilogue"
+        ]
       ],
       "measured_evidence": "Confirmed 7 times across Qwen4/Gemma4/Chandra on sm_86: draining L2 + __threadfence() + atomicAdd last-CTA completion counter inside GEMV/norm kernels destroys L2 write-back overlap and adds +15%..+35% tail latency vs a clean CUDA-Graph kernel boundary.",
       "recommended_alternative": "Keep separate clean CUDA-Graph kernel boundaries or cooperative single-wave shared-SMEM reduction rather than last-CTA atomic epilogues."
@@ -530,8 +745,16 @@
         "iq2_s_token_embd"
       ],
       "match_all_keywords": [
-        ["qwen4", "iq2_s", "token_embd"],
-        ["qwen4", "48exp", "iq2_s"]
+        [
+          "qwen4",
+          "iq2_s",
+          "token_embd"
+        ],
+        [
+          "qwen4",
+          "48exp",
+          "iq2_s"
+        ]
       ],
       "measured_evidence": "Live RTX 3090 screen (VmSwap=0 kB, 4/4 BIV=1 exact): no-imatrix IQ2_S token_embd collapsed K=3 acceptance 57.12%->39.19% (compact K=2 235.62 t/s vs Unsloth Q8_0 K=3 280.76 t/s and built-in inline 1L-MTP K=1 230.75 t/s).",
       "recommended_alternative": "Use built-in inline 1L-MTP (K=1), Unsloth Q8_0 MTP (K=3), or re-quantize compact 48-exp token_embd with Q4_0 + post-quant llama-quantize evaluation."
@@ -547,9 +770,21 @@
         "t8_t2_b16_dflash"
       ],
       "match_all_keywords": [
-        ["w125", "drafter", "b16"],
-        ["chandra", "qkv", "b16"],
-        ["dflash", "b_cap", "16"]
+        [
+          "w125",
+          "drafter",
+          "b16"
+        ],
+        [
+          "chandra",
+          "qkv",
+          "b16"
+        ],
+        [
+          "dflash",
+          "b_cap",
+          "16"
+        ]
       ],
       "measured_evidence": "Live RTX 3090 GSTEP_PROF (g2.json): Chandra DDTree (--spec-tree-depth 10) executes MMFlash at B=11 (already running FUSED ffn_up+gate 40.7 us), NOT B=16. Fusing Q+K+V trimmed 248-node draft graph only 1067->1021 us (-46 us, <1.5% E2E), yet regressed smoke -0.49% (535.16->532.52 t/s) and dropped bench parity 3/3->2/3.",
       "recommended_alternative": "Keep MMFlash at stock B<=12 T8_T2 path without Q/K/V forward_expand splitting."
@@ -565,8 +800,16 @@
         "chandra_suffix_tree"
       ],
       "match_all_keywords": [
-        ["w125", "b2a", "suffix"],
-        ["chandra", "suffix", "ddtree"]
+        [
+          "w125",
+          "b2a",
+          "suffix"
+        ],
+        [
+          "chandra",
+          "suffix",
+          "ddtree"
+        ]
       ],
       "measured_evidence": "Live RTX 3090 N=4 AB/BA (min_match=3): +0.66% mean (534.10->537.61 t/s, <1.5% cutoff), driven by handwritten +3.05% while regressing bench (-2.1%) and multilingual (-1.5%) due to noisy 3-gram branch evictions; sweeps m4/m5/m6 stayed neutral (539.08..544.41 vs 544.13 off).",
       "recommended_alternative": "Keep pure DFlash B=16 DDTree without suffix grafting (plus W125-AUTO-SPEC-FIX for -np>=8 stability)."
@@ -582,11 +825,228 @@
         "ple_side_stream_h2d"
       ],
       "match_all_keywords": [
-        ["qwen4", "ple", "sidedma"],
-        ["qwen4", "side_dma", "q1"]
+        [
+          "qwen4",
+          "ple",
+          "sidedma"
+        ],
+        [
+          "qwen4",
+          "side_dma",
+          "q1"
+        ]
       ],
       "measured_evidence": "Live RTX 3090 Phase-0 probe (qwen4_s1_ple_phase0_report.json, Q1): 9.44 MB pinned side-stream H2D @ 1.644 GB/s slowed Qwen4 B=16 +3,322 us (+19.8%, 16.82 -> 20.16 ms, q1_go=false).",
       "recommended_alternative": "Do not launch large concurrent pinned side-stream H2D PLE transfers alongside Qwen4 B=16 compute over TB3 PCIe x4."
+    },
+    {
+      "id": "FALS-W4-SM86-COOP-GRID-SYNC-AND-CG-BYPASS",
+      "category": "cuda_kernel",
+      "status": "DISPROVEN",
+      "arch": "sm_86",
+      "title": "Cooperative grid.sync() fusion with .cg L1 bypass replacing fast CUDA Graph launches on sm_86",
+      "match_keywords": [
+        "grid.sync",
+        "coop_grid_sync",
+        "ld.global.cg",
+        "cg_l1_bypass",
+        "persistent_coop_short_block"
+      ],
+      "match_all_keywords": [
+        [
+          "cooperative",
+          "grid.sync",
+          "sm_86"
+        ],
+        [
+          "grid.sync",
+          "cuda graph"
+        ]
+      ],
+      "trigger_rules": {
+        "grid_sync_us_gt_cg_launch_us": true,
+        "measured_grid_sync_us": 1.3,
+        "measured_cg_launch_us": 0.77
+      },
+      "measured_evidence": "On RTX 3090 (sm_86), cudaLaunchCooperativeKernel grid.sync() costs ~1.30 us vs ~0.77 us CUDA Graph node launch, and .cg loads bypass L1 for small shared activations, making short-stage coop fusion slower than multi-node CUDA Graph execution unless it eliminates multi-MB global roundtrips.",
+      "recommended_alternative": "Keep short-stage kernels as separate zero-drain CUDA Graph nodes with L1-cached loads, or fuse only within CTA/SMEM without grid-wide grid.sync() barriers."
+    },
+    {
+      "id": "FALS-W4-SM86-DEEP-CPASYNC-NARROW-Q4",
+      "category": "cuda_kernel",
+      "status": "DISPROVEN",
+      "arch": "sm_86",
+      "title": "Deep cp.async software-pipeline rings on narrow Q4_0/Q4_K/IQ4_XS GEMV and MoE tiles",
+      "match_keywords": [
+        "deep_cpasync_q4",
+        "cp.async_ring_q4",
+        "cpasync_narrow_q4",
+        "cp.async_4w",
+        "cp.async_8w"
+      ],
+      "match_all_keywords": [
+        [
+          "cp.async",
+          "narrow",
+          "q4"
+        ],
+        [
+          "cp.async",
+          "moe_down",
+          "sm_86"
+        ]
+      ],
+      "trigger_rules": {
+        "speedup_lt": 1.0
+      },
+      "measured_evidence": "Cold-L2 AB/BA microbenches on sm_86 (Gemma-4-26B MoE Down B=4/8) proved 4w/8w/ks4 cp.async rings regressed -7% to -19% due to SMEM/register occupancy drop compared to register-only warp-shuffle pipelines.",
+      "recommended_alternative": "Use low-register warp-shuffle + vectorized 16B loads or SoA-32 repacked MMA tiles; reserve cp.async for wide FlashAttention KV tiles."
+    },
+    {
+      "id": "FALS-W4-HYBRID-GDN-UNEQUAL-K-C4-SPLIT",
+      "category": "speculative_decoding",
+      "status": "DISPROVEN",
+      "arch": "sm_86",
+      "title": "Unequal per-slot draft lengths K splitting hybrid-GDN C=4 verification into multiple ubatches",
+      "match_keywords": [
+        "unequal_k_c4",
+        "split_equal_gdn",
+        "heterogeneous_k_cohort",
+        "multi_ubatch_c4_spec"
+      ],
+      "match_all_keywords": [
+        [
+          "split_equal",
+          "gdn"
+        ],
+        [
+          "unequal",
+          "c4",
+          "spec"
+        ]
+      ],
+      "trigger_rules": {
+        "target_passes_per_round_gt": 1.1
+      },
+      "measured_evidence": "At C=4 concurrency on hybrid GDN models (Qwen3.8-27B / Qwen3.6-35B), unequal per-slot K forces split_equal to break verify into multiple sequential target passes (target_passes / rounds > 1.1), cutting aggregate wall throughput roughly in half (95.94 vs 190.34 t/s on Qwen3.8-27B MTP C=4).",
+      "recommended_alternative": "Use uniform-K cohort scheduling (matching K across active C=4 slots so all slots verify in one batched pass, target_passes / rounds <= 1.05)."
+    },
+    {
+      "id": "FALS-W4-DYNAMIC-INTERMEDIATE-B-GRAPH-THRASH",
+      "category": "speculative_decoding",
+      "status": "DISPROVEN",
+      "arch": "sm_86",
+      "title": "Dynamic intermediate verify batch sizes B in {2,3,5,6,7} causing CUDA Graph capture thrash",
+      "match_keywords": [
+        "dynamic_intermediate_b",
+        "unbucketed_spec_b",
+        "b_switch_graph_thrash",
+        "adaptive_k_any_b"
+      ],
+      "match_all_keywords": [
+        [
+          "dynamic",
+          "cuda graph",
+          "bucket"
+        ],
+        [
+          "intermediate",
+          "verify",
+          "capture"
+        ]
+      ],
+      "trigger_rules": {
+        "adjacent_b_mean_ms_ratio_gt": 1.3
+      },
+      "measured_evidence": "Allowing speculative verify to bounce across arbitrary intermediate batch sizes B in {2,3,5,6,7} triggers ~20 ms cold CUDA Graph captures and >1.3x mean_ms spikes on non-warm B shapes (observed on Qwen3.6-35B and Qwen4-35B-A3B DFlash2 K=7).",
+      "recommended_alternative": "Quantize speculative verify batch sizes to fixed B-buckets {1, 4, 8} (K in {0, 3, 7}) so zero intermediate graph captures occur."
+    },
+    {
+      "id": "FALS-W4-JMEANS-Q40-LMHEAD",
+      "category": "cuda_kernel",
+      "status": "DISPROVEN",
+      "arch": "sm_86",
+      "title": "Exact Cauchy-Schwarz jmeans proxy pruning on Q4_0 lm_head (and small <=450 MB Q6_K lm_head)",
+      "match_keywords": [
+        "jmeans_q4_0",
+        "cauchy_schwarz_q4_0",
+        "jmeans_gemma4_26b",
+        "3bit_proxy_q4_0"
+      ],
+      "match_all_keywords": [
+        [
+          "jmeans",
+          "q4_0"
+        ],
+        [
+          "jmeans",
+          "gemma4",
+          "26b"
+        ]
+      ],
+      "trigger_rules": {
+        "proxy_plus_survivor_bytes_gt_baseline": true
+      },
+      "measured_evidence": "On Gemma-4-26B Q4_0 lm_head (415 MB), a 3-bit proxy leaves ~46% survivors, totaling ~581 MB read (>415 MB baseline, slower). On Qwen3.6-35B Q6_K lm_head (417 MB), high-entropy synthetic decode regressed -2.34% (242.79 -> 237.10 t/s; disabling jmeans recovered 244.22 t/s).",
+      "recommended_alternative": "Restrict jmeans exact pruning strictly to >=700 MB Q8_0/Q6_K lm_heads with real-prompt low-entropy survivor guards; keep direct SoA-128 fused lm_head+argmax for Q4_0."
+    },
+    {
+      "id": "FALS-W4-GEMMA26B-SINGLE-STREAM-HOISTED",
+      "category": "cuda_kernel",
+      "status": "DISPROVEN",
+      "arch": "sm_86",
+      "title": "Single-stream linear hoisted Gemma-4-26B FFN+MoE chain replacing 2-stream HI||LO overlap",
+      "match_keywords": [
+        "single_stream_hoisted_g4",
+        "1s_linear_gemma4",
+        "drop_2stream_hilo"
+      ],
+      "match_all_keywords": [
+        [
+          "single stream",
+          "gemma4",
+          "hoisted"
+        ],
+        [
+          "1-stream",
+          "2-stream",
+          "gemma4"
+        ]
+      ],
+      "trigger_rules": {
+        "speedup_lt": 1.0
+      },
+      "measured_evidence": "Fable Exp 1 (mb_chain_topology on RTX 3090, 14/14 runs) proved 2-stream HI||LO beats 1-stream linear hoisted by -13.29 us/layer (-399 us/tok) because Dense FFN (HI) overlaps Router+MoE (LO) SM tail waves.",
+      "recommended_alternative": "Keep 2-stream HI||LO overlap and layer L2 shadow prefetch (Exp 2) + MGU pre-issue (Exp 3) + 0-spill Router_32 on top (live verified +5.36% on Gemma-4-26B: 308.62 -> 325.15 t/s)."
+    },
+    {
+      "id": "FALS-W4-UVA-PIN-LARGE-PLE-31G-HOST",
+      "category": "memory_layout",
+      "status": "DISPROVEN",
+      "arch": "sm_86",
+      "title": "Pinning >4 GiB mmap PLE tables via cudaHostRegister on 31 GiB host RAM",
+      "match_keywords": [
+        "uva_pin_11gb",
+        "cudaHostRegister_qwen4_ple",
+        "uva_ple_unbounded"
+      ],
+      "match_all_keywords": [
+        [
+          "cudaHostRegister",
+          "qwen4",
+          "ple"
+        ],
+        [
+          "uva",
+          "10.99",
+          "thrash"
+        ]
+      ],
+      "trigger_rules": {
+        "pinned_mib_gt": 4096
+      },
+      "measured_evidence": "Pinning Qwen4-35B's 10.99 GiB PLE table via cudaHostRegister on a 31 GiB workstation thrashed page cache/RAM and hurt throughput. Capping ORION_UVA_MAX_MIB=4096 keeps Gemma-4-E2B tight-VRAM UVA wins (+3.60%, 415.64 -> 430.62 t/s) while using CPU-inline n_splits=1 for Qwen4-35B (+4.50%, 189.34 -> 197.86 t/s).",
+      "recommended_alternative": "Enforce ORION_UVA_MAX_MIB <= 4096 for UVA GET_ROWS and use CPU-inline zero-split lookup for >4 GiB PLE tables."
     }
   ]
 }

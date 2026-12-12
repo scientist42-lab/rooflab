@@ -1856,6 +1856,11 @@ def rank_valley_targets(
             next_targets.append(cand)
 
     limit = max(1, int(top_n))
+    mars_block = build_mars_negative_constraints(
+        ledger=ev_ledger,
+        known_falsifications_path=known_falsifications_path,
+        max_items=24,
+    )
     return _ev_sanitize_finite(
         {
             "schema": VALLEY_QUEUE_SCHEMA,
@@ -1867,6 +1872,103 @@ def rank_valley_targets(
             "number_one_target": next_targets[0] if next_targets else None,
             "next_targets": next_targets[:limit],
             "blocked_targets": blocked_targets[:limit],
+            "mars_negative_constraints": mars_block,
+        }
+    )
+
+
+def build_mars_negative_constraints(
+    *,
+    arch: str | None = None,
+    category: str | None = None,
+    ledger: HypothesisEvolutionLedger | str | Path | None = None,
+    known_falsifications_path: str | Path | None = None,
+    max_items: int = 24,
+) -> dict[str, Any]:
+    """Build explicit negative-constraint steering block from falsified paths (MARS, arXiv:2612.15488).
+
+    Injecting concrete architecture-matched DO-NOT-PROPOSE constraints into autonomous
+    mutation prompts breaks LLM prior bias toward previously disproven kernels and flags.
+    """
+    from .falsification_ledger import load_falsification_registry
+
+    reg = load_falsification_registry(known_falsifications_path)
+    arch_low = _ev_clean(arch).lower()
+    cat_low = _ev_clean(category).lower()
+
+    constraints: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+
+    for entry in reg.get("entries") or ():
+        eid = _ev_clean(entry.get("id"))
+        if not eid or eid in seen_ids:
+            continue
+        entry_arch = _ev_clean(entry.get("arch")).lower()
+        if arch_low and entry_arch and entry_arch != arch_low:
+            continue
+        entry_cat = _ev_clean(entry.get("category")).lower()
+        if cat_low and entry_cat != cat_low:
+            continue
+        seen_ids.add(eid)
+        constraints.append(
+            {
+                "id": eid,
+                "source": "known_falsifications",
+                "arch": entry_arch or "all",
+                "category": entry_cat or "general",
+                "title": _ev_clean(entry.get("title")),
+                "evidence": _ev_clean(entry.get("measured_evidence")),
+                "alternative": _ev_clean(entry.get("recommended_alternative")),
+            }
+        )
+
+    ev_ledger: HypothesisEvolutionLedger | None = None
+    if isinstance(ledger, HypothesisEvolutionLedger):
+        ev_ledger = ledger
+    elif ledger is not None and Path(ledger).is_file():
+        ev_ledger = HypothesisEvolutionLedger.load_jsonl(
+            ledger, known_falsifications_path=known_falsifications_path
+        )
+
+    if ev_ledger is not None:
+        for hid in sorted(ev_ledger.hypotheses):
+            rec = ev_ledger.hypotheses[hid]
+            if rec.status != "FALSIFIED" or hid in seen_ids:
+                continue
+            seen_ids.add(hid)
+            constraints.append(
+                {
+                    "id": _ev_clean(hid),
+                    "source": "evolution_ledger",
+                    "arch": arch_low or "all",
+                    "category": _ev_clean(rec.mutation_family) or "general",
+                    "title": _ev_clean(f"{rec.model} [{rec.regime}] {rec.target_site}: {rec.hypothesis}"),
+                    "evidence": _ev_clean(rec.falsified_evidence or rec.falsified_reason or "previously_falsified"),
+                    "alternative": "Skip and select an un-falsified bottleneck from the valley queue.",
+                }
+            )
+
+    cap = max(1, int(max_items))
+    selected = constraints[:cap]
+    prompt_lines = [
+        "NEGATIVE CONSTRAINTS (MARS - DO NOT PROPOSE, IMPLEMENT, OR RE-TEST):",
+    ]
+    for c in selected:
+        alt = f" Instead: {c['alternative']}" if c["alternative"] else ""
+        prompt_lines.append(
+            f"- [{c['id']}] DO NOT propose {c['title']} (Disproven: {c['evidence']}).{alt}"
+        )
+
+    return _ev_sanitize_finite(
+        {
+            "schema": "rooflab.mars_negative_constraints.v1",
+            "arch_filter": arch_low or None,
+            "category_filter": cat_low or None,
+            "total_available": len(constraints),
+            "count": len(selected),
+            "excluded_ids": [c["id"] for c in selected],
+            "constraints": selected,
+            "prompt_block": "\n".join(prompt_lines),
         }
     )
 
