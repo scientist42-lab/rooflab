@@ -92,6 +92,7 @@ QUANT_BYTES_PER_WEIGHT: dict[str, float] = {
     "IQ2_XXS": 66.0 / 256.0,
     "TQ2_0": 66.0 / 256.0,
     "TQ1_0": 54.0 / 256.0,
+    "I2_S": 0.25,
     "IQ1_M": 56.0 / 256.0,
     "IQ1_S": 50.0 / 256.0,
     "Q1_0": 18.0 / 128.0,
@@ -243,6 +244,17 @@ class FitModelSpec:
     loop_end: int = 0
     loop_extra_shared_mib: float = 0.0
     loop_extra_expert_mib: float = 0.0
+    ple_emb_mib: float = 0.0
+    nextn_predict_layers: int = 0
+    nextn_shared_weight_mib: float = 0.0
+    nextn_expert_weight_mib: float = 0.0
+    hc_weight_mib: float = 0.0
+    hc_count: int = 0
+    hc_low_rank: int = 0
+    n_recurrent_layers: int = 0
+    recurrent_state_mib: float = 0.0
+    indexer_kpool_elems_per_layer_per_token: int = 0
+    indexer_top_k: int = 0
     kv_elems_swa_per_layer_per_token: int = 0
     n_kv_shared_layers: int = 0
     n_swa_shared_layers: int = 0
@@ -260,18 +272,25 @@ class FitModelSpec:
         return self.expert_count > 1 and self.experts_active > 0 and self.expert_weight_mib > 0.0
 
     @property
+    def n_backbone_layers(self) -> int:
+        if 0 < self.nextn_predict_layers < self.n_layers:
+            return self.n_layers - self.nextn_predict_layers
+        return max(1, self.n_layers)
+
+    @property
     def _loop_span(self) -> int:
         if self.loop_count <= 1:
             return 0
-        if 0 <= self.loop_start < self.loop_end <= self.n_layers:
+        if 0 <= self.loop_start < self.loop_end <= self.n_backbone_layers:
             return self.loop_end - self.loop_start
-        return max(0, self.n_layers)
+        return max(0, self.n_backbone_layers)
 
     @property
     def n_logical_layers(self) -> int:
+        base_layers = self.n_backbone_layers
         if self.loop_count > 1:
-            return self.n_layers + (self.loop_count - 1) * self._loop_span
-        return self.n_layers
+            return base_layers + (self.loop_count - 1) * self._loop_span
+        return base_layers
 
     @property
     def _effective_loop_extra_shared_mib(self) -> float:
@@ -279,8 +298,9 @@ class FitModelSpec:
             return 0.0
         if self.loop_extra_shared_mib > 0.0 or self.loop_extra_expert_mib > 0.0:
             return max(0.0, self.loop_extra_shared_mib)
-        span_frac = float(self._loop_span) / float(max(1, self.n_layers))
-        return self.shared_weight_mib * span_frac * float(self.loop_count - 1)
+        span_frac = float(self._loop_span) / float(max(1, self.n_backbone_layers))
+        base_shared = max(0.0, self.shared_weight_mib - self.nextn_shared_weight_mib)
+        return base_shared * span_frac * float(self.loop_count - 1)
 
     @property
     def _effective_loop_extra_expert_mib(self) -> float:
@@ -288,19 +308,31 @@ class FitModelSpec:
             return 0.0
         if self.loop_extra_shared_mib > 0.0 or self.loop_extra_expert_mib > 0.0:
             return max(0.0, self.loop_extra_expert_mib)
-        span_frac = float(self._loop_span) / float(max(1, self.n_layers))
-        return self.expert_weight_mib * span_frac * float(self.loop_count - 1)
+        span_frac = float(self._loop_span) / float(max(1, self.n_backbone_layers))
+        base_exp = max(0.0, self.expert_weight_mib - self.nextn_expert_weight_mib)
+        return base_exp * span_frac * float(self.loop_count - 1)
 
     @property
     def active_shared_weight_mib(self) -> float:
-        return self.shared_weight_mib + self._effective_loop_extra_shared_mib
+        return max(0.0, self.shared_weight_mib - self.nextn_shared_weight_mib) + self._effective_loop_extra_shared_mib
 
     @property
     def active_expert_weight_mib(self) -> float:
         if not self.is_sparse_moe:
             return 0.0
         frac = min(1.0, float(self.experts_active) / float(max(1, self.expert_count)))
-        return (self.expert_weight_mib + self._effective_loop_extra_expert_mib) * frac
+        base_exp = max(0.0, self.expert_weight_mib - self.nextn_expert_weight_mib)
+        return (base_exp + self._effective_loop_extra_expert_mib) * frac
+
+    @property
+    def nextn_active_weight_mib(self) -> float:
+        if self.nextn_shared_weight_mib <= 0.0 and self.nextn_expert_weight_mib <= 0.0:
+            return 0.0
+        exp_act = 0.0
+        if self.is_sparse_moe and self.nextn_expert_weight_mib > 0.0:
+            frac = min(1.0, float(self.experts_active) / float(max(1, self.expert_count)))
+            exp_act = self.nextn_expert_weight_mib * frac
+        return max(0.0, self.nextn_shared_weight_mib) + exp_act
 
     @property
     def active_weight_mib(self) -> float:
@@ -323,12 +355,63 @@ class FitModelSpec:
         tot_elems = self._kv_class_elems(ctx_len, self.n_kv_shared_layers, self.n_swa_shared_layers)
         return round((float(tot_elems) * bpe) / (1024.0 * 1024.0), 2)
 
-    def estimate_kv_mib(self, ctx_len: int, kv_dtype: str = "q8_0") -> float:
+    def estimate_qsa_kv_mib(self, ctx_len: int, kv_dtype: str = "q8_0") -> float:
+        """Estimate attention K+V cache VRAM footprint (excluding indexer kpool and recurrent state)."""
         if ctx_len <= 0 or self.n_kv_layers <= 0:
             return 0.0
         bpe = KV_BPE.get(kv_dtype.lower(), KV_BPE["q8_0"])
         tot_elems = self._kv_class_elems(ctx_len, self.n_kv_layers, self.n_swa_layers)
         return round((float(tot_elems) * bpe) / (1024.0 * 1024.0), 2)
+
+    def estimate_indexer_kpool_mib(self, ctx_len: int, kv_dtype: str = "q8_0") -> float:
+        """Estimate sparse-attention Lightning Indexer key/kpool VRAM footprint."""
+        if ctx_len <= 0 or self.n_kv_layers <= 0 or self.indexer_kpool_elems_per_layer_per_token <= 0:
+            return 0.0
+        bpe = KV_BPE.get(kv_dtype.lower(), KV_BPE["q8_0"])
+        tot_elems = self.n_kv_layers * ctx_len * self.indexer_kpool_elems_per_layer_per_token
+        return round((float(tot_elems) * bpe) / (1024.0 * 1024.0), 2)
+
+    def estimate_recurrent_state_mib(self, n_seq: int = 1) -> float:
+        """Estimate constant per-sequence GDN/SSM/PLE recurrent state VRAM footprint."""
+        if n_seq <= 0 or self.recurrent_state_mib <= 0.0:
+            return 0.0
+        return round(float(self.recurrent_state_mib) * float(n_seq), 2)
+
+    def estimate_kv_mib(self, ctx_len: int, kv_dtype: str = "q8_0") -> float:
+        """Estimate total per-sequence KV + indexer kpool + recurrent state VRAM footprint."""
+        if ctx_len <= 0 or (self.n_kv_layers <= 0 and self.recurrent_state_mib <= 0.0):
+            return 0.0
+        bpe = KV_BPE.get(kv_dtype.lower(), KV_BPE["q8_0"])
+        kv_mib = 0.0
+        if self.n_kv_layers > 0:
+            tot_elems = self._kv_class_elems(ctx_len, self.n_kv_layers, self.n_swa_layers)
+            if self.indexer_kpool_elems_per_layer_per_token > 0:
+                tot_elems += self.n_kv_layers * ctx_len * self.indexer_kpool_elems_per_layer_per_token
+            kv_mib = (float(tot_elems) * bpe) / (1024.0 * 1024.0)
+        return round(kv_mib + max(0.0, float(self.recurrent_state_mib)), 2)
+
+    def estimate_kv_state_traffic_mib(self, ctx_len: int, kv_dtype: str = "q8_0") -> float:
+        """Estimate per-token decode VRAM traffic for KV read, indexer scan, and recurrent R/W."""
+        if ctx_len <= 0 or (self.n_kv_layers <= 0 and self.recurrent_state_mib <= 0.0):
+            return 0.0
+        shared_read_mib = self.estimate_kv_shared_read_mib(ctx_len, kv_dtype)
+        if self.recurrent_state_mib <= 0.0 and self.indexer_kpool_elems_per_layer_per_token <= 0:
+            return round(self.estimate_kv_mib(ctx_len, kv_dtype) + shared_read_mib, 2)
+        bpe = KV_BPE.get(kv_dtype.lower(), KV_BPE["q8_0"])
+        eff_attn_ctx = min(ctx_len, self.indexer_top_k) if self.indexer_top_k > 0 else ctx_len
+        kv_read_mib = self.estimate_qsa_kv_mib(eff_attn_ctx, kv_dtype)
+        idx_scan_mib = 0.0
+        if self.n_kv_layers > 0 and self.indexer_kpool_elems_per_layer_per_token > 0:
+            # Lightning Indexer scans the single active bank of indexer keys per token.
+            scan_elems = (
+                self.indexer_kpool_elems_per_layer_per_token // 2
+                if self.indexer_kpool_elems_per_layer_per_token >= 256
+                else self.indexer_kpool_elems_per_layer_per_token
+            )
+            idx_scan_mib = (float(self.n_kv_layers * ctx_len * scan_elems) * bpe) / (1024.0 * 1024.0)
+        # Recurrent state is both read and written on every decode token (2x footprint).
+        rec_rw_mib = 2.0 * max(0.0, float(self.recurrent_state_mib))
+        return round(kv_read_mib + shared_read_mib + idx_scan_mib + rec_rw_mib, 2)
 
 
 @dataclass
@@ -359,6 +442,16 @@ class FitResult:
     vocab_size: int = 0
     vocab_d2h_us: float = 0.0
     vocab_d2h_pct_tpot: float = 0.0
+    active_backbone_mib: float = 0.0
+    active_lm_head_mib: float = 0.0
+    lm_head_traffic_pct: float = 0.0
+    ple_host_mib: float = 0.0
+    active_hc_mib: float = 0.0
+    hc_traffic_pct: float = 0.0
+    nextn_active_mib: float = 0.0
+    recurrent_state_mib: float = 0.0
+    kv_cache_at_max_ctx_mib: float = 0.0
+    indexer_kpool_at_max_ctx_mib: float = 0.0
     diagnostic_warnings: list[str] = field(default_factory=list)
     diagnostic_hints: list[str] = field(default_factory=list)
 
@@ -1363,9 +1456,12 @@ def _parse_gguf_stream(
 
     meta: dict[str, Any] = {}
     dtype_bytes: dict[str, int] = {}
+    compute_dtype_bytes: dict[str, int] = {}
     total_b = token_embd_b = ple_emb_b = output_b = exp_b = proj_b = total_params = 0
     vocab_size = 0
     expert_ff_dim = 0
+    ssm_conv_channels = 0
+    ple_conv_channels = 0
     partial_header = False
     tensor_entries: list[tuple[str, str, int, int, int, int]] = []
     data_offset: int | None = None
@@ -1376,6 +1472,7 @@ def _parse_gguf_stream(
             (vt,) = struct.unpack("<I", _read_exact(f, 4, total_len=total_len))
             meta[k] = _read_kv_val(f, vt, total_len=total_len)
 
+        is_bitnet_arch = str(meta.get("general.architecture") or "").lower().startswith("bitnet")
         for _ in range(tensor_count):
             tname = _read_str(f, max_bytes=MAX_KEY_BYTES, total_len=total_len)
             (ndims,) = struct.unpack("<I", _read_exact(f, 4, total_len=total_len))
@@ -1383,12 +1480,18 @@ def _parse_gguf_stream(
                 raise ValueError(f"Unreasonable GGUF tensor ndims={ndims} for {tname}")
             dims = struct.unpack("<" + "Q" * ndims, _read_exact(f, 8 * ndims, total_len=total_len))
             tid, _offset = struct.unpack("<IQ", _read_exact(f, 12, total_len=total_len))
-            t_label, blk_sz, t_sz = _GGML_TYPES.get(tid, (f"UNKNOWN_{tid}", 1, 0))
+            if tid == 36 and is_bitnet_arch:
+                t_label, blk_sz, t_sz = "I2_S", 128, 32
+            else:
+                t_label, blk_sz, t_sz = _GGML_TYPES.get(tid, (f"UNKNOWN_{tid}", 1, 0))
             n_el = 1
             for d in dims:
                 n_el *= int(d)
             total_params += n_el
-            nb = ((n_el + blk_sz - 1) // blk_sz) * t_sz if t_sz > 0 else 0
+            if t_label == "I2_S":
+                nb = ((n_el + blk_sz - 1) // blk_sz) * t_sz + 32
+            else:
+                nb = ((n_el + blk_sz - 1) // blk_sz) * t_sz if t_sz > 0 else 0
             total_b += nb
             dtype_bytes[t_label] = dtype_bytes.get(t_label, 0) + nb
             tensor_entries.append((tname, t_label, int(_offset), nb, blk_sz, t_sz))
@@ -1398,17 +1501,26 @@ def _parse_gguf_stream(
             elif "per_layer_embd" in low or "per_layer_token" in low:
                 ple_emb_b += nb
             elif "token_embd" in low and "norm" not in low:
+                compute_dtype_bytes[t_label] = compute_dtype_bytes.get(t_label, 0) + nb
                 token_embd_b += nb
                 if len(dims) == 2 and vocab_size == 0:
                     vocab_size = int(max(dims[0], dims[1]))
             elif low in ("output.weight", "lm_head.weight") or (low.startswith("output.") and "norm" not in low):
+                compute_dtype_bytes[t_label] = compute_dtype_bytes.get(t_label, 0) + nb
                 output_b += nb
                 if len(dims) == 2 and vocab_size == 0:
                     vocab_size = int(max(dims[0], dims[1]))
             elif "_exps" in low:
+                compute_dtype_bytes[t_label] = compute_dtype_bytes.get(t_label, 0) + nb
                 exp_b += nb
                 if "ffn_down_exps" in low and len(dims) >= 2 and expert_ff_dim == 0:
                     expert_ff_dim = int(dims[0])
+            else:
+                compute_dtype_bytes[t_label] = compute_dtype_bytes.get(t_label, 0) + nb
+                if "ssm_conv1d" in low and len(dims) == 2 and ssm_conv_channels == 0:
+                    ssm_conv_channels = int(max(dims[0], dims[1]))
+                elif "ple_conv1d" in low and len(dims) == 2 and ple_conv_channels == 0:
+                    ple_conv_channels = int(max(dims[0], dims[1]))
     except EOFError:
         if (
             allow_partial_header
@@ -1439,6 +1551,7 @@ def _parse_gguf_stream(
         "source_label": source_label,
         "meta": meta,
         "dtype_bytes": dtype_bytes,
+        "compute_dtype_bytes": compute_dtype_bytes,
         "total_b": total_b,
         "emb_b": emb_b,
         "token_embd_b": token_embd_b,
@@ -1451,6 +1564,8 @@ def _parse_gguf_stream(
         "partial_header": partial_header,
         "vocab_size": vocab_size,
         "expert_ff_dim": expert_ff_dim,
+        "ssm_conv_channels": ssm_conv_channels,
+        "ple_conv_channels": ple_conv_channels,
         "tensor_entries": tensor_entries,
         "data_offset": data_offset,
     }
@@ -1577,6 +1692,7 @@ def _build_fit_spec_from_parsed(
 
     meta: dict[str, Any] = {}
     dtype_bytes: dict[str, int] = {}
+    compute_dtype_bytes: dict[str, int] = {}
     total_b = emb_b = token_embd_b = ple_emb_b = output_b = exp_b = proj_b = total_params = total_file_bytes = 0
     any_partial = False
     for ps in parsed_shards:
@@ -1599,6 +1715,8 @@ def _build_fit_spec_from_parsed(
             any_partial = True
         for t_lbl, nb in ps["dtype_bytes"].items():
             dtype_bytes[t_lbl] = dtype_bytes.get(t_lbl, 0) + int(nb)
+        for t_lbl, nb in ps.get("compute_dtype_bytes", ps["dtype_bytes"]).items():
+            compute_dtype_bytes[t_lbl] = compute_dtype_bytes.get(t_lbl, 0) + int(nb)
 
     if mm_parsed is not None:
         mm_bytes = int(mm_parsed["total_b"]) or int(mm_parsed["file_bytes"])
@@ -1692,7 +1810,8 @@ def _build_fit_spec_from_parsed(
 
     lm_head_mib = lm_head_b / mib
     lookup_emb_mib = lookup_emb_b / mib
-    dom_quant = max(dtype_bytes.items(), key=lambda kv: kv[1])[0] if dtype_bytes else "Q4_K"
+    _dom_src = compute_dtype_bytes if compute_dtype_bytes else dtype_bytes
+    dom_quant = max(_dom_src.items(), key=lambda kv: kv[1])[0] if _dom_src else "Q4_K"
     if not dtype_bytes:
         ft = meta.get("general.file_type")
         _ft_map = {
@@ -1787,13 +1906,123 @@ def _build_fit_spec_from_parsed(
                 else:
                     loop_extra_shared_b += nb * (loop_count - 1)
 
+    _re_hc_tensor = re.compile(r"(?:^|\.)(?:hc_|mhc_|hyper_conn|output_hc_)", re.IGNORECASE)
+    hc_count = _arch_int("hyper_connection.count", 0) or _arch_int("mhc.count", 0)
+    hc_low_rank = _arch_int("hyper_connection.low_rank", 0) or _arch_int("mhc.low_rank", 0)
+
+    nextn_predict_layers = max(
+        0,
+        _arch_int("nextn_predict_layers", 0)
+        or _meta_int("nextn_predict_layers", 0),
+    )
+    has_tensor_entries = any(bool(ps.get("tensor_entries")) for ps in parsed_shards)
+    if nextn_predict_layers == 0 and has_tensor_entries:
+        nextn_blks_seen: set[int] = set()
+        for ps in parsed_shards:
+            for tentry in ps.get("tensor_entries") or ():
+                m_blk = _RE_BLK_TENSOR.match(str(tentry[0]))
+                if m_blk is not None and ".nextn." in f".{m_blk.group(2).lower()}":
+                    nextn_blks_seen.add(int(m_blk.group(1)))
+        if nextn_blks_seen and len(nextn_blks_seen) < n_layers:
+            nextn_predict_layers = len(nextn_blks_seen)
+
+    n_backbone_layers = (
+        n_layers - nextn_predict_layers
+        if (0 < nextn_predict_layers < n_layers)
+        else n_layers
+    )
+    nextn_start = n_backbone_layers
+
+    nextn_shared_b = 0
+    nextn_exp_b = 0
+    hc_active_b = 0
+    ssm_layers_seen: set[int] = set()
+    if has_tensor_entries:
+        for ps in parsed_shards:
+            for tentry in ps.get("tensor_entries") or ():
+                tname = str(tentry[0])
+                nb = int(tentry[3])
+                if nb <= 0:
+                    continue
+                low = tname.lower()
+                if (
+                    _is_projector_tensor(tname)
+                    or "per_layer_embd" in low
+                    or "per_layer_token" in low
+                    or ("token_embd" in low and "norm" not in low)
+                    or low in ("output.weight", "lm_head.weight")
+                    or (low.startswith("output.") and "norm" not in low)
+                ):
+                    continue
+                m_blk = _RE_BLK_TENSOR.match(tname)
+                if m_blk is not None:
+                    bi = int(m_blk.group(1))
+                    suf_low = m_blk.group(2).lower()
+                    is_nextn_t = (bi >= nextn_start) or suf_low.startswith("nextn.") or (".nextn." in suf_low)
+                    if is_nextn_t:
+                        if "_exps" in suf_low:
+                            nextn_exp_b += nb
+                        else:
+                            nextn_shared_b += nb
+                        continue
+                    if suf_low.startswith("ssm_") or ".ssm_" in suf_low:
+                        ssm_layers_seen.add(bi)
+                    if "_exps" not in suf_low and _re_hc_tensor.search(suf_low):
+                        hc_active_b += nb
+                elif _re_hc_tensor.search(low):
+                    hc_active_b += nb
+    elif nextn_predict_layers > 0 and n_layers > nextn_predict_layers:
+        frac_nextn = float(nextn_predict_layers) / float(n_layers)
+        nextn_shared_b = int(round((shared_mib * mib) * frac_nextn))
+        nextn_exp_b = int(round(float(exp_b) * frac_nextn))
+
+    nextn_shared_mib = nextn_shared_b / mib
+    nextn_exp_mib = nextn_exp_b / mib
+    hc_weight_mib = hc_active_b / mib
+
     loop_extra_shared_mib = loop_extra_shared_b / mib
     loop_extra_exp_mib = loop_extra_exp_b / mib
-    n_logical = n_layers + (loop_count - 1) * (loop_end - loop_start) if loop_count > 1 else n_layers
+    n_logical = (
+        n_backbone_layers + (loop_count - 1) * (loop_end - loop_start)
+        if loop_count > 1
+        else n_backbone_layers
+    )
 
-    is_q35 = "qwen35" in arch.lower() or "lfm2" in arch.lower()
+    rec_mask = meta.get(f"{arch}.attention.recurrent_layers")
+    full_attn_int = _arch_int("full_attention_interval", 0)
+    is_hybrid_arch = any(tok in arch.lower() for tok in ("qwen35", "lfm2", "qwen4"))
+    if isinstance(rec_mask, list) and len(rec_mask) >= n_backbone_layers:
+        bb_mask = rec_mask[:n_backbone_layers]
+        base_n_rec = sum(1 for flag in bb_mask if bool(flag))
+        base_n_kv = sum(1 for flag in bb_mask if not bool(flag))
+    elif full_attn_int > 1:
+        base_n_kv = max(1, n_backbone_layers // full_attn_int)
+        base_n_rec = max(0, n_backbone_layers - base_n_kv)
+    elif ssm_layers_seen:
+        base_n_rec = len(ssm_layers_seen)
+        base_n_kv = max(0, n_backbone_layers - base_n_rec)
+    elif is_hybrid_arch:
+        base_n_kv = max(1, n_backbone_layers - int(round(n_backbone_layers * 0.75)))
+        base_n_rec = max(0, n_backbone_layers - base_n_kv)
+    else:
+        base_n_kv = n_backbone_layers
+        base_n_rec = 0
+
     if loop_count > 1:
-        n_kv = max(1, n_logical - int(round(n_logical * 0.75))) if is_q35 else n_logical
+        if isinstance(rec_mask, list) and len(rec_mask) >= n_backbone_layers:
+            n_recurrent = sum(
+                (loop_count if loop_start <= idx < loop_end else 1)
+                for idx, flag in enumerate(rec_mask[:n_backbone_layers])
+                if bool(flag)
+            )
+            n_kv = max(0, n_logical - n_recurrent)
+        elif is_hybrid_arch or base_n_rec > 0:
+            rec_frac = float(base_n_rec) / float(max(1, n_backbone_layers))
+            n_recurrent = int(round(n_logical * rec_frac))
+            n_kv = max(1, n_logical - n_recurrent)
+        else:
+            n_kv = n_logical
+            n_recurrent = 0
         swa_pat = meta.get(f"{arch}.attention.sliding_window_pattern")
         if swa > 0 and isinstance(swa_pat, list) and len(swa_pat) == n_layers:
             n_swa = sum(
@@ -1805,18 +2034,30 @@ def _build_fit_spec_from_parsed(
         else:
             n_swa = int(round(n_kv * (5.0 / 6.0))) if (swa > 0 and n_kv >= 6) else 0
     else:
-        n_kv = max(1, n_layers - int(round(n_layers * 0.75))) if is_q35 else n_layers
+        n_kv = base_n_kv
+        n_recurrent = base_n_rec
         n_swa = int(round(n_kv * (5.0 / 6.0))) if (swa > 0 and n_kv >= 6) else 0
+        if swa > 0 and "dflash" in arch.lower():
+            # Block drafters apply the sliding window to every draft layer (no global-attention layers).
+            n_swa = n_kv
 
     # Exact per-layer K+V layout (per-layer head_count_kv, SWA head dims, shared-KV layers) when the GGUF carries it
+    if isinstance(rec_mask, list) and len(rec_mask) >= n_backbone_layers:
+        rec_flags: list[bool] | None = [bool(flag) for flag in rec_mask[:n_backbone_layers]]
+    elif full_attn_int <= 1 and ssm_layers_seen:
+        rec_flags = [bi in ssm_layers_seen for bi in range(n_backbone_layers)]
+    elif full_attn_int > 1 or is_hybrid_arch:
+        rec_flags = None
+    else:
+        rec_flags = [False] * n_backbone_layers
     kv_layout = None if is_mla else _gguf_kv_layout(
         meta,
         arch,
-        n_backbone_layers=n_layers,
+        n_backbone_layers=n_backbone_layers,
         loop_count=loop_count,
         loop_start=loop_start,
         loop_end=loop_end,
-        rec_flags=None if is_q35 else [False] * n_layers,
+        rec_flags=rec_flags,
         swa=swa,
         h_kv=h_kv,
         dk_full=dkq,
@@ -1826,10 +2067,56 @@ def _build_fit_spec_from_parsed(
     if kv_layout is not None:
         n_kv = kv_layout["n_kv"]
         n_swa = kv_layout["n_swa"]
+        n_recurrent = kv_layout["n_recurrent"]
         kv_elems = kv_layout["kv_elems"]
         kv_elems_swa = kv_layout["kv_elems_swa"]
         n_kv_shared = kv_layout["n_shared"]
         n_swa_shared = kv_layout["n_swa_shared"]
+
+    # Constant per-sequence GDN/SSM recurrent state + conv ring state (+ PLE conv1d state)
+    ssm_state_size = _arch_int("ssm.state_size", 0)
+    ssm_inner_size = _arch_int("ssm.inner_size", 0)
+    ssm_group_count = _arch_int("ssm.group_count", 0)
+    ssm_conv_kernel = _arch_int("ssm.conv_kernel", 0)
+    ssm_conv_ch = max((int(ps.get("ssm_conv_channels") or 0) for ps in parsed_shards), default=0)
+    ple_conv_ch = max((int(ps.get("ple_conv_channels") or 0) for ps in parsed_shards), default=0)
+
+    rec_state_b = 0
+    if n_recurrent > 0 and ssm_state_size > 0 and ssm_inner_size > 0:
+        s_bytes_per_layer = ssm_state_size * ssm_inner_size * 4
+        conv_ch = (
+            ssm_conv_ch
+            if ssm_conv_ch > 0
+            else (
+                ssm_inner_size + 2 * ssm_group_count * ssm_state_size
+                if ssm_group_count > 0
+                else ssm_inner_size
+            )
+        )
+        r_bytes_per_layer = max(0, ssm_conv_kernel - 1) * conv_ch * 4 if ssm_conv_kernel > 1 else 0
+        rec_state_b += n_recurrent * (s_bytes_per_layer + r_bytes_per_layer)
+
+    ple_layers_meta = meta.get(f"{arch}.ple.layers")
+    n_ple_conv_layers = (
+        len(ple_layers_meta)
+        if isinstance(ple_layers_meta, list)
+        else (1 if ple_conv_ch > 0 else 0)
+    )
+    ple_conv_kernel = _arch_int("ple.conv_kernel", 0)
+    ple_ngram = max(1, _arch_int("ple.ngram_size", 1))
+    if n_ple_conv_layers > 0 and ple_conv_kernel > 1:
+        eff_ple_ch = ple_conv_ch if ple_conv_ch > 0 else max(1, hc_count) * d_model
+        rec_state_b += n_ple_conv_layers * ple_ngram * (ple_conv_kernel - 1) * eff_ple_ch * 4
+    recurrent_state_mib = rec_state_b / mib
+
+    # Sparse-attention Lightning Indexer key / kpool elements per KV layer per token
+    idx_klen = _arch_int("attention.indexer.key_length", 0) or _arch_int("indexer.key_length", 0)
+    idx_top_k = _arch_int("attention.indexer.top_k", 0) or _arch_int("indexer.top_k", 0)
+    comp_ratios = meta.get(f"{arch}.attention.compress_ratios")
+    has_compress_kpool = isinstance(comp_ratios, list) and any(
+        int(x or 0) > 1 for x in comp_ratios[:n_backbone_layers]
+    )
+    idx_kpool_elems = (idx_klen * 2) if (idx_klen > 0 and has_compress_kpool) else max(0, idx_klen)
 
     if total_params > 0:
         params_b = round(total_params / 1e9, 2)
@@ -1879,6 +2166,17 @@ def _build_fit_spec_from_parsed(
         loop_end=loop_end,
         loop_extra_shared_mib=round(loop_extra_shared_mib, 2),
         loop_extra_expert_mib=round(loop_extra_exp_mib, 2),
+        ple_emb_mib=round(ple_emb_b / mib, 2),
+        nextn_predict_layers=nextn_predict_layers,
+        nextn_shared_weight_mib=round(nextn_shared_mib, 2),
+        nextn_expert_weight_mib=round(nextn_exp_mib, 2),
+        hc_weight_mib=round(hc_weight_mib, 2),
+        hc_count=hc_count,
+        hc_low_rank=hc_low_rank,
+        n_recurrent_layers=n_recurrent,
+        recurrent_state_mib=round(recurrent_state_mib, 2),
+        indexer_kpool_elems_per_layer_per_token=idx_kpool_elems,
+        indexer_top_k=idx_top_k,
         kv_elems_swa_per_layer_per_token=kv_elems_swa,
         n_kv_shared_layers=n_kv_shared,
         n_swa_shared_layers=n_swa_shared,
@@ -2743,13 +3041,19 @@ def inspect_remote_hf_safetensors(
     if isinstance(layer_types, list) and layer_types:
         lt_low = [str(x).lower() for x in layer_types]
         n_swa = sum(1 for x in lt_low if "sliding" in x)
-        n_kv = sum(1 for x in lt_low if ("full_attention" in x or "sliding" in x))
+        n_kv = sum(1 for x in lt_low if ("full_attention" in x or "sliding" in x or "qsa" in x))
         if n_kv <= 0:
-            n_kv = sum(1 for x in lt_low if not any(tok in x for tok in ("linear", "ssm", "mamba", "conv")))
+            n_kv = sum(1 for x in lt_low if not any(tok in x for tok in ("linear", "ssm", "mamba", "conv", "gdn", "recurrent")))
         n_kv = max(1, n_kv)
     else:
-        is_hybrid_lin = any(tok in arch_low for tok in ("qwen35", "qwen3_5", "lfm2"))
-        n_kv = max(1, n_layers - int(round(n_layers * 0.75))) if is_hybrid_lin else n_layers
+        hf_full_attn_int = _cfg_int("full_attention_interval", 0)
+        is_hybrid_lin = any(tok in arch_low for tok in ("qwen35", "qwen3_5", "qwen4", "lfm2"))
+        if hf_full_attn_int > 1:
+            n_kv = max(1, n_layers // hf_full_attn_int)
+        elif is_hybrid_lin:
+            n_kv = max(1, n_layers - int(round(n_layers * 0.75)))
+        else:
+            n_kv = n_layers
         is_gemma_swa = ("gemma" in arch_low and swa > 0) or use_swa
         n_swa = int(round(n_kv * (5.0 / 6.0))) if (is_gemma_swa and swa > 0 and n_kv >= 6) else 0
 
@@ -3000,6 +3304,23 @@ def evaluate_model_fit(
     elif (
         not is_cpu_only
         and not is_uma
+        and model.ple_emb_mib > 0.0
+        and (full_req_base - model.ple_emb_mib + min_kv_mib) <= primary_cap
+        and (model.ple_emb_mib + overhead) <= host_cap
+    ):
+        placement = "FULL_GPU"
+        vram_req_base = full_req_base - model.ple_emb_mib
+        max_ctx = _max_safe_ctx_for_budget(model, primary_cap - vram_req_base, kv_dtype)
+        kv_at_ctx = model.estimate_kv_mib(max_ctx, kv_dtype)
+        est_primary_mib = round(vram_req_base + kv_at_ctx, 1)
+        est_host_mib = round(model.ple_emb_mib + overhead * 0.5, 1)
+        reason = (
+            f"Full compute weights + {max_ctx // 1024}K {kv_dtype} KV in VRAM; "
+            f"{model.ple_emb_mib:.0f} MiB PLE table in host RAM (lazy lookup)."
+        )
+    elif (
+        not is_cpu_only
+        and not is_uma
         and model.is_sparse_moe
         and (model.total_weight_mib + min_kv_mib + overhead) <= host_cap
         and (gpu_shared_mib + overhead + min_kv_mib + 128.0) <= primary_cap
@@ -3055,15 +3376,21 @@ def evaluate_model_fit(
             reason=reason,
             vision_projector_mib=round(model.vision_projector_mib, 2),
             vocab_size=int(model.vocab_size),
+            active_backbone_mib=round(model.active_shared_weight_mib + model.active_expert_weight_mib, 1),
+            active_lm_head_mib=round(model.lm_head_mib, 1),
+            lm_head_traffic_pct=round(100.0 * model.lm_head_mib / max(1e-6, model.active_weight_mib), 1),
+            ple_host_mib=round(model.ple_emb_mib, 1),
+            active_hc_mib=round(model.hc_weight_mib, 1),
+            hc_traffic_pct=round(100.0 * model.hc_weight_mib / max(1e-6, model.active_weight_mib), 1),
+            nextn_active_mib=round(model.nextn_active_weight_mib, 1),
+            recurrent_state_mib=round(model.recurrent_state_mib, 2),
         )
 
     # 2. Von-Neumann Layer-0/1 step prediction for tg (B=1) and pp512 (B=512)
     n_exec_layers = max(1, model.n_logical_layers)
     active_shared_b = (model.active_shared_weight_mib + model.lm_head_mib) * mib_to_b
     active_exp_b = model.active_expert_weight_mib * mib_to_b
-    kv_eval_ctx = min(max_ctx, 2048)
-    kv_eval_mib = model.estimate_kv_mib(kv_eval_ctx, kv_dtype) + model.estimate_kv_shared_read_mib(kv_eval_ctx, kv_dtype)
-    kv_eval_b = kv_eval_mib * mib_to_b
+    kv_eval_b = model.estimate_kv_state_traffic_mib(min(max_ctx, 2048), kv_dtype) * mib_to_b
     free_vram_after = max(0.0, hardware.vram_usable_mib - est_primary_mib) if not is_cpu_only else None
 
     if placement in ("FULL_GPU", "FULL_UMA"):
@@ -3102,7 +3429,7 @@ def evaluate_model_fit(
         pcie_act_bytes=pcie_act_b,
         n_pcie_xfers=n_pcie,
         n_gpu_launches=n_launches,
-        use_cuda_graph=(placement in ("FULL_GPU", "HYBRID_MOE_CACHE")),
+        use_cuda_graph=(placement in ("FULL_GPU", "FULL_UMA", "HYBRID_MOE_CACHE")),
         overlap_gpu_cpu=(placement == "HYBRID_MOE_CACHE"),
         batch_size=1,
         gpu_weight_bytes=max(0.0, gpu_b_tg - kv_eval_b),
@@ -3120,7 +3447,8 @@ def evaluate_model_fit(
     pp_batch = 512
     if model.is_sparse_moe:
         u_512_frac = 1.0 - ((1.0 - float(model.experts_active) / float(max(1, model.expert_count))) ** min(64, pp_batch))
-        pp_exp_weight_b = (model.expert_weight_mib + model._effective_loop_extra_expert_mib) * mib_to_b * max(
+        pp_base_exp_mib = max(0.0, model.expert_weight_mib - model.nextn_expert_weight_mib)
+        pp_exp_weight_b = (pp_base_exp_mib + model._effective_loop_extra_expert_mib) * mib_to_b * max(
             u_512_frac, float(model.experts_active) / float(max(1, model.expert_count))
         )
     else:
@@ -3271,6 +3599,37 @@ def evaluate_model_fit(
             f"({(model.active_weight_mib * mib_to_b) / 1e9:.2f} GB)."
         )
 
+    act_backbone_mib = round(model.active_shared_weight_mib + model.active_expert_weight_mib, 1)
+    act_lm_head_mib = round(model.lm_head_mib, 1)
+    act_total_mib = max(1e-6, model.active_weight_mib)
+    lm_head_pct = round(100.0 * model.lm_head_mib / act_total_mib, 1)
+    act_hc_mib = round(model.hc_weight_mib, 1)
+    hc_pct = round(100.0 * model.hc_weight_mib / act_total_mib, 1)
+    nextn_act_mib = round(model.nextn_active_weight_mib, 1)
+    rec_state_mib = round(model.recurrent_state_mib, 2)
+    kv_at_max_ctx_mib = model.estimate_qsa_kv_mib(max_ctx, kv_dtype) if max_ctx > 0 else 0.0
+    idx_at_max_ctx_mib = model.estimate_indexer_kpool_mib(max_ctx, kv_dtype) if max_ctx > 0 else 0.0
+
+    if lm_head_pct >= 25.0 and model.lm_head_mib > 0.0:
+        diag_hints.append(
+            f"LM head dominance: {act_lm_head_mib:.1f} MiB ({lm_head_pct:.1f}% of per-token active reads) -- quantizing/sharing lm_head or vocab shortlisting is a primary decode lever."
+        )
+    if hc_pct >= 8.0 and model.hc_weight_mib > 0.0:
+        hc_str = f"{model.hc_count}-stream " if model.hc_count > 0 else ""
+        diag_hints.append(
+            f"Hyper-Connection overhead: {hc_str}{act_hc_mib:.1f} MiB ({hc_pct:.1f}% of active reads) -- fusing HC down/gate/up/mix chains eliminates launch and bandwidth valleys."
+        )
+    if model.n_recurrent_layers > 0 and (rec_state_mib > 0.0 or idx_at_max_ctx_mib > 0.0):
+        idx_s = f" + {idx_at_max_ctx_mib:.1f} MiB indexer kpool" if idx_at_max_ctx_mib > 0.0 else ""
+        diag_hints.append(
+            f"Hybrid state layout: {model.n_recurrent_layers} recurrent ({rec_state_mib:.1f} MiB O(1) state) + "
+            f"{model.n_kv_layers} KV ({kv_at_max_ctx_mib:.1f} MiB{idx_s} @ {_fmt_ctx(max_ctx)} {kv_dtype})."
+        )
+    if model.nextn_predict_layers > 0 and nextn_act_mib > 0.0:
+        diag_hints.append(
+            f"Inline {model.nextn_predict_layers}L-MTP head: {nextn_act_mib:.1f} MiB/draft step (excluded from plain B=1 active reads; kept in resident VRAM budget)."
+        )
+
     return FitResult(
         model_name=model.model_name,
         quant=model.quant,
@@ -3296,6 +3655,16 @@ def evaluate_model_fit(
         vocab_size=vocab_n,
         vocab_d2h_us=vocab_d2h_us,
         vocab_d2h_pct_tpot=vocab_d2h_pct_tpot,
+        active_backbone_mib=act_backbone_mib,
+        active_lm_head_mib=act_lm_head_mib,
+        lm_head_traffic_pct=lm_head_pct,
+        ple_host_mib=round(model.ple_emb_mib, 1),
+        active_hc_mib=act_hc_mib,
+        hc_traffic_pct=hc_pct,
+        nextn_active_mib=nextn_act_mib,
+        recurrent_state_mib=rec_state_mib,
+        kv_cache_at_max_ctx_mib=kv_at_max_ctx_mib,
+        indexer_kpool_at_max_ctx_mib=idx_at_max_ctx_mib,
         diagnostic_warnings=diag_warnings,
         diagnostic_hints=diag_hints,
     )
@@ -3833,6 +4202,36 @@ def render_fit_table(report: dict[str, Any], *, max_width: int = 78) -> str:
             )
             if d2h_s:
                 lines.append(_box_row(f"  PCIe D2H ({da.get('vocab_size_used', 0)}v): {d2h_s}"))
+            act_tot = float(m.get("active_weight_mib") or 0.0)
+            act_lm = float(m.get("active_lm_head_mib") or 0.0)
+            lm_pct = float(m.get("lm_head_traffic_pct") or 0.0)
+            ple_h = float(m.get("ple_host_mib") or 0.0)
+            if act_tot > 0.0:
+                bb_pct = max(0.0, 100.0 - lm_pct)
+                bar_w = 18
+                lm_cells = max(0, min(bar_w, int(round(bar_w * lm_pct / 100.0))))
+                bb_cells = bar_w - lm_cells
+                stack = "[" + ("#" * bb_cells) + ("=" * lm_cells) + "]"
+                ple_s = f" | PLE={ple_h:.0f}MiB host" if ple_h > 0.0 else ""
+                lines.append(
+                    _box_row(f"  Read/tok: {stack} BB={bb_pct:.0f}% LM={lm_pct:.0f}% ({act_lm:.0f}MiB){ple_s}")
+                )
+            act_hc = float(m.get("active_hc_mib") or 0.0)
+            hc_pct_v = float(m.get("hc_traffic_pct") or 0.0)
+            rec_st = float(m.get("recurrent_state_mib") or 0.0)
+            idx_kp = float(m.get("indexer_kpool_at_max_ctx_mib") or 0.0)
+            nextn_m = float(m.get("nextn_active_mib") or 0.0)
+            if act_hc > 0.0 or rec_st > 0.0 or idx_kp > 0.0 or nextn_m > 0.0:
+                hyb_parts: list[str] = []
+                if act_hc > 0.0:
+                    hyb_parts.append(f"HC={act_hc:.0f}M({hc_pct_v:.1f}%)")
+                if rec_st > 0.0:
+                    hyb_parts.append(f"Rec={rec_st:.1f}M")
+                if idx_kp > 0.0:
+                    hyb_parts.append(f"IdxK={idx_kp:.0f}M")
+                if nextn_m > 0.0:
+                    hyb_parts.append(f"MTP={nextn_m:.1f}M")
+                lines.append(_box_row("  Hybrid  : " + " | ".join(hyb_parts)))
     lines.append(bar)
     return "\n".join(lines) + "\n"
 
@@ -3853,3 +4252,354 @@ def fit_matrix_to_json(report: dict[str, Any]) -> str:
     """Serialize fit matrix report to strict finite JSON (allow_nan=False)."""
     _assert_finite(report)
     return json.dumps(report, indent=2, allow_nan=False) + "\n"
+
+
+# ---------------------------------------------------------------------------
+# Qwen4-35B-A3B-DFlash2 shared-head block drafter: exact geometry-derived sizing
+# ---------------------------------------------------------------------------
+
+DFLASH2_SIZING_SCHEMA_VERSION = "rooflab_dflash2_sizing_v1"
+DFLASH2_QUANTS: tuple[str, ...] = ("Q4_0", "Q4_K_M", "Q8_0", "BF16")
+DFLASH2_TARGET_MODEL = "Qwen4-35B-A3B-UD-IQ4_XS"
+
+# Measured single RTX 3090 anchors for the target (plain c=1, 16K ctx, q8_0 KV, lazy PLE in host RAM).
+QWEN4_35B_A3B_UD_IQ4_XS_PLAIN_VRAM_MIB = 19290.0
+QWEN4_35B_A3B_UD_IQ4_XS_PLAIN_CTX = 16384
+QWEN4_35B_A3B_UD_IQ4_XS_PLE_HOST_MIB = 10986.57
+
+_GGML_BLOCK_GEOMETRY: dict[str, tuple[int, int]] = {lbl: (blk, sz) for lbl, blk, sz in _GGML_TYPES.values()}
+_DFLASH2_BASE_MATRIX_TYPE: dict[str, str] = {"Q4_0": "Q4_0", "Q4_K_M": "Q4_K", "Q8_0": "Q8_0", "BF16": "BF16"}
+
+
+@dataclass(frozen=True)
+class DFlash2DraftGeometry:
+    """Exact `DFlash2DraftModel` hyper-parameters (defaults: Qwen4-35B-A3B-DFlash2)."""
+
+    model_name: str = "Qwen4-35B-A3B-DFlash2"
+    architecture: str = "DFlash2DraftModel"
+    target_model: str = DFLASH2_TARGET_MODEL
+    num_hidden_layers: int = 5
+    hidden_size: int = 2048
+    intermediate_size: int = 6144
+    num_attention_heads: int = 16
+    num_key_value_heads: int = 2
+    head_dim: int = 128
+    sliding_window: int = 2048
+    block_size: int = 8
+    has_embed_tokens: bool = False
+    target_layer_ids: tuple[int, ...] = (19, 23, 27, 31, 35)
+
+    def __post_init__(self) -> None:
+        for fname in (
+            "num_hidden_layers",
+            "hidden_size",
+            "intermediate_size",
+            "num_attention_heads",
+            "num_key_value_heads",
+            "head_dim",
+            "sliding_window",
+            "block_size",
+        ):
+            val = getattr(self, fname)
+            if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
+                raise ValueError(f"DFlash2 geometry field {fname} must be a positive int, got {val!r}")
+        if self.num_attention_heads % self.num_key_value_heads != 0:
+            raise ValueError("num_attention_heads must be a multiple of num_key_value_heads")
+        ids = tuple(self.target_layer_ids)
+        if not ids or any(isinstance(i, bool) or not isinstance(i, int) or i < 0 for i in ids):
+            raise ValueError("target_layer_ids must be a non-empty tuple of non-negative ints")
+        if any(b <= a for a, b in zip(ids, ids[1:])):
+            raise ValueError("target_layer_ids must be strictly ascending")
+        if self.has_embed_tokens:
+            raise ValueError(
+                "has_embed_tokens=True is not a shared-head drafter; size it from its GGUF via load_gguf_fit_spec()"
+            )
+
+    @property
+    def kv_elems_per_layer_per_token(self) -> int:
+        """K + V cache elements per draft layer per cached token."""
+        return 2 * self.num_key_value_heads * self.head_dim
+
+    def tensor_shapes(self) -> list[tuple[str, tuple[int, ...], int]]:
+        """Canonical tensor list as (gguf_name, gguf_dims (n_in, n_out), layer_idx or -1)."""
+        h = self.hidden_size
+        ff = self.intermediate_size
+        q_dim = self.num_attention_heads * self.head_dim
+        kv_dim = self.num_key_value_heads * self.head_dim
+        out: list[tuple[str, tuple[int, ...], int]] = []
+        for i in range(self.num_hidden_layers):
+            out.extend(
+                [
+                    (f"blk.{i}.attn_norm.weight", (h,), i),
+                    (f"blk.{i}.attn_q.weight", (h, q_dim), i),
+                    (f"blk.{i}.attn_k.weight", (h, kv_dim), i),
+                    (f"blk.{i}.attn_v.weight", (h, kv_dim), i),
+                    (f"blk.{i}.attn_q_norm.weight", (self.head_dim,), i),
+                    (f"blk.{i}.attn_k_norm.weight", (self.head_dim,), i),
+                    (f"blk.{i}.attn_output.weight", (q_dim, h), i),
+                    (f"blk.{i}.ffn_norm.weight", (h,), i),
+                    (f"blk.{i}.ffn_gate.weight", (h, ff), i),
+                    (f"blk.{i}.ffn_up.weight", (h, ff), i),
+                    (f"blk.{i}.ffn_down.weight", (ff, h), i),
+                ]
+            )
+        out.append(("fc.weight", (len(self.target_layer_ids) * h, h), -1))
+        out.append(("hidden_norm.weight", (h,), -1))
+        out.append(("output_norm.weight", (h,), -1))
+        return out
+
+
+QWEN4_35B_A3B_DFLASH2 = DFlash2DraftGeometry()
+
+
+def _normalize_dflash2_quant(quant: str) -> str:
+    q = str(quant).strip().upper()
+    if q not in DFLASH2_QUANTS:
+        raise ValueError(f"Unsupported DFlash2 drafter quant {quant!r} (supported: {', '.join(DFLASH2_QUANTS)})")
+    return q
+
+
+def _use_more_bits(i_layer: int, n_layers: int) -> bool:
+    """Stock llama-quantize `use_more_bits` layer selector for the *_K_M mixes."""
+    return i_layer < n_layers // 8 or i_layer >= 7 * n_layers // 8 or (i_layer - n_layers // 8) % 3 == 2
+
+
+def dflash2_tensor_table(
+    quant: str,
+    geometry: DFlash2DraftGeometry | None = None,
+) -> list[dict[str, Any]]:
+    """Exact per-tensor GGML type and byte table for a DFlash2 drafter quantization.
+
+    1-D norm gains stay F32. 2-D matrices use the base type of the quant; `Q4_K_M`
+    follows the stock llama-quantize mix (Q6_K for `attn_v` and `ffn_down` on
+    `use_more_bits` layers, Q4_K elsewhere). No `token_embd`, `output`, or
+    per-layer lookup tensors exist: the drafter shares the target embedding and head.
+    """
+    q = _normalize_dflash2_quant(quant)
+    geo = geometry if geometry is not None else QWEN4_35B_A3B_DFLASH2
+    base_type = _DFLASH2_BASE_MATRIX_TYPE[q]
+    rows: list[dict[str, Any]] = []
+    for name, dims, layer_idx in geo.tensor_shapes():
+        if len(dims) == 1:
+            t_label = "F32"
+        elif q == "Q4_K_M" and name.endswith((".attn_v.weight", ".ffn_down.weight")) and _use_more_bits(
+            layer_idx, geo.num_hidden_layers
+        ):
+            t_label = "Q6_K"
+        else:
+            t_label = base_type
+        blk_sz, t_sz = _GGML_BLOCK_GEOMETRY[t_label]
+        if dims[0] % blk_sz != 0:
+            raise ValueError(
+                f"{name}: row length {dims[0]} is not a multiple of the {t_label} block ({blk_sz}); "
+                "exact sizing unsupported for this geometry"
+            )
+        n_el = 1
+        for d in dims:
+            n_el *= int(d)
+        rows.append(
+            {
+                "name": name,
+                "dims": [int(d) for d in dims],
+                "ggml_type": t_label,
+                "n_elems": n_el,
+                "n_bytes": (n_el // blk_sz) * t_sz,
+            }
+        )
+    return rows
+
+
+def dflash2_weight_bytes(quant: str, geometry: DFlash2DraftGeometry | None = None) -> int:
+    """Exact drafter tensor-data bytes (== bytes read by one draft block step)."""
+    return sum(int(r["n_bytes"]) for r in dflash2_tensor_table(quant, geometry))
+
+
+def dflash2_kv_bytes(
+    ctx_len: int,
+    kv_dtype: str = "q8_0",
+    geometry: DFlash2DraftGeometry | None = None,
+) -> int:
+    """Exact drafter K+V cache bytes: every layer is capped at the sliding window."""
+    geo = geometry if geometry is not None else QWEN4_35B_A3B_DFLASH2
+    kd = str(kv_dtype).strip().lower()
+    if kd not in KV_BPE:
+        raise ValueError(f"Unsupported KV dtype {kv_dtype!r} (supported: {', '.join(sorted(KV_BPE))})")
+    toks = max(0, min(int(ctx_len), geo.sliding_window))
+    elems = geo.num_hidden_layers * toks * geo.kv_elems_per_layer_per_token
+    return int(round(float(elems) * KV_BPE[kd]))
+
+
+def dflash2_fit_spec(quant: str, geometry: DFlash2DraftGeometry | None = None) -> FitModelSpec:
+    """Build the exact shared-head drafter FitModelSpec (`lm_head_mib == 0`, no embedding, no PLE)."""
+    q = _normalize_dflash2_quant(quant)
+    geo = geometry if geometry is not None else QWEN4_35B_A3B_DFLASH2
+    table = dflash2_tensor_table(q, geo)
+    w_mib = round(sum(int(r["n_bytes"]) for r in table) / (1024.0 * 1024.0), 2)
+    return FitModelSpec(
+        model_name=geo.model_name,
+        quant=q,
+        params_b=round(sum(int(r["n_elems"]) for r in table) / 1e9, 4),
+        total_weight_mib=w_mib,
+        shared_weight_mib=w_mib,
+        expert_weight_mib=0.0,
+        token_embd_mib=0.0,
+        architecture="dflash",
+        n_layers=geo.num_hidden_layers,
+        n_kv_layers=geo.num_hidden_layers,
+        n_swa_layers=geo.num_hidden_layers,
+        sliding_window=geo.sliding_window,
+        kv_elems_per_layer_per_token=geo.kv_elems_per_layer_per_token,
+        d_model=geo.hidden_size,
+        native_ctx=CTX_LADDER[-1],
+        source="dflash2-geometry",
+        lm_head_mib=0.0,
+        tied_embeddings=False,
+        vocab_size=0,
+        dense_ff_dim=geo.intermediate_size,
+        ple_emb_mib=0.0,
+    )
+
+
+def size_dflash2_pair(
+    quant: str,
+    *,
+    target: FitModelSpec | None = None,
+    hardware: FitHardwareEnvelope | SiliconModel | str | Path = "rtx3090",
+    ctx_len: int = QWEN4_35B_A3B_UD_IQ4_XS_PLAIN_CTX,
+    kv_dtype: str = "q8_0",
+    draft_kv_dtype: str | None = None,
+    geometry: DFlash2DraftGeometry | None = None,
+) -> dict[str, Any]:
+    """Exact drafter active bytes/step and paired VRAM sizing next to its target.
+
+    The drafter owns no `lm_head` or embedding (`lm_head_mib == 0`): the target head it
+    re-reads per step is reported separately and never counted as drafter bytes or VRAM.
+    Target PLE lookup tables stay in host RAM and are excluded from every VRAM figure.
+
+    With `target=None` the target side is the measured RTX 3090 plain footprint
+    (`QWEN4_35B_A3B_UD_IQ4_XS_PLAIN_VRAM_MIB` at 16K q8_0, runtime included); pass a
+    `FitModelSpec` (for example from `load_gguf_fit_spec`) to size from tensor bytes.
+    """
+    q = _normalize_dflash2_quant(quant)
+    geo = geometry if geometry is not None else QWEN4_35B_A3B_DFLASH2
+    if isinstance(ctx_len, bool) or not isinstance(ctx_len, int) or ctx_len <= 0:
+        raise ValueError(f"ctx_len must be a positive int, got {ctx_len!r}")
+    ctx = int(ctx_len)
+    env = resolve_fit_hardware(hardware)
+    mib = 1024.0 * 1024.0
+
+    table = dflash2_tensor_table(q, geo)
+    w_bytes = sum(int(r["n_bytes"]) for r in table)
+    type_bytes: dict[str, int] = {}
+    for r in table:
+        type_bytes[r["ggml_type"]] = type_bytes.get(r["ggml_type"], 0) + int(r["n_bytes"])
+    d_kv_dtype = str(draft_kv_dtype or kv_dtype).strip().lower()
+    d_kv_bytes = dflash2_kv_bytes(ctx, d_kv_dtype, geo)
+    d_vram_mib = (w_bytes + d_kv_bytes) / mib
+
+    t_weights_mib: float | None = None
+    t_kv_mib: float | None = None
+    t_runtime_mib: float | None = None
+    shared_head_bytes: int | None = None
+    if target is not None:
+        target_source = "fit_spec"
+        target_name = f"{target.model_name}-{target.quant}"
+        t_weights_mib = max(0.0, target.total_weight_mib - target.ple_emb_mib)
+        t_kv_mib = target.estimate_kv_mib(ctx, kv_dtype)
+        t_runtime_mib = float(env.runtime_overhead_mib)
+        t_ple_mib = float(target.ple_emb_mib)
+        t_ctx = ctx
+        shared_head_bytes = int(round(target.lm_head_mib * mib))
+        target_vram_mib = t_weights_mib + t_kv_mib + t_runtime_mib
+    else:
+        target_source = "measured_rtx3090_plain"
+        target_name = geo.target_model
+        t_ple_mib = QWEN4_35B_A3B_UD_IQ4_XS_PLE_HOST_MIB
+        t_ctx = QWEN4_35B_A3B_UD_IQ4_XS_PLAIN_CTX
+        target_vram_mib = QWEN4_35B_A3B_UD_IQ4_XS_PLAIN_VRAM_MIB
+
+    is_host_only = env.topology == "cpu_only" or env.vram_usable_mib <= 0.0
+    floor_mib = 0.0 if (env.silicon.is_uma or is_host_only) else float(env.graph_vram_floor_mib)
+    cap_mib = max(0.0, float(env.vram_usable_mib) - floor_mib)
+    pair_mib = target_vram_mib + d_vram_mib
+
+    report: dict[str, Any] = {
+        "schema_version": DFLASH2_SIZING_SCHEMA_VERSION,
+        "drafter": geo.model_name,
+        "drafter_architecture": geo.architecture,
+        "quant": q,
+        "target": target_name,
+        "target_source": target_source,
+        "hardware": env.name,
+        "ctx_len": ctx,
+        "kv_dtype": str(kv_dtype).strip().lower(),
+        "draft_kv_dtype": d_kv_dtype,
+        "tensor_count": len(table),
+        "param_count": sum(int(r["n_elems"]) for r in table),
+        "ggml_type_bytes": dict(sorted(type_bytes.items())),
+        "draft_weight_bytes": w_bytes,
+        "draft_weight_mib": round(w_bytes / mib, 2),
+        "draft_token_embd_mib": 0.0,
+        "draft_lm_head_mib": 0.0,
+        "draft_ple_mib": 0.0,
+        "draft_active_bytes_per_step": w_bytes,
+        "draft_active_mib_per_step": round(w_bytes / mib, 2),
+        "draft_block_size": geo.block_size,
+        "draft_active_bytes_per_block_token": round(w_bytes / float(geo.block_size), 1),
+        "shared_lm_head_bytes_per_step": shared_head_bytes,
+        "draft_kv_window_tokens": min(ctx, geo.sliding_window),
+        "draft_kv_bytes": d_kv_bytes,
+        "draft_kv_mib": round(d_kv_bytes / mib, 2),
+        "draft_vram_increment_mib": round(d_vram_mib, 2),
+        "target_ctx_len": t_ctx,
+        "target_vram_weight_mib": None if t_weights_mib is None else round(t_weights_mib, 2),
+        "target_kv_mib": None if t_kv_mib is None else round(t_kv_mib, 2),
+        "target_runtime_overhead_mib": None if t_runtime_mib is None else round(t_runtime_mib, 2),
+        "target_vram_mib": round(target_vram_mib, 2),
+        "target_ple_host_mib": round(t_ple_mib, 2),
+        "pair_vram_mib": round(pair_mib, 2),
+        "vram_cap_mib": round(cap_mib, 2),
+        "vram_headroom_mib": round(cap_mib - pair_mib, 2),
+        "fits_vram": bool(cap_mib > 0.0 and pair_mib <= cap_mib),
+    }
+    _assert_finite(report)
+    return report
+
+
+def size_dflash2_pair_matrix(
+    *,
+    quants: Sequence[str] = DFLASH2_QUANTS,
+    target: FitModelSpec | None = None,
+    hardware: FitHardwareEnvelope | SiliconModel | str | Path = "rtx3090",
+    ctx_len: int = QWEN4_35B_A3B_UD_IQ4_XS_PLAIN_CTX,
+    kv_dtype: str = "q8_0",
+    draft_kv_dtype: str | None = None,
+    geometry: DFlash2DraftGeometry | None = None,
+) -> dict[str, Any]:
+    """Size every drafter quantization (default Q4_0, Q4_K_M, Q8_0, BF16) against one target."""
+    geo = geometry if geometry is not None else QWEN4_35B_A3B_DFLASH2
+    rows = [
+        size_dflash2_pair(
+            q,
+            target=target,
+            hardware=hardware,
+            ctx_len=ctx_len,
+            kv_dtype=kv_dtype,
+            draft_kv_dtype=draft_kv_dtype,
+            geometry=geo,
+        )
+        for q in quants
+    ]
+    if not rows:
+        raise ValueError("At least one drafter quant is required")
+    geo_d = asdict(geo)
+    geo_d["target_layer_ids"] = list(geo.target_layer_ids)
+    report: dict[str, Any] = {
+        "schema_version": DFLASH2_SIZING_SCHEMA_VERSION,
+        "geometry": geo_d,
+        "target": rows[0]["target"],
+        "target_source": rows[0]["target_source"],
+        "rows": rows,
+    }
+    _assert_finite(report)
+    return report

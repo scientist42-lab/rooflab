@@ -94,3 +94,18 @@
 | 89 | `SLICE_M6B_Q80_SM61_MMVQ` | `orion_p52_sm61` | `lfm3-dflash,lfm3` | **KEPT** | 6/6 | +1.12% | +6.87% | `BIT_EXACT` | 3430 MiB | 0 kB | `b2d464b4c3` |
 | 90 | `W5_SESSION_D_BF16_IMATRIX` | `colab_a100_80gb` | `gemma4-e2b,lfm3-1.7b` | **KEPT** | 3/4 | n/a | +0.00% | `KLD_PASS` | n/a | 0 kB | `0e5a70c81f` |
 | 91 | `SLICE_M8_LAYER_PROFILE_METRICS` | `orion_p52_sm61` | `gemma4-26b-mtp,gemma4-e2b-mtp` | **KEPT** | 4/6 | -0.23% | +0.83% | `BIT_EXACT` | 3793 MiB | 0 kB | `d10456075a` |
+| 92 | `W122B` | `orion_rtx3090_sm86` | `chandra-ocr-2,qwen4-35b,medgemma2-26b,lfm25-24b` | **KEPT** | 6/6 | n/a | +5.19% | `KLD_PASS` | 9126 MiB | 0 kB | `2d895dc1b2` |
+| 93 | `W123A` | `orion_rtx3090_sm86` | `chandra-ocr-2,lfm25-24b-dspark` | **KEPT** | 6/6 | n/a | +12.86% | `BIT_EXACT` | n/a | 0 kB | `a2e1a7d07f` |
+| 94 | `W123B` | `orion_rtx3090_sm86` | `chandra-ocr-2,medgemma2-e4b` | **KEPT** | 6/6 | -4.03% | n/a | `BIT_EXACT` | n/a | 0 kB | `978fb833c8` |
+| 95 | `Gemma4-qatopt-a045` | `orion_rtx3090_sm86` | `gemma-4-26B-A4B-it-mtp-Q4_0` | **KEPT** | 6/6 | n/a | +3.27% | `BIT_EXACT` | n/a | 0 kB | `d30c61c3b3` |
+| 96 | `Qwen4-v070-gate` | `orion_rtx3090_sm86` | `Qwen4-35B-A3B-UD-IQ4_XS` | **KEPT** | 6/6 | -11.14% | +71.89% | `BIT_EXACT` | n/a | 0 kB | `829dc56676` |
+| 97 | `ColBound-v4` | `orion_rtx3090_sm86` | `gemma-4-26B-lm_head` | **DISPROVEN** | 0/128 | n/a | -23.20% | `BIT_EXACT` | 759 MiB | 0 kB | `7a5e7e2815` |
+| 98 | `Chandra-ub4096` | `orion_rtx3090_sm86` | `chandra-ocr-2` | **KEPT** | 3/3 | -3.35% | +1.25% | `BIT_EXACT` | 9033 MiB | 0 kB | `2701b7867c` |
+| 99 | `Job-B-v21` | `colab_l4_highmem` | `gemma-4-26B-A4B-it-mtp-Q4_0` | **DISPROVEN** | 6/10 | n/a | +0.04% | `BIT_EXACT` | n/a | 0 kB | `6f266eb2b2` |
+| 100 | `Job-C-v2-5arch` | `colab_a100_80gb` | `llama.cpp-v0.7.0-38390c3ac` | **KEPT** | 0/0 | n/a | n/a | `BIT_EXACT` | n/a | 0 kB | `ea0890bbb3` |
+| 101 | `W124-1B` | `orion_rtx3090_sm86` | `chandra-ocr-2` | **KEPT** | 6/6 | n/a | +14.80% | `KLD_PASS` | n/a | 0 kB | `6cf9cc6725` |
+| 102 | `Qwen4-compact-48exp-IQ2_S` | `orion_rtx3090_sm86` | `Qwen4-35B-A3B-compact-48exp-IQ2_S-Q4_0` | **DISPROVEN** | 0/3 | n/a | -16.08% | `BIT_EXACT` | 21203 MiB | 0 kB | `ddc3b1d0ef` |
+| 103 | `W125-AUTO-SPEC-FIX` | `orion_rtx3090_sm86` | `chandra-ocr-2` | **KEPT** | 0/0 | n/a | n/a | `BIT_EXACT` | 16222 MiB | 0 kB | `79b62602b5` |
+| 104 | `W125-DRAFTER-B16` | `orion_rtx3090_sm86` | `chandra-ocr-2` | **DISPROVEN** | 0/1 | n/a | -0.49% | `FAIL` | n/a | 0 kB | `4dfd1629ac` |
+| 105 | `W125-B2A` | `orion_rtx3090_sm86` | `chandra-ocr-2` | **DISPROVEN** | 4/4 | n/a | +0.66% | `BIT_EXACT` | n/a | 0 kB | `8e25ff191d` |
+| 106 | `Qwen4-Q1-SideDMA` | `orion_rtx3090_sm86` | `Qwen4-35B-A3B-UD-IQ4_XS` | **DISPROVEN** | 0/1 | n/a | -19.80% | `NOT_RUN` | n/a | 0 kB | `f89f15c4ba` |
