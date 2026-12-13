@@ -191,8 +191,10 @@ class TestP0SystemModelPhysicsFixes(unittest.TestCase):
         ir_86 = predict_instruction_roofline("sm_86", "Q4_K", batch_size=1)
         ir_89 = predict_instruction_roofline("sm_89", "Q4_K", batch_size=1)
         self.assertEqual(ir_86.arch, "sm_86")
-        self.assertGreater(ir_86.w_min_latency_hiding, 40.0)
-        self.assertLess(ir_86.w_min_latency_hiding, 50.0)
+        # Measured GA102 256 MiB DRAM latency (275.9 ns) yields W_min ~ 39.37 warps/SM
+        # (no spurious <1.0 occupancy penalty on 40-warp kernels, still >2x L4 sm_89).
+        self.assertGreater(ir_86.w_min_latency_hiding, 35.0)
+        self.assertLess(ir_86.w_min_latency_hiding, 45.0)
         self.assertGreater(ir_86.w_min_latency_hiding, 2.0 * ir_89.w_min_latency_hiding)
 
         # SiliconModel.from_vn_profile(VN_PROFILES["rtx-3090-discrete"]) resolves sm_86, NOT sm_89

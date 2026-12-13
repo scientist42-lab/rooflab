@@ -675,25 +675,35 @@ def _coerce_silicon_roofs_from_dict(
     if launch_floor_us is None or launch_floor_us <= 0.0:
         launch_floor_us = fallback.launch_floor_us
 
+    # Read explicit FP16 TFLOPS keys first; never alias INT8 TOPS or FP32 TFLOPS 1:1 to FP16 TFLOPS.
     gpu_tflops_fp16 = _first_present([
         flat.get("gpu_tflops_fp16"),
-        flat.get("gpu_quant_tops"),
-        gdev.get("quant_tops"),
-        gdev.get("fp32_tflops"),
+        gdev.get("fp16_tflops"),
     ])
     if gpu_avail is False or vram_gib <= 0.0:
         gpu_tflops_fp16 = 0.0
     elif gpu_tflops_fp16 is None:
-        if "sm_86" in arch.lower():
+        arch_low = arch.lower()
+        if "sm_86" in arch_low:
             gpu_tflops_fp16 = 142.0
-        elif "sm_80" in arch.lower():
+        elif "sm_80" in arch_low:
             gpu_tflops_fp16 = 312.0
-        elif "sm_89" in arch.lower():
+        elif "sm_89" in arch_low:
             gpu_tflops_fp16 = 121.0
-        elif "sm_61" in arch.lower():
+        elif "sm_61" in arch_low:
             gpu_tflops_fp16 = 3.10
+        elif "gfx1151" in arch_low:
+            gpu_tflops_fp16 = 59.0
         else:
-            gpu_tflops_fp16 = max(2.0, vram_gbps * 0.08)
+            # Convert INT8 quant TOPS (2x FP16) or FP32 TFLOPS cleanly if present, without 1:1 unit conflation.
+            q_tops = _first_present([flat.get("gpu_quant_tops"), gdev.get("quant_tops")])
+            fp32_tf = _first_present([flat.get("gpu_tflops_fp32"), gdev.get("fp32_tflops")])
+            if q_tops is not None and q_tops > 0.0:
+                gpu_tflops_fp16 = 0.5 * q_tops
+            elif fp32_tf is not None and fp32_tf > 0.0:
+                gpu_tflops_fp16 = 2.0 * fp32_tf
+            else:
+                gpu_tflops_fp16 = max(2.0, vram_gbps * 0.08)
 
     gpu_tflops_fp16_f32acc = _first_present([flat.get("gpu_tflops_fp16_f32acc")])
     gpu_tflops_fp16_f32acc_unlocked = _first_present([flat.get("gpu_tflops_fp16_f32acc_unlocked")])
@@ -762,14 +772,43 @@ def _coerce_silicon_roofs_from_dict(
     else:
         topology = "discrete_gpu"
 
-    uma_pool_alpha = _finite_float(
-        flat.get("uma_pool_alpha")
-        if flat.get("uma_pool_alpha") is not None
-        else (der_ovl.get("uma_pool_alpha") if is_uma else 0.0),
-        fallback.uma_pool_alpha if is_uma else 0.0,
-    )
+    vn_quirks = vn_prof.get("backend_quirks") if isinstance(vn_prof.get("backend_quirks"), Mapping) else {}
+    raw_uma_a = _first_present([
+        flat.get("uma_pool_alpha"),
+        der_ovl.get("uma_pool_alpha") if is_uma else None,
+        vn_quirks.get("uma_pool_alpha") if is_uma else None,
+    ])
+    uma_pool_alpha = float(raw_uma_a) if (is_uma and raw_uma_a is not None) else (fallback.uma_pool_alpha if is_uma else 0.0)
     if not is_uma:
         uma_pool_alpha = 0.0
+
+    bw_tiers = raw.get("bandwidth_tiers") if isinstance(raw.get("bandwidth_tiers"), Mapping) else {}
+    wire_peak_gbps = _first_present([
+        flat.get("wire_peak_gbps"),
+        bw_tiers.get("wire_peak_gbps"),
+        fallback.wire_peak_gbps if fallback.wire_peak_gbps > 0.0 else None,
+    ])
+    read_only_gbps = _first_present([
+        flat.get("read_only_gbps"),
+        bw_tiers.get("read_only_gbps"),
+        fallback.read_only_gbps if fallback.read_only_gbps > 0.0 else None,
+    ])
+    stream_rw_gbps = _first_present([
+        flat.get("stream_rw_gbps"),
+        bw_tiers.get("stream_rw_gbps"),
+        vram_rw_gbps,
+        fallback.stream_rw_gbps if fallback.stream_rw_gbps > 0.0 else None,
+    ])
+    mem_clock_active_mhz = _first_present([
+        flat.get("mem_clock_active_mhz"),
+        bw_tiers.get("mem_clock_active_mhz"),
+        fallback.mem_clock_active_mhz if fallback.mem_clock_active_mhz > 0.0 else None,
+    ])
+    mem_clock_max_mhz = _first_present([
+        flat.get("mem_clock_max_mhz"),
+        bw_tiers.get("mem_clock_max_mhz"),
+        fallback.mem_clock_max_mhz if fallback.mem_clock_max_mhz > 0.0 else None,
+    ])
 
     eta_anchors = _coerce_eta_anchors(
         facts.get("eta_q") or tier_b.get("eta_q") or der_gmem.get("eta_q_anchors")
@@ -812,6 +851,11 @@ def _coerce_silicon_roofs_from_dict(
         graph_vram_floor_mib=max(0.0, float(graph_floor or 0.0)),
         eta_anchors=eta_anchors,
         vram_rw_gbps=float(vram_rw_gbps) if vram_rw_gbps is not None else fallback.vram_rw_gbps,
+        wire_peak_gbps=max(0.0, float(wire_peak_gbps or 0.0)),
+        read_only_gbps=max(0.0, float(read_only_gbps or 0.0)),
+        stream_rw_gbps=max(0.0, float(stream_rw_gbps or 0.0)),
+        mem_clock_active_mhz=max(0.0, float(mem_clock_active_mhz or 0.0)),
+        mem_clock_max_mhz=max(0.0, float(mem_clock_max_mhz or 0.0)),
     )
 
 

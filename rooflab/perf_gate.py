@@ -58,6 +58,18 @@ DEFAULT_PERF_EVENTS = (
     "context-switches",
 )
 
+# Full user+kernel PMU event set (exposes kernel mmap page faults, driver ioctl, and futex stalls
+# when kernel.perf_event_paranoid <= 0).
+FULL_PERF_EVENTS = (
+    "cycles",
+    "instructions",
+    "cache-references",
+    "cache-misses",
+    "branches",
+    "branch-misses",
+    "context-switches",
+)
+
 VMSTAT_KEYS = (
     "pgfault",
     "pgmajfault",
@@ -314,18 +326,38 @@ def compute_rapl_watts(
     return round(watts, 2) if math.isfinite(watts) else None
 
 
+def read_rapl_time_window_s(
+    powercap_root: str | Path = "/sys/class/powercap",
+    *,
+    default_tau_s: float = 28.0,
+) -> float:
+    """Read dynamic CPU package PL1 tau (seconds) from Linux RAPL sysfs, falling back to default_tau_s."""
+    p = Path(powercap_root) / "intel-rapl:0" / "constraint_0_time_window_us"
+    try:
+        raw = p.read_text(encoding="utf-8").strip()
+        val_s = float(raw) / 1e6
+        if math.isfinite(val_s) and 1.0 <= val_s <= 600.0:
+            return round(val_s, 3)
+    except (OSError, ValueError):
+        pass
+    return float(default_tau_s)
+
+
 def classify_pl1_pl2_phase(
     freq_series: list[tuple[float, float]],
     *,
     pl1_limit_w: float | None = None,
     rapl_avg_watts: float | None = None,
     retention_threshold: float = 0.88,
+    pl1_tau_s: float | None = None,
 ) -> dict[str, Any]:
     """Classify CPU clock trace into PL2 burst vs PL1 sustained phase.
 
     Works even when Intel RAPL energy_uj is permission-denied by comparing early
-    burst clocks (t <= 10s) against sustained clocks (t >= 28s, Coffee Lake tau).
+    burst clocks (t <= min(10s, tau/2)) against sustained clocks (t >= tau), where
+    tau is read from RAPL `constraint_0_time_window_us` when available (default 28.0s).
     """
+    tau_s = float(pl1_tau_s) if (pl1_tau_s is not None and math.isfinite(float(pl1_tau_s)) and float(pl1_tau_s) > 0.0) else 28.0
     clean = sorted(
         ((float(t), float(f)) for t, f in freq_series if math.isfinite(t) and math.isfinite(f) and f > 0.0),
         key=lambda x: x[0],
@@ -335,6 +367,7 @@ def classify_pl1_pl2_phase(
             "pl2_burst_mhz": None,
             "pl1_sustained_mhz": None,
             "pl1_retention_ratio": None,
+            "pl1_tau_s": tau_s,
             "power_phase": "UNKNOWN",
         }
     if len(clean) == 1:
@@ -343,20 +376,22 @@ def classify_pl1_pl2_phase(
             "pl2_burst_mhz": f0,
             "pl1_sustained_mhz": f0,
             "pl1_retention_ratio": 1.0,
+            "pl1_tau_s": tau_s,
             "power_phase": "SHORT_RUN",
         }
 
     t0 = clean[0][0]
     span_s = clean[-1][0] - t0
-    if span_s >= 15.0:
-        early = [f for t, f in clean if (t - t0) <= 10.0]
+    early_cut_s = min(10.0, max(2.0, 0.4 * tau_s))
+    if span_s >= max(15.0, early_cut_s + 5.0):
+        early = [f for t, f in clean if (t - t0) <= early_cut_s]
         if not early:
             early = [f for _, f in clean[: max(1, len(clean) // 3)]]
     else:
         early = [f for _, f in clean[: max(1, len(clean) // 3)]]
 
-    if span_s >= 35.0:
-        late = [f for t, f in clean if (t - t0) >= 28.0]
+    if span_s >= tau_s + 7.0:
+        late = [f for t, f in clean if (t - t0) >= tau_s]
         if not late:
             late = [f for _, f in clean[-max(1, (len(clean) * 2 + 4) // 5) :]]
     else:
@@ -384,6 +419,7 @@ def classify_pl1_pl2_phase(
         "pl2_burst_mhz": pl2_mhz,
         "pl1_sustained_mhz": pl1_mhz,
         "pl1_retention_ratio": ratio,
+        "pl1_tau_s": tau_s,
         "power_phase": phase,
     }
 
@@ -1509,6 +1545,7 @@ def run_perf_gate(
         freq_series,
         pl1_limit_w=pl1_limit_w,
         rapl_avg_watts=rapl_avg_w,
+        pl1_tau_s=read_rapl_time_window_s(),
     )
 
     ipc, cmiss_pct, bmiss_pct, diags = diagnose_counters(

@@ -1157,7 +1157,8 @@ def _check_nvidia_gpus(
                 temp_detail = (
                     f"{gname} architecture/memory class supports NVML_FI_DEV_MEMORY_TEMP "
                     f"(Field {NVML_FI_DEV_MEMORY_TEMP}); check libnvidia-ml access, container permissions, "
-                    "or driver version."
+                    "or driver version. On bare-metal Linux GDDR6X hosts where NVML Field 82 is unavailable, "
+                    "the userspace `gddr6` BAR0 tool (with kernel `iomem=relaxed`) can read junction temp directly."
                 )
             else:
                 temp_meas = "unavailable (not exposed on pre-Ampere/non-GDDR6X sensors)"
@@ -1724,6 +1725,49 @@ def _check_general_host(
     return checks
 
 
+def _check_toolchain_path_shadowing(
+    host: Mapping[str, Any],
+    *,
+    sys_name: str,
+    host_injected: bool,
+) -> list[dict[str, str]]:
+    """Detect non-system `as` binaries earlier in PATH that shadow `/usr/bin/as` and break gcc/nvcc."""
+    if sys_name != "linux":
+        return []
+    raw_entries = host.get("path_as_entries")
+    candidates: list[str] = []
+    if isinstance(raw_entries, Sequence) and not isinstance(raw_entries, (str, bytes)):
+        candidates = [str(p).strip() for p in raw_entries if str(p).strip()]
+    elif not host_injected:
+        for d in os.environ.get("PATH", "").split(os.pathsep):
+            if not d:
+                continue
+            cand = Path(d) / "as"
+            if cand.is_file() and os.access(cand, os.X_OK):
+                candidates.append(str(cand))
+    if not candidates:
+        return []
+    first = candidates[0]
+    norm_first = str(Path(first))
+    std_prefixes = ("/usr/bin/as", "/bin/as", "/usr/local/bin/as")
+    if norm_first in std_prefixes:
+        return []
+    return [
+        _make_check(
+            "host_toolchain_as_shadow",
+            status="WARN",
+            category="host",
+            title="Linux assembler PATH shadowing (/usr/bin/as)",
+            measured=f"first `as` in PATH is {norm_first} (shadows /usr/bin/as)",
+            detail=(
+                "A non-system `as` executable appears ahead of `/usr/bin/as` in PATH, which can break "
+                "`gcc` / `nvcc` kernel compilation unless `-B/usr/bin` or standard PATH ordering is restored."
+            ),
+            fix_cmd="export PATH=/usr/bin:/bin:$PATH",
+        )
+    ]
+
+
 def _check_pcie_aer_counters(
     host: Mapping[str, Any],
     nvidia_gpus: Sequence[Mapping[str, Any]],
@@ -1959,6 +2003,13 @@ def run_doctor(
         )
 
     checks.extend(_check_general_host(host, sys_name=sys_name, sys_base=sys_base, read_sysfs=read_sysfs))
+    checks.extend(
+        _check_toolchain_path_shadowing(
+            host,
+            sys_name=sys_name,
+            host_injected=host_injected,
+        )
+    )
 
     fals_guard = check_known_falsifications(
         flags=check_flags,

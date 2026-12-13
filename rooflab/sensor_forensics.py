@@ -1636,12 +1636,13 @@ def compute_logit_parity(
                 if d > max_abs_lp:
                     max_abs_lp = d
 
-            # Normalized KL(P_ref || P_cand) over union support (guaranteed >= 0 by Gibbs' inequality)
+            # Normalized KL(P_ref || P_cand) over union support (guaranteed >= 0 by Gibbs' inequality).
+            # Use a symmetric tail floor derived from both distributions rather than an asymmetric -30.0 cliff
+            # so benign top-20 tail dropouts do not inject artificial KL spikes.
             union_keys = list(dict.fromkeys(list(r_map.keys()) + list(c_map.keys())))
-            r_floor = min(min(r_map.values()) - 2.0, -30.0)
-            c_floor = min(min(c_map.values()) - 2.0, -30.0)
-            r_vec = [r_map.get(k, r_floor) for k in union_keys]
-            c_vec = [c_map.get(k, c_floor) for k in union_keys]
+            shared_floor = max(-20.0, min(min(r_map.values()), min(c_map.values())) - 2.0)
+            r_vec = [r_map.get(k, shared_floor) for k in union_keys]
+            c_vec = [c_map.get(k, shared_floor) for k in union_keys]
             r_lse = _logsumexp(r_vec)
             c_lse = _logsumexp(c_vec)
             kl = 0.0
@@ -1653,6 +1654,10 @@ def compute_logit_parity(
             kls.append(max(0.0, kl))
 
     top1_rate = agree / float(n)
+    prefix_scored = len(kls)
+    prefix_agree = first_div_idx if first_div_idx >= 0 else prefix_scored
+    prefix_top1_rate = (prefix_agree / float(prefix_scored)) if prefix_scored > 0 else 0.0
+    early_div_distorts_top1 = bool(first_div_idx >= 0 and n >= 4 and first_div_idx < max(1, n // 4))
     max_kl = max(kls) if kls else 0.0
     mean_kl = statistics.mean(kls) if kls else 0.0
 
@@ -1675,9 +1680,11 @@ def compute_logit_parity(
     return _sanitize_finite(
         {
             "n_tokens": n,
-            "prefix_tokens_scored": len(kls),
+            "prefix_tokens_scored": prefix_scored,
             "top1_match_rate": round(top1_rate, 6),
             "top1_agreement": round(top1_rate, 6),
+            "prefix_top1_agreement": round(prefix_top1_rate, 6),
+            "early_divergence_distorts_top1": early_div_distorts_top1,
             "first_div_token_idx": first_div_idx,
             "first_div_top1_top2_margin": first_div_margin,
             "max_abs_logprob_diff": round(max_abs_lp, 8),

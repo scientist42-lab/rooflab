@@ -246,9 +246,9 @@ GPU_ARCH_SPECS: dict[str, GpuArchSpec] = {
         int_warp_inst_per_cycle_per_sm=2.0,
         fp_warp_inst_per_cycle_per_sm=4.0,
         issue_efficiency=0.85,
-        bw_peak_gbps=936.000,  # 24 GiB 384-bit GDDR6X datasheet peak
-        dram_controller_eff=0.91,
-        vram_latency_ns=310.000,
+        bw_peak_gbps=936.000,  # 24 GiB 384-bit GDDR6X wire peak (936 GB/s at 19.5 Gbps)
+        dram_controller_eff=0.944,  # Calibrated to measured GA102 RO ~883.6 GB/s (883.6 / 936.0)
+        vram_latency_ns=275.900,  # Measured GA102 256 MiB pointer-chase DRAM latency (Little's Law W_min = 37.2 warps/SM)
         l2_bytes=6291456,  # 6 MiB L2 (GA102)
         smem_per_sm_bytes=102400,
         max_smem_per_block_bytes=101376,
@@ -852,6 +852,8 @@ def predict_instruction_roofline(
     mmq_lsu_dot_scale: float = 1.0,
     matrix_rows: int | None = None,
     matrix_cols: int | None = None,
+    bw_peak_gbps_override: float | None = None,
+    vram_latency_ns_override: float | None = None,
 ) -> InstructionRooflineResult:
     """Derive memory-bandwidth attainment eta_q(B) via 3-pipe MEM+ALU+LSU Instruction Roofline."""
     if arch not in GPU_ARCH_SPECS:
@@ -863,6 +865,14 @@ def predict_instruction_roofline(
         raise ValueError("ilp_requests_per_warp, overlap_norm_p, and mmq_lsu_dot_scale must be positive")
 
     gpu = GPU_ARCH_SPECS[arch]
+    if bw_peak_gbps_override is not None or vram_latency_ns_override is not None:
+        from dataclasses import replace as _dc_replace
+
+        bw_ovr = float(bw_peak_gbps_override) if bw_peak_gbps_override is not None else gpu.bw_peak_gbps
+        lat_ovr = float(vram_latency_ns_override) if vram_latency_ns_override is not None else gpu.vram_latency_ns
+        if bw_ovr <= 0.0 or lat_ovr <= 0.0:
+            raise ValueError("bw_peak_gbps_override and vram_latency_ns_override must be positive")
+        gpu = _dc_replace(gpu, bw_peak_gbps=bw_ovr, vram_latency_ns=lat_ovr)
     qk = QUANT_KERNEL_SPECS[quant]
 
     warp_rate = gpu.fp_warp_inst_per_cycle_per_sm if qk.is_floating_point else gpu.int_warp_inst_per_cycle_per_sm

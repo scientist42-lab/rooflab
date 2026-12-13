@@ -1955,10 +1955,13 @@ def detect_host_silicon(
     }
 
 
-def benchmark_host_memory_gbs(array_mib: int = 128, repeats: int = 5) -> float:
-    """Explicit idle-only STREAM-copy bandwidth probe (NumPy if installed, pure-stdlib bytearray fallback)."""
+def benchmark_host_memory_gbs(array_mib: int = 128, repeats: int = 5, threads: int | None = None) -> float:
+    """Explicit idle-only multi-threaded STREAM-copy bandwidth probe (NumPy if installed, pure-stdlib fallback)."""
+    from concurrent.futures import ThreadPoolExecutor
+
     n_bytes = max(1024 * 1024, int(array_mib) * 1024 * 1024)
     bytes_moved = 2.0 * float(n_bytes)  # read a + write c
+    n_threads = max(1, min(8, int(threads) if threads is not None else int(os.cpu_count() or 1)))
     try:
         import numpy as np  # lazy optional import so stdlib CLI verbs start without numpy
 
@@ -1967,13 +1970,37 @@ def benchmark_host_memory_gbs(array_mib: int = 128, repeats: int = 5) -> float:
         b = np.full(n_floats, 2.0, dtype=np.float64)
         c = np.empty(n_floats, dtype=np.float64)
         np.copyto(c, a)
-        best_gbs = 0.0
-        for _ in range(repeats):
-            t0 = time.perf_counter()
-            np.copyto(c, a)
-            dt = time.perf_counter() - t0
-            if dt > 0:
-                best_gbs = max(best_gbs, (bytes_moved / dt) / 1e9)
+
+        if n_threads <= 1 or n_floats < 131072:
+            best_gbs = 0.0
+            for _ in range(repeats):
+                t0 = time.perf_counter()
+                np.copyto(c, a)
+                dt = time.perf_counter() - t0
+                if dt > 0:
+                    best_gbs = max(best_gbs, (bytes_moved / dt) / 1e9)
+        else:
+            # Slice across threads so np.copyto (which releases the GIL) saturates multi-channel DDR4/LPDDR5X.
+            chunks = []
+            step = (n_floats + n_threads - 1) // n_threads
+            for i in range(n_threads):
+                lo = i * step
+                hi = min(n_floats, lo + step)
+                if lo < hi:
+                    chunks.append((c[lo:hi], a[lo:hi]))
+
+            def _copy_chunk(pair: tuple[Any, Any]) -> None:
+                np.copyto(pair[0], pair[1])
+
+            best_gbs = 0.0
+            with ThreadPoolExecutor(max_workers=len(chunks)) as pool:
+                list(pool.map(_copy_chunk, chunks))  # warmup
+                for _ in range(repeats):
+                    t0 = time.perf_counter()
+                    list(pool.map(_copy_chunk, chunks))
+                    dt = time.perf_counter() - t0
+                    if dt > 0:
+                        best_gbs = max(best_gbs, (bytes_moved / dt) / 1e9)
         _ = float(b[0] + c[0])
         return round(best_gbs, 2)
     except ImportError:

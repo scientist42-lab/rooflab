@@ -1449,14 +1449,16 @@ def compute_gray_box_residual(
     raw_silicon_json: dict[str, Any],
     *,
     quant_type: str | None = None,
-    use_instruction_roofline: bool = False,
+    use_instruction_roofline: bool | None = None,
     layer_dims: Sequence[Any] | None = None,
-    apply_tail_wave: bool = False,
+    apply_tail_wave: bool | None = None,
     free_vram_mib: float | None = None,
     graph_vram_floor_mib: float = 144.0,
     verify_batch_scratch_mib: float = 0.0,
 ) -> dict[str, Any]:
     """Compare observed steady-state target evals against white-box predict_hybrid_step()."""
+    eff_use_ir = (quant_type is not None) if use_instruction_roofline is None else bool(use_instruction_roofline)
+    eff_apply_tw = (layer_dims is not None) if apply_tail_wave is None else bool(apply_tail_wave)
     if not eval_diags:
         return {
             "df": 0,
@@ -1540,9 +1542,9 @@ def compute_gray_box_residual(
             overlap_gpu_cpu=ovl,
             defer_dma_after_cpu=wc["defer_dma_after_cpu"],
             quant_type=quant_type,
-            use_instruction_roofline=bool(use_instruction_roofline),
+            use_instruction_roofline=eff_use_ir,
             layer_dims=layer_dims,
-            apply_tail_wave=bool(apply_tail_wave),
+            apply_tail_wave=eff_apply_tw,
             free_vram_mib=free_vram_mib,
             graph_vram_floor_mib=float(graph_vram_floor_mib),
             verify_batch_scratch_mib=float(verify_batch_scratch_mib),
@@ -1887,9 +1889,9 @@ def diagnose_session(
     expert_count_hint: int | None = None,
     experts_active_hint: int | None = None,
     quant_type: str | None = None,
-    use_instruction_roofline: bool = False,
+    use_instruction_roofline: bool | None = None,
     layer_dims: Sequence[Any] | None = None,
-    apply_tail_wave: bool = False,
+    apply_tail_wave: bool | None = None,
     free_vram_mib: float | None = None,
     graph_vram_floor_mib: float = 144.0,
     verify_batch_scratch_mib: float = 0.0,
