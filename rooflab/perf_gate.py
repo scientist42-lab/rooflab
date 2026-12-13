@@ -36,7 +36,7 @@ import threading
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 resource: Any = None
 try:
@@ -1949,4 +1949,204 @@ def build_measurement_funnel_config(
         "collect_proc_majflt": True,
         "check_page_cache_headroom": True,
         "temp_vendor_probe": vp,
+    }
+
+
+def calibrate_gtimer_3point(
+    t_full_us: float,
+    t_stride4_us: float,
+    t_endpoints_us: float,
+    *,
+    n_ops: int,
+    same_process: bool = True,
+    nvml_active: Mapping[str, Any] | None = None,
+    min_op_ticks: float | None = None,
+    timer_tick_us: float = 1.024,
+) -> dict[str, Any]:
+    """Empirical 3-point in-graph %%globaltimer stamp-bias calibrator (Fable 5.2 Law).
+
+    Solves `t_total(S) = T_true + stamp_bias_us * S` across `S = (2*n_ops, 2*ceil(n_ops/4), 2)`
+    measured in the SAME process to prevent cross-process P2/boost-clock bias.
+    """
+    void_reasons: list[str] = []
+    if not same_process:
+        void_reasons.append("CROSS_PROCESS_VOID: 3-point timer calibration must run in the same process")
+    if isinstance(nvml_active, Mapping):
+        if nvml_active.get("active_load_verified") is False:
+            void_reasons.append("CONFOUNDED_VOID: active-load NVML telemetry missing or idle-only (P8)")
+        if int(nvml_active.get("throttled_sample_count") or 0) > 0:
+            void_reasons.append("CONFOUNDED_VOID: GPU clock throttling detected during calibration")
+
+    n_ops_i = max(1, int(n_ops))
+    s_full = float(2 * n_ops_i)
+    s_str4 = float(2 * max(1, math.ceil(n_ops_i / 4.0)))
+    s_end = 2.0
+    xs = (s_full, s_str4, s_end)
+    ys = (float(t_full_us), float(t_stride4_us), float(t_endpoints_us))
+    x_bar = sum(xs) / 3.0
+    y_bar = sum(ys) / 3.0
+    denom = sum((x - x_bar) ** 2 for x in xs)
+    slope = sum((x - x_bar) * (y - y_bar) for x, y in zip(xs, ys)) / denom if denom > 1e-12 else 0.0
+    intercept = y_bar - slope * x_bar
+    preds = [intercept + slope * x for x in xs]
+    ss_res = sum((y - p) ** 2 for y, p in zip(ys, preds))
+    ss_tot = sum((y - y_bar) ** 2 for y in ys)
+    r2 = (1.0 - ss_res / ss_tot) if ss_tot > 1e-12 else 1.0
+
+    timer_floor_dominated = bool(min_op_ticks is not None and float(min_op_ticks) <= 4.0)
+    return {
+        "void": bool(void_reasons),
+        "void_reasons": void_reasons,
+        "same_process": bool(same_process),
+        "n_ops": n_ops_i,
+        "stamp_counts": [int(s_full), int(s_str4), int(s_end)],
+        "measured_us": [round(y, 3) for y in ys],
+        "stamp_bias_us": round(slope, 4),
+        "estimated_true_graph_us": round(max(0.0, intercept), 3),
+        "ols_r2": round(r2, 5),
+        "timer_tick_us": round(float(timer_tick_us), 4),
+        "timer_floor_dominated": timer_floor_dominated,
+        "warnings": (
+            [f"TIMER_FLOOR_DOMINATED: min_op_ticks={min_op_ticks} <= 4 ({4.0 * timer_tick_us:.2f} us floor)"]
+            if timer_floor_dominated
+            else []
+        ),
+    }
+
+
+def build_runpod_ncu_nsys_plan(
+    binary_path: str,
+    model_path: str,
+    *,
+    gguf_sha256: str | None = None,
+    output_dir: str = "/tmp/rooflab_ncu_out",
+    ctx_len: int = 512,
+    n_gen: int = 8,
+) -> dict[str, Any]:
+    """Generate official-manual-compliant `nsys` & `ncu` CUDA-Graph hardware-counter profiling commands.
+
+    Enforces NVIDIA Nsight Compute Kernel Profiling Guide rules:
+    - `--clock-control none` (avoids silent base-clock clamp vs boost wall-clock runs)
+    - Dual NCU modes:
+      1. Warm full-graph mode (`--graph-profiling graph --replay-mode kernel --cache-control none`)
+         preserves real inter-kernel L2 cache locality across CUDA Graph nodes (NVIDIA Nsight Compute
+         requires kernel replay for graph-based profiling; application replay aborts with an error).
+      2. Cold per-node mode (`--graph-profiling node --cache-control all`)
+         isolates per-kernel sector amplification, SMEM bank conflicts, and warp stall taxonomy.
+    """
+    metrics = [
+        "dram__bytes_read.sum",
+        "dram__bytes_write.sum",
+        "l1tex__t_sectors_pipe_lsu_mem_global_op_ld.sum",
+        "l1tex__t_requests_pipe_lsu_mem_global_op_ld.sum",
+        "l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_ld.sum",
+        "l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_st.sum",
+        "lts__t_sectors_op_read.sum",
+        "lts__gcomp_input_sectors.sum",
+        "sm__warps_active.avg.pct_of_peak_sustained_active",
+        "smsp__pcsamp_warps_issue_stalled_long_scoreboard",
+        "smsp__pcsamp_warps_issue_stalled_short_scoreboard",
+        "smsp__pcsamp_warps_issue_stalled_barrier",
+        "smsp__pcsamp_warps_issue_stalled_lg_throttle",
+        "smsp__pcsamp_warps_issue_stalled_mio_throttle",
+        "smsp__pcsamp_warps_issue_stalled_no_instruction",
+        "smsp__pcsamp_warps_issue_stalled_not_selected",
+    ]
+    nsys_cmd = (
+        f"nsys profile --trace=cuda,nvtx --cuda-graph-trace=node "
+        f"--output={output_dir}/graph_timeline --force-overwrite=true "
+        f"{binary_path} -m {model_path} -p {int(ctx_len)} -n {int(n_gen)} -r 1 -fa 1"
+    )
+    ncu_node_cmd = (
+        f"ncu --graph-profiling node --clock-control none --cache-control all --csv --target-processes all "
+        f"--metrics {','.join(metrics)} "
+        f"--section WarpStateStats --section MemoryWorkloadAnalysis "
+        f"--launch-skip 200 --launch-count 150 "
+        f"{binary_path} -m {model_path} -p 0 -n {int(n_gen)} -r 1 -fa 1 "
+        f"> {output_dir}/ncu_node_cold.csv"
+    )
+    ncu_warm_graph_cmd = (
+        f"ncu --graph-profiling graph --replay-mode kernel --clock-control none --cache-control none --csv --target-processes all "
+        f"--metrics dram__bytes_read.sum,dram__bytes_write.sum,lts__t_sectors_op_read.sum,lts__gcomp_input_sectors.sum "
+        f"{binary_path} -m {model_path} -p 0 -n {int(n_gen)} -r 1 -fa 1 "
+        f"> {output_dir}/ncu_graph_warm.csv"
+    )
+    return {
+        "schema_version": "1.1.0",
+        "output_dir": output_dir,
+        "gguf_sha256": gguf_sha256,
+        "clock_control": "none",
+        "metrics": metrics,
+        "nsys_command": nsys_cmd,
+        "ncu_command": ncu_node_cmd,
+        "ncu_warm_graph_command": ncu_warm_graph_cmd,
+        "sha256_verify_cmd": f"sha256sum {model_path}",
+    }
+
+
+def parse_ncu_graph_csv(
+    csv_text: str,
+    *,
+    expected_active_bytes: float | None = None,
+) -> dict[str, Any]:
+    """Parse `ncu --graph-profiling node --csv` output to measure DRAM sector amplification & stalls."""
+    import csv
+    import io
+
+    lines = [ln for ln in csv_text.splitlines() if ln.strip() and not ln.startswith("==")]
+    if not lines:
+        return {"parsed_rows": 0, "dram_bytes_read": 0.0, "dram_bytes_write": 0.0, "kernels": {}}
+
+    reader = csv.DictReader(io.StringIO("\n".join(lines)))
+    dram_read_total = 0.0
+    dram_write_total = 0.0
+    kernels: dict[str, dict[str, float]] = {}
+    parsed = 0
+
+    for row in reader:
+        if not isinstance(row, dict):
+            continue
+        mname = str(row.get("Metric Name") or "").strip()
+        kname = str(row.get("Kernel Name") or "unknown").strip()
+        raw_val = str(row.get("Metric Value") or "").replace(",", "").strip()
+        unit = str(row.get("Metric Unit") or "").strip().lower()
+        if not mname or not raw_val:
+            continue
+        try:
+            val = float(raw_val)
+        except ValueError:
+            continue
+        parsed += 1
+        # Scale byte units if ncu emitted Kbyte/Mbyte/Gbyte
+        if "gbyte" in unit:
+            val_b = val * 1e9
+        elif "mbyte" in unit:
+            val_b = val * 1e6
+        elif "kbyte" in unit:
+            val_b = val * 1e3
+        else:
+            val_b = val
+
+        kentry = kernels.setdefault(kname, {})
+        if mname == "dram__bytes_read.sum":
+            dram_read_total += val_b
+            kentry["dram_bytes_read"] = kentry.get("dram_bytes_read", 0.0) + val_b
+        elif mname == "dram__bytes_write.sum":
+            dram_write_total += val_b
+            kentry["dram_bytes_write"] = kentry.get("dram_bytes_write", 0.0) + val_b
+        else:
+            kentry[mname] = val
+
+    amp_ratio: float | None = None
+    if expected_active_bytes is not None and float(expected_active_bytes) > 0.0 and dram_read_total > 0.0:
+        amp_ratio = round(dram_read_total / float(expected_active_bytes), 4)
+
+    return {
+        "parsed_rows": parsed,
+        "dram_bytes_read": round(dram_read_total, 2),
+        "dram_bytes_write": round(dram_write_total, 2),
+        "expected_active_bytes": round(float(expected_active_bytes), 2) if expected_active_bytes else None,
+        "sector_amplification_ratio": amp_ratio,
+        "kernel_count": len(kernels),
+        "kernels": kernels,
     }

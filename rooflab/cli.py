@@ -2323,6 +2323,77 @@ def _parse_measured_ops_arg(raw: str | None) -> dict[str, float] | None:
     return out or None
 
 
+def cmd_pipeline_viz(args: argparse.Namespace) -> int:
+    from .pipeline_analyzer import (
+        analyze_pipeline_trace,
+        render_pipeline_ascii,
+        render_pipeline_html,
+    )
+
+    try:
+        trace_obj = _load_json_dict(str(args.trace))
+        hw_obj = _load_json_dict(str(args.hw_atlas)) if getattr(args, "hw_atlas", None) else None
+        mb_obj = _load_json_dict(str(args.messboden)) if getattr(args, "messboden", None) else None
+        fit_mb = float(args.fit_active_mb) if getattr(args, "fit_active_mb", None) is not None else None
+        e2e_tps = float(args.measured_tps) if getattr(args, "measured_tps", None) is not None else None
+        rep = analyze_pipeline_trace(
+            trace_obj,
+            model_name=str(getattr(args, "model_name", None) or "Unknown-Model"),
+            quant=str(getattr(args, "quant", None) or "Q4_K"),
+            fit_active_mb=fit_mb,
+            measured_e2e_tps=e2e_tps,
+            hw_anchors=hw_obj,
+            messboden_model_row=mb_obj,
+        )
+        if getattr(args, "html", None):
+            _atomic_write_text(args.html, render_pipeline_html(rep), mode=0o644)
+        out_txt = json.dumps(rep, indent=2, allow_nan=False) + "\n"
+        if getattr(args, "out", None):
+            _atomic_write_text(args.out, out_txt, mode=0o644)
+        if getattr(args, "json", False):
+            print(out_txt, end="")
+        else:
+            print(render_pipeline_ascii(rep, max_width=int(getattr(args, "width", 74) or 74)), end="")
+        return 0
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
+
+def cmd_hw_arch_probe(args: argparse.Namespace) -> int:
+    from .hw_arch_probe import (
+        HW_ARCH_PROBE_CU_SOURCE,
+        parse_hw_arch_probe_output,
+    )
+
+    try:
+        if getattr(args, "emit_cu", None):
+            out_cu = str(args.emit_cu)
+            if out_cu == "-":
+                print(HW_ARCH_PROBE_CU_SOURCE, end="")
+            else:
+                _atomic_write_text(out_cu, HW_ARCH_PROBE_CU_SOURCE, mode=0o644)
+                print(f"Wrote 3D controller probe CUDA source to {out_cu}")
+            return 0
+        if getattr(args, "parse_log", None):
+            stdout_txt = Path(str(args.parse_log)).read_text(encoding="utf-8")
+            nvml_lines: list[str] = []
+            if getattr(args, "nvml_csv", None):
+                nvml_lines = Path(str(args.nvml_csv)).read_text(encoding="utf-8").splitlines()
+            rep = parse_hw_arch_probe_output(stdout_txt, nvml_lines=nvml_lines)
+            out_txt = json.dumps(rep, indent=2, allow_nan=False) + "\n"
+            if getattr(args, "out", None):
+                _atomic_write_text(args.out, out_txt, mode=0o644)
+            if getattr(args, "json", False) or not getattr(args, "out", None):
+                print(out_txt, end="")
+            return 0
+        print("ERROR: specify --emit-cu <path|-> or --parse-log <probe.log>", file=sys.stderr)
+        return 2
+    except (OSError, ValueError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
+
 def cmd_layer_xray(args: argparse.Namespace) -> int:
     from dataclasses import asdict
 
@@ -2399,6 +2470,7 @@ def cmd_layer_xray(args: argparse.Namespace) -> int:
                 model_d["is_moe"] = bool(spec.is_sparse_moe)
                 model_d["is_sparse_moe"] = bool(spec.is_sparse_moe)
                 model_d["lm_head_mib"] = float(spec.lm_head_mib)
+                model_d["active_weight_mib"] = float(spec.active_weight_mib)
                 model_d["embed_lm_head_mib"] = (
                     float(spec.lm_head_mib)
                     if spec.tied_embeddings
@@ -2416,6 +2488,52 @@ def cmd_layer_xray(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return 2
+
+        # v4.5: Optional --doctor and --atlas overrides promote PRIOR roofs to MEASURED
+        doc_path = getattr(args, "doctor", None)
+        atlas_path = getattr(args, "atlas", None)
+        if doc_path or atlas_path:
+            from .layer_model import load_silicon_roofs
+
+            base_rf = load_silicon_roofs(roofs_src)
+            rf_dict = asdict(base_rf)
+            if doc_path:
+                doc_obj = _load_json_dict(str(doc_path))
+                for chk in doc_obj.get("checks", ()):
+                    if not isinstance(chk, dict):
+                        continue
+                    cid = str(chk.get("id") or "")
+                    meas = str(chk.get("measured") or "")
+                    if cid.endswith("_pcie_link") and "x4" in meas.lower():
+                        if "gen3" in meas.lower():
+                            rf_dict["pcie_h2d_gbps"] = min(float(rf_dict["pcie_h2d_gbps"]), 2.8)
+                            rf_dict["pcie_d2h_gbps"] = min(float(rf_dict["pcie_d2h_gbps"]), 2.8)
+                            rf_dict["provenance"] = "MEASURED"
+                            rf_dict["measured"] = True
+            if atlas_path:
+                at_obj = _load_json_dict(str(atlas_path))
+                bt = at_obj.get("bandwidth_tiers") if isinstance(at_obj.get("bandwidth_tiers"), dict) else {}
+                if bt.get("wire_peak_gbps"):
+                    rf_dict["wire_peak_gbps"] = float(bt["wire_peak_gbps"])
+                if bt.get("read_only_gbps"):
+                    rf_dict["read_only_gbps"] = float(bt["read_only_gbps"])
+                    rf_dict["vram_gbps"] = float(bt["read_only_gbps"])
+                if bt.get("stream_rw_gbps"):
+                    rf_dict["stream_rw_gbps"] = float(bt["stream_rw_gbps"])
+                if bt.get("mem_clock_active_mhz"):
+                    rf_dict["mem_clock_active_mhz"] = float(bt["mem_clock_active_mhz"])
+                if bt.get("mem_clock_max_mhz"):
+                    rf_dict["mem_clock_max_mhz"] = float(bt["mem_clock_max_mhz"])
+                dev = at_obj.get("device") if isinstance(at_obj.get("device"), dict) else {}
+                if dev.get("l2_mib"):
+                    rf_dict["gpu_l2_mib"] = float(dev["l2_mib"])
+                if at_obj.get("vram_stream_gbps") and not bt.get("read_only_gbps"):
+                    rf_dict["vram_gbps"] = float(at_obj["vram_stream_gbps"])
+                if at_obj.get("cuda_graph_us_per_node"):
+                    rf_dict["launch_floor_us"] = float(at_obj["cuda_graph_us_per_node"])
+                rf_dict["provenance"] = "MEASURED"
+                rf_dict["measured"] = True
+            roofs_src = rf_dict
 
         report = analyze_layer_xray(
             model_d,
@@ -3835,6 +3953,34 @@ def build_parser() -> argparse.ArgumentParser:
     phw.add_argument("--cache-dir", help="Optional override directory for compiled probe binaries")
     phw.set_defaults(func=cmd_hw_probe)
 
+    phwa = sub.add_parser(
+        "hw-arch-probe",
+        help="Layer 0 3D GPU Controller Deep Probe (4-tier BW, L2, GigaThread, Hyper-Q, SM ALU)",
+    )
+    phwa.add_argument("--emit-cu", default=None, help="Write standalone 3D controller probe .cu source (or '-' for stdout)")
+    phwa.add_argument("--parse-log", default=None, help="Parse probe stdout log into structured 4-tier JSON atlas")
+    phwa.add_argument("--nvml-csv", default=None, help="Optional active-load nvidia-smi CSV log paired with --parse-log")
+    phwa.add_argument("--out", default=None, help="Optional output JSON path")
+    phwa.add_argument("--json", action="store_true", help="Print JSON output to stdout")
+    phwa.set_defaults(func=cmd_hw_arch_probe)
+
+    ppv = sub.add_parser(
+        "pipeline-viz",
+        help="Outside-In 4-Layer Sequential Weight-Processing & Hardware Dataflow Analyzer (ASCII + HTML/SVG)",
+    )
+    ppv.add_argument("--trace", required=True, help="In-graph %%globaltimer JSON trace file")
+    ppv.add_argument("--model-name", default="Unknown-Model", help="Model display name")
+    ppv.add_argument("--quant", default="Q4_K", help="Dominant weight quant (Q4_0, Q4_K, UD-Q4_K_XL, IQ4_XS, Q6_K, Q8_0)")
+    ppv.add_argument("--fit-active-mb", type=float, default=None, help="Static `rooflab fit` active weight MB for two-sided byte integrity")
+    ppv.add_argument("--measured-tps", type=float, default=None, help="Measured end-to-end tok/s to separate host/PCIe tax from in-graph span")
+    ppv.add_argument("--hw-atlas", default=None, help="Optional measured hw-arch-probe JSON anchors")
+    ppv.add_argument("--messboden", default=None, help="Optional multi-timescale Zeitdurchsatz JSON")
+    ppv.add_argument("--html", default=None, help="Write standalone dark-mode HTML+SVG visual report to path")
+    ppv.add_argument("--out", default=None, help="Write strict JSON report to path")
+    ppv.add_argument("--width", type=int, default=74, help="ASCII table width (max 74)")
+    ppv.add_argument("--json", action="store_true", help="Print JSON output to stdout")
+    ppv.set_defaults(func=cmd_pipeline_viz)
+
     pdi = sub.add_parser(
         "diagnose",
         help="Top-Down L4 -> L0 MECE Triage & Gray-Box Residual/NIS Anomaly Detector",
@@ -4098,6 +4244,8 @@ def build_parser() -> argparse.ArgumentParser:
         px.add_argument("--measured-gpu-idle-ms", type=float, default=None, help="Measured GPU idle gap / launch latency (ms/tok)")
         px.add_argument("--measured-moe-hit-rate", type=float, default=None, help="Measured MoE cache hit ratio [0..1]")
         px.add_argument("--measured-j-per-tok", type=float, default=None, help="Measured RAPL energy per token (J/tok)")
+        px.add_argument("--doctor", default=None, help="Optional `rooflab doctor --json` file to override PRIOR PCIe/RAM roofs")
+        px.add_argument("--atlas", default=None, help="Optional layer-probe/hw-arch-probe JSON to override PRIOR bandwidth/launch roofs")
         px.add_argument("--width", type=int, default=74, help="Terminal output box width (default: 74)")
         px.add_argument("--html", default=None, help="Write standalone dark-mode HTML+SVG X-Ray report to path")
         px.add_argument("--json", action="store_true", help="Print strict finite JSON X-Ray report to stdout")

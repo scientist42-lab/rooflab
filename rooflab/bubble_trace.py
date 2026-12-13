@@ -21,6 +21,7 @@ BUBBLE_CLASSES: tuple[str, ...] = (
 )
 
 TRACE_BYTES_UNDERREPORT_RATIO: float = 0.95
+TRACE_BYTES_OVERCOUNT_RATIO: float = 1.08
 
 _SPARSE_NAME_TOKENS: tuple[str, ...] = (
     "embed", "embd", "per_layer", "cache_k", "cache_v", "cache_r",
@@ -101,18 +102,22 @@ def check_trace_bytes_integrity(
     fit_active_bytes: float | int | None,
     *,
     min_ratio: float = TRACE_BYTES_UNDERREPORT_RATIO,
+    max_ratio: float = TRACE_BYTES_OVERCOUNT_RATIO,
 ) -> dict[str, Any]:
-    """Verify trace-logged read bytes do not under-report static `rooflab fit` active weight bytes.
+    """Verify trace-logged read bytes match static `rooflab fit` active weight bytes (two-sided gate).
 
-    Catches super-fusion profiler under-counting (e.g. merged/fused kernels logging only a single
-    input tensor's nbytes instead of all fused weight tensors, such as Wave 4D 1.56 vs 1.70 GB).
-    Emits `trace_bytes_underreport_warning = True` + ratio whenever both values are supplied
-    (`fit_active_bytes > 0`) and `trace_bytes_read < min_ratio * fit_active_bytes`.
+    Catches BOTH:
+    - Under-counting (`trace_bytes_read < min_ratio * fit_active_bytes`): e.g. super-fusion or GDN skip
+      nodes logging only a subset of active weight tensors.
+    - Over-counting (`trace_bytes_read > max_ratio * fit_active_bytes`): e.g. fused `SET_ROWS` / `GET_ROWS`
+      logging full KV ring-buffer or embedding-table `nbytes` (creating fake >100% STREAM reports).
     """
     tb = _finite_nonneg_float(trace_bytes_read)
     fb = _finite_nonneg_float(fit_active_bytes)
     thresh_raw = _finite_nonneg_float(min_ratio)
     thresh = TRACE_BYTES_UNDERREPORT_RATIO if (thresh_raw is None or thresh_raw <= 0.0) else min(1.0, float(thresh_raw))
+    max_raw = _finite_nonneg_float(max_ratio)
+    max_thresh = TRACE_BYTES_OVERCOUNT_RATIO if (max_raw is None or max_raw < 1.0) else float(max_raw)
 
     if tb is None or fb is None or fb <= 0.0:
         return {
@@ -122,22 +127,35 @@ def check_trace_bytes_integrity(
             "trace_bytes_gb": round(tb / 1e9, 4) if tb is not None else None,
             "fit_active_gb": round(fb / 1e9, 4) if (fb is not None and fb > 0.0) else None,
             "min_ratio_threshold": round(thresh, 4),
+            "max_ratio_threshold": round(max_thresh, 4),
             "trace_to_fit_bytes_ratio": None,
             "trace_bytes_deficit_bytes": None,
             "trace_bytes_underreport_warning": False,
+            "trace_bytes_overcount_warning": False,
+            "trace_bytes_void": False,
             "status": "NOT_CHECKED",
             "warning_detail": None,
         }
 
     ratio = tb / fb
     underreported = tb < (thresh * fb)
+    overcounted = tb > (max_thresh * fb)
     deficit = max(0.0, fb - tb)
-    detail = (
-        f"Profiler trace_bytes_read ({tb / 1e9:.3f} GB) < {thresh:.2f}x fit_active_bytes "
-        f"({fb / 1e9:.3f} GB); ratio={ratio:.4f}. Likely super-fusion profiler byte under-counting."
-        if underreported
-        else None
-    )
+    if underreported:
+        status = "UNDERREPORT_WARNING"
+        detail = (
+            f"Profiler trace_bytes_read ({tb / 1e9:.3f} GB) < {thresh:.2f}x fit_active_bytes "
+            f"({fb / 1e9:.3f} GB); ratio={ratio:.4f}. Likely super-fusion profiler byte under-counting."
+        )
+    elif overcounted:
+        status = "OVERCOUNT_WARNING"
+        detail = (
+            f"Profiler trace_bytes_read ({tb / 1e9:.3f} GB) > {max_thresh:.2f}x fit_active_bytes "
+            f"({fb / 1e9:.3f} GB); ratio={ratio:.4f}. Likely fused SET_ROWS/GET_ROWS table-size over-counting."
+        )
+    else:
+        status = "OK"
+        detail = None
     return {
         "checked": True,
         "trace_bytes_read": round(tb, 2),
@@ -145,10 +163,13 @@ def check_trace_bytes_integrity(
         "trace_bytes_gb": round(tb / 1e9, 4),
         "fit_active_gb": round(fb / 1e9, 4),
         "min_ratio_threshold": round(thresh, 4),
+        "max_ratio_threshold": round(max_thresh, 4),
         "trace_to_fit_bytes_ratio": round(ratio, 4),
         "trace_bytes_deficit_bytes": round(deficit, 2),
         "trace_bytes_underreport_warning": bool(underreported),
-        "status": "UNDERREPORT_WARNING" if underreported else "OK",
+        "trace_bytes_overcount_warning": bool(overcounted),
+        "trace_bytes_void": bool(underreported or overcounted),
+        "status": status,
         "warning_detail": detail,
     }
 
@@ -251,13 +272,22 @@ def _classify_gap(prev_ev: TraceEvent | None, next_ev: TraceEvent, gap_us: float
     return "B_launch" if (next_ev.backend == "gpu" and gap_us <= 60.0) else "B_unattr"
 
 
-def is_sparse_table_op(ev: TraceEvent) -> bool:
-    """Detect sparse lookup/scatter table ops (GET_ROWS, SET_ROWS, PLE/embed, in-place KV views).
+def _fused_op_tokens(op_type: str) -> tuple[str, ...]:
+    raw = str(op_type or "").strip().upper()
+    if raw.startswith("FUSED:"):
+        raw = raw[6:]
+    return tuple(tok.strip() for tok in raw.split("->") if tok.strip())
 
-    llama.cpp logs full table tensor nbytes on these ops even though actual DRAM/VRAM traffic
-    is O(B * row_bytes). Filtering them prevents GB-scale phantom weight/PCIe inflation.
+
+def is_sparse_table_op(ev: TraceEvent) -> bool:
+    """Detect sparse lookup/scatter table ops (GET_ROWS, SET_ROWS, fused variants, PLE/embed, in-place KV views).
+
+    llama.cpp logs full table tensor nbytes on these ops (including `FUSED:RMS_NORM->SET_ROWS` and
+    `FUSED:GET_ROWS->...`) even though actual DRAM/VRAM traffic is O(B * row_bytes).
+    Filtering them prevents GB-scale phantom weight/PCIe inflation.
     """
-    if ev.op_type in ("GET_ROWS", "SET_ROWS"):
+    toks = _fused_op_tokens(ev.op_type)
+    if "GET_ROWS" in toks or "SET_ROWS" in toks:
         return True
     if ev.backend == "cpu" and ev.op_type == "CPU_SPLIT":
         low = ev.op_name.lower()
@@ -278,10 +308,11 @@ def effective_sparse_op_bytes(ev: TraceEvent, *, batch_size: int = 1) -> tuple[f
     row_cap = 16384.0 * float(b)
     br = float(ev.bytes_read)
     bw = float(ev.bytes_written)
-    # In-place KV-cache scatter (SET_ROWS or full-ring CPU_SPLIT view): both rd & wr are full-buffer views
-    if ev.op_type == "SET_ROWS" or (br >= 16_000_000.0 and bw >= 0.75 * br):
+    toks = _fused_op_tokens(ev.op_type)
+    # In-place KV-cache scatter (SET_ROWS, FUSED:*->SET_ROWS, or full-ring CPU_SPLIT view)
+    if "SET_ROWS" in toks or (br >= 16_000_000.0 and bw >= 0.75 * br):
         return (min(br, row_cap), min(bw, row_cap))
-    # Embedding / PLE row gather (GET_ROWS or split-0 CPU_SPLIT): bytes_written reflects gathered rows
+    # Embedding / PLE row gather (GET_ROWS, FUSED:GET_ROWS->*, or split-0 CPU_SPLIT)
     eff_w = min(bw, max(row_cap, 65536.0 * float(b))) if bw > 0.0 else 0.0
     eff_r = min(br, max(eff_w, row_cap))
     return (eff_r, eff_w)

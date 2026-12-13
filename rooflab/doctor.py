@@ -1724,6 +1724,102 @@ def _check_general_host(
     return checks
 
 
+def _check_pcie_aer_counters(
+    host: Mapping[str, Any],
+    nvidia_gpus: Sequence[Mapping[str, Any]],
+    *,
+    sys_base: Path,
+    read_sysfs: bool,
+) -> list[dict[str, str]]:
+    """Inspect Linux PCIe AER error counters (`aer_dev_correctable/nonfatal/fatal`) when readable."""
+    if not nvidia_gpus:
+        return []
+    aer_map = host.get("pcie_aer") if isinstance(host.get("pcie_aer"), Mapping) else None
+    checks: list[dict[str, str]] = []
+    for idx, gpu in enumerate(nvidia_gpus):
+        bus_id = str(gpu.get("pci_bus_id") or "").strip().lower()
+        if len(bus_id) == 16 and bus_id.startswith("00000000:"):
+            bus_id = bus_id[4:]
+        corr: int | None = None
+        nonfatal: int | None = None
+        fatal: int | None = None
+        if isinstance(aer_map, Mapping):
+            entry = aer_map.get(str(idx)) or aer_map.get(bus_id) or aer_map
+            if isinstance(entry, Mapping):
+                corr = _to_int(entry.get("correctable"))
+                nonfatal = _to_int(entry.get("nonfatal"))
+                fatal = _to_int(entry.get("fatal"))
+        elif read_sysfs and bus_id:
+            dev_dir = sys_base / "bus" / "pci" / "devices" / bus_id
+            for fname, target in (
+                ("aer_dev_correctable", "c"),
+                ("aer_dev_nonfatal", "n"),
+                ("aer_dev_fatal", "f"),
+            ):
+                p = dev_dir / fname
+                if p.is_file():
+                    try:
+                        total = 0
+                        for ln in p.read_text(encoding="utf-8", errors="replace").splitlines():
+                            parts = ln.strip().split()
+                            if len(parts) >= 2 and parts[0].upper().startswith("TOTAL_ERR"):
+                                v = _to_int(parts[1])
+                                if v is not None:
+                                    total = v
+                        if target == "c":
+                            corr = total
+                        elif target == "n":
+                            nonfatal = total
+                        else:
+                            fatal = total
+                    except OSError:
+                        pass
+        if corr is None and nonfatal is None and fatal is None:
+            continue
+        c_val = int(corr or 0)
+        n_val = int(nonfatal or 0)
+        f_val = int(fatal or 0)
+        pfx = f"nvidia_gpu{idx}"
+        tag = f"GPU {idx}"
+        measured = f"correctable={c_val}, nonfatal={n_val}, fatal={f_val}"
+        if f_val > 0 or n_val > 0:
+            checks.append(
+                _make_check(
+                    f"{pfx}_pcie_aer",
+                    status="FAIL",
+                    category="nvidia_gpu",
+                    title=f"{tag} PCIe AER link error counters",
+                    measured=measured,
+                    detail="Non-zero PCIe nonfatal/fatal AER errors indicate link instability or Thunderbolt/riser faults.",
+                    fix_cmd="Inspect `dmesg | grep -i aer` and reseat PCIe riser / Thunderbolt cable.",
+                )
+            )
+        elif c_val > 0:
+            checks.append(
+                _make_check(
+                    f"{pfx}_pcie_aer",
+                    status="WARN",
+                    category="nvidia_gpu",
+                    title=f"{tag} PCIe AER link error counters",
+                    measured=measured,
+                    detail="PCIe correctable AER retries detected; link replays can inflate H2D/D2H tail latency.",
+                    fix_cmd="Monitor PCIe replay counter under active load (`rooflab doctor --json`).",
+                )
+            )
+        else:
+            checks.append(
+                _make_check(
+                    f"{pfx}_pcie_aer",
+                    status="PASS",
+                    category="nvidia_gpu",
+                    title=f"{tag} PCIe AER link error counters",
+                    measured=measured,
+                    detail="Zero PCIe AER correctable/nonfatal/fatal link errors.",
+                )
+            )
+    return checks
+
+
 def run_doctor(
     *,
     host_info: dict[str, Any] | None = None,
@@ -1842,6 +1938,16 @@ def run_doctor(
             nvidia_params_path=nvidia_params_path,
         )
     )
+
+    if nvidia_gpus:
+        checks.extend(
+            _check_pcie_aer_counters(
+                host,
+                nvidia_gpus,
+                sys_base=sys_base,
+                read_sysfs=read_sysfs,
+            )
+        )
 
     if sys_name == "darwin" or apple_gpus:
         checks.extend(

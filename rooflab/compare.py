@@ -540,6 +540,15 @@ def _extract_arm(
         allow_swap=bool(allow_swap),
     )
 
+    meta_obj = run.get("metadata") if isinstance(run.get("metadata"), Mapping) else {}
+    gguf_sha256 = str(
+        run.get("gguf_sha256")
+        or run.get("model_sha256")
+        or meta_obj.get("gguf_sha256")
+        or meta_obj.get("model_sha256")
+        or ""
+    ).strip().lower()
+
     label = override_label or str(run.get("label") or engine or model_name or fallback_label)
     return {
         "label": _ascii_clean(label),
@@ -547,6 +556,7 @@ def _extract_arm(
         "provenance": provenance,
         "engine": _ascii_clean(engine or "unknown"),
         "model": _ascii_clean(model_name or "unknown"),
+        "gguf_sha256": gguf_sha256 or None,
         "hardware": _ascii_clean(hardware_name or "unknown"),
         "void": is_void,
         "void_reasons": [_ascii_clean(r) for r in void_reasons],
@@ -763,7 +773,11 @@ def compare_runs(
         void_reasons.append(f"[{arm_a['label']}] {r}")
     for r in arm_b["void_reasons"]:
         void_reasons.append(f"[{arm_b['label']}] {r}")
-    is_void = bool(arm_a["void"] or arm_b["void"])
+    sha_a = arm_a.get("gguf_sha256")
+    sha_b = arm_b.get("gguf_sha256")
+    if sha_a and sha_b and sha_a != sha_b:
+        void_reasons.append(f"GGUF_SHA256_MISMATCH: Arm A ({sha_a[:12]}) != Arm B ({sha_b[:12]})")
+    is_void = bool(arm_a["void"] or arm_b["void"] or (sha_a and sha_b and sha_a != sha_b))
 
     metrics_cmp: list[dict[str, Any]] = []
     stats_by_metric: dict[str, dict[str, Any]] = {}

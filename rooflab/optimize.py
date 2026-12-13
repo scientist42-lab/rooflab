@@ -183,9 +183,15 @@ def read_gguf_model_geometry(path: str | Path, *, ctx_override: int | None = Non
     n_layers = max(1, _arch_int("block_count", 32))
     n_exp = _arch_int("expert_count", 0)
     k_act = _arch_int("expert_used_count", 0)
+    h_kv_raw = meta.get(f"{arch}.attention.head_count_kv")
     h_kv = max(1, _arch_int("attention.head_count_kv", 4))
-    dkq = max(32, _arch_int("attention.key_length", 128))
+    dk_full = max(32, _arch_int("attention.key_length", 128))
+    dv_full = max(32, _arch_int("attention.value_length", dk_full))
+    dk_swa = max(32, _arch_int("attention.key_length_swa", dk_full))
+    dv_swa = max(32, _arch_int("attention.value_length_swa", dk_swa))
     swa = _arch_int("attention.sliding_window", 0)
+    swa_pattern = meta.get(f"{arch}.attention.sliding_window_pattern")
+    shared_kv_layers = _arch_int("attention.shared_kv_layers", 0)
     d_model = max(256, _arch_int("embedding_length", 2048))
     ctx_len = int(ctx_override or _arch_int("context_length", 32768) or 32768)
 
@@ -195,6 +201,8 @@ def read_gguf_model_geometry(path: str | Path, *, ctx_override: int | None = Non
     moe_exp_layers: set[int] = set()
     dense_ffn_layers: set[int] = set()
     dense_ffn_bytes_by_layer: dict[int, int] = {}
+    kv_attn_layers: set[int] = set()
+    recurrent_layers: set[int] = set()
     scanned_layer_dims: list[MatrixShapeSpec] = []
 
     for tinfo in tensors:
@@ -206,6 +214,25 @@ def read_gguf_model_geometry(path: str | Path, *, ctx_override: int | None = Non
         dtype_bytes[t_label] = dtype_bytes.get(t_label, 0) + nb
 
         low = tname.lower()
+        if low.startswith("blk."):
+            parts_blk = low.split(".")
+            if len(parts_blk) >= 3 and parts_blk[1].isdigit():
+                blk_id = int(parts_blk[1])
+                sub_name = ".".join(parts_blk[2:])
+                if (
+                    sub_name.startswith("attn_k.")
+                    or sub_name.startswith("attn_v.")
+                    or sub_name.startswith("attn_qkv.")
+                ):
+                    kv_attn_layers.add(blk_id)
+                elif (
+                    sub_name.startswith("shortconv.")
+                    or sub_name.startswith("ssm_")
+                    or sub_name.startswith("ssm.")
+                    or sub_name.startswith("gdn_")
+                    or sub_name.startswith("rwkv")
+                ):
+                    recurrent_layers.add(blk_id)
         if (
             len(dims) >= 2
             and int(dims[0]) >= 64
@@ -262,14 +289,43 @@ def read_gguf_model_geometry(path: str | Path, *, ctx_override: int | None = Non
     sh_mib = max(0.0, tot_mib - emb_mib - exp_mib)
     dom_dtype = max(dtype_bytes.items(), key=lambda kv: kv[1])[0] if dtype_bytes else "Q4_K"
     arch_low = arch.lower()
-    hkv_list_raw = meta.get(f"{arch}.attention.head_count_kv")
-    if isinstance(hkv_list_raw, list) and len(hkv_list_raw) >= n_layers and any(int(h or 0) <= 0 for h in hkv_list_raw[:n_layers]):
-        n_rec = sum(1 for h in hkv_list_raw[:n_layers] if int(h or 0) <= 0)
+    # Ground-truth hybrid KV vs O(1)-recurrent layer count directly from GGUF blk.{i}.* tensors.
+    # Qwen3.5/3.6/3.8 GDN layers have BOTH `attn_qkv.weight` AND `ssm_*`, so recurrent takes precedence.
+    pure_kv_layers = kv_attn_layers - recurrent_layers
+    if recurrent_layers or pure_kv_layers:
+        n_rec = len(recurrent_layers)
+        n_kv = len(pure_kv_layers)
+    elif isinstance(h_kv_raw, list) and len(h_kv_raw) >= n_layers and any(int(h or 0) <= 0 for h in h_kv_raw[:n_layers]):
+        n_rec = sum(1 for h in h_kv_raw[:n_layers] if int(h or 0) <= 0)
+        n_kv = max(1, n_layers - n_rec)
     else:
         is_hybrid_rec = any(tok in arch_low for tok in ("qwen35", "lfm2", "mamba", "jamba", "nemotron_h"))
         n_rec = int(round(n_layers * 0.75)) if is_hybrid_rec else 0
-    n_kv = max(1, n_layers - n_rec)
-    n_swa = int(round(n_kv * (5.0 / 6.0))) if (swa > 0 and n_kv >= 6) else 0
+        n_kv = max(1, n_layers - n_rec)
+
+    if isinstance(swa_pattern, list) and swa > 0:
+        if pure_kv_layers:
+            kv_indices = sorted(i for i in pure_kv_layers if 0 <= i < len(swa_pattern))
+        else:
+            n_uniq = max(1, min(len(swa_pattern), n_layers - max(0, shared_kv_layers)))
+            kv_indices = list(range(n_uniq))
+        n_swa = sum(1 for i in kv_indices if bool(swa_pattern[i]))
+        swa_hkv_vals = [
+            int(h_kv_raw[i]) for i in kv_indices
+            if bool(swa_pattern[i]) and isinstance(h_kv_raw, list) and i < len(h_kv_raw)
+        ]
+        full_hkv_vals = [
+            int(h_kv_raw[i]) for i in kv_indices
+            if not bool(swa_pattern[i]) and isinstance(h_kv_raw, list) and i < len(h_kv_raw)
+        ]
+        h_kv_swa = int(round(sum(swa_hkv_vals) / len(swa_hkv_vals))) if swa_hkv_vals else h_kv
+        h_kv_full = int(round(sum(full_hkv_vals) / len(full_hkv_vals))) if full_hkv_vals else h_kv
+    else:
+        n_swa = int(round(n_kv * (5.0 / 6.0))) if (swa > 0 and n_kv >= 6) else 0
+        h_kv_swa = h_kv
+        h_kv_full = h_kv
+    kv_elems_full = max(128, h_kv_full * (dk_full + dv_full))
+    kv_elems_swa = max(128, h_kv_swa * (dk_swa + dv_swa))
 
     wl = WorkloadSpec(
         model_name=model_name,
@@ -286,7 +342,8 @@ def read_gguf_model_geometry(path: str | Path, *, ctx_override: int | None = Non
         n_swa_layers=n_swa,
         n_recurrent_layers=n_rec,
         sliding_window=swa,
-        kv_elems_per_layer_per_token=max(128, 2 * h_kv * dkq),
+        kv_elems_per_layer_per_token=kv_elems_full,
+        kv_elems_swa_per_layer_per_token=kv_elems_swa,
         d_model=d_model,
         ctx_size=ctx_len,
         parallel_slots=max(1, int(parallel_slots)),

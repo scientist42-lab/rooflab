@@ -172,7 +172,7 @@ class WorkloadSpec:
     expert_weight_mib: float = 0.0; token_embd_mib: float = 0.0; weight_dtype: str = "Q4_K"
     byte_entropy_bits: float | None = None; expert_count: int = 0; experts_active: int = 0
     n_layers: int = 32; n_kv_layers: int = 32; n_swa_layers: int = 0; n_recurrent_layers: int = 0
-    sliding_window: int = 0; kv_elems_per_layer_per_token: int = 512; d_model: int = 2048
+    sliding_window: int = 0; kv_elems_per_layer_per_token: int = 512; kv_elems_swa_per_layer_per_token: int = 0; d_model: int = 2048
     ctx_size: int = 32768; eval_ctx_tokens: int = 512; parallel_slots: int = 1
     loop_count: int = 1; looped_layer_fraction: float = 1.0; draft_kind: str = "none"
     draft_weight_mib: float = 0.0; draft_kv_mib: float = 0.0; draft_n_max: int = 3
@@ -206,8 +206,10 @@ class WorkloadSpec:
         bpe = KV_BYTES_PER_ELEM.get(kv_dtype, KV_BYTES_PER_ELEM["q8_0"])
         n_swa = max(0, min(self.n_kv_layers, self.n_swa_layers))
         n_glob = max(0, self.n_kv_layers - n_swa)
-        tot = (n_swa * (min(toks, self.sliding_window) if self.sliding_window > 0 else toks) if include_swa else 0.0) + (n_glob * toks if include_global else 0.0)
-        return float(tot * self.kv_elems_per_layer_per_token * bpe * self.effective_loop_multiplier * max(1, slots))
+        swa_elems = self.kv_elems_swa_per_layer_per_token if self.kv_elems_swa_per_layer_per_token > 0 else self.kv_elems_per_layer_per_token
+        swa_tok = min(toks, self.sliding_window) if self.sliding_window > 0 else toks
+        tot_elems = (n_swa * swa_tok * swa_elems if include_swa else 0.0) + (n_glob * toks * self.kv_elems_per_layer_per_token if include_global else 0.0)
+        return float(tot_elems * bpe * self.effective_loop_multiplier * max(1, slots))
     def estimate_kv_mib(self, kv_dtype: str, *, include_global: bool = True, include_swa: bool = True) -> float:
         return round(self._kv_bytes(kv_dtype, self.ctx_size, self.parallel_slots, include_global, include_swa) / (1024.0 * 1024.0), 2)
     def estimate_active_kv_bytes(self, kv_dtype: str, eval_tokens: int | None = None, *, include_global: bool = True, include_swa: bool = True) -> float:

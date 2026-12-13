@@ -293,6 +293,11 @@ class SiliconRoofs:
     graph_vram_floor_mib: float = 72.0
     eta_anchors: dict[str, dict[str, float]] = field(default_factory=dict)
     vram_rw_gbps: float | None = None
+    wire_peak_gbps: float = 0.0
+    read_only_gbps: float = 0.0
+    stream_rw_gbps: float = 0.0
+    mem_clock_active_mhz: float = 0.0
+    mem_clock_max_mhz: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return _sanitize_json_obj(self)
@@ -336,6 +341,11 @@ _FALLBACK_SILICON_PROFILES: dict[str, SiliconRoofs] = {
         is_unified_memory=False,
         gpu_name="NVIDIA GeForce RTX 3090 (24 GiB sm_86)",
         measured=False,
+        wire_peak_gbps=912.1,
+        read_only_gbps=883.6,
+        stream_rw_gbps=828.7,
+        mem_clock_active_mhz=9501.0,
+        mem_clock_max_mhz=9751.0,
         provenance="PRIOR",
         topology="discrete_gpu",
         arch="sm_86",
@@ -821,6 +831,10 @@ def load_silicon_roofs(
         return fallback
     if isinstance(profile_path, Mapping):
         return _coerce_silicon_roofs_from_dict(profile_path, fallback=fallback)
+    if isinstance(profile_path, str):
+        key_s = profile_path.strip().lower()
+        if key_s in _FALLBACK_SILICON_PROFILES:
+            return _FALLBACK_SILICON_PROFILES[key_s]
 
     path = Path(profile_path)
     if not path.is_file():
@@ -886,6 +900,14 @@ class ModelSpec:
     loop_count: int = 1
     loop_start: int = 0
     loop_end: int = 0
+    loop_extra_shared_mib: float = 0.0
+    loop_extra_expert_mib: float = 0.0
+    active_weight_mib_override: float | None = None
+    n_kv_layers_override: int | None = None
+    kv_elems_full_override: int | None = None
+    kv_elems_swa_override: int | None = None
+    gguf_sha256: str = ""
+    quant_mix_mib: dict[str, float] = field(default_factory=dict)
     lm_head_mib_override: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -1046,6 +1068,19 @@ def normalize_model_spec(spec: ModelSpec | Mapping[str, Any] | Any) -> ModelSpec
         else:
             emb_ovr = tok_emb
     vis_mib = max(0.0, _finite_float(d.get("vision_projector_mib"), 0.0))
+    loop_extra_sh = max(0.0, _finite_float(d.get("loop_extra_shared_mib"), 0.0))
+    loop_extra_exp = max(0.0, _finite_float(d.get("loop_extra_expert_mib"), 0.0))
+    act_ovr = _opt_float(
+        d.get("active_weight_mib") if d.get("active_weight_mib") is not None else d.get("active_weight_mib_override")
+    )
+    g_sha = _ascii_safe(d.get("gguf_sha256") or "").strip()
+    raw_qmix = d.get("quant_mix_mib")
+    qmix: dict[str, float] = {}
+    if isinstance(raw_qmix, Mapping):
+        for qk, qv in raw_qmix.items():
+            fv = _finite_float(qv, 0.0)
+            if fv > 0.0:
+                qmix[_ascii_safe(str(qk))] = round(fv, 2)
 
     return ModelSpec(
         name=name,
@@ -1091,6 +1126,26 @@ def normalize_model_spec(spec: ModelSpec | Mapping[str, Any] | Any) -> ModelSpec
         loop_count=loop_count,
         loop_start=loop_start,
         loop_end=loop_end,
+        loop_extra_shared_mib=loop_extra_sh,
+        loop_extra_expert_mib=loop_extra_exp,
+        active_weight_mib_override=act_ovr,
+        n_kv_layers_override=(
+            int(_finite_float(d.get("n_kv_layers"), 0)) if d.get("n_kv_layers") is not None else None
+        ),
+        kv_elems_full_override=(
+            int(_finite_float(d.get("kv_elems_per_layer_per_token"), 0))
+            if d.get("kv_elems_per_layer_per_token") is not None
+            and _finite_float(d.get("kv_elems_per_layer_per_token"), 0) > 0
+            else None
+        ),
+        kv_elems_swa_override=(
+            int(_finite_float(d.get("kv_elems_swa_per_layer_per_token"), 0))
+            if d.get("kv_elems_swa_per_layer_per_token") is not None
+            and _finite_float(d.get("kv_elems_swa_per_layer_per_token"), 0) > 0
+            else None
+        ),
+        gguf_sha256=g_sha,
+        quant_mix_mib=qmix,
         lm_head_mib_override=lm_head_ovr,
     )
 
@@ -3469,6 +3524,7 @@ class LayerXRayReport:
     context_sweep: ContextSweepResult
     residual: ResidualDiagnostic
     stages: tuple[StageSummary, ...] = ()
+    full_track_limit: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return _sanitize_json_obj(self)
@@ -3819,6 +3875,124 @@ def analyze_layer_xray(
         kernel_efficiency=keff,
     )
     stages = _build_stage_summaries(rf, spec, mmap, keff, bd, prefill, residual)
+
+    # Full-track physical limit & Abstand block (explicit 4-tier BW + looped active weights + ctx ladder)
+    eff_ro_gbps = rf.read_only_gbps if rf.read_only_gbps > 0.0 else (rf.vram_gbps * 1.025 if rf.vram_gbps > 0.0 else 1.0)
+    eff_rw_gbps = rf.stream_rw_gbps if rf.stream_rw_gbps > 0.0 else (rf.vram_gbps if rf.vram_gbps > 0.0 else 1.0)
+    eff_wire_gbps = rf.wire_peak_gbps if rf.wire_peak_gbps > 0.0 else round(eff_ro_gbps / 0.965, 2)
+    eff_ldg_gbps = rf.vram_gbps if rf.vram_gbps > 0.0 else eff_ro_gbps
+
+    if spec.active_weight_mib_override is not None and spec.active_weight_mib_override > 0.0:
+        active_w_mib = float(spec.active_weight_mib_override)
+    else:
+        lm_active_mib = mmap.embed_lm_head_mib / (1.0 if spec.tied_embeddings else 2.0)
+        sh_active_mib = max(0.0, mmap.shared_weights_total_mib - mmap.embed_lm_head_mib) + lm_active_mib
+        exp_frac = (float(spec.n_expert_used) / float(max(1, spec.n_expert))) if spec.is_moe else 0.0
+        exp_active_mib = mmap.routed_experts_total_mib * exp_frac
+        loop_extra_mib = float(spec.loop_extra_shared_mib) + float(spec.loop_extra_expert_mib) * exp_frac
+        if spec.loop_count > 1 and loop_extra_mib <= 0.0:
+            span = (spec.loop_end - spec.loop_start) if (0 <= spec.loop_start < spec.loop_end <= spec.n_layers) else spec.n_layers
+            span_frac = float(span) / float(max(1, spec.n_layers))
+            loop_extra_mib = max(0.0, sh_active_mib - lm_active_mib + exp_active_mib) * span_frac * float(spec.loop_count - 1)
+        active_w_mib = sh_active_mib + exp_active_mib + loop_extra_mib
+
+    active_w_mb = active_w_mib * (_MIB / 1e6)
+    eff_layers = spec.n_layers + (spec.loop_count - 1) * (
+        (spec.loop_end - spec.loop_start) if (0 <= spec.loop_start < spec.loop_end <= spec.n_layers) else spec.n_layers
+    )
+    barriers_per_layer = 5.0 if spec.is_moe else 4.0
+    n_min_barriers = int(round(eff_layers * barriers_per_layer))
+    t_graph_node_us = min(rf.launch_floor_us, 1.24) if use_cuda_graph else rf.launch_floor_us
+    t_sync_floor_us = float(n_min_barriers) * t_graph_node_us
+    t_w_ro_us = (active_w_mb / eff_ro_gbps) * 1000.0
+    t_w_stream_us = (active_w_mb / eff_rw_gbps) * 1000.0
+
+    kv_bpe = float(spec.kv_quant_bytes) if float(spec.kv_quant_bytes) > 0.0 else (34.0 / 32.0)
+    kv_elems_default = float(2 * max(1, spec.n_head_kv) * max(1, spec.head_dim))
+    kv_elems_full = (
+        float(spec.kv_elems_full_override)
+        if (spec.kv_elems_full_override is not None and spec.kv_elems_full_override > 0)
+        else kv_elems_default
+    )
+    kv_elems_swa = (
+        float(spec.kv_elems_swa_override)
+        if (spec.kv_elems_swa_override is not None and spec.kv_elems_swa_override > 0)
+        else kv_elems_full
+    )
+    n_kv_eff = (
+        max(0, int(spec.n_kv_layers_override))
+        if spec.n_kv_layers_override is not None
+        else max(0, int(spec.n_layers) - int(spec.n_ssm_layers))
+    )
+    n_swa_eff = min(n_kv_eff, max(0, int(spec.n_swa_layers)))
+    n_full_kv = max(0, n_kv_eff - n_swa_eff)
+    swa_win = max(0, int(spec.sliding_window))
+
+    def _kv_mb_at_ctx(c_tok: int) -> float:
+        if c_tok <= 0 or n_kv_eff <= 0:
+            return 0.0
+        full_b = float(n_full_kv) * kv_elems_full * kv_bpe * float(c_tok)
+        swa_tok = float(min(c_tok, swa_win)) if swa_win > 0 else float(c_tok)
+        swa_b = float(n_swa_eff) * kv_elems_swa * kv_bpe * swa_tok
+        return (full_b + swa_b) / 1e6
+
+    t_kv_us = (_kv_mb_at_ctx(spec.context_len) / eff_ro_gbps) * 1000.0
+    t_phys_limit_us = t_w_ro_us + t_kv_us + t_sync_floor_us
+    ts_phys_limit = (1e6 / t_phys_limit_us) if t_phys_limit_us > 0.0 else 0.0
+
+    measured_us_val = (1e6 / float(measured_tok_s)) if (measured_tok_s is not None and measured_tok_s > 0.0) else None
+    abstand_us = (measured_us_val - t_phys_limit_us) if measured_us_val is not None else None
+    pct_of_limit = (t_phys_limit_us / measured_us_val * 100.0) if (measured_us_val is not None and measured_us_val > 0.0) else None
+    abstand_tps = (ts_phys_limit - float(measured_tok_s)) if measured_tok_s is not None else None
+    abstand_gain_pct = ((measured_us_val / t_phys_limit_us - 1.0) * 100.0) if (measured_us_val is not None and t_phys_limit_us > 0.0) else None
+
+    ctx_ladder_rows = []
+    for c_pt in (0, 4096, 16384, 32768):
+        kv_c_mb = _kv_mb_at_ctx(c_pt)
+        t_kv_c_us = (kv_c_mb / eff_ro_gbps) * 1000.0
+        t_lim_c = t_w_ro_us + t_kv_c_us + t_sync_floor_us
+        phases = {"weights_ro": t_w_ro_us, "kv_scan": t_kv_c_us, "barrier_floor": t_sync_floor_us}
+        dom_phase = max(phases.items(), key=lambda kv: kv[1])[0]
+        ctx_ladder_rows.append({
+            "context_len": c_pt,
+            "kv_active_mb": round(kv_c_mb, 2),
+            "kv_share_of_weights_pct": round((kv_c_mb / max(1e-6, active_w_mb)) * 100.0, 2),
+            "t_weights_ro_us": round(t_w_ro_us, 1),
+            "t_kv_us": round(t_kv_c_us, 1),
+            "t_sync_floor_us": round(t_sync_floor_us, 1),
+            "dominant_phase": dom_phase,
+            "physical_limit_us": round(t_lim_c, 1),
+            "physical_limit_tps": round(1e6 / t_lim_c, 2) if t_lim_c > 0.0 else 0.0,
+        })
+
+    full_track_limit: dict[str, Any] = {
+        "active_weight_mib": round(active_w_mib, 2),
+        "active_weight_mb": round(active_w_mb, 2),
+        "effective_layers": int(eff_layers),
+        "loop_count": int(spec.loop_count),
+        "bandwidth_tiers": {
+            "wire_peak_gbps": round(eff_wire_gbps, 2),
+            "read_only_gbps": round(eff_ro_gbps, 2),
+            "stream_rw_gbps": round(eff_rw_gbps, 2),
+            "ldg_steady_gbps": round(eff_ldg_gbps, 2),
+        },
+        "t_weights_ro_us": round(t_w_ro_us, 1),
+        "t_weights_stream_us": round(t_w_stream_us, 1),
+        "t_kv_us": round(t_kv_us, 1),
+        "t_sync_floor_us": round(t_sync_floor_us, 1),
+        "n_min_barriers": n_min_barriers,
+        "physical_limit_us": round(t_phys_limit_us, 1),
+        "physical_limit_tps": round(ts_phys_limit, 2),
+        "measured_tps": round(float(measured_tok_s), 2) if measured_tok_s is not None else None,
+        "measured_us": round(measured_us_val, 1) if measured_us_val is not None else None,
+        "pct_of_limit": round(pct_of_limit, 2) if pct_of_limit is not None else None,
+        "abstand_us": round(abstand_us, 1) if abstand_us is not None else None,
+        "abstand_tps": round(abstand_tps, 2) if abstand_tps is not None else None,
+        "abstand_gain_pct": round(abstand_gain_pct, 2) if abstand_gain_pct is not None else None,
+        "ctx_ladder": ctx_ladder_rows,
+        "ctx_0_mirage_warning": bool(spec.context_len <= 512 and ctx_ladder_rows[-1]["kv_share_of_weights_pct"] >= 10.0),
+    }
+
     return LayerXRayReport(
         schema_version=LAYER_MODEL_SCHEMA_VERSION,
         preset_id=_ascii_safe(preset_id),
@@ -3831,6 +4005,7 @@ def analyze_layer_xray(
         context_sweep=sweep,
         residual=residual,
         stages=stages,
+        full_track_limit=full_track_limit,
     )
 
 

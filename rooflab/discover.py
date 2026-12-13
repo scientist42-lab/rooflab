@@ -1386,6 +1386,57 @@ def _audit_layer2_l2_fusion(
                 },
             )
         )
+
+    # 2b. Hyper-Q Parallel Roads (2-Stream CUDA Graph Fork/Join on under-filled independent branches)
+    is_moe = bool(model.get("is_sparse_moe"))
+    if not atlas.get("is_cpu_only") and not atlas.get("is_uma") and is_moe and n_layers >= 8:
+        # Independent Router/Gate + Shared-Expert or Attention/FFN parallel branch overlap
+        est_par_us = round(min(320.0, max(20.0, float(n_layers) * 3.4)), 2)
+        est_par_pct = (est_par_us / max(1.0, baseline_us)) * 100.0
+        ev_par = {
+            "n_layers": n_layers,
+            "is_sparse_moe": True,
+            "sm_count": sm_cnt,
+            "est_parallel_overlap_us": est_par_us,
+            "est_parallel_overlap_pct": round(est_par_pct, 2),
+        }
+        if est_par_us >= 40.0 and est_par_pct >= 1.5:
+            opps.append(
+                _make_opportunity(
+                    opp_id="L2_parallel_road_overlap",
+                    layer=2,
+                    title="Hyper-Q Parallel Roads (2-Stream CUDA Graph Fork/Join: Router || SharedExp)",
+                    status="GO",
+                    est_savings_us=est_par_us,
+                    baseline_us=baseline_us,
+                    stop_threshold="STOP if both branches individually saturate >= 80% STREAM or fork/join event tax exceeds branch duration.",
+                    action="Place independent small-grid branches (e.g. Router + TopK || SharedExpert or Q/K/V || Dense) on 2 concurrent CUDA streams inside the captured graph.",
+                    evidence=ev_par,
+                )
+            )
+        else:
+            opps.append(
+                _make_opportunity(
+                    opp_id="L2_parallel_road_overlap",
+                    layer=2,
+                    title="Hyper-Q Parallel Roads (2-Stream CUDA Graph Fork/Join)",
+                    status="NO-GO",
+                    est_savings_us=0.0,
+                    baseline_us=baseline_us,
+                    stop_threshold="GO only when estimated parallel-branch overlap >= 40 us AND >= 1.5% TPOT.",
+                    action="Skip 2-stream fork/join when serial 1-pass fusion already hides small branch latency.",
+                    evidence=ev_par,
+                    nogo_postmortem=_nogo_postmortem(
+                        failure_class="REGIME_BOUND",
+                        root_cause_why=f"Estimated 2-stream fork/join overlap is {est_par_us:.1f} us ({est_par_pct:.2f}% < 1.5% cutoff).",
+                        recheck_trigger="Re-evaluate when serial branches drop below 60% SM occupancy or model depth increases.",
+                        pivot_hypothesis="Prefer 1-pass algebraic-linearity fusion over 2-stream fork/join for tiny router matrices.",
+                        blocked_potential_us=est_par_us,
+                        min_t_tok_drop_pct=20.0,
+                        regime_share_pct=1.5,
+                    ),
+                )
+            )
     return opps
 
 
@@ -1785,7 +1836,29 @@ def _audit_layer4_pcie_spec(
     }
 
     # 4a. PCIe D2H Logits Copy -> GPU Argmax / Top-K / Rejection Sampling
-    if is_uma or is_cpu:
+    in_graph_argmax = bool(model.get("in_graph_argmax_active", False))
+    if in_graph_argmax:
+        opps.append(
+            _make_opportunity(
+                opp_id="L4_pcie_gpu_argmax_sampling",
+                layer=4,
+                title="GPU-Side Argmax / Top-K & Rejection Sampling (Already Active In-Graph)",
+                status="NO-GO",
+                est_savings_us=0.0,
+                baseline_us=baseline_us,
+                stop_threshold="Already active in trace (in-graph GPU ARGMAX detected); do not double-credit.",
+                action="Keep existing in-graph GPU ARGMAX active (4 B int32 D2H instead of full logits copy).",
+                evidence={**ev_pcie, "in_graph_argmax_active": True},
+                nogo_postmortem=_nogo_postmortem(
+                    failure_class="REGIME_BOUND",
+                    root_cause_why="In-graph GPU ARGMAX is already executing on device; logits PCIe D2H has already been eliminated.",
+                    recheck_trigger="Re-evaluate only for temperature>0 non-greedy sampling paths bypassing GPU ARGMAX.",
+                    pivot_hypothesis="Focus Layer-4 budget on Speculative Decoding K* or GPU-side Top-K/Top-P sampling.",
+                    blocked_potential_us=0.0,
+                ),
+            )
+        )
+    elif is_uma or is_cpu:
         opps.append(
             _make_opportunity(
                 opp_id="L4_pcie_gpu_argmax_sampling",
@@ -2482,6 +2555,13 @@ def run_discover(
     eff_trace_bytes = _finite_float(trace_bytes_read)
     if eff_trace_bytes is None and isinstance(loaded_bt, Mapping):
         eff_trace_bytes = _finite_float(loaded_bt.get("trace_bytes_read"))
+    if isinstance(loaded_bt, Mapping):
+        top_bt_ops = loaded_bt.get("top_critical_ops") or ()
+        if loaded_bt.get("in_graph_argmax_active") or any(
+            isinstance(op, Mapping) and "ARGMAX" in str(op.get("op_type") or "").upper()
+            for op in top_bt_ops
+        ):
+            model_ctx["in_graph_argmax_active"] = True
     eff_fit_active_bytes = _finite_float(fit_active_bytes)
     if (eff_fit_active_bytes is None or eff_fit_active_bytes <= 0.0) and not act_mib_est:
         eff_fit_active_bytes = float(act_mib_raw) * 1024.0 * 1024.0
