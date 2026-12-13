@@ -1405,8 +1405,8 @@ class TestApiBench(unittest.TestCase):
     def test_serialized_mock_server_classified_compute_bound(self) -> None:
         srv = _make_mock_sse_server(
             ttft_s=0.04,
-            token_delay_s=0.025,
-            n_tokens=6,
+            token_delay_s=0.020,
+            n_tokens=10,
             serialize_requests=True,
         )
         th = threading.Thread(target=srv.serve_forever, daemon=True)

@@ -152,7 +152,7 @@ class TestArcUpgrades(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            test_cmd = f"{sys.executable} test_kv.py"
+            test_cmd = [sys.executable, "test_kv.py"]
             res_ok = run_negctl(repo, test_cmd, [p_caught])
             self.assertTrue(res_ok["ok"])
             self.assertEqual(res_ok["verdict"], "PASS")

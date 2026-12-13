@@ -29,7 +29,7 @@ def _strip_bad_dashes(text: str) -> str:
 
 
 def _run_shell_cmd(cmd: Sequence[str] | str, *, cwd: Path, timeout_s: float) -> tuple[int, str, float]:
-    argv = shlex.split(cmd) if isinstance(cmd, str) else [str(x) for x in cmd]
+    argv = shlex.split(cmd, posix=(os.name != "nt")) if isinstance(cmd, str) else [str(x) for x in cmd]
     t0 = time.perf_counter()
     try:
         proc = subprocess.run(

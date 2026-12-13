@@ -353,7 +353,10 @@ def run_step_audit(
     else:
         inner_cmd = [bin_path, str(src), mode, str(int(n_predict)), *[str(a) for a in (extra_args or ())]]
 
-    cmd = ["flock", lock_file, "timeout", f"{int(timeout_s)}s", *inner_cmd]
+    if os.name != "nt" and shutil.which("flock") and shutil.which("timeout"):
+        cmd = ["flock", lock_file, "timeout", f"{int(timeout_s)}s", *inner_cmd]
+    else:
+        cmd = list(inner_cmd)
     peak_swap_kb = 0
     clock_sample: Dict[str, Any] = {}
     t_start = time.monotonic()
@@ -363,14 +366,19 @@ def run_step_audit(
         tempfile.TemporaryFile(mode="w+t", encoding="utf-8", errors="replace") as stdout_f,
         tempfile.TemporaryFile(mode="w+t", encoding="utf-8", errors="replace") as stderr_f,
     ):
-        proc = subprocess.Popen(
-            cmd,
-            env=env,
-            stdout=stdout_f,
-            stderr=stderr_f,
-            preexec_fn=_enforce_no_core,
-        )
+        popen_kwargs: Dict[str, Any] = {
+            "env": env,
+            "stdout": stdout_f,
+            "stderr": stderr_f,
+        }
+        if os.name != "nt" and resource is not None:
+            popen_kwargs["preexec_fn"] = _enforce_no_core
+        proc = subprocess.Popen(cmd, **popen_kwargs)
         while proc.poll() is None:
+            if (time.monotonic() - t_start) > float(timeout_s):
+                proc.kill()
+                proc.wait()
+                raise TimeoutError(f"Step-audit runner exceeded timeout ({timeout_s}s)")
             tree_swap_kb, _ = _read_process_tree_vmswap_kb(proc.pid)
             peak_swap_kb = max(peak_swap_kb, tree_swap_kb)
             if not clock_sample and (time.monotonic() - t_start) > 1.5:

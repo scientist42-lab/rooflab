@@ -9,6 +9,7 @@ import ctypes
 import io
 import json
 import math
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -344,6 +345,7 @@ class TestHostBusAndSchedSensor(unittest.TestCase):
 
         return sys_root, proc_root
 
+    @unittest.skipIf(sys.platform == "win32", "Linux sysfs directory names contain colons invalid on Windows NTFS")
     def test_linux_aer_rapl_schedstat_faults_and_wraparound(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             sys_root, proc_root = self._build_mock_sys_proc(Path(td), aer_cor=2, vm_swap_kb=0, majflt=0)
@@ -588,6 +590,7 @@ class TestCliAndExportsSmoke(unittest.TestCase):
             self.assertIn(sym, rooflab.__all__)
             self.assertIsNotNone(getattr(rooflab, sym))
 
+    @unittest.skipIf(sys.platform == "win32", "Linux sysfs directory names contain colons invalid on Windows NTFS")
     def test_cli_sensors_smoke_mocked_zero_gpu(self) -> None:
         fake_nvml = _FakeNvmlLib(energy_values_mj=[250000, 250000])
         with tempfile.TemporaryDirectory() as td:
