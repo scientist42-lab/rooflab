@@ -59,14 +59,20 @@ def list_profiles(path: Optional[str | Path] = None) -> list[dict[str, Any]]:
     return out
 
 
+_PROFILE_ALIASES: dict[str, str] = {
+    "orion_rtx3090_e5_1650v4": "rtx3090_i7_8850h_tb3",
+}
+
+
 def get_profile(profile_id: str, path: Optional[str | Path] = None) -> dict[str, Any]:
     """Return a single 6-layer hardware profile by profile_id."""
     doc = load_hw_im(path)
     profiles = doc.get("profiles", {})
-    if profile_id not in profiles:
+    resolved_id = profile_id if profile_id in profiles else _PROFILE_ALIASES.get(profile_id, profile_id)
+    if resolved_id not in profiles:
         avail = ", ".join(sorted(profiles.keys()))
         raise KeyError(f"Unknown HW-IM profile {profile_id!r}. Available: {avail}")
-    return profiles[profile_id]
+    return profiles[resolved_id]
 
 
 def get_engine_roofs(

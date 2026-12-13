@@ -4384,7 +4384,7 @@ def build_parser() -> argparse.ArgumentParser:
     phw_list.set_defaults(func=cmd_hw_model)
 
     phw_show = hw_sub.add_parser("show", help="Show a silicon profile JSON (or flat layer-model export)")
-    phw_show.add_argument("profile", help="Profile ID (e.g. orion_rtx3090_e5_1650v4, strix_halo_128g_gfx1151)")
+    phw_show.add_argument("profile", help="Profile ID (e.g. rtx3090_i7_8850h_tb3, strix_halo_128g_gfx1151)")
     phw_show.add_argument("--flat", action="store_true", help="Emit flat layer_model/dag_solver adapter dict")
     phw_show.set_defaults(func=cmd_hw_model)
 
