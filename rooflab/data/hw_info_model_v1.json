@@ -140,7 +140,7 @@
         {"name": "os_sched_preemption_and_steal", "unit": "pct, count", "applies_to": ["CPU", "APU"], "orion_status": "MEASURED_LIVE", "how_to_measure_or_infer": "/proc/<pid>/schedstat (wait_ratio_pct), ru_nivcsw, /proc/stat KVM steal ticks, /proc/pressure/cpu PSI."},
         {"name": "os_irq_affinity_and_core0_load", "unit": "irq/s", "applies_to": ["CPU", "APU"], "orion_status": "MISSING_PROBE", "how_to_measure_or_infer": "Parse /proc/interrupts delta per CPU core across execution window to detect Core-0 NVMe/TB3/GPU IRQ storms."},
         {"name": "os_memory_hygiene_swap_thp_faults", "unit": "kB, count, enum", "applies_to": ["CPU", "dGPU", "APU"], "orion_status": "MEASURED_LIVE", "how_to_measure_or_infer": "/proc/<pid>/status (VmRSS, VmSwap == 0), /proc/<pid>/stat (minflt, majflt == 0), THP mode + /proc/self/smaps AnonHugePages."},
-        {"name": "hw_timer_resolution_and_clock_align_ns", "unit": "ns", "applies_to": ["CPU", "dGPU", "APU"], "orion_status": "PARTIAL", "how_to_measure_or_infer": "Probe 4g (globaltimer_step_ns, e.g. 1024 ns on sm_86, + mapped-memory host-GPU RTT alignment, CUDA only); add HIP/Vulkan/Metal equivalents."}
+        {"name": "hw_timer_resolution_and_clock_align_ns", "unit": "ns", "applies_to": ["CPU", "dGPU", "APU"], "orion_status": "PARTIAL", "how_to_measure_or_infer": "Probe 4g (globaltimer_step_ns, e.g. 32 ns on sm_86 / 1024 ns on sm_61, + mapped-memory host-GPU RTT alignment, CUDA only); add HIP/Vulkan/Metal equivalents."}
       ]
     }
   },
@@ -155,11 +155,11 @@
     {"rank": 8, "title": "OS / Command-Processor Tail-Latency Suite (Cold C-State, GPU-TLB, Graph Update) & step-audit Decoupling", "target_modules": ["csrc/orion_hw_probe.cu", "step_audit.py", "doctor.py", "sensor_forensics.py"], "expected_accuracy_impact": "Closes 3-12% ITL p95/p99 and hybrid-split host-gap residuals; restores step-audit portability."}
   ],
   "profiles": {
-    "orion_rtx3090_e5_1650v4": {
+    "rtx3090_i7_8850h_tb3": {
       "metadata": {
-        "profile_id": "orion_rtx3090_e5_1650v4",
-        "display_name": "Workstation Orion (Xeon E5-1650 v4 + RTX 3090 eGPU TB3)",
-        "captured_utc": "2026-12-09T23:00:00Z",
+        "profile_id": "rtx3090_i7_8850h_tb3",
+        "display_name": "Intel Core i7-8850H + NVIDIA RTX 3090 eGPU (TB3 Gen3 x4)",
+        "captured_utc": "2026-12-12T20:00:00Z",
         "host_os": "linux",
         "virtualization": "bare_metal",
         "silicon_classes_present": ["CPU", "dGPU"],
@@ -172,7 +172,7 @@
           "vendor": "intel",
           "attached_memory_pool_id": "host_ddr4",
           "layer0_topology_isa": {
-            "arch_id": "x86_64_broadwell_ep",
+            "arch_id": "x86_64_coffee_lake_h",
             "compute_unit_count": 6,
             "logical_threads": 12,
             "isa_extensions": ["AVX2", "FMA3", "F16C", "BMI2"],
@@ -183,7 +183,7 @@
           "layer1_onchip_memory": {
             "l1d": {"size_per_cu_kib": 32.0, "line_or_sector_bytes": 64, "latency_ns": {"value": 1.2, "unit": "ns", "provenance": "VENDOR_SPEC"}},
             "l2_private_or_engine": {"size_mib": 0.25, "sector_bytes": 64, "latency_ns": {"value": 3.5, "unit": "ns", "provenance": "VENDOR_SPEC"}},
-            "l3_or_shared_llc": {"kind": "CPU_L3_UNIFIED", "per_slice_mib": 15.0, "total_mib": 15.0, "shared_across_engines": ["cpu0"]}
+            "l3_or_shared_llc": {"kind": "CPU_L3_UNIFIED", "per_slice_mib": 9.0, "total_mib": 9.0, "shared_across_engines": ["cpu0"]}
           },
           "layer5_command_path": {
             "runtime_backend": "OPENMP_CPU",
@@ -213,6 +213,7 @@
               "tile_granularity_mnk": [16, 8, 32],
               "sustained_tops_by_dtype": {
                 "fp16_fp32acc": {"value": 71.0, "unit": "TFLOPS", "provenance": "VENDOR_SPEC"},
+                "fp16_fp32acc_unlocked": {"value": 136.5, "unit": "TFLOPS", "provenance": "MEASURED_LIVE"},
                 "fp16_fp16acc": {"value": 142.0, "unit": "TFLOPS", "provenance": "VENDOR_SPEC"},
                 "int8_s32acc": {"value": 284.0, "unit": "TOPS", "provenance": "VENDOR_SPEC"}
               }
@@ -225,7 +226,7 @@
               "size_mib": 6.0,
               "sector_bytes": 32,
               "empirical_cliff_mib": {"value": 5.5, "unit": "MiB", "provenance": "MEASURED_LIVE"},
-              "bandwidth_ro_gbps": {"value": 2950.0, "unit": "GB/s", "provenance": "MEASURED_LIVE"}
+              "bandwidth_ro_gbps": {"value": 2544.5, "unit": "GB/s", "provenance": "MEASURED_LIVE"}
             },
             "l3_or_shared_llc": {"kind": "NONE", "per_slice_mib": 0.0, "total_mib": 0.0, "shared_across_engines": []}
           },
@@ -234,7 +235,7 @@
             "o_s_graph_us": {"value": 12.0, "unit": "us", "provenance": "MEASURED_LIVE"},
             "g_graph_us": {"value": 1.22, "unit": "us", "provenance": "MEASURED_LIVE"},
             "wide_grid_drain_boundary_us": {"value": 3.0, "unit": "us", "provenance": "INFERRED_MICROBENCH"},
-            "hw_timer_tick_ns": {"value": 1024.0, "unit": "ns", "provenance": "MEASURED_LIVE"},
+            "hw_timer_tick_ns": {"value": 32.0, "unit": "ns", "provenance": "MEASURED_LIVE"},
             "graph_vram_cliff_floor_mib": {"value": 144.0, "unit": "MiB", "provenance": "MEASURED_LIVE"}
           }
         }
@@ -247,19 +248,19 @@
           "ecc_mode": "none",
           "total_capacity_mib": 32768.0,
           "usable_capacity_mib": 31744.0,
-          "bus_width_bits": 256,
-          "channels": 4,
+          "bus_width_bits": 128,
+          "channels": 2,
           "sub_channels_per_channel": 1,
-          "theoretical_wire_peak_gbps": {"value": 68.3, "unit": "GB/s", "provenance": "VENDOR_SPEC"},
+          "theoretical_wire_peak_gbps": {"value": 42.67, "unit": "GB/s", "provenance": "VENDOR_SPEC"},
           "engine_access_roofs": [
             {
               "engine_id": "cpu0",
-              "sustained_ro_gbps": {"value": 42.5, "unit": "GB/s", "provenance": "MEASURED_LIVE"},
-              "sustained_copy_gbps": {"value": 26.2, "unit": "GB/s", "provenance": "MEASURED_LIVE"},
+              "sustained_ro_gbps": {"value": 36.71, "unit": "GB/s", "provenance": "MEASURED_LIVE"},
+              "sustained_copy_gbps": {"value": 21.69, "unit": "GB/s", "provenance": "MEASURED_LIVE"},
               "sustained_wo_nt_stream_gbps": {"value": 10.86, "unit": "GB/s", "provenance": "MEASURED_LIVE"},
               "rw_mix_curve_gbps": {
-                "100:0": {"value": 42.5, "unit": "GB/s", "provenance": "MEASURED_LIVE"},
-                "50:50": {"value": 26.2, "unit": "GB/s", "provenance": "MEASURED_LIVE"}
+                "100:0": {"value": 36.71, "unit": "GB/s", "provenance": "MEASURED_LIVE"},
+                "50:50": {"value": 21.69, "unit": "GB/s", "provenance": "MEASURED_LIVE"}
               }
             }
           ]
@@ -275,18 +276,19 @@
           "channels": 12,
           "sub_channels_per_channel": 1,
           "theoretical_wire_peak_gbps": {"value": 936.1, "unit": "GB/s", "provenance": "VENDOR_SPEC"},
-          "p2_clamped_wire_peak_gbps": {"value": 912.1, "unit": "GB/s", "provenance": "MEASURED_LIVE"},
+          "p2_clamped_wire_peak_gbps": {"value": 912.1, "unit": "GB/s", "provenance": "VENDOR_SPEC"},
           "engine_access_roofs": [
             {
               "engine_id": "dgpu0",
-              "sustained_ro_gbps": {"value": 899.4, "unit": "GB/s", "provenance": "MEASURED_LIVE"},
+              "sustained_ro_gbps": {"value": 883.4, "unit": "GB/s", "provenance": "MEASURED_LIVE"},
+              "sustained_ro_p0_gbps": {"value": 899.4, "unit": "GB/s", "provenance": "MEASURED_LIVE"},
               "top_kernel_ro_gbps": {"value": 909.0, "unit": "GB/s", "provenance": "MEASURED_LIVE"},
-              "sustained_rw_copy_gbps": {"value": 882.6, "unit": "GB/s", "provenance": "MEASURED_LIVE"},
+              "sustained_rw_copy_gbps": {"value": 830.2, "unit": "GB/s", "provenance": "MEASURED_LIVE"},
               "rw_mix_curve_gbps": {
-                "100:0": {"value": 899.4, "unit": "GB/s", "provenance": "MEASURED_LIVE"},
-                "50:50": {"value": 882.6, "unit": "GB/s", "provenance": "MEASURED_LIVE"}
+                "100:0": {"value": 883.4, "unit": "GB/s", "provenance": "MEASURED_LIVE"},
+                "50:50": {"value": 830.2, "unit": "GB/s", "provenance": "MEASURED_LIVE"}
               },
-              "unloaded_latency_ns": {"value": 310.0, "unit": "ns", "provenance": "INFERRED_MICROBENCH"}
+              "unloaded_latency_ns": {"value": 275.9, "unit": "ns", "provenance": "MEASURED_LIVE"}
             }
           ]
         }
@@ -303,8 +305,8 @@
             "max_gen": 4,
             "active_lanes": 4,
             "max_lanes": 16,
-            "pinned_h2d_beta_gbps": {"value": 3.21, "unit": "GB/s", "provenance": "MEASURED_LIVE"},
-            "pinned_d2h_beta_gbps": {"value": 3.05, "unit": "GB/s", "provenance": "MEASURED_LIVE"},
+            "pinned_h2d_beta_gbps": {"value": 2.38, "unit": "GB/s", "provenance": "MEASURED_LIVE"},
+            "pinned_d2h_beta_gbps": {"value": 2.88, "unit": "GB/s", "provenance": "MEASURED_LIVE"},
             "notes": "Thunderbolt 3 Gen3 x4 enclosure caps model load (~15s for 20 GiB) and hybrid offload; decode logits D2H negligible."
           }
         ]
@@ -321,7 +323,7 @@
           {
             "domain_id": "cpu_pkg",
             "engines_in_domain": ["cpu0"],
-            "tdp_or_pl1_w": 140.0,
+            "tdp_or_pl1_w": 45.0,
             "energy_counter_source": "INTEL_RAPL_UJ"
           }
         ]

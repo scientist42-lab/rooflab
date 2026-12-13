@@ -28,7 +28,7 @@ L2_MICRO_THRESHOLD_BYTES = 4_000_000.0
 _FALLBACK_HW_IM_DEFAULTS: Dict[str, float] = {
     "wire_peak_gbps": 936.1,
     "p2_clamped_gbps": 912.1,
-    "l2_bw_gbps": 2950.0,
+    "l2_bw_gbps": 2544.5,
     "tc_fp16_fp32_tflops": 71.0,
     "tc_fp16_fp16_tflops": 142.0,
     "tc_int8_tops": 284.0,
@@ -52,7 +52,7 @@ def _require_viz() -> tuple[Any, Any, Any]:
     return plt, Patch, np
 
 
-def _hw_im_defaults(profile_id: str = "orion_rtx3090_e5_1650v4") -> Dict[str, float]:
+def _hw_im_defaults(profile_id: str = "rtx3090_i7_8850h_tb3") -> Dict[str, float]:
     """Query canonical HW-IM v1.0 roofs instead of duplicating hardware constants."""
     try:
         from .hw_info_model import get_engine_roofs, get_profile
