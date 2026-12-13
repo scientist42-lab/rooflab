@@ -1047,6 +1047,242 @@
       },
       "measured_evidence": "Pinning Qwen4-35B's 10.99 GiB PLE table via cudaHostRegister on a 31 GiB workstation thrashed page cache/RAM and hurt throughput. Capping ORION_UVA_MAX_MIB=4096 keeps Gemma-4-E2B tight-VRAM UVA wins (+3.60%, 415.64 -> 430.62 t/s) while using CPU-inline n_splits=1 for Qwen4-35B (+4.50%, 189.34 -> 197.86 t/s).",
       "recommended_alternative": "Enforce ORION_UVA_MAX_MIB <= 4096 for UVA GET_ROWS and use CPU-inline zero-split lookup for >4 GiB PLE tables."
+    },
+    {
+      "id": "FALS-R3-SM86-I2F-MAGIC-IMMA",
+      "category": "cuda_kernel",
+      "status": "DISPROVEN",
+      "arch": "sm_86",
+      "title": "Bit-hack I2F magic float conversion inside sm_86 IMMA m16n8k32 epilogues",
+      "match_keywords": [
+        "i2f_magic",
+        "0x4b400000",
+        "12582912.0f",
+        "imma_i2f_hack"
+      ],
+      "measured_evidence": "Replacing standard int-to-float conversion with __int_as_float(c + 0x4B400000) - 12582912.0f regressed sm_86 IMMA m16n8k32 throughput by -9.9% (189.8 vs 210.6 TOPS) due to ALU pipe contention vs hardware I2F.",
+      "recommended_alternative": "Use native float(c) / hardware I2F instructions in IMMA epilogues."
+    },
+    {
+      "id": "FALS-R3-GLOBAL-MMQ-MAX-X-CLAMP",
+      "category": "cuda_kernel",
+      "status": "DISPROVEN",
+      "arch": "sm_86",
+      "title": "Global GGML_CUDA_MMQ_MAX_X clamp (<= 64) forcing cuBLAS dequant on medium prefill",
+      "match_flags": [
+        "GGML_CUDA_MMQ_MAX_X=64",
+        "GGML_CUDA_MMQ_MAX_X=48",
+        "GGML_CUDA_MMQ_MAX_X=32"
+      ],
+      "match_keywords": [
+        "ggml_cuda_mmq_max_x",
+        "mmq_max_x_clamp"
+      ],
+      "measured_evidence": "Globally clamping GGML_CUDA_MMQ_MAX_X to {64, 48, 32} regressed Q8_0 prefill by -13% to -23% at pp96 and -21% to -29% at pp2925 on RTX 3090.",
+      "recommended_alternative": "Keep native MMQ tiling for medium batches and only switch to dequant+cuBLAS past the measured compute crossover (B >= 1024 for Q8_0)."
+    },
+    {
+      "id": "FALS-R3-DEQ-Q80-CUBLAS-SMALL-BATCH",
+      "category": "cuda_kernel",
+      "status": "DISPROVEN",
+      "arch": "sm_86",
+      "title": "Dequantizing Q8_0 to FP16 + cuBLAS GEMM at medium batch (B ~ 96)",
+      "match_keywords": [
+        "deq_q80_cublas_b96",
+        "q8_0_to_f16_cublas_small_batch"
+      ],
+      "measured_evidence": "At B=96 on RTX 3090, separate Q8_0->F16 dequantization + cuBLAS took 12.57 ms vs 5.21 ms for fused MMQ (2.4x slower) because extra FP16 DRAM traffic dominates below the B >= 1024 compute crossover.",
+      "recommended_alternative": "Use fused MMQ IMMA for B < 1024 and reserve dequant+cuBLAS for large-batch prefill where Tensor Core FLOPS dominate."
+    },
+    {
+      "id": "FALS-R3-SM86-128REG-OCCUPANCY-CLIFF",
+      "category": "cuda_kernel",
+      "status": "DISPROVEN",
+      "arch": "sm_86",
+      "title": "Fusing epilogue ops across the 128-register SM occupancy cliff on sm_86",
+      "match_keywords": [
+        "mmq_add_160reg",
+        "cross_128reg_cliff",
+        "mmq_epilogue_1_cta_per_sm"
+      ],
+      "measured_evidence": "Fusing MMQ+ADD pushed register usage to 159-166 regs/thread on sm_86 (crossing 128 regs -> 1 CTA/SM occupancy cliff), regressing live throughput from 803.70 to 782.63 t/s (-2.62%).",
+      "recommended_alternative": "Keep fused kernel register footprints <= 128 regs/thread (2+ CTAs/SM) verified via ptxas -v before live integration."
+    },
+    {
+      "id": "FALS-R3-ADAPTIVE-K-GRAPH-REALLOC-THRASH",
+      "category": "speculative_decoding",
+      "status": "DISPROVEN",
+      "title": "Measured-cost adaptive draft depth K with K=0 transitions causing CUDA graph reallocs",
+      "match_keywords": [
+        "adaptive_k_zero_transition",
+        "measured_cost_adaptive_k",
+        "dynamic_k_graph_realloc"
+      ],
+      "measured_evidence": "Switching draft depth K dynamically across K=0 calibration transitions triggered 85-129 ms CUDA graph reallocations and regressed end-to-end throughput by -4.2% to -26.2%.",
+      "recommended_alternative": "Use fixed static verify-batch shapes (or bounded pre-captured graph buckets) that eliminate runtime graph recapture."
+    },
+    {
+      "id": "FALS-R3-COLBOUND-K4096-BITBOUND4B",
+      "category": "lm_head_pruning",
+      "status": "DISPROVEN",
+      "title": "BitBound-4b exact lm_head pruning at hidden dimension K >= 4096",
+      "match_keywords": [
+        "bitbound_4b_k4096",
+        "colbound_4b_k4096"
+      ],
+      "measured_evidence": "At K=4096 (V=248,320), standard 4-bit upper-plane bounds loosen via sqrt(K) residual growth, leaving 99.987% survivors at cos=0.10 (0.586x slowdown; 36.4% mean / 86.4% p90 on real Qwythos-9B traces).",
+      "recommended_alternative": "Use static BitBound-5b (2-op SWAR bit-4 unpack) or Outlier-8b with exact complement-norm Cauchy-Schwarz bounds (0.442% median survivors, 0 misses)."
+    },
+    {
+      "id": "FALS-R3-COLBOUND-STATIC-OUTPUT-NORM",
+      "category": "lm_head_pruning",
+      "status": "DISPROVEN",
+      "title": "Selecting lm_head outlier channels from static output_norm.weight",
+      "match_keywords": [
+        "static_output_norm_outliers",
+        "output_norm_channel_pruning"
+      ],
+      "measured_evidence": "Static output_norm.weight gammas are smooth (0.78..2.99) and the top-256 channels carry only 7.3% of hidden-state norm energy, failing to isolate runtime activation outliers.",
+      "recommended_alternative": "Detect activation outliers online from the runtime hidden vector x or use static BitBound-5b from Token 1."
+    },
+    {
+      "id": "FALS-R3-GDN-FP16-STATE-QUALITY-CLIFF",
+      "category": "precision_and_parity",
+      "status": "DISPROVEN",
+      "title": "Compressing Gated Delta Net (GDN) recurrent state to FP16",
+      "match_keywords": [
+        "gdn_fp16_state",
+        "fp16_recurrent_state_qwen36",
+        "ssm_state_f16"
+      ],
+      "measured_evidence": "Quantizing Qwen3.6 GDN recurrent state to FP16 caused catastrophic logit divergence (KL = 25.95 vs 7.38e-4 for FP24) with negligible bandwidth ROI.",
+      "recommended_alternative": "Keep GDN recurrent state in FP32 (or validated FP24 where bit-exactness is not required)."
+    },
+    {
+      "id": "FALS-R3-LOOPLM-LAST-LOOP-SHARED-KV",
+      "category": "kv_cache",
+      "status": "DISPROVEN",
+      "title": "Forcing last_loop shared KV on LoopLM models trained with per_loop KV (masked by -ub 512)",
+      "match_keywords": [
+        "last_loop_shared_kv",
+        "looplm_share_kv",
+        "perplexity_ub512_looplm"
+      ],
+      "measured_evidence": "Forcing last_loop shared KV on Inkling-2-Mini saved 600-726 MiB VRAM but degraded autoregressive perplexity by +10.63% (3.3591 -> 3.7163, KLD = 0.1378). Single-batch llama-perplexity -ub 512 completely masked the regression; autoregressive -ub 16 exposed it.",
+      "recommended_alternative": "Preserve trained per_loop KV layout and always validate KV/loop changes with autoregressive -ub 16 perplexity + logit parity."
+    },
+    {
+      "id": "FALS-R3-VOCABTRIM-MULTILINGUAL-UMLAUTS",
+      "category": "speculative_decoding",
+      "status": "DISPROVEN",
+      "title": "FR-Spec / VocabTrim static hot-token shortlists (32K-98K) on multilingual vocabularies",
+      "match_keywords": [
+        "vocabtrim",
+        "fr_spec_shortlist",
+        "hot_token_shortlist"
+      ],
+      "measured_evidence": "86.7% of Qwen3.6 German umlauts sit at token IDs 151K-248K (and Gemma-4 drops 71.4% of umlauts at 64K), causing -5.04% to -14.32% German throughput regression under 48K-98K shortlists.",
+      "recommended_alternative": "Use exact full-vocab ColBound pruning (0% quality loss across all languages) instead of lossy vocabulary truncation."
+    },
+    {
+      "id": "FALS-R3-EAGER-PROFILER-FUSION-ILLUSION",
+      "category": "profiling_methodology",
+      "status": "DISPROVEN",
+      "title": "Evaluating small-op kernel fusions using eager ORION_CUDA_PROFILE=1 instead of CUDA Graphs",
+      "match_keywords": [
+        "eager_profile_fusion",
+        "orion_cuda_profile=1_fusion_roi"
+      ],
+      "measured_evidence": "Fusing small L2-resident ops showed -0.95 ms/round under eager profiling but measured NEUTRAL (-0.18%, 1/3) under active CUDA Graphs where launch overhead is ~1 us/node and tensors stay L2-resident (Byte-Reduction > Launch-Fusion Law).",
+      "recommended_alternative": "Always gate fusions under active CUDA Graph replay with in-graph %%globaltimer traces and counterbalanced AB/BA benchmarks."
+    },
+    {
+      "id": "FALS-R3-CUDAEVENT-PER-OP-TB3-TAX",
+      "category": "profiling_methodology",
+      "status": "DISPROVEN",
+      "title": "Per-op cudaEventRecord profiling over Thunderbolt 3 PCIe Gen3 x4",
+      "match_keywords": [
+        "cudaeventrecord_per_op_tb3",
+        "per_op_cuda_event_profile"
+      ],
+      "measured_evidence": "Per-op cudaEventRecord adds +6.73 us inside ee-es (+12.9 us wall) per op over TB3 PCIe Gen3 x4, severely distorting decode step attribution.",
+      "recommended_alternative": "Use in-graph %%globaltimer timestamping calibrated with same-process 3-point OLS stamp-bias subtraction (rooflab step-audit)."
+    },
+    {
+      "id": "FALS-R3-SM61-HALF2-SMEM-F2F-CLIFF",
+      "category": "cuda_kernel",
+      "status": "DISPROVEN",
+      "arch": "sm_61",
+      "title": "half2 shared-memory FlashAttention staging on Pascal sm_61",
+      "match_keywords": [
+        "sm61_half2_smem",
+        "pascal_fattn_half2"
+      ],
+      "measured_evidence": "F2F.F32.F16 runs at 1/4 rate on Pascal sm_61, cutting compute from 588 to 338 GFLOPS and regressing Gemma-4-E2B prefill by -11.76% (1K) to -14.02% (2K).",
+      "recommended_alternative": "Keep FP32 shared-memory tiles on sm_61 and guard half2 SMEM paths to Volta/Turing+ (>= sm_70)."
+    },
+    {
+      "id": "FALS-R3-MULTITHREAD-AVX2-NT-H2D",
+      "category": "host_pcie",
+      "status": "DISPROVEN",
+      "title": "Multi-threaded (2T-6T) AVX2 non-temporal store staging for PCIe H2D transfers",
+      "match_keywords": [
+        "multithread_nt_store_h2d",
+        "avx2_nt_stream_6t"
+      ],
+      "measured_evidence": "2T-6T AVX2 non-temporal stores regressed H2D staging from 10.86 GB/s (1T _mm256_stream_si256, 89% DDR4) down to 10.06-9.10 GB/s via WC buffer contention.",
+      "recommended_alternative": "Use single-threaded 1T _mm256_stream_si256 staging into pinned buffers (10.86 GB/s vs 9.43 GB/s memcpy and 6.93 GB/s cudaHostRegister)."
+    },
+    {
+      "id": "FALS-R3-CUDA-BLOCKING-SYNC-FUTEX",
+      "category": "runtime_sync",
+      "status": "DISPROVEN",
+      "title": "cudaDeviceScheduleBlockingSync on multi-split latency-sensitive GPU decode",
+      "match_keywords": [
+        "cudadevicescheduleblockingsync",
+        "cuda_blocking_sync"
+      ],
+      "measured_evidence": "Enabling blocking sync regressed hybrid decode by +5.0 ms/eval (94.58 vs 89.59 ms) via ~90 us/sync kernel futex wakeup overhead.",
+      "recommended_alternative": "Keep spin/auto sync scheduling for interactive low-latency decode and reduce total host-GPU sync boundaries."
+    },
+    {
+      "id": "FALS-R3-PREDICTIVE-MOE-PREFETCH-LOW-REUSE",
+      "category": "moe_cache",
+      "status": "DISPROVEN",
+      "title": "Predictive PCIe MoE expert prefetch below break-even reuse threshold",
+      "match_keywords": [
+        "predictive_moe_prefetch",
+        "moe_cpu_share_lt_098"
+      ],
+      "measured_evidence": "Uploading a 4.27 MiB expert over PCIe costs ~0.45 ms vs 0.07 ms/hit saved, requiring >= 6.5 hits per upload to break even; aggressive prefetch (cpu_share < 0.98) regressed decode from 84.98 ms to 86.01-88.10 ms.",
+      "recommended_alternative": "Enforce exact R_min^eff break-even hysteresis (rooflab cache-replay) before promoting cold experts over PCIe."
+    },
+    {
+      "id": "FALS-R3-OPD-DRAFTER-DOMAIN-REGRESSION",
+      "category": "speculative_decoding",
+      "status": "DISPROVEN",
+      "title": "Deploying on-policy distilled (OPD) drafters without multi-pillar OOD acceptance gating",
+      "match_keywords": [
+        "opd_drafter_unchecked",
+        "qwen38_opd_dflash2"
+      ],
+      "measured_evidence": "Qwen3.8-27B OPD DFlash2 regressed -2.33% on the 6-pillar live gate (148.9 -> 145.43 t/s, reasoning_math -9.07%, multilingual_eu -5.25%) despite narrow-domain tuning.",
+      "recommended_alternative": "Gate every distilled drafter across all 6 domain pillars (including math and multilingual OOD) and revert if aggregate throughput regresses."
+    },
+    {
+      "id": "FALS-R3-NCU-GRAPH-REPLAY-APPLICATION",
+      "category": "profiling_methodology",
+      "status": "DISPROVEN",
+      "title": "Profiling CUDA Graphs with ncu --graph-profiling graph --replay-mode application",
+      "match_flags": [
+        "--graph-profiling graph --replay-mode application"
+      ],
+      "match_keywords": [
+        "ncu_graph_replay_application",
+        "replay-mode application"
+      ],
+      "measured_evidence": "NVIDIA Nsight Compute aborts immediately with '==ERROR== Graph-based profiling is only supported with kernel replay' on RTX A6000 / GA102.",
+      "recommended_alternative": "Use `ncu --graph-profiling graph --replay-mode kernel --clock-control none --cache-control none` for warm full-graph profiling."
     }
   ]
 }
