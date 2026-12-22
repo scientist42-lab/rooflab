@@ -63,7 +63,7 @@ rooflab doctor
 rooflab doctor --check-flag ORION_SPEC_CONF_DYNK=1 --kv-dtype q4_0 --calibration-ledger cal.jsonl --json --out doctor_report.json
 ```
 
-- `--check-flag FLAG`: Screen a proposed inference CLI flag/env setting against the `13`-entry disproven optimization registry (repeatable).
+- `--check-flag FLAG`: Screen a proposed inference CLI flag/env setting against the `33`-entry disproven optimization registry (repeatable).
 - `--kv-dtype DTYPE`: Screen a proposed KV cache dtype against the falsification registry.
 - `--proposal TEXT`: Screen a free-text optimization hypothesis against the falsification registry.
 - `--calibration-ledger PATH`: Include roofline prediction calibration MAPE health check from a JSONL calibration ledger.
@@ -325,8 +325,8 @@ rooflab discover --recheck-nogos prev_discover.json --baseline-us 3200 --resolve
 
 ---
 
-### `falsifications` -- Machine-Readable Disproven Optimization Guard (`13` Paths)
-Lists and screens proposed CLI flags, KV dtypes, CUDA cache ops, entropy savings, or optimization hypotheses against the empirically disproven optimization registry (`rooflab/known_falsifications.json`, currently **`13` disproven paths** including `ORION_SPEC_CONF_DYNK=1`, uncoalesced `ld.global.cg` on `sm_86 Q4_0 SoA-128`, `ZipServ`/`DFloat11` on 3/4-bit GGUFs, exact Cauchy-Schwarz/SVD `lm_head` pruning, per-CTA `RMSNorm->Q8_1` GEMV prologues, and `IQ3_S SwiGLU` SMEM-LUT staging).
+### `falsifications` -- Machine-Readable Disproven Optimization Guard (`33` Paths)
+Lists and screens proposed CLI flags, KV dtypes, CUDA cache ops, entropy savings, or optimization hypotheses against the empirically disproven optimization registry (`rooflab/known_falsifications.json`, currently **`33` disproven paths** including `ORION_SPEC_CONF_DYNK=1`, uncoalesced `ld.global.cg` on `sm_86 Q4_0 SoA-128`, `ZipServ`/`DFloat11` on 3/4-bit GGUFs, exact Cauchy-Schwarz/SVD `lm_head` pruning, per-CTA `RMSNorm->Q8_1` GEMV prologues, and `IQ3_S SwiGLU` SMEM-LUT staging).
 
 ```bash
 rooflab falsifications list
@@ -408,6 +408,23 @@ Exports tracked diffs and untracked new files grouped by subsystem (`01_cuda_ker
 ```bash
 rooflab export-patches --repo /path/to/llama.cpp --out ./patches --base e300919
 ```
+
+---
+
+### Telemetry, Conservation & Audit Gates (`sensors`, `valleys`, `step-audit`, `hw-model`, `trace-audit`, `audit-fleet`, `parity-gate`, `engine-compare`, `contract-smoke`, `negctl`)
+
+| Command | Purpose | Example |
+|---|---|---|
+| `sensors` | Read-only NVML energy/clock/PCIe + Linux AER/RAPL/`schedstat`/`VmSwap`/`majflt` hardware probe | `rooflab sensors --json` |
+| `valleys` | Time-resolved bandwidth valley, `<1.0%` conservation, and tail-wave utilization audit | `rooflab valleys step_profile.json --strict` |
+| `step-audit` | Live in-graph `%%globaltimer` per-step bandwidth conservation audit & `--diff` fusion/BW cliff detector | `rooflab step-audit trace.json --out-md report.md` |
+| `hw-model` | Inspect, validate, and audit the 6-layer multi-silicon Hardware Information Model (`list`, `show`, `roofs`, `gaps`, `validate`, `export-md`) | `rooflab hw-model validate` |
+| `trace-audit` | Audit profiler JSONL traces against STREAM bandwidth ceilings and `<1.0%` time conservation | `rooflab trace-audit trace.jsonl --stream-gbps 883.4 --strict` |
+| `audit-fleet` | Multi-model fleet release gate checking utilization, residual, KL/top-1 parity, A/B stats, and bus hygiene | `rooflab audit-fleet fleet.json --require-all-gates --strict` |
+| `parity-gate` | 3-stage MoE-aware parity gate (op NMSE, Step-0 KL, near-tie router flip -> Delta PPL) | `rooflab parity-gate --input parity.json --json` |
+| `engine-compare` | Cross-engine benchmark & parity aggregator across `llama.cpp`, `vLLM`, `SGLang`, `Ollama`, and `MLX` JSONs | `rooflab engine-compare --input a.json --input b.json --json` |
+| `contract-smoke` | Fast 5-second OpenAI server contract smoke suite (`ignore_eos`, streaming, stop tokens, logprobs) | `rooflab contract-smoke --url http://127.0.0.1:8080/v1 --json` |
+| `negctl` | Planted-bug negative-control verifier (`run`) and strict `ORION_*`/`ROOFLAB_*` env-flag typo auditor (`audit-env`) | `rooflab negctl audit-env --json` |
 
 ---
 

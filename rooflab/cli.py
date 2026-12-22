@@ -3127,6 +3127,90 @@ def _resolve_prog_name() -> str:
     return "rooflab"
 
 
+_CLI_HELP_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (
+        "Core Commands (Start Here)",
+        (
+            "doctor",
+            "probe",
+            "fit",
+            "cmd",
+            "run",
+            "bench-api",
+            "compare",
+            "live",
+            "report",
+            "card",
+            "autopilot",
+            "ocr-bench",
+        ),
+    ),
+    (
+        "Telemetry, Roofline & Statistical Gates",
+        (
+            "stats",
+            "explain",
+            "xray",
+            "sensors",
+            "valleys",
+            "step-audit",
+            "discover",
+            "falsifications",
+            "calibration",
+            "hw-model",
+            "ledger",
+            "gate",
+            "parity-gate",
+            "engine-compare",
+            "contract-smoke",
+            "audit-fleet",
+            "trace-audit",
+            "negctl",
+        ),
+    ),
+)
+
+
+class _GroupedSubcommandHelpFormatter(argparse.RawDescriptionHelpFormatter):
+    """Render top-level subcommands in readable task groups instead of one flat 50-item wall."""
+
+    def _format_action(self, action: argparse.Action) -> str:
+        if isinstance(action, argparse._SubParsersAction) and getattr(action, "dest", "") == "cmd":
+            choices_map: dict[str, tuple[str, str]] = {}
+            ordered_names: list[str] = []
+            for sub_action in action._get_subactions():
+                dest = str(sub_action.dest)
+                label = str(sub_action.metavar or dest)
+                hlp = self._expand_help(sub_action) if sub_action.help else ""
+                if dest not in choices_map:
+                    ordered_names.append(dest)
+                choices_map[dest] = (label, hlp)
+
+            grouped_seen: set[str] = set()
+            out_lines: list[str] = []
+
+            def _emit_group(title: str, names: list[str]) -> None:
+                if not names:
+                    return
+                out_lines.append(f"\n{title}:")
+                for name in names:
+                    label, hlp = choices_map.get(name, (name, ""))
+                    if len(label) <= 18:
+                        out_lines.append(f"  {label:<19} {hlp}")
+                    else:
+                        out_lines.append(f"  {label}\n{' ' * 22}{hlp}")
+
+            for group_title, group_names in _CLI_HELP_GROUPS:
+                present = [n for n in group_names if n in choices_map]
+                grouped_seen.update(present)
+                _emit_group(group_title, present)
+
+            remaining = [n for n in ordered_names if n not in grouped_seen]
+            _emit_group("Kernel Dev & Research Primitives", remaining)
+            return "\n".join(out_lines) + "\n"
+        return super()._format_action(action)
+
+
 def build_parser() -> argparse.ArgumentParser:
     from .doe_tuner import PRESET_FACTOR_SPACES
     from .roofline_probe import BUILTIN_PROFILES
@@ -3137,10 +3221,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = argparse.ArgumentParser(
         prog=_resolve_prog_name(),
-        description="Portable Multi-Hardware Roofline & GGUF WSP Lab",
+        description=(
+            "Hardware-roofline, telemetry, spill-audit, and statistical A/B benchmarking CLI "
+            "for GPU and CPU workloads (run 'rooflab <command> --help' for command options)."
+        ),
+        formatter_class=_GroupedSubcommandHelpFormatter,
     )
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
-    sub = p.add_subparsers(dest="cmd", required=True)
+    sub = p.add_subparsers(dest="cmd", required=True, metavar="<command>")
 
     pi = sub.add_parser("inspect", help="Read-only GGUF Weight-Space forensic inspection")
     pi.add_argument("model", help="Path to .gguf model")

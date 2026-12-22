@@ -154,7 +154,7 @@ Across 4 NVIDIA GPUs (plain `Gemma-4-26B` `UD-Q4_K_XL`): RTX 5090 `269 -> 454 to
 - [docs/DRAFTERS.md](docs/DRAFTERS.md) - Lossless speculative drafters on Hugging Face and training scripts
 - [patches/MANIFEST.md](patches/MANIFEST.md) - All 43 standalone `llama.cpp` patches with SHA-256 digests and kill-switches
 - [docs/INDEX.md](docs/INDEX.md) - Complete documentation map, ADRs (`docs/decisions/`), and Python API ([docs/PYTHON_API.md](docs/PYTHON_API.md))
-- [CHANGELOG.md](CHANGELOG.md) - Release history (`v0.1.0` to `v0.6.2`)
+- [CHANGELOG.md](CHANGELOG.md) - Release history (`v0.1.0` to `v0.6.3`)
 
 ---
 
