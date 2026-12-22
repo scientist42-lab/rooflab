@@ -12,6 +12,8 @@
 
 The core tooling (`doctor`, `probe`, `cuda-bench layer-probe`, `sass-audit`, `stats ab`, `ledger`) works for any GPU or CPU performance workload (inference, training, diffusion, or custom kernels) to measure where time and energy actually go instead of guessing from spec sheets. It runs across NVIDIA CUDA, AMD ROCm / Vulkan (including Strix Halo UMA), Apple Silicon (Metal / MLX), and x86/ARM CPUs, stays strictly measurement-driven, and keeps failed ideas documented next to the wins.
 
+> **Work in progress & collaborators welcome:** `rooflab` is under active development, and I rely on help, ideas, corrections, feedback, and real-world hardware measurements or tests from others. Collaborators and PRs are very welcome, whether you want to run a probe on your own GPU/CPU, add a hardware profile, challenge a roofline, fix a bug, or work on kernels and benchmarks. Open an [issue](https://github.com/scientist42-lab/rooflab/issues), start a [discussion](https://github.com/scientist42-lab/rooflab/discussions), or check [CONTRIBUTING.md](CONTRIBUTING.md).
+
 ![RTX 3090 Stock llama.cpp vs rooflab + Measured Physical Decode Limits](https://raw.githubusercontent.com/scientist42-lab/rooflab/main/assets/figures/01_rtx3090_speedups_v063.png)
 
 ---
@@ -168,7 +170,7 @@ python3 -B scripts/privacy_audit.py .
 
 ## Feedback, Contributing & License
 
-- **Feedback & Feature Requests:** Feedback, corrections, real hardware measurements, and improvement ideas are always welcome. Feel free to open an [issue](https://github.com/scientist42-lab/rooflab/issues) or reach out via [@scientist42lab](https://x.com/scientist42lab) if a roofline looks off or you want support for another GPU, engine, or workload.
+- **Feedback & Feature Requests:** Feedback, corrections, real hardware measurements, and improvement ideas are always welcome. Feel free to open an [issue](https://github.com/scientist42-lab/rooflab/issues), start a [discussion](https://github.com/scientist42-lab/rooflab/discussions), or reach out via [@scientist42lab](https://x.com/scientist42lab) if a roofline looks off or you want support for another GPU, engine, or workload.
 - **Contributing & Security:** See [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), or open a [Bug Report](.github/ISSUE_TEMPLATE/bug_report.yml) / [Hardware Profile Request](.github/ISSUE_TEMPLATE/hardware_profile.yml).
 - **License:** MIT License. See [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 - **Support Open Compute:** [ko-fi.com/scientist42](https://ko-fi.com/scientist42).
