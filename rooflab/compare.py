@@ -777,7 +777,12 @@ def _compare_api_outputs(
 
     common_keys = sorted(
         set(map_a.keys()) & set(map_b.keys()),
-        key=lambda k: (int(map_a[k].get("concurrency") or 0), int(map_a[k].get("request_idx") or 0), k),
+        key=lambda k: (
+            int(map_a[k].get("concurrency") or 0),
+            int(map_a[k].get("pass_idx") or 0),
+            int(map_a[k].get("request_idx") or 0),
+            k,
+        ),
     )
     if not common_keys:
         return None

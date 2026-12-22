@@ -18,6 +18,7 @@ Renders a crisp pure-ASCII Glass-Box table (<= 78 cols) and strict JSON
 
 from __future__ import annotations
 
+from collections import Counter
 import concurrent.futures
 import hashlib
 import http.client
@@ -25,6 +26,7 @@ import ipaddress
 import json
 import math
 import os
+import queue
 import re
 import socket
 import statistics
@@ -44,6 +46,7 @@ _MAX_ERR_READ_BYTES = 4096
 _MAX_SSE_BYTES = 16 * 1024 * 1024
 _MAX_SSE_LINE_BYTES = 65536
 _MAX_CONCURRENCY = 256
+_MAX_CONCURRENCY_STEPS = 64
 _MAX_ROUNDS = 100
 _MAX_WARMUP = 32
 _MAX_TOKENS_CAP = 16384
@@ -86,6 +89,7 @@ class StreamSample:
     step_cycle_ms_samples: list[float] = field(default_factory=list)
     speculative_burst_detected: bool = False
     server_predicted_ms_per_tok: float | None = None
+    passes: int = 1
     server_prompt_ms_per_tok: float | None = None
     prompt_sha256: str = ""
     output_sha256: str = ""
@@ -114,6 +118,7 @@ class ConcurrencyLevelSummary:
     step_cycle_p95_ms: float = 0.0
     speculative_burst_detected: bool = False
     server_predicted_ms_per_tok: float | None = None
+    passes: int = 1
 
 
 def coalesce_step_cycles_ms(itl_ms: Sequence[float], burst_threshold_ms: float = _BURST_DELTA_MS) -> list[float]:
@@ -1073,6 +1078,7 @@ def run_api_bench(
     cache_mode: str = "cold",
     cold_salt: str | None = None,
     record_outputs: bool = False,
+    prompt_queue: bool = False,
 ) -> dict[str, Any]:
     """Run an OpenAI-compatible SSE concurrency sweep with live memory polling and Roofline verdict."""
     scheme, host, port, _base_path = _parse_endpoint(url)
@@ -1106,10 +1112,14 @@ def run_api_bench(
     if not math.isfinite(timeout_f) or timeout_f <= 0.0:
         raise ValueError(f"timeout must be a positive finite float, got {timeout!r}")
 
-    conc_vals = [_bound_int("concurrency", c, 1, _MAX_CONCURRENCY) for c in concurrency]
-    if not conc_vals:
+    conc_schedule = [_bound_int("concurrency", c, 1, _MAX_CONCURRENCY) for c in concurrency]
+    if not conc_schedule:
         raise ValueError("concurrency must contain at least one level in [1, 256]")
-    levels_clean = sorted(set(conc_vals))
+    if len(conc_schedule) > _MAX_CONCURRENCY_STEPS:
+        raise ValueError(
+            f"concurrency schedule length {len(conc_schedule)} exceeds cap {_MAX_CONCURRENCY_STEPS}"
+        )
+    conc_totals = Counter(conc_schedule)
 
     norm_url = url.strip().rstrip("/")
     shared_client = _KeepAliveClient(scheme, host, port, timeout_f)
@@ -1137,7 +1147,12 @@ def run_api_bench(
     sampler.start()
 
     level_summaries: list[ConcurrencyLevelSummary] = []
+    sweep_passes: list[dict[str, Any]] = []
     output_records: list[dict[str, Any]] = []
+    pooled_samples: dict[int, list[StreamSample]] = {}
+    pooled_wall_s: dict[int, float] = {}
+    pooled_round_ttfts: dict[int, list[list[float]]] = {}
+    conc_seen: Counter[int] = Counter()
     prefix_cache_contaminated = False
     diagnostics: list[str] = []
     try:
@@ -1158,64 +1173,134 @@ def run_api_bench(
                 record_outputs=False,
             )
 
-        c1_agg_tps: float | None = None
-        for conc in levels_clean:
-            samples_for_c: list[StreamSample] = []
-            round_ttfts: list[list[float]] = []
+        for step_idx, conc in enumerate(conc_schedule):
+            pass_idx = conc_seen[conc]
+            conc_seen[conc] += 1
+            repeated_conc = conc_totals[conc] > 1
+
+            samples_for_pass: list[StreamSample] = []
+            pass_round_ttfts: list[list[float]] = []
+            max_workers = max(1, min(conc, len(prompt_list))) if prompt_queue else conc
             slot_clients = [shared_client] + [
-                _KeepAliveClient(scheme, host, port, timeout_f) for _ in range(max(0, conc - 1))
+                _KeepAliveClient(scheme, host, port, timeout_f) for _ in range(max(0, max_workers - 1))
             ]
-            t_level_start = time.perf_counter()
+            t_pass_start = time.perf_counter()
             try:
                 for r_idx in range(rounds_i):
-                    barrier = threading.Barrier(conc)
+                    if prompt_queue:
+                        client_pool: queue.SimpleQueue[_KeepAliveClient] = queue.SimpleQueue()
+                        for cl in slot_clients:
+                            client_pool.put(cl)
 
-                    def _worker(slot: int, rnd: int = r_idx) -> StreamSample:
-                        try:
-                            barrier.wait(timeout=10.0)
-                        except threading.BrokenBarrierError:
-                            pass
-                        req_id = rnd * conc + slot
-                        return _run_one_sse_request(
-                            url=norm_url,
-                            model=resolved_model,
-                            prompt=_format_prompt(
-                                prompt_list[req_id % len(prompt_list)],
-                                f"c{conc}-r{rnd}-i{req_id}",
-                            ),
-                            concurrency=conc,
-                            request_idx=req_id,
-                            max_tokens=max_tokens_i,
-                            temperature=temperature,
-                            seed=seed + req_id,
-                            timeout=timeout_f,
-                            api_key=api_key,
-                            allow_insecure_http=allow_insecure_http,
-                            client=slot_clients[slot],
-                            record_outputs=record_outputs,
-                        )
+                        def _queue_worker(p_idx: int, rnd: int = r_idx) -> StreamSample:
+                            req_id = rnd * len(prompt_list) + p_idx
+                            tag = (
+                                f"c{conc}-p{pass_idx}-r{rnd}-i{req_id}"
+                                if repeated_conc
+                                else f"c{conc}-r{rnd}-i{req_id}"
+                            )
+                            cl = client_pool.get()
+                            try:
+                                return _run_one_sse_request(
+                                    url=norm_url,
+                                    model=resolved_model,
+                                    prompt=_format_prompt(prompt_list[p_idx], tag),
+                                    concurrency=conc,
+                                    request_idx=req_id,
+                                    max_tokens=max_tokens_i,
+                                    temperature=temperature,
+                                    seed=seed + req_id,
+                                    timeout=timeout_f,
+                                    api_key=api_key,
+                                    allow_insecure_http=allow_insecure_http,
+                                    client=cl,
+                                    record_outputs=record_outputs,
+                                )
+                            finally:
+                                client_pool.put(cl)
 
-                    with concurrent.futures.ThreadPoolExecutor(max_workers=conc) as pool:
-                        futs = [pool.submit(_worker, s) for s in range(conc)]
-                        round_samples = [fut.result() for fut in futs]
-                    samples_for_c.extend(round_samples)
-                    round_ttfts.append([s.ttft_ms for s in round_samples if s.ok])
+                        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+                            futs = [pool.submit(_queue_worker, p_i) for p_i in range(len(prompt_list))]
+                            round_samples = [fut.result() for fut in futs]
+                    else:
+                        barrier = threading.Barrier(conc)
+
+                        def _worker(slot: int, rnd: int = r_idx) -> StreamSample:
+                            try:
+                                barrier.wait(timeout=10.0)
+                            except threading.BrokenBarrierError:
+                                pass
+                            req_id = rnd * conc + slot
+                            tag = (
+                                f"c{conc}-p{pass_idx}-r{rnd}-i{req_id}"
+                                if repeated_conc
+                                else f"c{conc}-r{rnd}-i{req_id}"
+                            )
+                            return _run_one_sse_request(
+                                url=norm_url,
+                                model=resolved_model,
+                                prompt=_format_prompt(
+                                    prompt_list[req_id % len(prompt_list)],
+                                    tag,
+                                ),
+                                concurrency=conc,
+                                request_idx=req_id,
+                                max_tokens=max_tokens_i,
+                                temperature=temperature,
+                                seed=seed + req_id,
+                                timeout=timeout_f,
+                                api_key=api_key,
+                                allow_insecure_http=allow_insecure_http,
+                                client=slot_clients[slot],
+                                record_outputs=record_outputs,
+                            )
+
+                        with concurrent.futures.ThreadPoolExecutor(max_workers=conc) as pool:
+                            futs = [pool.submit(_worker, s) for s in range(conc)]
+                            round_samples = [fut.result() for fut in futs]
+
+                    samples_for_pass.extend(round_samples)
+                    pass_round_ttfts.append([s.ttft_ms for s in round_samples if s.ok])
             finally:
                 for extra_client in slot_clients[1:]:
                     extra_client.close()
-            level_wall_s = max(time.perf_counter() - t_level_start, 1e-9)
+            pass_wall_s = max(time.perf_counter() - t_pass_start, 1e-9)
 
-            if cache_mode_norm in ("cold", "cold-frozen") and rounds_i >= 2:
-                per_round_p50 = [_percentile(vals, 50.0) for vals in round_ttfts if vals]
-                if len(per_round_p50) >= 2 and per_round_p50[0] >= 20.0:
-                    r1_p50 = per_round_p50[0]
-                    if any(rk < 0.60 * r1_p50 for rk in per_round_p50[1:]):
-                        prefix_cache_contaminated = True
+            pooled_samples.setdefault(conc, []).extend(samples_for_pass)
+            pooled_wall_s[conc] = pooled_wall_s.get(conc, 0.0) + pass_wall_s
+            pooled_round_ttfts.setdefault(conc, []).extend(pass_round_ttfts)
 
-            for s in sorted(samples_for_c, key=lambda x: x.request_idx):
+            ok_pass = [s for s in samples_for_pass if s.ok]
+            pass_toks = sum(s.output_tokens for s in ok_pass)
+            pass_ttfts = [s.ttft_ms for s in ok_pass]
+            pass_stream_tps = [s.decode_tps for s in ok_pass]
+            sweep_passes.append(
+                {
+                    "step_idx": int(step_idx),
+                    "concurrency": int(conc),
+                    "pass_idx": int(pass_idx),
+                    "requests_total": len(samples_for_pass),
+                    "requests_ok": len(ok_pass),
+                    "requests_failed": len(samples_for_pass) - len(ok_pass),
+                    "level_wall_s": round(pass_wall_s, 4),
+                    "total_output_tokens": int(pass_toks),
+                    "ttft_p50_ms": round(_percentile(pass_ttfts, 50.0), 2),
+                    "aggregate_tps": round(float(pass_toks) / pass_wall_s, 2) if ok_pass else 0.0,
+                    "per_stream_decode_tps": round(statistics.mean(pass_stream_tps), 2) if pass_stream_tps else 0.0,
+                }
+            )
+
+            for s in sorted(samples_for_pass, key=lambda x: x.request_idx):
+                rec_key = (
+                    f"c{s.concurrency}-p{pass_idx}-i{s.request_idx}"
+                    if repeated_conc
+                    else f"c{s.concurrency}-i{s.request_idx}"
+                )
                 rec: dict[str, Any] = {
-                    "key": f"c{s.concurrency}-i{s.request_idx}",
+                    "key": rec_key,
                     "concurrency": int(s.concurrency),
+                    "pass_idx": int(pass_idx),
+                    "sweep_step": int(step_idx),
                     "request_idx": int(s.request_idx),
                     "ok": bool(s.ok),
                     "output_tokens": int(s.output_tokens),
@@ -1225,6 +1310,19 @@ def run_api_bench(
                 if record_outputs:
                     rec["output_text"] = s.output_text
                 output_records.append(rec)
+
+        c1_agg_tps: float | None = None
+        for conc in sorted(pooled_samples.keys()):
+            samples_for_c = pooled_samples[conc]
+            level_wall_s = max(pooled_wall_s[conc], 1e-9)
+            round_ttfts = pooled_round_ttfts.get(conc) or []
+
+            if cache_mode_norm in ("cold", "cold-frozen") and len(round_ttfts) >= 2:
+                per_round_p50 = [_percentile(vals, 50.0) for vals in round_ttfts if vals]
+                if len(per_round_p50) >= 2 and per_round_p50[0] >= 20.0:
+                    r1_p50 = per_round_p50[0]
+                    if any(rk < 0.60 * r1_p50 for rk in per_round_p50[1:]):
+                        prefix_cache_contaminated = True
 
             ok_samples = [s for s in samples_for_c if s.ok]
             ttfts = [s.ttft_ms for s in ok_samples]
@@ -1271,6 +1369,7 @@ def run_api_bench(
                     step_cycle_p95_ms=round(_percentile(all_step_cycles, 95.0), 2),
                     speculative_burst_detected=spec_burst_lvl,
                     server_predicted_ms_per_tok=srv_pred_mean,
+                    passes=int(conc_totals[conc]),
                 )
             )
     finally:
@@ -1307,6 +1406,8 @@ def run_api_bench(
         "cold_salt_source": cold_salt_source,
         "prompt_count": len(prompt_list),
         "prompts_sha256": prompts_sha256,
+        "prompt_queue": bool(prompt_queue),
+        "concurrency_schedule": conc_schedule,
         "temperature": float(temperature),
         "seed": int(seed),
         "record_outputs": bool(record_outputs),
@@ -1320,6 +1421,7 @@ def run_api_bench(
         "memory": mem_stats,
         "roofline_verdict": verdict,
         "levels": [asdict(lv) for lv in level_summaries],
+        "sweep_passes": sweep_passes,
         "output_records": output_records,
     }
 
@@ -1351,14 +1453,24 @@ def render_api_bench_table(report: dict[str, Any], *, max_width: int = 78) -> st
         cache_lbl = cache_mode_s
     diags = list(report.get("diagnostics") or [])
 
+    sched = report.get("concurrency_schedule")
+    lv_list = report.get("levels") or []
+    q_tag = ", queue=all" if report.get("prompt_queue") else ""
     lines: list[str] = [
         bar,
         _box_row(f"ROOFLAB API BENCH | {report.get('model', 'unknown')}"),
-        _box_row(f"Endpoint: {report.get('url', '')} (tok={report.get('max_tokens', 0)}, cache={cache_lbl})"),
-        bar,
-        _box_row(f"{'Conc':>4} {'OK':>5} {'TTFT p50/95ms':>14} {'ITL p50/95ms':>13} {'Stream':>8} {'Agg t/s':>8} {'Scale':>6}"),
-        bar,
+        _box_row(f"Endpoint: {report.get('url', '')} (tok={report.get('max_tokens', 0)}, cache={cache_lbl}{q_tag})"),
     ]
+    if isinstance(sched, list) and len(sched) > len(lv_list):
+        sched_s = ",".join(str(x) for x in sched)
+        lines.append(_box_row(f"Schedule: {sched_s} (pooled per C)"))
+    lines.extend(
+        [
+            bar,
+            _box_row(f"{'Conc':>4} {'OK':>5} {'TTFT p50/95ms':>14} {'ITL p50/95ms':>13} {'Stream':>8} {'Agg t/s':>8} {'Scale':>6}"),
+            bar,
+        ]
+    )
     for lv in report.get("levels") or []:
         ok_s = f"{lv['requests_ok']}/{lv['requests_total']}"
         ttft_s = f"{float(lv['ttft_p50_ms']):.0f}/{float(lv['ttft_p95_ms']):.0f}"

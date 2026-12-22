@@ -359,6 +359,121 @@ class TestBenchApiParityAndColdSalt(unittest.TestCase):
         self.assertTrue(lv0["speculative_burst_detected"])
         self.assertGreaterEqual(lv0["step_cycle_p50_ms"], 15.0)
 
+    def test_prompt_queue_and_mirrored_concurrency_sweep_and_compare_parity(self) -> None:
+        # 5 frozen prompts run in mirrored sweep 1,2,2,1 (rounds=1 -> 10 requests per C across 2 passes)
+        frozen_5 = [f"Prompt #{i}" for i in range(5)]
+        execution_log: list[str] = []
+
+        def _resp_a(_i: int, pr: str, _p: dict[str, Any]) -> list[str]:
+            execution_log.append(pr)
+            return ["ans ", pr]
+
+        p4_lock = threading.Lock()
+        p4_seen = {"count": 0}
+
+        def _resp_b(_req_num: int, pr: str, _p: dict[str, Any]) -> list[str]:
+            # Passes run sequentially (C=1 p0, C=2 p0, C=2 p1, C=1 p1), so Prompt #4's 3rd arrival is always C=2 pass 1.
+            if pr == "Prompt #4":
+                with p4_lock:
+                    p4_seen["count"] += 1
+                    c = p4_seen["count"]
+                if c == 3:
+                    return ["ans ", "DIFF"]
+            return ["ans ", pr]
+
+        srv_a, url_a, _ = _start_mock_openai_server(response_fn=_resp_a)
+        srv_b, url_b, _ = _start_mock_openai_server(response_fn=_resp_b)
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                pfile = Path(td) / "five.json"
+                pfile.write_text(json.dumps(frozen_5), encoding="utf-8")
+                out_a = Path(td) / "arm_a.json"
+                out_b = Path(td) / "arm_b.json"
+
+                for url, out_p in ((url_a, out_a), (url_b, out_b)):
+                    buf = io.StringIO()
+                    with contextlib.redirect_stdout(buf):
+                        rc = cli.main(
+                            [
+                                "bench-api",
+                                "--url", url,
+                                "--prompts-file", str(pfile),
+                                "--prompt-queue",
+                                "--concurrency", "1,2,2,1",
+                                "--rounds", "1",
+                                "--warmup", "0",
+                                "--max-tokens", "16",
+                                "--cache-mode", "cold-frozen",
+                                "--record-outputs",
+                                "--no-mem-poll",
+                                "--out", str(out_p),
+                            ]
+                        )
+                    self.assertEqual(rc, 0)
+
+                rep_a = json.loads(out_a.read_text(encoding="utf-8"))
+                rep_b = json.loads(out_b.read_text(encoding="utf-8"))
+
+                # Exact schedule preserved (not deduplicated)
+                self.assertEqual(rep_a["concurrency_schedule"], [1, 2, 2, 1])
+                self.assertTrue(rep_a["prompt_queue"])
+                self.assertEqual(
+                    [(p["step_idx"], p["concurrency"], p["pass_idx"], p["requests_total"]) for p in rep_a["sweep_passes"]],
+                    [(0, 1, 0, 5), (1, 2, 0, 5), (2, 2, 1, 5), (3, 1, 1, 5)],
+                )
+
+                # Pooled levels: 10 requests per C (5 prompts x 2 mirrored passes)
+                self.assertEqual([lv["concurrency"] for lv in rep_a["levels"]], [1, 2])
+                self.assertEqual([lv["requests_total"] for lv in rep_a["levels"]], [10, 10])
+                self.assertEqual([lv["passes"] for lv in rep_a["levels"]], [2, 2])
+
+                # ASCII table stays <= 78 cols and shows queue=all + Schedule
+                tbl = render_api_bench_table(rep_a)
+                self.assertIn("queue=all", tbl)
+                self.assertIn("Schedule: 1,2,2,1", tbl)
+                for line in tbl.splitlines():
+                    self.assertLessEqual(len(line), 78)
+
+                # Compare matches all 20 requests (10 at C=1, 10 at C=2) and catches the 1 divergence at C=2
+                cmp_rep = compare_runs(rep_a, rep_b, label_a="Stock", label_b="AX")
+                op = cmp_rep["output_parity"]
+                self.assertEqual(op["status"], "DIVERGED")
+                self.assertEqual(op["compared_requests"], 20)
+                self.assertEqual(op["prompts_identical"], 20)
+                self.assertEqual(op["exact_matches"], 19)
+                self.assertEqual(op["by_concurrency"]["1"]["matched"], 10)
+                self.assertEqual(op["by_concurrency"]["1"]["total"], 10)
+                self.assertEqual(op["by_concurrency"]["2"]["matched"], 9)
+                self.assertEqual(op["by_concurrency"]["2"]["total"], 10)
+
+            # Mirrored return-pass TTFT collapse in cold-frozen (rounds=1!) MUST trigger PREFIX_CACHE_CONTAMINATED
+            srv_c, url_c, _ = _start_mock_openai_server(
+                response_fn=lambda _i, _pr, _p: ["a ", "b"],
+                ttft_fn=lambda req_num, _pr: 0.08 if req_num == 0 else 0.002,
+            )
+            try:
+                rep_c = run_api_bench(
+                    url_c,
+                    prompts=("Single prompt",),
+                    concurrency=(1, 1),
+                    rounds=1,
+                    warmup=0,
+                    max_tokens=8,
+                    cache_mode="cold-frozen",
+                    prompt_queue=True,
+                    poll_memory=False,
+                )
+            finally:
+                srv_c.shutdown()
+                srv_c.server_close()
+            self.assertTrue(rep_c["prefix_cache_contaminated"])
+            self.assertIn("PREFIX_CACHE_CONTAMINATED", rep_c["diagnostics"])
+        finally:
+            srv_a.shutdown()
+            srv_a.server_close()
+            srv_b.shutdown()
+            srv_b.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

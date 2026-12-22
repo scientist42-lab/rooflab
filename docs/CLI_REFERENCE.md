@@ -132,15 +132,16 @@ Sweeps concurrency levels against any OpenAI-compatible HTTP endpoint (`llama-se
 
 ```bash
 rooflab bench-api --url http://127.0.0.1:8081/v1 --concurrency 1,2,4 --max-tokens 128 --cache-mode cold --out api_run.json
-rooflab bench-api --url http://127.0.0.1:30000/v1 --prompts-file prompts.jsonl --concurrency 1,2,4,8 --rounds 2 --cache-mode cold-frozen --record-outputs --out sglang_arm.json
+rooflab bench-api --url http://127.0.0.1:30000/v1 --prompts-file prompts.jsonl --prompt-queue --concurrency 1,2,4,8,8,4,2,1 --rounds 1 --cache-mode cold-frozen --record-outputs --out sglang_arm.json
 ```
 
 - `--url URL`: OpenAI-compatible base URL (default: `http://127.0.0.1:8081/v1`).
 - `--model ID`: Optional model ID override (auto-detected via `GET /models` if omitted).
-- `--concurrency LIST`: Comma-separated concurrency levels (default: `1,2,4`).
+- `--concurrency LIST`: Comma-separated concurrency schedule executed in exact order (supports mirrored sweeps like `1,2,4,8,8,4,2,1`, pooling repeated passes per `C` in `levels` while keeping every ordered pass in `sweep_passes`; default: `1,2,4`).
 - `--max-tokens N`: Output tokens per request (default: `128`).
-- `--rounds N`, `--warmup N`: Timed rounds per level and pre-sweep warmup count (default: `1`).
+- `--rounds N`, `--warmup N`: Timed rounds per concurrency step and pre-sweep warmup count (default: `1`).
 - `--prompts-file PATH`: Load frozen benchmark prompts from `.json` (list or `{"prompts": [...]}`), `.jsonl`, or `.txt` (one prompt per line).
+- `--prompt-queue`: Run the entire prompt list per pass under client concurrency cap `C` (instead of `rounds * C` requests) so every concurrency level evaluates the exact same prompt set.
 - `--temperature F`, `--seed N`: Sampling temperature (default: `0.0`) and base request seed (default: `42`).
 - `--cache-mode {cold,cold-frozen,warm}`: `cold` prepends a per-run salt (random unless `--cold-salt` is set) and runs the `PREFIX_CACHE_CONTAMINATED` TTFT collapse guard; `cold-frozen` sends unmodified frozen prompts (for servers with prefix/radix caching disabled, e.g. SGLang `--disable-radix-cache`) while keeping `PREFIX_CACHE_CONTAMINATED` active; `warm` reuses exact prompts intentionally (default: `cold`).
 - `--cold-salt TEXT`: Explicit deterministic salt (`1..64` chars `[A-Za-z0-9._:-]`) for `--cache-mode cold` so two A/B lanes receive bit-identical salted prompts while still busting active prefix/radix caches.

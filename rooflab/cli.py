@@ -2096,6 +2096,7 @@ def cmd_bench_api(args: argparse.Namespace) -> int:
             cache_mode=str(getattr(args, "cache_mode", "cold")),
             cold_salt=getattr(args, "cold_salt", None),
             record_outputs=bool(getattr(args, "record_outputs", False)),
+            prompt_queue=bool(getattr(args, "prompt_queue", False)),
         )
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
@@ -3983,11 +3984,20 @@ def build_parser() -> argparse.ArgumentParser:
     )
     pba.add_argument("--url", default="http://127.0.0.1:8081/v1", help="OpenAI-compatible base URL")
     pba.add_argument("--model", help="Optional model ID override (auto-detected via GET /models if omitted)")
-    pba.add_argument("--concurrency", default="1,2,4", help="Comma-separated concurrency levels (default: 1,2,4)")
+    pba.add_argument(
+        "--concurrency",
+        default="1,2,4",
+        help="Comma-separated concurrency schedule in exact execution order, e.g. 1,2,4 or mirrored 1,2,4,8,8,4,2,1 (default: 1,2,4)",
+    )
     pba.add_argument("--max-tokens", type=int, default=128, help="Max output tokens per request (default: 128)")
     pba.add_argument("--rounds", type=int, default=1, help="Timed rounds per concurrency level (default: 1)")
     pba.add_argument("--warmup", type=int, default=1, help="Warmup requests before sweep (default: 1)")
     pba.add_argument("--prompts-file", help="Frozen prompts file (.json, .jsonl, or .txt, one prompt per line)")
+    pba.add_argument(
+        "--prompt-queue",
+        action="store_true",
+        help="Run the full prompt list per pass under concurrency limit C (instead of rounds * C requests)",
+    )
     pba.add_argument("--temperature", type=float, default=0.0, help="Sampling temperature (default: 0.0)")
     pba.add_argument("--seed", type=int, default=42, help="Base request seed (default: 42)")
     pba.add_argument(
