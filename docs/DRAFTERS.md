@@ -57,38 +57,48 @@ rooflab live --web --url http://127.0.0.1:8000
 
 *(Earlier v1 ground-truth baseline checkpoint: [`Scientist42/chandra-ocr-2-mmflash-dpace`](https://huggingface.co/Scientist42/chandra-ocr-2-mmflash-dpace), `model.safetensors` `sha256: 7397f7f8f497912e9ea8aaefbd99958097e853ad51c1c72f49aeb9a079440953`, ground-truth OOD `1.6090 -> 5.0041`.)*
 
-## 2. Chandra-OCR-2 Drop-In Stock-MTP v2 (`vLLM`, `SGLang`, `llama.cpp`, `0 B` Extra VRAM)
+## 2. Chandra-OCR-2 Drop-In Native-MTP D-PACE v3 (`vLLM`, `SGLang`, `llama.cpp`, `0 B` Extra VRAM)
 
-- **Hugging Face Repo:** [`Scientist42/chandra-ocr-2-mtp-dpace-v2`](https://huggingface.co/Scientist42/chandra-ocr-2-mtp-dpace-v2)
+- **Hugging Face Repo:** [`Scientist42/chandra-ocr-2-mtp-dpace-v3`](https://huggingface.co/Scientist42/chandra-ocr-2-mtp-dpace-v3) *(earlier v2 baseline preserved at [`Scientist42/chandra-ocr-2-mtp-dpace-v2`](https://huggingface.co/Scientist42/chandra-ocr-2-mtp-dpace-v2))*
 - **Frozen Teacher:** [`datalab-to/chandra-ocr-2`](https://huggingface.co/datalab-to/chandra-ocr-2) (`BF16`, untouched; `0.00%` target drift)
-- **Architecture:** Zero-Init Residual LoRA (`r=16`, `B=0`) merged back in IEEE FP32 (`max_abs_diff = 1.526e-05 << 1e-4`) into the exact `15` canonical stock `mtp.*` tensors (`241,200,904` bytes, **`0 B` extra VRAM** vs. stock `chandra-ocr-2`)
-- **Objective:** Visual-Dependence Token Weighting (`KL(p_vis || p_blind)`, `beta=2.0`) + EAGLE-3 step-weighted `K=1..5` rollout (`85%` gradient on `K=2..5`) + Hidden-State Feature-Alignment Loss (`SmoothL1 + Cosine`) + Step-0 Stock KL Anchor (`lr=3e-5`, `5` epochs)
-- **Training Data:** Public OCR datasets only (`fhswf/german_handwriting`, `naver-clova-ix/cord-v2`, `HuggingFaceM4/DocumentVQA`, `lukbl/LaTeX-OCR-dataset`, plus synthetic OCR templates; `OmniDocBench` / `olmOCR-bench` strictly excluded).
-- **Weights SHA-256 (`model-mtp-dpace-v2.safetensors`, `241,200,904` bytes):**
-  `46a7234c6eb14887ceed3c9b2fd11ce5d6ff98a09c47cf498fc64dab365df76d`
+- **Architecture:** Zero-Init Residual LoRA (`r=32`, `alpha=32`, `B=0`) merged back in IEEE FP32 (`allow_tf32=False`, `max_abs_diff = 1.717e-05 << 1e-4`) into the exact `15` canonical stock `mtp.*` tensors (`241,200,904` bytes, **`0 B` extra VRAM** vs. stock `chandra-ocr-2`)
+- **Objective:** On-policy `K=5` D-PACE self-distillation (`rho=0.5`, `topk=64`) + scheduled sampling (`p_ss = 0.30 -> 0.80`) + MMFlash visual-dependence KL weighting (`beta=2.0`, `cap=4.0`) + hidden-state alignment (`lambda_feat=0.5`) + Step-0 stock KL anchor (`0.05`) (`kits/training/train_chandra2_mtp_dpace_v3.py`)
+- **Training Data:** `1,200/1,200` (`100.0%`) real public OCR images (`0` synthetic fallback: `fhswf/german_handwriting`, `lukbl/LaTeX-OCR-dataset`, `HuggingFaceM4/DocumentVQA`, `naver-clova-ix/cord-v2`, `naver-clova-ix/synthdog-en`, `HuggingFaceM4/the_cauldron`; `OmniDocBench` / `olmOCR-bench` strictly excluded).
+- **Weights SHA-256 (`model-mtp-dpace-v3.safetensors`, `241,200,904` bytes):**
+  `d024fa0f23132afe4fda4d278868d66f606c7bb0b6f73b46393921a00a59a6e2`
 
-### Held-Out 5-Domain Unseen OOD Acceptance Length (`E[tau]` at `K=4`)
+### Held-Out 5-Domain On-Policy OOD Acceptance Length (`E[tau]` at `K=4` & `K=5`)
 
-All 5 unseen OCR domains improved monotonically across 5 epochs (`+0.0123 -> +0.0528 -> +0.0775 -> +0.0918 -> +0.0965`) with zero regressions:
+Nearly **`10x`** the acceptance gain of `v2` (`+0.9499` vs. `+0.0965` at `K=4`), winning all `5/5` unseen OCR domains with zero regressions:
 
-| Unseen OCR Domain | Stock `chandra-ocr-2` (`K=4`) | Tuned `MTP v2` (`K=4`) | Delta | Gate |
-| :--- | ---: | ---: | ---: | :--- |
-| `handwriting_forms` | `2.7761` | **`2.9158`** | `+0.1397` | `PASS` |
-| `en_papers` | `2.8690` | **`2.9993`** | `+0.1303` | `PASS` |
-| `de_docs` | `2.7126` | **`2.8021`** | `+0.0895` | `PASS` |
-| `math_latex` | `2.9853` | **`3.0695`** | `+0.0842` | `PASS` |
-| `tables_html` | `3.1491` | **`3.1878`** | `+0.0387` | `PASS` |
-| **Mean (5 Domains)** | **`2.8984`** | **`2.9949`** | **`+0.0965`** | **`PASS_EXPORT_APPROVED`** |
+| Unseen OCR Domain | Stock `mtp.*` (`K=4`) | **`MTP v3` (`K=4`)** | Delta (`K=4`) | **`MTP v3` (`K=5`)** | Gate |
+| :--- | ---: | ---: | ---: | ---: | :---: |
+| `de_docs` | `2.7140` | **`3.5902`** | `+0.8762` | `3.8784` | `PASS` |
+| `en_papers` | `2.9104` | **`3.9331`** | `+1.0227` | `4.3041` | `PASS` |
+| `handwriting_forms` | `2.8082` | **`3.6764`** | `+0.8682` | `3.9812` | `PASS` |
+| `math_latex` | `2.9257` | **`4.0070`** | `+1.0813` | `4.4241` | `PASS` |
+| `tables_html` | `3.3191` | **`4.2203`** | `+0.9012` | `4.7021` | `PASS` |
+| **Mean (5 Domains)** | **`2.9355`** | **`3.8854`** | **`+0.9499`** | **`4.2580`** | **`PASS_EXPORT_APPROVED`** |
+
+- **Live RTX 3090 FE (`vLLM 0.34.0`, `300 W` cap, `C=16`, `--enable-prefix-caching`):** **`55.09 pages/min`** | **`1,075.6 tok/s`** aggregate decode | **`322.2 J/page`** (`7.45x` lower GPU board energy/page than `C=1`; live acceptance `3.72-3.98`).
 
 ### Repack & Serve (`vLLM`, `SGLang`, or `llama.cpp` GGUF)
 
 ```bash
-hf download Scientist42/chandra-ocr-2-mtp-dpace-v2 --local-dir ./chandra2-mtp-v2
-python3 ./chandra2-mtp-v2/repack_chandra2_mtp_v2.py \
-  --base-model datalab-to/chandra-ocr-2 \
-  --mtp-safetensors ./chandra2-mtp-v2/model-mtp-dpace-v2.safetensors \
-  --out-dir ./chandra-ocr-2-mtp-v2-repacked
+hf download datalab-to/chandra-ocr-2 --local-dir ./chandra-ocr-2
+hf download Scientist42/chandra-ocr-2-mtp-dpace-v3 --local-dir ./chandra2-mtp-v3
+
+python3 ./chandra2-mtp-v3/repack_chandra2_mtp_v3.py \
+  --base-hf-dir ./chandra-ocr-2 \
+  --mtp-safetensors ./chandra2-mtp-v3/model-mtp-dpace-v3.safetensors \
+  --out-dir ./chandra-ocr-2-mtp-v3-repacked
+
+vllm serve ./chandra-ocr-2-mtp-v3-repacked \
+  --dtype bfloat16 --max-model-len 16384 --gpu-memory-utilization 0.88 \
+  --enable-prefix-caching --speculative-config '{"method":"mtp","num_speculative_tokens":4}'
 ```
+
+*(Earlier v2 baseline checkpoint: [`Scientist42/chandra-ocr-2-mtp-dpace-v2`](https://huggingface.co/Scientist42/chandra-ocr-2-mtp-dpace-v2), `model-mtp-dpace-v2.safetensors` `sha256: 46a7234c6eb14887ceed3c9b2fd11ce5d6ff98a09c47cf498fc64dab365df76d`, 5-domain OOD `2.8984 -> 2.9949` at `K=4`.)*
 
 ## 3. Gemma-4-26B-A4B-it MTP D-PACE (`llama.cpp`, `Q4_0` GGUF)
 

@@ -1,4 +1,4 @@
-name: rooflab CI - Zero-NumPy 3-OS & Full Forensics Gate
+name: rooflab CI - Zero-NumPy Multi-OS & Full Forensics Gate
 
 on:
   push:
@@ -18,16 +18,12 @@ jobs:
   stdlib-zero-numpy:
     name: Zero-NumPy Stdlib Gate (${{ matrix.os }}, Py ${{ matrix.python-version }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest]
         python-version: ["3.10", "3.12"]
-        exclude:
-          # Reduce hosted macOS arm64 runner-pool contention; Python 3.10 stays gated on Linux + Windows + Forensics.
-          - os: macos-latest
-            python-version: "3.10"
     steps:
       - uses: actions/checkout@v4
 

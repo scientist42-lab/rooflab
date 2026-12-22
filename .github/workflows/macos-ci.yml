@@ -1,0 +1,55 @@
+name: rooflab macOS CI - Zero-NumPy Stdlib Gate
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  stdlib-zero-numpy-macos:
+    name: Zero-NumPy Stdlib Gate (macos-14, Py 3.12)
+    runs-on: macos-14
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Zero-Dependency Core Package
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install --no-deps .
+
+      - name: Verify Stdlib CLI Commands Without numpy (From Temp Working Dir)
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP"
+          python -B -c "import importlib.util; assert importlib.util.find_spec('numpy') is None, 'numpy must not be installed in stdlib job'"
+          rooflab --help
+          rooflab --version
+          rooflab doctor --json
+          rooflab fit --profile apple-metal --json
+          rooflab report --profile auto --json > /dev/null
+          rooflab probe --list-engines --json
+          rooflab stats ab --off 10,10.1,10.2 --on 11,11.1,11.2
+          rooflab live --demo --once
+          rooflab explain --demo
+          rooflab xray --demo --measured-tps 28.8 --json
+          rooflab ocr-bench --demo --json
+
+      - name: Run Full Stdlib Unit Test Suite (Zero numpy)
+        shell: bash
+        run: |
+          python -B -m unittest discover -s tests -v
