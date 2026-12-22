@@ -8,11 +8,15 @@ Designed to run both locally and in GitHub Actions CI to immediately flag:
   4. Disallowed em-dash / en-dash characters in docs and scripts
   5. Patch manifest parity (every .patch referenced in patches/MANIFEST.md exists)
   6. Profile JSON required Layer-0 keys (profiles/*.json)
+  7. Version metadata sync (pyproject.toml, rooflab/__init__.py, CITATION.cff, CHANGELOG.md)
+  8. Public Python API doc coverage (every symbol in rooflab/__all__ appears in docs/PYTHON_API.md)
+  9. CLI reference doc coverage (every top-level CLI command/alias appears in docs/CLI_REFERENCE.md)
 """
 
 from __future__ import annotations
 
 import ast
+import importlib.util
 import json
 import math
 import pathlib
@@ -142,6 +146,95 @@ def audit_repo(root: pathlib.Path) -> list[str]:
                 continue
             if not isinstance(data, dict) or ("gpu_device" not in data and "gpu" not in data):
                 errors.append(f"[BAD_PROFILE] {prof.relative_to(root_res)}: missing gpu/gpu_device key")
+
+    # 6. Version metadata sync (pyproject.toml, rooflab/__init__.py, CITATION.cff, CHANGELOG.md)
+    pyproject_path = root_res / "pyproject.toml"
+    init_path = root_res / "rooflab" / "__init__.py"
+    citation_path = root_res / "CITATION.cff"
+    changelog_path = root_res / "CHANGELOG.md"
+    versions: dict[str, str] = {}
+    if pyproject_path.exists():
+        m_py = re.search(r'(?m)^version\s*=\s*"([^"]+)"', pyproject_path.read_text(encoding="utf-8"))
+        if m_py:
+            versions["pyproject.toml"] = m_py.group(1).strip()
+        else:
+            errors.append("[VERSION_DRIFT] pyproject.toml: missing version field")
+    init_all_symbols: list[str] | None = None
+    if init_path.exists():
+        try:
+            init_tree = ast.parse(init_path.read_text(encoding="utf-8"), filename=str(init_path))
+            for node in init_tree.body:
+                if isinstance(node, ast.Assign):
+                    for tgt in node.targets:
+                        if isinstance(tgt, ast.Name) and tgt.id == "__version__":
+                            if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+                                versions["rooflab/__init__.py"] = node.value.value.strip()
+                        elif isinstance(tgt, ast.Name) and tgt.id == "__all__":
+                            if isinstance(node.value, (ast.List, ast.Tuple)):
+                                init_all_symbols = [
+                                    el.value
+                                    for el in node.value.elts
+                                    if isinstance(el, ast.Constant) and isinstance(el.value, str)
+                                ]
+        except Exception:
+            pass  # Syntax error already reported in step 1
+    if citation_path.exists():
+        m_cit = re.search(r'(?m)^version:\s*["\']?([^\s"\']+)["\']?', citation_path.read_text(encoding="utf-8"))
+        if m_cit:
+            versions["CITATION.cff"] = m_cit.group(1).strip()
+        else:
+            errors.append("[VERSION_DRIFT] CITATION.cff: missing version field")
+    if len(set(versions.values())) > 1:
+        summary = ", ".join(f"{k}={v}" for k, v in sorted(versions.items()))
+        errors.append(f"[VERSION_DRIFT] mismatched versions: {summary}")
+    elif versions and changelog_path.exists():
+        ver = next(iter(versions.values()))
+        cl_txt = changelog_path.read_text(encoding="utf-8", errors="replace")
+        if f"## [{ver}]" not in cl_txt:
+            errors.append(f"[VERSION_DRIFT] CHANGELOG.md: missing heading '## [{ver}]'")
+
+    # 7. Public Python API documentation coverage (rooflab/__all__ <-> docs/PYTHON_API.md)
+    api_doc_path = root_res / "docs" / "PYTHON_API.md"
+    if init_all_symbols is not None and api_doc_path.exists():
+        api_txt = api_doc_path.read_text(encoding="utf-8", errors="replace")
+        for sym in init_all_symbols:
+            if sym == "__version__":
+                continue
+            if not re.search(rf"`{re.escape(sym)}\b", api_txt):
+                errors.append(f"[API_DOC_DRIFT] docs/PYTHON_API.md: missing exported symbol '{sym}'")
+
+    # 8. CLI subcommand documentation coverage (rooflab/cli.py <-> docs/CLI_REFERENCE.md)
+    cli_path = root_res / "rooflab" / "cli.py"
+    cli_doc_path = root_res / "docs" / "CLI_REFERENCE.md"
+    if cli_path.exists() and cli_doc_path.exists():
+        cli_txt = cli_doc_path.read_text(encoding="utf-8", errors="replace")
+        cli_cmds: list[str] = []
+        try:
+            real_repo_root = pathlib.Path(__file__).resolve().parent.parent
+            if root_res == real_repo_root:
+                if str(root_res) not in sys.path:
+                    sys.path.insert(0, str(root_res))
+                from rooflab.cli import build_parser  # type: ignore[import-not-found]
+                parser = build_parser()
+            else:
+                spec = importlib.util.spec_from_file_location("_ric_cli_mod", str(cli_path))
+                if spec is None or spec.loader is None:
+                    parser = None
+                else:
+                    mod = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(mod)
+                    parser = mod.build_parser() if hasattr(mod, "build_parser") else None
+            if parser is not None:
+                for act in getattr(parser, "_actions", ()):
+                    choices = getattr(act, "choices", None)
+                    if isinstance(choices, dict):
+                        cli_cmds.extend(sorted(str(k) for k in choices.keys()))
+                        break
+        except Exception as exc:
+            errors.append(f"[CLI_DOC_DRIFT] failed to inspect rooflab/cli.py build_parser(): {exc}")
+        for cmd in cli_cmds:
+            if f"`{cmd}`" not in cli_txt:
+                errors.append(f"[CLI_DOC_DRIFT] docs/CLI_REFERENCE.md: missing CLI command '{cmd}'")
 
     if scanned == 0:
         errors.append(f"[NO_FILES_SCANNED] {root_res}: 0 repository files scanned")

@@ -674,6 +674,59 @@ class TestB6AuditScriptsHardening(unittest.TestCase):
             self.assertIn("[BAD_PROFILE]", joined)
             self.assertIn("[ORPHAN_PATCH]", joined)
 
+    def test_repo_integrity_version_api_and_cli_drift_gates(self) -> None:
+        ric = _load_script_module("scripts/repo_integrity_check.py", "repo_integrity_mod")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "rooflab").mkdir()
+            (root / "docs").mkdir()
+            (root / "pyproject.toml").write_text('[project]\nname = "rooflab"\nversion = "1.2.3"\n', encoding="utf-8")
+            (root / "CITATION.cff").write_text('cff-version: 1.2.0\nversion: 1.2.3\n', encoding="utf-8")
+            (root / "CHANGELOG.md").write_text("# Changelog\n\n## [1.2.3] - 2026-12-22\n", encoding="utf-8")
+            (root / "rooflab" / "__init__.py").write_text(
+                '__version__ = "1.2.3"\n__all__ = ["__version__", "alpha_fn"]\n',
+                encoding="utf-8",
+            )
+            (root / "rooflab" / "cli.py").write_text(
+                "import argparse\n"
+                "def build_parser():\n"
+                "    p = argparse.ArgumentParser('rooflab')\n"
+                "    sub = p.add_subparsers(dest='cmd')\n"
+                "    sub.add_parser('doctor')\n"
+                "    return p\n",
+                encoding="utf-8",
+            )
+            (root / "docs" / "PYTHON_API.md").write_text("- `alpha_fn()` -- ok\n", encoding="utf-8")
+            (root / "docs" / "CLI_REFERENCE.md").write_text("### `doctor` -- ok\n", encoding="utf-8")
+
+            # Passing control: zero drift findings
+            self.assertEqual(ric.audit_repo(root), [])
+
+            # Failing controls: version mismatch, undocumented export, undocumented CLI command
+            (root / "CITATION.cff").write_text("cff-version: 1.2.0\nversion: 0.9.9\n", encoding="utf-8")
+            (root / "rooflab" / "__init__.py").write_text(
+                '__version__ = "1.2.3"\n__all__ = ["__version__", "alpha_fn", "undoc_fn"]\n',
+                encoding="utf-8",
+            )
+            (root / "rooflab" / "cli.py").write_text(
+                "import argparse\n"
+                "def build_parser():\n"
+                "    p = argparse.ArgumentParser('rooflab')\n"
+                "    sub = p.add_subparsers(dest='cmd')\n"
+                "    sub.add_parser('doctor')\n"
+                "    sub.add_parser('secret-cmd')\n"
+                "    return p\n",
+                encoding="utf-8",
+            )
+            errs = ric.audit_repo(root)
+            joined = "\n".join(errs)
+            self.assertIn("[VERSION_DRIFT]", joined)
+            self.assertIn("[API_DOC_DRIFT]", joined)
+            self.assertIn("undoc_fn", joined)
+            self.assertIn("[CLI_DOC_DRIFT]", joined)
+            self.assertIn("secret-cmd", joined)
+
 
 if __name__ == "__main__":
     unittest.main()

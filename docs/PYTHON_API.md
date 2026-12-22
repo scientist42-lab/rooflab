@@ -1,6 +1,6 @@
 # Public Python API Reference (`docs/PYTHON_API.md`)
 
-Verified reference for all **`60` lazy-exported functions** (plus `__version__`) in [`rooflab/__init__.py`](../rooflab/__init__.py). Every symbol loads on demand via module-level `__getattr__` with **zero required third-party dependencies** (pure Python `>= 3.10` stdlib).
+Verified reference for all **`96` lazy-exported symbols** (plus `__version__`, `97` entries in `__all__`) in [`rooflab/__init__.py`](../rooflab/__init__.py). Every symbol loads on demand via module-level `__getattr__` with **zero required third-party dependencies** (pure Python `>= 3.10` stdlib).
 
 ## Global Package Contracts & Invariants
 
@@ -212,4 +212,83 @@ pg = rooflab.evaluate_three_stage_parity(
 print(rooflab.render_parity_gate_ascii(pg, max_width=78))
 svg = rooflab.render_svg_card(rooflab.run_ocr_bench_demo(), title="OCR Demo", theme="dark")
 assert "<svg" in svg
+```
+
+---
+
+## 8. Turnkey GGUF Launch Planner (`rooflab.turnkey`)
+
+- `inspect_gguf_turnkey(model_path: str | Path) -> tuple[FitModelSpec, TurnkeyGgufFeatures]` -- Reads a local GGUF v2/v3 header in `< 0.1s` (`0 MiB` VRAM, pure stdlib `struct`) and extracts model geometry plus Lazy-PLE / inline-MTP features.
+- `build_turnkey_plan(model_path: str | Path, *, bin_path: str | None = None, ctx: int | None = None, port: int = 8080, host: str = '127.0.0.1', profile: str | Path | FitHardwareEnvelope = 'auto', kv_dtype: str = 'q8_0', kv_dtype_explicit: bool = False, recipe: str | None = None, config_path: str | Path | None = None, config_section: str | None = None, draft_path: str | None = None, ple_path: str | None = None, cmd_runner: Callable[..., Any] | None = None, which_fn: Callable[[str], str | None] | None = None, nvml_probe_fn: Callable[[int], Mapping[str, Any] | None] | None = None, system_name: str | None = None) -> TurnkeyPlan` -- Combines GGUF inspection, target hardware detection, and optional recipes/configs into a verified `llama-server` launch plan with per-flag rationales.
+- `execute_turnkey_plan(plan: TurnkeyPlan, *, exec_cmd: bool = False, runner: Callable[..., Any] | None = None, base_env: Mapping[str, str] | None = None) -> int` -- Executes a `TurnkeyPlan` only when `exec_cmd=True` after checking binary existence; defaults safely to dry-run (`0`).
+- `render_turnkey_plan(plan: TurnkeyPlan, *, is_run: bool = False, will_exec: bool = False, version: str = '') -> str` -- Renders a pure-ASCII summary with copy-pasteable `llama-server` command and 1-line flag rationales.
+- `turnkey_plan_to_json(plan: TurnkeyPlan) -> str` -- Serializes a `TurnkeyPlan` to strict finite JSON (`allow_nan=False`).
+
+---
+
+## 9. Sensor Forensics, Bandwidth Valleys & Trace Audit
+
+### Zero-Compute Sensors & Bandwidth Valleys (`rooflab.sensor_forensics`)
+- `NvmlHardwareSensor(device_index: int = 0, *, cuda_selector: str | None = None, lib_loader: Callable[[str], Any] | None = None, platform_name: str | None = None, monotonic_fn: Callable[[], float] | None = None)` -- Direct `ctypes` NVML hardware sensor for cumulative energy (`mJ`), PCIe throughput/replays, clocks, and throttle reason bits.
+- `HostBusAndSchedSensor(*, sys_root: str | Path = '/sys', proc_root: str | Path = '/proc', platform_name: str | None = None, which_fn: Callable[[str], str | None] | None = None, monotonic_fn: Callable[[], float] | None = None)` -- Cross-OS safe reader for Linux PCIe AER counters, Intel RAPL (`uJ`), `/proc/<pid>/schedstat`, `VmSwap`, and page-fault counters.
+- `probe_all_sensors(*, device_index: int = 0, pid: int | None = None, pci_bus_id: str | None = None, cuda_selector: str | None = None, nvml_loader: Callable[[str], Any] | None = None, sys_root: str | Path = '/sys', proc_root: str | Path = '/proc', platform_name: str | None = None, which_fn: Callable[[str], str | None] | None = None) -> dict[str, Any]` -- Unified zero-compute read-only hardware, bus, scheduler, and capability probe.
+- `compute_rapl_delta_uj(start_uj: int | None, end_uj: int | None, max_energy_range_uj: int | None = None) -> int | None` -- Wraparound-safe Intel RAPL energy delta in microjoules (`uJ`).
+- `compute_bandwidth_valleys(ops: Sequence[Mapping[str, Any]], wall_us: float, stream_gbps: float, target_util: float = 0.92, residual_warn_pct: float = 1.0, *, sm_count: int | None = None, decomposition_us: Mapping[str, Any] | None = None, itl_samples_ms: Sequence[float] | None = None, host_sync_us: float | None = None) -> dict[str, Any]` -- Enforces `< 1.0%` microsecond conservation and computes the time-resolved Bandwidth-Valley Duty Cycle and recoverable `us/tok`.
+- `compute_tail_wave_efficiency(blocks: int | str, sm_count: int | str, *args: Any, blocks_per_sm: int = 1, cliff_waste_pct: float = 15.0, **kwargs: Any) -> Any` -- Evaluates SM tail-wave quantization efficiency (`ceil(blocks / sm_count)`).
+- `compute_logit_parity(ref_logprobs: Sequence[Any], cand_logprobs: Sequence[Any], *, bit_exact_eps: float = 1e-06, tie_break_kl_max: float = 0.0001, tie_break_lp_max: float = 0.01, top1_safe_min: float = 0.95) -> dict[str, Any]` -- Computes quantitative logit-level parity (`max_abs_logprob_diff`, `KL_div`, `top1_agreement`).
+- `load_valley_profile(profile_path: str | Path, *, stream_gbps_override: float | None = None, wall_us_override: float | None = None, sm_count_override: int | None = None) -> dict[str, Any]` -- Loads a JSON or JSONL profile into inputs ready for `compute_bandwidth_valleys(...)`.
+- `render_sensors_ascii(report: Mapping[str, Any], *, max_width: int = 78) -> str` -- Pure-ASCII summary of `probe_all_sensors()`.
+- `render_valleys_ascii(report: Mapping[str, Any], *, max_width: int = 78) -> str` -- Pure-ASCII summary of `compute_bandwidth_valleys()`.
+
+### Dark-Microsecond Trace Audit (`rooflab.trace_audit`)
+- `audit_trace_file(path: str | Path, *, stream_gbps: float | None = None, profile: str | None = None, wall_us: float | None = None, target_util: float = 0.92, residual_warn_pct: float = 1.0, warmup: int | str = 'auto', token_idx: int | None = None, top_k: int = 10, launch_gap_cap_us: float = 500.0) -> dict[str, Any]` -- Loads a JSONL profiler trace and executes `audit_trace_records(...)`.
+- `audit_trace_records(records: Sequence[Mapping[str, Any]], *, stream_gbps: float | None = None, profile: str | None = None, wall_us: float | None = None, target_util: float = 0.92, residual_warn_pct: float = 1.0, warmup: int | str = 'auto', token_idx: int | None = None, top_k: int = 10, launch_gap_cap_us: float = 500.0, source_label: str = 'records') -> dict[str, Any]` -- Computes the Dark-Microsecond Conservation Budget, bandwidth valleys, and fusion opportunities from parsed JSONL trace records.
+- `trace_audit_to_json(report: Mapping[str, Any]) -> str` -- Strict finite JSON serialization (`allow_nan=False`).
+- `render_trace_audit_ascii(report: Mapping[str, Any], *, max_width: int = 78) -> str` -- Pure-ASCII Dark-Microsecond Conservation summary.
+
+### Verified Stdlib Example
+```python
+import rooflab
+
+valleys = rooflab.compute_bandwidth_valleys(
+    ops=[{"name": "MUL_MAT_Q4", "us": 320.0, "bytes": 240_000_000}],
+    wall_us=320.0,
+    stream_gbps=885.0,
+    sm_count=82,
+)
+print(rooflab.render_valleys_ascii(valleys, max_width=78))
+```
+
+---
+
+## 10. Fleet Conservation Audit & Hypothesis Evolution
+
+### Multi-Model Fleet Conservation Scorecard (`rooflab.fleet_audit`)
+- `FleetGatePolicy(target_util: float = 0.92, residual_warn_pct: float = 1.0, max_kl_div: float = 0.0001, max_abs_logprob_diff: float = 0.01, min_top1_agreement: float = 0.95, min_ab_pairs: int = 6, max_p_perm: float = 0.03125, min_speedup_pct: float = 0.0, require_zero_spills: bool = True, require_zero_vmswap: bool = True, require_zero_majflt: bool = True, require_zero_aer_errors: bool = True, require_sanitizer_clean: bool = False, require_ab_win: bool = False, require_all_gates: bool = False, strict_bus_hygiene: bool = False)` -- Configurable thresholds for fleet conservation, numeric, and statistical pass/fail gating.
+- `normalize_regime(raw: str | None) -> str` -- Normalizes regime aliases into canonical labels (`Plain B=1`, `Speculative`, `Long-Ctx`, `Concurrency`).
+- `load_fleet_inputs(inputs: Sequence[str | Path | Mapping[str, Any]], *, default_regime: str | None = None) -> list[dict[str, Any]]` -- Loads fleet entries from files, directories, or in-memory mappings.
+- `evaluate_fleet_entry(entry: Mapping[str, Any], *, policy: FleetGatePolicy | None = None) -> dict[str, Any]` -- Evaluates one `(model, regime)` record against all configured conservation and statistical gates.
+- `audit_fleet(inputs: Sequence[str | Path | Mapping[str, Any]], *, policy: FleetGatePolicy | None = None, default_regime: str | None = None, merge_same_key: bool = True, label: str | None = None) -> dict[str, Any]` -- Synthesizes a multi-model x multi-regime conservation scorecard across an entire fleet.
+- `fleet_audit_to_json(report: Mapping[str, Any]) -> str` -- Strict finite JSON serialization (`allow_nan=False`).
+- `render_fleet_audit_ascii(report: Mapping[str, Any], *, max_width: int = 78) -> str` -- Pure-ASCII terminal fleet summary.
+- `render_fleet_audit_markdown(report: Mapping[str, Any]) -> str` -- GitHub-Flavored Markdown fleet conservation scorecard.
+
+### Closed-Loop Hypothesis Evolution (`rooflab.evolve`)
+- `EvolutionGatePolicy(target_util: float = 0.92, residual_warn_pct: float = 1.0, min_microbench_speedup_pct: float = 0.0, max_kl_div: float = 0.0001, max_abs_logprob_diff: float = 0.01, min_top1_agreement: float = 0.95, min_ab_pairs: int = 6, max_p_perm: float = 0.03125, min_ab_speedup_pct: float = 0.0, require_zero_spills: bool = True, require_zero_vmswap: bool = True, require_zero_majflt: bool = True)` -- Physics, numeric, and statistical gate thresholds for hypothesis evolution.
+- `HypothesisRecord(hyp_id: str, model: str, regime: str, target_site: str, mutation_family: str, hypothesis: str, ...)` -- Structured state record for a single optimization hypothesis across 5 verification stages.
+- `HypothesisEvolutionLedger(*, ledger_name: str = 'evolution_ledger', policy: EvolutionGatePolicy | None = None, known_falsifications_path: str | Path | None = None)` -- Persistent closed-loop hypothesis archive with anti-retest falsification memory.
+- `normalize_hypothesis_key(model: str, regime: str, target_site: str, mutation_family: str) -> str` -- Builds a canonical case-normalized key identifying an optimization path.
+- `compute_hypothesis_signature(model: str, regime: str, target_site: str, mutation_family: str, keywords: Sequence[str] = ()) -> str` -- Computes a deterministic 24-hex SHA-256 signature for falsification deduplication.
+- `rank_valley_targets(inputs: Sequence[str | Path | Mapping[str, Any]], *, ledger: HypothesisEvolutionLedger | str | Path | None = None, target_util: float = 0.92, top_n: int = 20, default_regime: str | None = None, known_falsifications_path: str | Path | None = None) -> dict[str, Any]` -- Ranks `#1..#N` recoverable microsecond valleys across models/regimes while filtering previously falsified paths.
+- `evolution_report_to_json(report: Mapping[str, Any]) -> str` -- Strict finite JSON serialization (`allow_nan=False`).
+- `render_evolution_ascii(report: Mapping[str, Any], *, max_width: int = 78) -> str` -- Pure-ASCII box summary of an evolution ledger or valley queue.
+- `render_evolution_markdown(report: Mapping[str, Any]) -> str` -- GitHub-Flavored Markdown report for an evolution ledger or valley queue.
+
+### Verified Stdlib Example
+```python
+import rooflab
+
+key = rooflab.normalize_hypothesis_key("Gemma-4-26B", "Plain B=1", "flash_attn", "q8_split_kv")
+sig = rooflab.compute_hypothesis_signature("Gemma-4-26B", "Plain B=1", "flash_attn", "q8_split_kv")
+assert len(sig) == 24 and "flash_attn" in key
 ```

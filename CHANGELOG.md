@@ -6,6 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [Unreleased]
+
+### Added
+- **Physics Guards, Pure-Stdlib Step Audit/Render & Event Store (`35b1059`, `38fe1b2`):**
+  - Merged Phase 1+2 consolidation adding unified gate policies (`rooflab/gate_policy.py`), pure-stdlib `step_render`/`step_audit`/`step_diff`, tamper-evident `event_store`, Weave routing-skew diagnostics, and two-sided permutation p-values in `evolve`.
+- **`bench-api` & `compare` Benchmarking Upgrades (`f154d5c`, `87ad020`):**
+  - Added `--prompts-file`, `--prompt-queue` full-list passes, mirrored concurrency schedules (e.g. `1,2,4,8,8,4,2,1`), `--cache-mode cold-frozen` + `--cold-salt`, per-request output SHA-256 parity (`--record-outputs`), and `> 300 t/s` burst-aware ITL detection.
+- **Task-Grouped CLI Help & Complete 50-Command Sync (`94fab20`):**
+  - Grouped `rooflab --help` into Core, Telemetry/Gates, and Kernel Dev/Research sections and synced all 50 commands/aliases in `docs/CLI_REFERENCE.md`.
+- **Automated Version, Python API & CLI Documentation Drift Gates (`scripts/repo_integrity_check.py`, `docs/PYTHON_API.md`):**
+  - Documented all `96` lazy exports (plus `__version__`) in `docs/PYTHON_API.md`, aligned `docs/INDEX.md`, and extended `scripts/repo_integrity_check.py` (enforced in CI) with automated version-sync (`pyproject.toml` / `__init__.py` / `CITATION.cff` / `CHANGELOG.md`), `__all__` API-doc coverage, and CLI-reference coverage checks.
+
+### Fixed
+- **Default RTX 3090 Host Profile & 3-OS CI Stability (`7b701fc`, `a65485c`, `bcc0120`):**
+  - Corrected default RTX 3090 host profile CPU, L2, timer, TB3 specs, and provenance; restored 3-OS Python 3.10+ stdlib `unittest` compatibility and eased macOS arm64 runner-pool contention.
+
+---
+
 ## [0.6.3] - 2026-12-10
 
 ### Added

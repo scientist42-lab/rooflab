@@ -13,13 +13,13 @@ Role-based navigation across all **rooflab** guides, architecture decision recor
 4. [BENCHMARKS.md](BENCHMARKS.md) -- Full 9-model, 4-GPU, 11-GPU atlas, `vLLM` comparison, parity proofs, and methodology.
 5. [HOW_IT_WORKS.md](HOW_IT_WORKS.md) -- 2-minute overview of the Logistics + Timing + Workbench physics engine.
 6. [CLI_REFERENCE.md](CLI_REFERENCE.md) -- Complete CLI subcommand and flag reference (`cmd`, `run`, `fit`, `doctor`, `discover`, `probe`, `autopilot`, `bench-api`, `ocr-bench`, `live`, `explain`, `xray`, `compare`, `card`, `stats`, `ledger`).
-7. [PYTHON_API.md](PYTHON_API.md) -- Verified public Python API reference for all `60` exports in `rooflab/__init__.py` with runnable stdlib examples.
+7. [PYTHON_API.md](PYTHON_API.md) -- Verified public Python API reference for all `96` lazy exports (plus `__version__`) in `rooflab/__init__.py` with runnable stdlib examples.
 
 ### 2. Hardware Operators (RTX 3090 / 4090 / 5090, Strix Halo, Apple Metal, Laptops)
 1. [RTX3090_PRESETS.md](RTX3090_PRESETS.md) -- Copy-pasteable `llama-server` commands for RTX 3090 (`Gemma-4-26B F16/Q8_0/128K`, `Qwen3.8-35B/27B MTP`, `Gemma-4-E2B/E4B`, `Chandra-OCR-2`, `Inkling-2-Mini`) + P0/TDP hygiene + runtime kill-switches.
 2. [ROLLBACK_AND_RELEASE_RUNBOOK.md](ROLLBACK_AND_RELEASE_RUNBOOK.md) -- Complete `ORION_DISABLE_*` (`00..20`) C++ runtime kill-switch table, `< 60 s` emergency stock rollback, error budget release gates, `< 5 min` `git apply -R` revert, and 6-step post-launch verification runbook.
 3. [HARDWARE_GUIDES.md](HARDWARE_GUIDES.md) -- Field playbooks for AMD Strix Halo (`gfx1151`), NVIDIA RTX 3090 (`sm_86`), Apple Silicon (`M1..M4`), and 4-8 GiB hybrid laptops.
-4. [../STRIX_HALO_AUDIT_REPORT.md](../STRIX_HALO_AUDIT_REPORT.md) -- AMD Strix Halo (`gfx1151`, 128 GiB UMA) Layer-0 telemetry, Vulkan RADV vs ROCm HIP audit, and Phase 0-6 verified speculative benchmarks.
+4. [../STRIX_HALO_AUDIT_REPORT.md](../STRIX_HALO_AUDIT_REPORT.md) -- AMD Strix Halo (`gfx1151`, 128 GiB UMA) Layer-0 telemetry, Vulkan RADV vs ROCm HIP audit, and Phase 0-7B verified speculative benchmarks.
 5. [HARDWARE_TUNING_METHODOLOGY.md](HARDWARE_TUNING_METHODOLOGY.md) -- Linux `I2C SPD`, `NVML`, `MSR 0x194`, iGPU offload, and `dTLB` PMU methodology.
 6. [CPU_AND_LAUNCH_GUIDE.md](CPU_AND_LAUNCH_GUIDE.md) -- Verified `AVX2` / AMD `Zen` CPU kernel stack (`02_cpu_avx2_kernels.patch`), `ulmBLAS` CPU audit, and pre-launch checklist.
 7. [OCR_PIPELINE.md](OCR_PIPELINE.md) -- Multimodal/OCR serving optimization (`Chandra-OCR-2`, `Qwen-VL`, `olmOCR`, `Gemma-4 Vision`, `DeepSeek-OCR`) with `0.0%` CER parity gating.
@@ -57,8 +57,8 @@ Role-based navigation across all **rooflab** guides, architecture decision recor
 | [DOCKER.md](DOCKER.md) | Quickstart | 1-command GHCR CUDA container (`sm_80..120`) and Compose setup |
 | [models/README.md](models/README.md) | Recipes | Per-model launch guides (`16 / 24 / 32 / 128 GB`) and `.ini` configs |
 | [BENCHMARKS.md](BENCHMARKS.md) | Benchmarks | Full 9-model, 4-GPU, 11-GPU atlas, `vLLM` comparison, and parity proofs |
-| [../STRIX_HALO_AUDIT_REPORT.md](../STRIX_HALO_AUDIT_REPORT.md) | Benchmark / Audit | AMD Strix Halo (`gfx1151`, 128 GiB UMA) Layer-0 telemetry, Vulkan vs ROCm, and Phase 0-6 verified benchmarks |
-| [PYTHON_API.md](PYTHON_API.md) | Reference | Verified signatures, invariants, and runnable examples for all `60` `rooflab` exports |
+| [../STRIX_HALO_AUDIT_REPORT.md](../STRIX_HALO_AUDIT_REPORT.md) | Benchmark / Audit | AMD Strix Halo (`gfx1151`, 128 GiB UMA) Layer-0 telemetry, Vulkan vs ROCm, and Phase 0-7B verified benchmarks |
+| [PYTHON_API.md](PYTHON_API.md) | Reference | Verified signatures, invariants, and runnable examples for all `96` lazy `rooflab` exports |
 | [CLI_REFERENCE.md](CLI_REFERENCE.md) | Reference | Complete CLI command and flag reference |
 | [decisions/README.md](decisions/README.md) | Architecture | Index of `ADR-001` through `ADR-008` and ADR lifecycle rules |
 | [HOW_IT_WORKS.md](HOW_IT_WORKS.md) | Guide | 2-minute explanation of the `rooflab` physics and gating pipeline |
