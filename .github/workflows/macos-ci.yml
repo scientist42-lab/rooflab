@@ -5,6 +5,9 @@ on:
     branches: [ main ]
   pull_request:
     branches: [ main ]
+  schedule:
+    # Daily off-peak UTC run to catch macOS regressions even during daytime runner-pool spikes.
+    - cron: "17 4 * * *"
   workflow_dispatch:
 
 permissions:
@@ -16,8 +19,8 @@ concurrency:
 
 jobs:
   stdlib-zero-numpy-macos:
-    name: Zero-NumPy Stdlib Gate (macos-14, Py 3.12)
-    runs-on: macos-14
+    name: Zero-NumPy Stdlib Gate (macos-15, Py 3.12)
+    runs-on: macos-15
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
