@@ -19,6 +19,7 @@ Renders a crisp pure-ASCII Glass-Box table (<= 78 cols) and strict JSON
 from __future__ import annotations
 
 import concurrent.futures
+import hashlib
 import http.client
 import ipaddress
 import json
@@ -46,8 +47,12 @@ _MAX_CONCURRENCY = 256
 _MAX_ROUNDS = 100
 _MAX_WARMUP = 32
 _MAX_TOKENS_CAP = 16384
+_MAX_PROMPTS_FILE_BYTES = 4 * 1024 * 1024
+_MAX_CAPTURE_CHARS = 16384
+_MAX_COLD_SALT_LEN = 64
 _BURST_DELTA_MS = 2.0
 _CARD_DIR_RE = re.compile(r"card[0-9]+")
+_COLD_SALT_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
 
 DEFAULT_BENCH_PROMPTS: tuple[str, ...] = (
     "Explain how memory bandwidth limits single-stream transformer decoding and summarize three mitigation techniques in concise bullet points.",
@@ -82,6 +87,9 @@ class StreamSample:
     speculative_burst_detected: bool = False
     server_predicted_ms_per_tok: float | None = None
     server_prompt_ms_per_tok: float | None = None
+    prompt_sha256: str = ""
+    output_sha256: str = ""
+    output_text: str = ""
 
 
 @dataclass
@@ -126,6 +134,92 @@ def coalesce_step_cycles_ms(itl_ms: Sequence[float], burst_threshold_ms: float =
         else:
             cycles.append(round(acc, 3))
     return cycles
+
+
+def detect_speculative_burst(
+    itl_ms: Sequence[float],
+    *,
+    burst_threshold_ms: float = _BURST_DELTA_MS,
+) -> bool:
+    """Detect bimodal speculative token bursts without a hardcoded tok/s ceiling.
+
+    Separates genuine speculative bursts (fast intra-burst SSE delivery paired
+    with periodic multi-ms verify pauses, even at >300 tok/s) from uniformly
+    fast plain decode streams whose ITL distribution is unimodal.
+    """
+    vals = [max(0.0, float(x)) for x in itl_ms]
+    if len(vals) < 3:
+        return False
+    mean_itl = statistics.mean(vals)
+    if mean_itl <= 0.0:
+        return False
+    fast_thr = min(float(burst_threshold_ms), 0.5 * mean_itl)
+    fast_deltas = [v for v in vals if v < fast_thr]
+    slow_deltas = [v for v in vals if v >= float(burst_threshold_ms) or v >= 1.5 * mean_itl]
+    if not fast_deltas or not slow_deltas:
+        return False
+    fast_frac = float(len(fast_deltas)) / float(len(vals))
+    if fast_frac < 0.25:
+        return False
+    fast_med = statistics.median(fast_deltas)
+    slow_med = statistics.median(slow_deltas)
+    return bool(
+        slow_med >= max(float(burst_threshold_ms), 3.0 * max(fast_med, 0.05))
+        and slow_med >= 1.2 * mean_itl
+    )
+
+
+def load_prompts_file(path: str | Path) -> list[str]:
+    """Load frozen benchmark prompts from a .json, .jsonl, or plain-text file (pure stdlib)."""
+    p = Path(path)
+    if not p.is_file():
+        raise FileNotFoundError(f"Prompts file not found: {p}")
+    size = p.stat().st_size
+    if size > _MAX_PROMPTS_FILE_BYTES:
+        raise ValueError(f"Prompts file exceeds {_MAX_PROMPTS_FILE_BYTES}B cap: {size}B")
+    raw_text = p.read_text(encoding="utf-8")
+    suffix = p.suffix.lower()
+
+    def _extract_item(item: Any, idx: int) -> str:
+        if isinstance(item, str):
+            val = item.strip()
+        elif isinstance(item, dict):
+            val = ""
+            for key in ("prompt", "text", "content"):
+                if isinstance(item.get(key), str) and item[key].strip():
+                    val = item[key].strip()
+                    break
+        else:
+            raise ValueError(f"Unsupported prompt entry at index {idx}: expected string or object")
+        if not val:
+            raise ValueError(f"Empty prompt entry at index {idx}")
+        return val
+
+    prompts: list[str] = []
+    if suffix == ".json":
+        obj = json.loads(raw_text)
+        if isinstance(obj, dict) and isinstance(obj.get("prompts"), list):
+            items = obj["prompts"]
+        elif isinstance(obj, list):
+            items = obj
+        else:
+            raise ValueError("JSON prompts file must be a list of strings/objects or {'prompts': [...]}")
+        prompts = [_extract_item(it, i) for i, it in enumerate(items)]
+    elif suffix == ".jsonl":
+        for line_no, raw_line in enumerate(raw_text.splitlines(), start=1):
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            prompts.append(_extract_item(json.loads(stripped), line_no))
+    else:
+        for raw_line in raw_text.splitlines():
+            stripped = raw_line.strip()
+            if stripped:
+                prompts.append(stripped)
+
+    if not prompts:
+        raise ValueError(f"Prompts file contained no non-empty prompts: {p}")
+    return prompts
 
 
 def _percentile(values: Sequence[float], pct: float) -> float:
@@ -511,6 +605,7 @@ def _run_one_sse_request(
     include_stream_options: bool = True,
     allow_insecure_http: bool = False,
     client: _KeepAliveClient | None = None,
+    record_outputs: bool = False,
 ) -> StreamSample:
     scheme, host, port, base_path = _parse_endpoint(url)
     _validate_api_key(scheme, host, api_key, allow_insecure_http=allow_insecure_http)
@@ -540,10 +635,23 @@ def _run_one_sse_request(
     t0 = time.perf_counter()
     deadline = t0 + max(0.05, float(timeout))
     chunk_times: list[float] = []
+    prompt_sha256 = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+    out_hasher = hashlib.sha256()
+    captured_parts: list[str] = []
+    captured_chars = 0
     usage_completion_tokens: int | None = None
     timings_predicted_n: int | None = None
     server_predicted_ms_per_tok: float | None = None
     server_prompt_ms_per_tok: float | None = None
+
+    def _record_piece(piece: str) -> None:
+        nonlocal captured_chars
+        out_hasher.update(piece.encode("utf-8"))
+        if record_outputs and captured_chars < _MAX_CAPTURE_CHARS:
+            rem = _MAX_CAPTURE_CHARS - captured_chars
+            chunk = piece[:rem]
+            captured_parts.append(chunk)
+            captured_chars += len(chunk)
 
     def _capture_timings(timings_obj: Any) -> None:
         nonlocal timings_predicted_n, server_predicted_ms_per_tok, server_prompt_ms_per_tok
@@ -585,6 +693,7 @@ def _run_one_sse_request(
                 include_stream_options=False,
                 allow_insecure_http=allow_insecure_http,
                 client=ka,
+                record_outputs=record_outputs,
             )
         if resp.status != 200:
             err_msg = resp.read(_MAX_ERR_READ_BYTES).decode("utf-8", errors="replace")[:300]
@@ -599,6 +708,7 @@ def _run_one_sse_request(
                 output_tokens=0,
                 decode_tps=0.0,
                 error=f"HTTP {resp.status}: {err_msg}",
+                prompt_sha256=prompt_sha256,
             )
 
         ctype = (resp.getheader("Content-Type") or "").lower()
@@ -609,6 +719,15 @@ def _run_one_sse_request(
             raw_json = json.loads(raw_bytes.decode("utf-8"))
             t_end = time.perf_counter()
             chunk_times.append(t_end)
+            j_choices = raw_json.get("choices") or []
+            if j_choices and isinstance(j_choices[0], dict):
+                msg_obj = j_choices[0].get("message") or {}
+                if isinstance(msg_obj, dict):
+                    j_piece = msg_obj.get("content")
+                    if j_piece is None:
+                        j_piece = msg_obj.get("reasoning_content")
+                    if isinstance(j_piece, str) and j_piece:
+                        _record_piece(j_piece)
             usage = raw_json.get("usage") or {}
             if isinstance(usage.get("completion_tokens"), int):
                 usage_completion_tokens = int(usage["completion_tokens"])
@@ -660,6 +779,7 @@ def _run_one_sse_request(
                         piece = delta.get("reasoning_content")
                     if isinstance(piece, str) and piece:
                         chunk_times.append(time.perf_counter())
+                        _record_piece(piece)
 
                 usage = ev.get("usage")
                 if isinstance(usage, dict) and isinstance(usage.get("completion_tokens"), int):
@@ -702,6 +822,7 @@ def _run_one_sse_request(
             output_tokens=0,
             decode_tps=0.0,
             error=f"{type(exc).__name__}: {exc}",
+            prompt_sha256=prompt_sha256,
         )
     finally:
         if own_client:
@@ -737,8 +858,9 @@ def _run_one_sse_request(
         decode_tps = 0.0
 
     step_cycles = coalesce_step_cycles_ms(itl_ms)
-    fast_frac = (sum(1 for dt in itl_ms if dt < _BURST_DELTA_MS) / float(len(itl_ms))) if itl_ms else 0.0
-    spec_burst = bool(itl_ms and fast_frac >= 0.25 and decode_tps < 300.0)
+    spec_burst = detect_speculative_burst(itl_ms)
+    output_sha256 = out_hasher.hexdigest()
+    output_text = "".join(captured_parts) if record_outputs else ""
 
     contract = validate_bench_contract(output_tokens=int(out_tokens))
     if not contract["passed"]:
@@ -752,6 +874,9 @@ def _run_one_sse_request(
             decode_tps=0.0,
             token_source=token_source,
             error="EMPTY_OUTPUT_ZERO_TOKENS",
+            prompt_sha256=prompt_sha256,
+            output_sha256=output_sha256,
+            output_text=output_text,
         )
 
     return StreamSample(
@@ -772,6 +897,9 @@ def _run_one_sse_request(
         server_prompt_ms_per_tok=round(server_prompt_ms_per_tok, 3)
         if server_prompt_ms_per_tok is not None
         else None,
+        prompt_sha256=prompt_sha256,
+        output_sha256=output_sha256,
+        output_text=output_text,
     )
 
 
@@ -943,14 +1071,33 @@ def run_api_bench(
     graph_vram_floor_mib: float = 144.0,
     allow_insecure_http: bool = False,
     cache_mode: str = "cold",
+    cold_salt: str | None = None,
+    record_outputs: bool = False,
 ) -> dict[str, Any]:
     """Run an OpenAI-compatible SSE concurrency sweep with live memory polling and Roofline verdict."""
     scheme, host, port, _base_path = _parse_endpoint(url)
     _validate_api_key(scheme, host, api_key, allow_insecure_http=allow_insecure_http)
 
     cache_mode_norm = str(cache_mode).strip().lower()
-    if cache_mode_norm not in ("cold", "warm"):
-        raise ValueError(f"cache_mode must be 'cold' or 'warm', got {cache_mode!r}")
+    if cache_mode_norm not in ("cold", "cold-frozen", "warm"):
+        raise ValueError(f"cache_mode must be 'cold', 'cold-frozen', or 'warm', got {cache_mode!r}")
+
+    if cold_salt is not None:
+        if cache_mode_norm != "cold":
+            raise ValueError("cold_salt is only valid with cache_mode='cold'")
+        salt_clean = str(cold_salt).strip()
+        if not _COLD_SALT_RE.fullmatch(salt_clean):
+            raise ValueError(
+                f"cold_salt must be 1..{_MAX_COLD_SALT_LEN} ASCII chars matching [A-Za-z0-9._:-], got {cold_salt!r}"
+            )
+        run_salt: str | None = salt_clean
+        cold_salt_source = "explicit"
+    elif cache_mode_norm == "cold":
+        run_salt = os.urandom(4).hex()
+        cold_salt_source = "random"
+    else:
+        run_salt = None
+        cold_salt_source = "none"
 
     rounds_i = _bound_int("rounds", rounds, 1, _MAX_ROUNDS)
     warmup_i = _bound_int("warmup", warmup, 0, _MAX_WARMUP)
@@ -974,10 +1121,10 @@ def run_api_bench(
         client=shared_client,
     )
     prompt_list = list(prompts) if prompts else list(DEFAULT_BENCH_PROMPTS)
-    run_salt = os.urandom(4).hex()
+    prompts_sha256 = hashlib.sha256(json.dumps(prompt_list, ensure_ascii=False).encode("utf-8")).hexdigest()
 
     def _format_prompt(base_prompt: str, tag: str) -> str:
-        if cache_mode_norm == "cold":
+        if cache_mode_norm == "cold" and run_salt is not None:
             return f"[bench-run={run_salt}-{tag}] {base_prompt}"
         return base_prompt
 
@@ -990,6 +1137,7 @@ def run_api_bench(
     sampler.start()
 
     level_summaries: list[ConcurrencyLevelSummary] = []
+    output_records: list[dict[str, Any]] = []
     prefix_cache_contaminated = False
     diagnostics: list[str] = []
     try:
@@ -1007,6 +1155,7 @@ def run_api_bench(
                 api_key=api_key,
                 allow_insecure_http=allow_insecure_http,
                 client=shared_client,
+                record_outputs=False,
             )
 
         c1_agg_tps: float | None = None
@@ -1043,6 +1192,7 @@ def run_api_bench(
                             api_key=api_key,
                             allow_insecure_http=allow_insecure_http,
                             client=slot_clients[slot],
+                            record_outputs=record_outputs,
                         )
 
                     with concurrent.futures.ThreadPoolExecutor(max_workers=conc) as pool:
@@ -1055,12 +1205,26 @@ def run_api_bench(
                     extra_client.close()
             level_wall_s = max(time.perf_counter() - t_level_start, 1e-9)
 
-            if cache_mode_norm == "cold" and rounds_i >= 2:
+            if cache_mode_norm in ("cold", "cold-frozen") and rounds_i >= 2:
                 per_round_p50 = [_percentile(vals, 50.0) for vals in round_ttfts if vals]
                 if len(per_round_p50) >= 2 and per_round_p50[0] >= 20.0:
                     r1_p50 = per_round_p50[0]
                     if any(rk < 0.60 * r1_p50 for rk in per_round_p50[1:]):
                         prefix_cache_contaminated = True
+
+            for s in sorted(samples_for_c, key=lambda x: x.request_idx):
+                rec: dict[str, Any] = {
+                    "key": f"c{s.concurrency}-i{s.request_idx}",
+                    "concurrency": int(s.concurrency),
+                    "request_idx": int(s.request_idx),
+                    "ok": bool(s.ok),
+                    "output_tokens": int(s.output_tokens),
+                    "prompt_sha256": s.prompt_sha256,
+                    "output_sha256": s.output_sha256,
+                }
+                if record_outputs:
+                    rec["output_text"] = s.output_text
+                output_records.append(rec)
 
             ok_samples = [s for s in samples_for_c if s.ok]
             ttfts = [s.ttft_ms for s in ok_samples]
@@ -1077,14 +1241,9 @@ def run_api_bench(
             if c1_agg_tps is None and ok_samples and agg_tps > 0.0:
                 c1_agg_tps = agg_tps
 
-            fast_frac = (
-                sum(1 for dt in all_itls if dt < _BURST_DELTA_MS) / float(len(all_itls))
-                if all_itls
-                else 0.0
-            )
             spec_burst_lvl = bool(
                 any(s.speculative_burst_detected for s in ok_samples)
-                or (all_itls and fast_frac >= 0.25 and mean_stream_tps < 300.0)
+                or detect_speculative_burst(all_itls)
             )
             srv_pred_vals = [
                 s.server_predicted_ms_per_tok for s in ok_samples if s.server_predicted_ms_per_tok is not None
@@ -1144,6 +1303,13 @@ def run_api_bench(
         "url": norm_url,
         "model": resolved_model,
         "cache_mode": cache_mode_norm,
+        "cold_salt": run_salt,
+        "cold_salt_source": cold_salt_source,
+        "prompt_count": len(prompt_list),
+        "prompts_sha256": prompts_sha256,
+        "temperature": float(temperature),
+        "seed": int(seed),
+        "record_outputs": bool(record_outputs),
         "prefix_cache_contaminated": prefix_cache_contaminated,
         "vm_swap_kb": vm_swap_kb,
         "void": void,
@@ -1154,6 +1320,7 @@ def run_api_bench(
         "memory": mem_stats,
         "roofline_verdict": verdict,
         "levels": [asdict(lv) for lv in level_summaries],
+        "output_records": output_records,
     }
 
 
@@ -1178,12 +1345,16 @@ def render_api_bench_table(report: dict[str, Any], *, max_width: int = 78) -> st
     mem = report.get("memory") or {}
     verd = report.get("roofline_verdict") or {}
     cache_mode_s = str(report.get("cache_mode") or "cold")
+    if cache_mode_s == "cold" and report.get("cold_salt_source") == "explicit" and report.get("cold_salt"):
+        cache_lbl = f"cold(salt={report['cold_salt']})"
+    else:
+        cache_lbl = cache_mode_s
     diags = list(report.get("diagnostics") or [])
 
     lines: list[str] = [
         bar,
         _box_row(f"ROOFLAB API BENCH | {report.get('model', 'unknown')}"),
-        _box_row(f"Endpoint: {report.get('url', '')} (tok={report.get('max_tokens', 0)}, cache={cache_mode_s})"),
+        _box_row(f"Endpoint: {report.get('url', '')} (tok={report.get('max_tokens', 0)}, cache={cache_lbl})"),
         bar,
         _box_row(f"{'Conc':>4} {'OK':>5} {'TTFT p50/95ms':>14} {'ITL p50/95ms':>13} {'Stream':>8} {'Agg t/s':>8} {'Scale':>6}"),
         bar,

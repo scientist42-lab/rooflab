@@ -2067,13 +2067,21 @@ def cmd_fit(args: argparse.Namespace) -> int:
 
 
 def cmd_bench_api(args: argparse.Namespace) -> int:
-    from .api_bench import api_bench_to_json, render_api_bench_table, run_api_bench
+    from .api_bench import (
+        DEFAULT_BENCH_PROMPTS,
+        api_bench_to_json,
+        load_prompts_file,
+        render_api_bench_table,
+        run_api_bench,
+    )
 
     try:
         conc_raw = str(getattr(args, "concurrency", "1,2,4"))
         conc_levels = [int(tok.strip()) for tok in conc_raw.split(",") if tok.strip()]
         if not conc_levels:
             raise ValueError("Empty --concurrency list")
+        prompts_file = getattr(args, "prompts_file", None)
+        prompts = load_prompts_file(prompts_file) if prompts_file else DEFAULT_BENCH_PROMPTS
         report = run_api_bench(
             url=str(args.url),
             model=getattr(args, "model", None),
@@ -2081,8 +2089,13 @@ def cmd_bench_api(args: argparse.Namespace) -> int:
             rounds=int(getattr(args, "rounds", 1)),
             warmup=int(getattr(args, "warmup", 1)),
             max_tokens=int(getattr(args, "max_tokens", 128)),
+            temperature=float(getattr(args, "temperature", 0.0)),
+            seed=int(getattr(args, "seed", 42)),
+            prompts=prompts,
             poll_memory=not bool(getattr(args, "no_mem_poll", False)),
             cache_mode=str(getattr(args, "cache_mode", "cold")),
+            cold_salt=getattr(args, "cold_salt", None),
+            record_outputs=bool(getattr(args, "record_outputs", False)),
         )
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
@@ -3974,11 +3987,24 @@ def build_parser() -> argparse.ArgumentParser:
     pba.add_argument("--max-tokens", type=int, default=128, help="Max output tokens per request (default: 128)")
     pba.add_argument("--rounds", type=int, default=1, help="Timed rounds per concurrency level (default: 1)")
     pba.add_argument("--warmup", type=int, default=1, help="Warmup requests before sweep (default: 1)")
+    pba.add_argument("--prompts-file", help="Frozen prompts file (.json, .jsonl, or .txt, one prompt per line)")
+    pba.add_argument("--temperature", type=float, default=0.0, help="Sampling temperature (default: 0.0)")
+    pba.add_argument("--seed", type=int, default=42, help="Base request seed (default: 42)")
     pba.add_argument(
         "--cache-mode",
-        choices=["cold", "warm"],
+        choices=["cold", "cold-frozen", "warm"],
         default="cold",
-        help="Prompt prefix cache mode: cold (unique per-run salt) or warm (exact prompt reuse) (default: cold)",
+        help="Prompt prefix cache mode: cold (per-run salt), cold-frozen (unmodified prompts + cold check), or warm (default: cold)",
+    )
+    pba.add_argument(
+        "--cold-salt",
+        default=None,
+        help="Explicit deterministic salt for --cache-mode cold (keeps salted prompts identical across A/B lanes)",
+    )
+    pba.add_argument(
+        "--record-outputs",
+        action="store_true",
+        help="Record generated output text alongside SHA-256 digests for cross-lane parity diffs in compare",
     )
     pba.add_argument("--no-mem-poll", action="store_true", help="Disable background NVML/AMD sysfs memory polling")
     pba.add_argument("--json", action="store_true", help="Print strict finite JSON report to stdout")

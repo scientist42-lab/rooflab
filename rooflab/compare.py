@@ -746,6 +746,129 @@ def _compute_hodges_lehmann_mw(
     }
 
 
+def _first_diff_char(text_a: str, text_b: str) -> int | None:
+    if text_a == text_b:
+        return None
+    lim = min(len(text_a), len(text_b))
+    for i in range(lim):
+        if text_a[i] != text_b[i]:
+            return i
+    return lim
+
+
+def _compare_api_outputs(
+    run_a: Mapping[str, Any],
+    run_b: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    """Compare per-request prompt and output SHA-256 digests between two bench-api runs."""
+    recs_a = run_a.get("output_records")
+    recs_b = run_b.get("output_records")
+    if not (isinstance(recs_a, list) and isinstance(recs_b, list) and recs_a and recs_b):
+        return None
+
+    map_a: dict[str, Mapping[str, Any]] = {}
+    for rec in recs_a:
+        if isinstance(rec, Mapping) and rec.get("key"):
+            map_a[str(rec["key"])] = rec
+    map_b: dict[str, Mapping[str, Any]] = {}
+    for rec in recs_b:
+        if isinstance(rec, Mapping) and rec.get("key"):
+            map_b[str(rec["key"])] = rec
+
+    common_keys = sorted(
+        set(map_a.keys()) & set(map_b.keys()),
+        key=lambda k: (int(map_a[k].get("concurrency") or 0), int(map_a[k].get("request_idx") or 0), k),
+    )
+    if not common_keys:
+        return None
+
+    compared = 0
+    prompts_identical = 0
+    exact_matches = 0
+    by_conc: dict[str, dict[str, Any]] = {}
+    mismatches: list[dict[str, Any]] = []
+
+    for key in common_keys:
+        ra = map_a[key]
+        rb = map_b[key]
+        if not (ra.get("ok") and rb.get("ok")):
+            continue
+        compared += 1
+        conc_k = str(int(ra.get("concurrency") or 1))
+        bucket = by_conc.setdefault(
+            conc_k,
+            {"matched": 0, "prompts_identical": 0, "total": 0, "exact_match_pct": 0.0},
+        )
+        bucket["total"] += 1
+
+        p_a = str(ra.get("prompt_sha256") or "")
+        p_b = str(rb.get("prompt_sha256") or "")
+        o_a = str(ra.get("output_sha256") or "")
+        o_b = str(rb.get("output_sha256") or "")
+        same_prompt = bool(p_a and p_b and p_a == p_b)
+        if same_prompt:
+            prompts_identical += 1
+            bucket["prompts_identical"] += 1
+
+        same_out = bool(same_prompt and o_a and o_b and o_a == o_b)
+        if same_out:
+            exact_matches += 1
+            bucket["matched"] += 1
+        elif len(mismatches) < 10:
+            mm: dict[str, Any] = {
+                "key": key,
+                "concurrency": int(ra.get("concurrency") or 1),
+                "request_idx": int(ra.get("request_idx") or 0),
+                "prompt_matched": same_prompt,
+                "output_sha256_a": o_a[:16],
+                "output_sha256_b": o_b[:16],
+            }
+            if isinstance(ra.get("output_text"), str) and isinstance(rb.get("output_text"), str):
+                ta = str(ra["output_text"])
+                tb = str(rb["output_text"])
+                fdiff = _first_diff_char(ta, tb)
+                mm["first_diff_char"] = fdiff
+                if fdiff is not None:
+                    lo = max(0, fdiff - 12)
+                    mm["snippet_a"] = _ascii_clean(ta[lo : fdiff + 24])
+                    mm["snippet_b"] = _ascii_clean(tb[lo : fdiff + 24])
+            mismatches.append(mm)
+
+    if compared == 0:
+        return None
+
+    for bucket in by_conc.values():
+        tot = int(bucket["total"])
+        bucket["exact_match_pct"] = round(100.0 * float(bucket["matched"]) / float(tot), 2) if tot > 0 else 0.0
+
+    prompt_mismatch_count = compared - prompts_identical
+    exact_match_pct = round(100.0 * float(exact_matches) / float(compared), 2)
+    if prompt_mismatch_count > 0:
+        status = "PROMPT_MISMATCH"
+        advisory = (
+            "Prompts differed across arms (e.g. random --cache-mode cold salts); "
+            "use --cold-salt <id> or --cache-mode cold-frozen for valid parity."
+        )
+    elif exact_matches == compared:
+        status = "EXACT_MATCH"
+        advisory = ""
+    else:
+        status = "DIVERGED"
+        advisory = ""
+
+    return {
+        "status": status,
+        "compared_requests": compared,
+        "prompts_identical": prompts_identical,
+        "prompt_mismatch_count": prompt_mismatch_count,
+        "exact_matches": exact_matches,
+        "exact_match_pct": exact_match_pct,
+        "by_concurrency": by_conc,
+        "mismatches": mismatches,
+        "advisory": advisory,
+    }
+
+
 def compare_runs(
     run_a: Mapping[str, Any],
     run_b: Mapping[str, Any],
@@ -872,6 +995,12 @@ def compare_runs(
         elif winner == "TIE":
             winner_label = "TIE"
 
+    output_parity = (
+        _compare_api_outputs(run_a, run_b)
+        if arm_a["schema"] == "bench-api" and arm_b["schema"] == "bench-api"
+        else None
+    )
+
     return {
         "schema_version": COMPARE_SCHEMA_VERSION,
         "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -888,6 +1017,7 @@ def compare_runs(
         "metrics": metrics_cmp,
         "stats": stats_by_metric,
         "primary_stats": primary_stats,
+        "output_parity": output_parity,
     }
 
 
@@ -1005,6 +1135,20 @@ def render_compare_ascii(report: Mapping[str, Any], *, max_width: int = 78) -> s
                     )
                 )
 
+    op = report.get("output_parity")
+    if isinstance(op, Mapping):
+        lines.append(bar)
+        lines.append(
+            _row(
+                f"Output Parity [{op.get('status', '?')}]: "
+                f"{op.get('exact_matches', 0)}/{op.get('compared_requests', 0)} "
+                f"({float(op.get('exact_match_pct') or 0.0):.1f}%) | "
+                f"Prompts: {op.get('prompts_identical', 0)}/{op.get('compared_requests', 0)}"
+            )
+        )
+        if op.get("advisory"):
+            lines.append(_row(f"Note: {op['advisory']}"))
+
     lines.append(bar)
     return "\n".join(lines) + "\n"
 
@@ -1091,6 +1235,29 @@ def render_compare_markdown(report: Mapping[str, Any]) -> str:
                     f"- **Hodges-Lehmann / Mann-Whitney U:** shift=`{hl['shift']:+.4f}` "
                     f"(`MW p={hl['mann_whitney_p_value']:.4f}` [{hl['mann_whitney_method']}])"
                 )
+
+    op = report.get("output_parity")
+    if isinstance(op, Mapping):
+        lines.extend(
+            [
+                "",
+                "### Output Agreement (Cross-Lane Parity)",
+                "",
+                f"- **Status:** `{op.get('status', '?')}` | "
+                f"**Exact Match:** `{op.get('exact_matches', 0)}/{op.get('compared_requests', 0)}` "
+                f"(`{float(op.get('exact_match_pct') or 0.0):.2f}%`) | "
+                f"**Prompts Identical:** `{op.get('prompts_identical', 0)}/{op.get('compared_requests', 0)}`",
+            ]
+        )
+        if op.get("advisory"):
+            lines.append(f"- **Advisory:** {_ascii_clean(op['advisory'])}")
+        by_c = op.get("by_concurrency")
+        if isinstance(by_c, Mapping) and by_c:
+            parts = [
+                f"`C={ck}`: `{cv['matched']}/{cv['total']}` ({float(cv['exact_match_pct']):.1f}%)"
+                for ck, cv in by_c.items()
+            ]
+            lines.append(f"- **By Concurrency:** {', '.join(parts)}")
 
     return "\n".join(lines) + "\n"
 

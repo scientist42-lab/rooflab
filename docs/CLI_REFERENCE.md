@@ -128,10 +128,11 @@ rooflab autopilot --model /path/to/model.gguf --drafter /path/to/draft.gguf \
 ---
 
 ### `bench-api` -- Universal OpenAI SSE Concurrency & Roofline Benchmark
-Sweeps concurrency levels against any OpenAI-compatible HTTP endpoint (`llama-server`, `vLLM`, `SGLang`, `Ollama`, `MLX`, `TabbyAPI`) using persistent HTTP Keep-Alive + `TCP_NODELAY`, streams SSE chunks for burst-aware step-cycle `ITL p50/p95/p99`, `TTFT p50/p95`, per-stream and aggregate `t/s`, enforces cold vs. warm prompt cache hygiene (`--cache-mode`), polls live VRAM/GTT memory, and classifies the roofline bottleneck (`MEMORY_BW_BOUND`, `COMPUTE_BOUND`, `KV_OR_GRAPH_CLIFF`, `DISPATCH_OR_HOST_BOUND`).
+Sweeps concurrency levels against any OpenAI-compatible HTTP endpoint (`llama-server`, `vLLM`, `SGLang`, `Ollama`, `MLX`, `TabbyAPI`) using persistent HTTP Keep-Alive + `TCP_NODELAY`, streams SSE chunks for burst-aware step-cycle `ITL p50/p95/p99`, `TTFT p50/p95`, per-stream and aggregate `t/s`, enforces cold vs. warm prompt cache hygiene (`--cache-mode`, `--cold-salt`), records per-request prompt/output SHA-256 parity digests for `rooflab compare`, polls live VRAM/GTT memory, and classifies the roofline bottleneck (`MEMORY_BW_BOUND`, `COMPUTE_BOUND`, `KV_OR_GRAPH_CLIFF`, `DISPATCH_OR_HOST_BOUND`).
 
 ```bash
 rooflab bench-api --url http://127.0.0.1:8081/v1 --concurrency 1,2,4 --max-tokens 128 --cache-mode cold --out api_run.json
+rooflab bench-api --url http://127.0.0.1:30000/v1 --prompts-file prompts.jsonl --concurrency 1,2,4,8 --rounds 2 --cache-mode cold-frozen --record-outputs --out sglang_arm.json
 ```
 
 - `--url URL`: OpenAI-compatible base URL (default: `http://127.0.0.1:8081/v1`).
@@ -139,7 +140,11 @@ rooflab bench-api --url http://127.0.0.1:8081/v1 --concurrency 1,2,4 --max-token
 - `--concurrency LIST`: Comma-separated concurrency levels (default: `1,2,4`).
 - `--max-tokens N`: Output tokens per request (default: `128`).
 - `--rounds N`, `--warmup N`: Timed rounds per level and pre-sweep warmup count (default: `1`).
-- `--cache-mode {cold,warm}`: `cold` prepends unique per-run salt across warmup/rounds and flags `PREFIX_CACHE_CONTAMINATED` if `TTFT p50` collapses across rounds; `warm` reuses exact prompts (default: `cold`).
+- `--prompts-file PATH`: Load frozen benchmark prompts from `.json` (list or `{"prompts": [...]}`), `.jsonl`, or `.txt` (one prompt per line).
+- `--temperature F`, `--seed N`: Sampling temperature (default: `0.0`) and base request seed (default: `42`).
+- `--cache-mode {cold,cold-frozen,warm}`: `cold` prepends a per-run salt (random unless `--cold-salt` is set) and runs the `PREFIX_CACHE_CONTAMINATED` TTFT collapse guard; `cold-frozen` sends unmodified frozen prompts (for servers with prefix/radix caching disabled, e.g. SGLang `--disable-radix-cache`) while keeping `PREFIX_CACHE_CONTAMINATED` active; `warm` reuses exact prompts intentionally (default: `cold`).
+- `--cold-salt TEXT`: Explicit deterministic salt (`1..64` chars `[A-Za-z0-9._:-]`) for `--cache-mode cold` so two A/B lanes receive bit-identical salted prompts while still busting active prefix/radix caches.
+- `--record-outputs`: Include generated output text (up to `16 KiB` per request) alongside default per-request `prompt_sha256` / `output_sha256` digests so `rooflab compare` can report `first_diff_char` and diff snippets on mismatches.
 - `--no-mem-poll`: Disable background NVML / AMD sysfs memory polling.
 - `--json`, `--out PATH`: Print or save strict finite JSON report.
 
