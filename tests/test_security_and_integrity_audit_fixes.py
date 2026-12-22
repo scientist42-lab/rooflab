@@ -86,7 +86,8 @@ class _MockSSEHandler(BaseHTTPRequestHandler):
         self.send_header("Connection", "close")
         self.end_headers()
         for idx in range(6):
-            time.sleep(st.token_delay_s)
+            if st.token_delay_s > 0.0:
+                time.sleep(st.token_delay_s)
             ev = {"choices": [{"index": 0, "delta": {"content": f"t{idx} "}}]}
             self.wfile.write(f"data: {json.dumps(ev)}\n\n".encode("utf-8"))
             self.wfile.flush()
@@ -459,8 +460,9 @@ class TestSecurityAndHardeningFixes(unittest.TestCase):
 
 class TestScientificAndIntegrityFixesV43(unittest.TestCase):
     def test_run_engine_compare_live_http_levels_and_edge_cases(self) -> None:
-        srv_fast = _make_sse_server(token_delay_s=0.002)
-        srv_slow = _make_sse_server(token_delay_s=0.015)
+        # Use 0 ms vs 45 ms so Windows 15.625 ms timer quantum never collapses fast/slow into one tick.
+        srv_fast = _make_sse_server(token_delay_s=0.0)
+        srv_slow = _make_sse_server(token_delay_s=0.045)
         t1 = threading.Thread(target=srv_fast.serve_forever, daemon=True)
         t2 = threading.Thread(target=srv_slow.serve_forever, daemon=True)
         t1.start()
