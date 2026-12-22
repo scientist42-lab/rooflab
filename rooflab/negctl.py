@@ -28,8 +28,22 @@ def _strip_bad_dashes(text: str) -> str:
     return text.replace("\u2014", "-").replace("\u2013", "-")
 
 
+def _split_cmd_str(cmd: str, *, posix: bool | None = None) -> list[str]:
+    use_posix = (os.name != "nt") if posix is None else bool(posix)
+    argv = shlex.split(cmd, posix=use_posix)
+    if not use_posix:
+        cleaned: list[str] = []
+        for tok in argv:
+            if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ('"', "'"):
+                cleaned.append(tok[1:-1])
+            else:
+                cleaned.append(tok)
+        return cleaned
+    return argv
+
+
 def _run_shell_cmd(cmd: Sequence[str] | str, *, cwd: Path, timeout_s: float) -> tuple[int, str, float]:
-    argv = shlex.split(cmd) if isinstance(cmd, str) else [str(x) for x in cmd]
+    argv = _split_cmd_str(cmd) if isinstance(cmd, str) else [str(x) for x in cmd]
     t0 = time.perf_counter()
     try:
         proc = subprocess.run(

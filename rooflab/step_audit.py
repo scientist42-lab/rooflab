@@ -13,7 +13,10 @@ import json
 import os
 from pathlib import Path
 import re
-import resource
+try:
+    import resource
+except ImportError:  # Windows
+    resource = None  # type: ignore[assignment]
 import shutil
 import subprocess
 import tempfile
@@ -215,7 +218,8 @@ def probe_gpu_clocks_nvidia_smi(gpu_index: str) -> Dict[str, Any]:
 
 
 def _enforce_no_core() -> None:
-    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    if resource is not None and hasattr(resource, "RLIMIT_CORE"):
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 
 
 def run_step_diff(
@@ -359,12 +363,15 @@ def run_step_audit(
         tempfile.TemporaryFile(mode="w+t", encoding="utf-8", errors="replace") as stdout_f,
         tempfile.TemporaryFile(mode="w+t", encoding="utf-8", errors="replace") as stderr_f,
     ):
+        popen_kwargs: Dict[str, Any] = {}
+        if os.name == "posix" and resource is not None:
+            popen_kwargs["preexec_fn"] = _enforce_no_core
         proc = subprocess.Popen(
             cmd,
             env=env,
             stdout=stdout_f,
             stderr=stderr_f,
-            preexec_fn=_enforce_no_core,
+            **popen_kwargs,
         )
         while proc.poll() is None:
             tree_swap_kb, _ = _read_process_tree_vmswap_kb(proc.pid)

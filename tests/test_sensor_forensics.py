@@ -9,9 +9,10 @@ import ctypes
 import io
 import json
 import math
+import os
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import ExitStack, redirect_stdout
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -297,33 +298,44 @@ class TestNvmlHardwareSensor(unittest.TestCase):
 
 
 class TestHostBusAndSchedSensor(unittest.TestCase):
-    def _build_mock_sys_proc(self, root: Path, *, aer_cor: int = 0, vm_swap_kb: int = 0, majflt: int = 0) -> tuple[Path, Path]:
+    def _build_mock_sys_proc(
+        self,
+        root: Path,
+        *,
+        aer_cor: int = 0,
+        vm_swap_kb: int = 0,
+        majflt: int = 0,
+        create_colon_sysfs: bool = True,
+    ) -> tuple[Path, Path]:
         sys_root = root / "sys"
         proc_root = root / "proc"
 
-        # PCIe AER device
-        dev_dir = sys_root / "bus" / "pci" / "devices" / "0000:3d:00.0"
-        dev_dir.mkdir(parents=True)
-        (dev_dir / "vendor").write_text("0x10de\n", encoding="utf-8")
-        (dev_dir / "aer_dev_correctable").write_text(f"RxErr {aer_cor}\nTOTAL_ERR_COR {aer_cor}\n", encoding="utf-8")
-        (dev_dir / "aer_dev_nonfatal").write_text("TLP 0\nTOTAL_ERR_NONFATAL 0\n", encoding="utf-8")
-        (dev_dir / "aer_dev_fatal").write_text("DLP 0\nTOTAL_ERR_FATAL 0\n", encoding="utf-8")
+        if create_colon_sysfs:
+            # PCIe AER device
+            dev_dir = sys_root / "bus" / "pci" / "devices" / "0000:3d:00.0"
+            dev_dir.mkdir(parents=True)
+            (dev_dir / "vendor").write_text("0x10de\n", encoding="utf-8")
+            (dev_dir / "aer_dev_correctable").write_text(f"RxErr {aer_cor}\nTOTAL_ERR_COR {aer_cor}\n", encoding="utf-8")
+            (dev_dir / "aer_dev_nonfatal").write_text("TLP 0\nTOTAL_ERR_NONFATAL 0\n", encoding="utf-8")
+            (dev_dir / "aer_dev_fatal").write_text("DLP 0\nTOTAL_ERR_FATAL 0\n", encoding="utf-8")
 
-        # Intel RAPL primary domains + duplicate mmio domains (must NOT be double-counted)
-        rapl_specs = [
-            ("intel-rapl:0", "package-0", 262143000000, 262143328850),
-            ("intel-rapl:0:0", "core", 150000000000, 262143328850),
-            ("intel-rapl:0:1", "uncore", 12000000000, 262143328850),
-            ("intel-rapl:0:2", "dram", 40000000000, 262143328850),
-            ("intel-rapl-mmio:0", "package-0", 999999999999, 262143328850),
-            ("intel-rapl-mmio:0:0", "dram", 999999999999, 262143328850),
-        ]
-        for dom_id, dom_name, en_uj, max_uj in rapl_specs:
-            ddir = sys_root / "class" / "powercap" / dom_id
-            ddir.mkdir(parents=True)
-            (ddir / "name").write_text(f"{dom_name}\n", encoding="utf-8")
-            (ddir / "energy_uj").write_text(f"{en_uj}\n", encoding="utf-8")
-            (ddir / "max_energy_range_uj").write_text(f"{max_uj}\n", encoding="utf-8")
+            # Intel RAPL primary domains + duplicate mmio domains (must NOT be double-counted)
+            rapl_specs = [
+                ("intel-rapl:0", "package-0", 262143000000, 262143328850),
+                ("intel-rapl:0:0", "core", 150000000000, 262143328850),
+                ("intel-rapl:0:1", "uncore", 12000000000, 262143328850),
+                ("intel-rapl:0:2", "dram", 40000000000, 262143328850),
+                ("intel-rapl-mmio:0", "package-0", 999999999999, 262143328850),
+                ("intel-rapl-mmio:0:0", "dram", 999999999999, 262143328850),
+            ]
+            for dom_id, dom_name, en_uj, max_uj in rapl_specs:
+                ddir = sys_root / "class" / "powercap" / dom_id
+                ddir.mkdir(parents=True)
+                (ddir / "name").write_text(f"{dom_name}\n", encoding="utf-8")
+                (ddir / "energy_uj").write_text(f"{en_uj}\n", encoding="utf-8")
+                (ddir / "max_energy_range_uj").write_text(f"{max_uj}\n", encoding="utf-8")
+        else:
+            sys_root.mkdir(parents=True, exist_ok=True)
 
         # /proc/4242/{schedstat,status,stat}
         pdir = proc_root / "4242"
@@ -344,6 +356,7 @@ class TestHostBusAndSchedSensor(unittest.TestCase):
 
         return sys_root, proc_root
 
+    @unittest.skipIf(os.name == "nt", "Linux sysfs colon directory names cannot be created on Windows NTFS")
     def test_linux_aer_rapl_schedstat_faults_and_wraparound(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             sys_root, proc_root = self._build_mock_sys_proc(Path(td), aer_cor=2, vm_swap_kb=0, majflt=0)
@@ -593,16 +606,67 @@ class TestCliAndExportsSmoke(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             helper = TestHostBusAndSchedSensor()
-            sys_root, proc_root = helper._build_mock_sys_proc(root, aer_cor=0, vm_swap_kb=0, majflt=0)
-            canned = probe_all_sensors(
-                device_index=0,
-                pid=4242,
-                nvml_loader=lambda _n: fake_nvml,
-                sys_root=sys_root,
-                proc_root=proc_root,
-                platform_name="linux",
-                which_fn=lambda _t: None,
+            on_win = os.name == "nt"
+            sys_root, proc_root = helper._build_mock_sys_proc(
+                root,
+                aer_cor=0,
+                vm_swap_kb=0,
+                majflt=0,
+                create_colon_sysfs=not on_win,
             )
+            with ExitStack() as stack:
+                if on_win:
+                    stack.enter_context(
+                        mock.patch.object(
+                            HostBusAndSchedSensor,
+                            "read_pcie_aer",
+                            return_value={
+                                "available": True,
+                                "pci_bus_id": "0000:3d:00.0",
+                                "correctable_total": 0,
+                                "nonfatal_total": 0,
+                                "fatal_total": 0,
+                                "aer_errors_detected": False,
+                                "aer_fatal_or_nonfatal_detected": False,
+                                "counters": {},
+                                "reason": "ok",
+                            },
+                        )
+                    )
+                    stack.enter_context(
+                        mock.patch.object(
+                            HostBusAndSchedSensor,
+                            "read_rapl_energy",
+                            return_value={
+                                "available": True,
+                                "present": True,
+                                "status": "ok",
+                                "source": "intel-rapl",
+                                "package_uj": 262143000000,
+                                "core_uj": 150000000000,
+                                "uncore_uj": 12000000000,
+                                "dram_uj": 40000000000,
+                                "domains": [
+                                    {
+                                        "id": "intel-rapl:0",
+                                        "name": "package-0",
+                                        "energy_uj": 262143000000,
+                                        "max_energy_range_uj": 262143328850,
+                                    }
+                                ],
+                                "by_name": {"package-0": 262143000000},
+                            },
+                        )
+                    )
+                canned = probe_all_sensors(
+                    device_index=0,
+                    pid=4242,
+                    nvml_loader=lambda _n: fake_nvml,
+                    sys_root=sys_root,
+                    proc_root=proc_root,
+                    platform_name="linux",
+                    which_fn=lambda _t: None,
+                )
             self.assertTrue(canned["combined_energy"]["full_system_hw_energy_ready"])
             ascii_txt = render_sensors_ascii(canned)
             self.assertIn("ROOFLAB FULL-SENSOR & CAPABILITY PROBE", ascii_txt)

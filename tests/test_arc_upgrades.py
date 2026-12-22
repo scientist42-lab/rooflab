@@ -152,7 +152,18 @@ class TestArcUpgrades(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            test_cmd = f"{sys.executable} test_kv.py"
+            from rooflab.negctl import _split_cmd_str
+
+            self.assertEqual(
+                _split_cmd_str(r'C:\hostedtoolcache\windows\Python\3.12.10\x64\python.exe test_kv.py', posix=False),
+                [r"C:\hostedtoolcache\windows\Python\3.12.10\x64\python.exe", "test_kv.py"],
+            )
+            self.assertEqual(
+                _split_cmd_str(r'"C:\Program Files\Python312\python.exe" test_kv.py', posix=False),
+                [r"C:\Program Files\Python312\python.exe", "test_kv.py"],
+            )
+
+            test_cmd = f'"{sys.executable}" test_kv.py'
             res_ok = run_negctl(repo, test_cmd, [p_caught])
             self.assertTrue(res_ok["ok"])
             self.assertEqual(res_ok["verdict"], "PASS")
