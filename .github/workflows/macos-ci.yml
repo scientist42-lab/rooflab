@@ -3,8 +3,16 @@ name: rooflab macOS CI - Zero-NumPy Stdlib Gate
 on:
   push:
     branches: [ main ]
+    paths-ignore:
+      - "**.md"
+      - "assets/**"
+      - "docs/**"
   pull_request:
     branches: [ main ]
+    paths-ignore:
+      - "**.md"
+      - "assets/**"
+      - "docs/**"
   schedule:
     # Daily off-peak UTC run to catch macOS regressions even during daytime runner-pool spikes.
     - cron: "17 4 * * *"
@@ -19,8 +27,8 @@ concurrency:
 
 jobs:
   stdlib-zero-numpy-macos:
-    name: Zero-NumPy Stdlib Gate (macos-15, Py 3.12)
-    runs-on: macos-15
+    name: Zero-NumPy Stdlib Gate (macos-latest, Py 3.12)
+    runs-on: macos-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
