@@ -15,6 +15,128 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  quality-floor:
+    name: Quality Floor & Diff-Scoped Lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: ${{ github.event_name == 'pull_request' && 0 || 2 }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run Quality Floor Guard & Contract Tests
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          python3 -B -m unittest tests.test_floor_guard -v
+          python3 -B - <<'PY'
+          import os, re, subprocess, sys
+
+          event = os.environ.get("EVENT_NAME", "")
+          pr_base = os.environ.get("PR_BASE_SHA", "").strip()
+          if event == "pull_request" and re.fullmatch(r"[0-9a-fA-F]{40}", pr_base):
+              base_ref = pr_base
+          else:
+              chk = subprocess.run(
+                  ["git", "rev-parse", "--verify", "HEAD~1"],
+                  capture_output=True,
+                  text=True,
+              )
+              if chk.returncode != 0:
+                  print("quality-floor: cannot resolve base ref (missing HEAD~1)", file=sys.stderr)
+                  sys.exit(2)
+              base_ref = "HEAD~1"
+
+          res = subprocess.run(["python3", "-B", "scripts/floor_guard.py", "--base", base_ref])
+          sys.exit(res.returncode)
+          PY
+
+      - name: Install Ruff for Diff-Scoped Python Lint
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install ruff
+
+      - name: Diff-Scoped Ruff Check on Changed Python Files
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          python3 -B - <<'PY'
+          import os, re, subprocess, sys
+          from pathlib import Path
+
+          event = os.environ.get("EVENT_NAME", "")
+          pr_base = os.environ.get("PR_BASE_SHA", "").strip()
+          if event == "pull_request" and re.fullmatch(r"[0-9a-fA-F]{40}", pr_base):
+              base_ref = pr_base
+          else:
+              chk = subprocess.run(
+                  ["git", "rev-parse", "--verify", "HEAD~1"],
+                  capture_output=True,
+                  text=True,
+              )
+              if chk.returncode != 0:
+                  print("quality-floor: cannot resolve base ref (missing HEAD~1)", file=sys.stderr)
+                  sys.exit(2)
+              base_ref = "HEAD~1"
+
+          mb = subprocess.run(
+              ["git", "merge-base", base_ref, "HEAD"],
+              capture_output=True,
+              text=True,
+          )
+          if mb.returncode != 0 or not mb.stdout.strip():
+              print(f"quality-floor: cannot resolve merge-base against {base_ref}", file=sys.stderr)
+              sys.exit(2)
+          merge_base = mb.stdout.strip()
+
+          diff = subprocess.run(
+              [
+                  "git",
+                  "-c",
+                  "core.quotepath=false",
+                  "diff",
+                  "--name-only",
+                  "--diff-filter=ACMR",
+                  "--no-ext-diff",
+                  "-z",
+                  merge_base,
+                  "HEAD",
+                  "--",
+              ],
+              capture_output=True,
+          )
+          if diff.returncode != 0:
+              print("quality-floor: git diff failed", file=sys.stderr)
+              sys.exit(2)
+
+          changed_py = []
+          for raw_p in diff.stdout.split(b"\x00"):
+              if not raw_p or not raw_p.endswith(b".py"):
+                  continue
+              p_str = raw_p.decode("utf-8", errors="surrogateescape")
+              path_obj = Path(p_str)
+              if path_obj.is_file() and not path_obj.is_symlink():
+                  changed_py.append(p_str)
+          if not changed_py:
+              print("quality-floor: no changed .py files; skipping ruff check")
+              sys.exit(0)
+
+          print(f"quality-floor: running ruff check on {len(changed_py)} changed .py file(s)")
+          res = subprocess.run(["ruff", "check", "--", *changed_py])
+          sys.exit(res.returncode)
+          PY
+
   stdlib-zero-numpy:
     name: Zero-NumPy Stdlib Gate (${{ matrix.os }}, Py ${{ matrix.python-version }})
     runs-on: ${{ matrix.os }}

@@ -67,7 +67,7 @@ Environment knobs:
   - ORION_IMATRIX_BASELINE_IMATRIX : Optional upstream .imatrix.gguf path to beat (else upstream/vanilla)
   - ORION_IMATRIX_KEEP_TEMP_GGUFS  : "1" retains quantized GGUFs on /content (default: 0)
   - ORION_BIN_CACHE_TAR            : Optional CT-1 prebuilt binary cache tar
-  - ORION_PATCH_TAR                : Optional Orion patches tar for native CUDA build
+  - ORION_PATCH_TAR                : Optional patched llama.cpp tar for native CUDA build
   - ORION_OUT_TAR                  : Output tar.gz path (default: /content/out_w5_imatrix_<model>.tar.gz)
   - HF_TOKEN                       : Optional Hugging Face token
 """
@@ -393,7 +393,7 @@ P52_EVAL_SENTINEL_TEXTS: Tuple[str, ...] = (
     "und Ueberwachung der Taktfrequenzen.",
     "Emit a JSON tool call to run rooflab stats ab on baseline [10.8, 10.9, 10.8] "
     "and candidate [12.4, 12.5, 12.4] with dry_run=false.",
-    "Extract structured hardware records from: Workstation Orion uses a Quadro P1000 with "
+    "Extract structured hardware records from: ThinkPad P52 workstation uses a Quadro P1000 with "
     "4 GB VRAM at 82.39 GB/s; Desktop uses an RTX 3090 with 24 GB at 820 GB/s; "
     "Mini-PC Strix Halo uses Radeon 8060S with 112 GB UMA at 215 GB/s.",
     "Slice V8 implements native sm_61 GQA-grouped FlashAttention decode with hard register cap "

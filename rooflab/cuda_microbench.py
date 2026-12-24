@@ -785,7 +785,7 @@ def generate_small_op_floor_probe_cu(
     h_dim = max(256, int(hidden_dim))
     n_samp = max(5, int(samples))
     n_warm = max(1, int(warmup))
-    return f'''// Orion Layer-0 v3.4 Micro-Probe 2: Non-GEMM Small-Op Execution Floor (small_op_floor_us)
+    return f'''// rooflab Layer-0 v3.4 Micro-Probe 2: Non-GEMM Small-Op Execution Floor (small_op_floor_us)
 // Build: nvcc -O3 -std=c++17 small_op_floor_probe.cu -o small_op_floor_probe
 #include <cuda_runtime.h>
 #include <cmath>
@@ -1031,7 +1031,7 @@ def generate_eta_q_anchor_probe_cu(
     q_init = ",\n".join(q_entries)
     b_init = ", ".join(str(b) for b in clean_batches)
 
-    return f'''// Orion Layer-0 v3.4 Micro-Probe 3: SASS-Representative Cold-L2 Quantized MMVQ/MMQ eta_q(B) Probe
+    return f'''// rooflab Layer-0 v3.4 Micro-Probe 3: SASS-Representative Cold-L2 Quantized MMVQ/MMQ eta_q(B) Probe
 // Build (verify 0 B spill):
 //   nvcc -O3 -std=c++17 -arch=sm_61 --ptxas-options=-v eta_q_anchor_probe.cu -o eta_q_anchor_probe
 #include <cuda_fp16.h>

@@ -38,7 +38,7 @@ Environment knobs (optional):
   - ORION_W5_MTP_REQUIRE_QAT      : "1" (default) refuses non-QAT base checkpoints
   - ORION_W5_MTP_TEACHER_HF       : Override Hugging Face teacher repo
   - ORION_W5_MTP_CORPORA_TAR      : Corpora tarball (default: /content/w14_corpora_complete.tar.gz)
-  - ORION_W5_MTP_EXTRA_SEQS       : Diverse open HF prompts mixed with Orion rows (default: 4000)
+  - ORION_W5_MTP_EXTRA_SEQS       : Diverse open HF prompts mixed with on-policy rows (default: 4000)
   - ORION_W5_MTP_GKD_FRAC         : Fraction of prompts run with on-policy GKD teacher rollout (default: 0.20)
   - ORION_W5_MTP_GKD_MAX_NEW      : Max new tokens for GKD on-policy teacher generation (default: 96)
   - ORION_W5_MTP_RANK             : LoRA rank r (default: 16)
@@ -2443,7 +2443,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     prov_guard = enforce_qat_base_guard(base_gguf, spec, qat_ref_gguf=qat_ref, require_qat=require_qat)
     log(f"[Guard] QAT base verified: {prov_guard['filename']} ({prov_guard['token_embd_dtype']}, sha256={prov_guard['sha256'][:16]}...)")
 
-    # Build multi-domain corpus (Orion on-policy + 4,000 diverse open HF rows)
+    # Build multi-domain corpus (on-policy + 4,000 diverse open HF rows)
     extra_seqs = max(0, int(os.environ.get("ORION_W5_MTP_EXTRA_SEQS", "4000")))
     hf_rows, hf_cnts = load_diverse_hf_corpora(extra_seqs, seed=42, token=token)
     orion_rows: List[Dict[str, Any]] = []

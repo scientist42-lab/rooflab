@@ -28,7 +28,6 @@ import shlex
 import shutil
 import sys
 import threading
-import time
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence, TextIO
@@ -865,7 +864,7 @@ def _build_candidate_flags_and_why(
             }
         )
 
-    # 8. Speculative decoding (--draft-max on stock llama-server; Orion-fork uses --spec-type/--spec-draft-n-max)
+    # 8. Speculative decoding (--draft-max on stock llama-server; patched fork uses --spec-type/--spec-draft-n-max)
     if drafter_arg and k_draft > 0:
         if orion_fork:
             flags.extend(["-md", drafter_arg, "-ngld", "99", "--spec-draft-n-max", str(k_draft)])

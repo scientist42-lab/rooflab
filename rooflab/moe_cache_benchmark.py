@@ -7,7 +7,7 @@ Provides verified offline simulators for six expert-cache replacement policies:
   - S3-FIFO (Yang et al., SOSP 2023: Small + Main + Ghost FIFO with 2-bit freq)
   - SIEVE (Zhang et al., NSDI 2024: single FIFO hand + 1-bit visited flag)
   - Least-Stale (SpecMD-style MRU eviction, Hoang et al. 2026)
-  - ClassLRU+W4 (Orion 12-class retained-CRF + Wave-2 W4 one-hit filter, 3-state
+  - ClassLRU+W4 (rooflab 12-class retained-CRF + Wave-2 W4 one-hit filter, 3-state
     ghost ring, and W-TinyLFU value-vs-victim admission guard)
   - Belady MIN Oracle (Belady 1966: exact O(N log C) lookahead upper bound with
     optimal bypass so it dominates both demand-fetch and admission-bypass policies)
@@ -405,7 +405,7 @@ def simulate_class_lru_w4(
     half_life: float = 128.0,
     clock_stride: int = 1,
 ) -> dict[str, Any]:
-    """Clean-room Python port of Orion's 12-class retained-CRF ClassLRU + Wave-2 W4 guard.
+    """Clean-room Python port of rooflab's 12-class retained-CRF ClassLRU + Wave-2 W4 guard.
 
     Mirrors src/llama-moe-cache-policy.h:
       - 12 logarithmic class LRU lists (`class = clamp(floor(log2(CRF)), 0, 11)`).

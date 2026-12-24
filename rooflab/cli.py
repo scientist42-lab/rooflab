@@ -3,8 +3,8 @@
 Commands:
   inspect <model.gguf> [--json PATH] [--md PATH] [--max-tensors N] [--sample-bytes N]
   probe [--profile NAME] [--detect-only] [--bench-mem] [--json PATH]
-  predict --inspect REPORT.json [--profiles orion-p52,rtx-3090,strix-halo-128g]
-  auto-plan <model.gguf> [--profile auto|orion-p52|rtx-3090|strix-halo-128g] [--draft DRAFT.gguf] [--ini]
+  predict --inspect REPORT.json [--profiles p52,rtx-3090,strix-halo-128g]
+  auto-plan <model.gguf> [--profile auto|p52|rtx-3090|strix-halo-128g] [--draft DRAFT.gguf] [--ini]
   ledger verify|export-md|import-legacy ...
   wave show <wave.json>
 """
@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import re
 import subprocess
 import sys
@@ -2636,7 +2635,6 @@ def cmd_falsifications(args: argparse.Namespace) -> int:
 def cmd_discover(args: argparse.Namespace) -> int:
     from .discover import (
         discover_to_json,
-        load_json_strict,
         render_discover_ascii,
         render_discover_markdown,
         run_discover,
@@ -2701,7 +2699,7 @@ def cmd_discover(args: argparse.Namespace) -> int:
 
 
 def cmd_report(args: argparse.Namespace) -> int:
-    from .discover import discover_to_json, load_json_strict, render_discover_markdown, run_discover
+    from .discover import load_json_strict, render_discover_markdown, run_discover
     from .doctor import render_doctor_ascii, run_doctor
     from .model_fit import render_fit_table, run_fit_matrix
 

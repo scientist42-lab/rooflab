@@ -2046,7 +2046,7 @@ def predict_roofline(inspect_report: dict[str, Any], profile: HardwareProfile) -
         placement = "EXCEEDS_HOST_RAM_NEEDS_NVME_STREAMING"
         effective_bw_gbs = 5.0  # Rough Gen4 NVMe direct streaming placeholder
 
-    # 85% realistic bandwidth utilization ceiling (Orion empirically reaches 80-90%)
+    # 85% realistic bandwidth utilization ceiling (empirically reaches 80-90%)
     peak_tok_s = (effective_bw_gbs / active_gb) if active_gb > 1e-6 else 0.0
     realistic_tok_s = peak_tok_s * 0.85
 

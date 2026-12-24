@@ -16,18 +16,15 @@ from __future__ import annotations
 
 import json
 import math
-import os
 import re
-import struct
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, BinaryIO, Sequence
+from typing import Any, Sequence
 
 from .dag_solver import (
     SiliconModel,
     compute_moe_admission_margin,
     evaluate_overlap_theorem1,
-    loggp_control_us,
     predict_hybrid_step,
 )
 from .diagnose import diagnose_session, parse_mct1_trace
@@ -35,13 +32,13 @@ from .hw_probe import fit_silicon_parameters, profile_from_silicon_json, validat
 from .hysteresis_cache import EmpiricalMRC, compute_r_min, replay_moe_trace
 from .instruction_roofline import MatrixShapeSpec
 from .spec_control import expected_unique_experts_cc
-from .vn_framework import KV_BYTES_PER_ELEM, REFERENCE_WORKLOADS, WorkloadSpec
+from .vn_framework import REFERENCE_WORKLOADS, WorkloadSpec
 from .wsp_inspect import parse_gguf_header
 
 OPTIMIZE_SCHEMA_VERSION = "1.0.0"
 
 # Empirical Stage 2A Exp 2 power-law MRC exponents h(f) = f**gamma (replaces legacy 0.55).
-# Standardized uniformly on Orion's default-ON W4 S3-FIFO/W-TinyLFU policy (cpu_share=0.98):
+# Standardized uniformly on the default-ON W4 S3-FIFO/W-TinyLFU policy (cpu_share=0.98):
 # qwen36=0.2458 (0.246), inkling2=0.2835 (0.283), gemma4-26b=0.3188 (0.319), lfm25-24b=0.4021 (0.402).
 EMPIRICAL_STAGE2A_MRC_GAMMA: dict[str, float] = {
     "qwen36-35b-a3b": 0.246,

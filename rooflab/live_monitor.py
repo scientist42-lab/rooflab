@@ -1545,7 +1545,7 @@ def parse_prometheus_metrics(
     prev_counters: Mapping[str, float] | None = None,
     dt_s: float | None = None,
 ) -> dict[str, Any]:
-    """Parse Prometheus exposition text for llama.cpp, Orion hooks, vLLM, and SGLang."""
+    """Parse Prometheus exposition text for llama.cpp, custom hooks, vLLM, and SGLang."""
     engine_votes: dict[str, int] = {"llamacpp": 0, "vllm": 0, "sglang": 0}
     tok_s_decode: float | None = None
     tok_s_prompt: float | None = None
@@ -4434,7 +4434,7 @@ class TelemetrySampler:
                 if cand_amd.available:
                     self._amd_gpu = cand_amd
         self.record_once()
-        self._thread = threading.Thread(target=self._worker_loop, name="orion-telemetry", daemon=True)
+        self._thread = threading.Thread(target=self._worker_loop, name="rooflab-telemetry", daemon=True)
         self._thread.start()
 
     def stop(self) -> list[dict[str, Any]]:
