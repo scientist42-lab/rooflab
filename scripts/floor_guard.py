@@ -574,20 +574,29 @@ def evaluate_repo(repo_dir: Path, base_ref: str) -> list[Finding]:
     for rel in deleted:
         if _is_test_file(rel) and not _is_ignored(rel, ignore_patterns):
             flag("test-deleted", rel, "file deleted")
-        elif _is_constraints_file(rel):
-            if not any(_is_constraints_file(dl.file) and dl.file == rel for dl in removed):
-                flag("rule-removed", rel, "CONSTRAINTS.md deleted")
+        elif _is_constraints_file(rel) and not any(
+            _is_constraints_file(dl.file) and dl.file == rel for dl in removed
+        ):
+            flag("rule-removed", rel, "CONSTRAINTS.md deleted")
 
     removed_asserts_by_file: dict[str, list[DiffLine]] = {}
     added_asserts_by_file: dict[str, int] = {}
     for dl in removed:
-        if _is_test_file(dl.file) and dl.file not in deleted_set and not _is_ignored(dl.file, ignore_patterns):
-            if _is_live_assertion_line(dl.text):
-                removed_asserts_by_file.setdefault(dl.file, []).append(dl)
+        if (
+            _is_test_file(dl.file)
+            and dl.file not in deleted_set
+            and not _is_ignored(dl.file, ignore_patterns)
+            and _is_live_assertion_line(dl.text)
+        ):
+            removed_asserts_by_file.setdefault(dl.file, []).append(dl)
     for dl in added:
-        if _is_test_file(dl.file) and dl.file not in deleted_set and not _is_ignored(dl.file, ignore_patterns):
-            if _is_live_assertion_line(dl.text):
-                added_asserts_by_file[dl.file] = added_asserts_by_file.get(dl.file, 0) + 1
+        if (
+            _is_test_file(dl.file)
+            and dl.file not in deleted_set
+            and not _is_ignored(dl.file, ignore_patterns)
+            and _is_live_assertion_line(dl.text)
+        ):
+            added_asserts_by_file[dl.file] = added_asserts_by_file.get(dl.file, 0) + 1
 
     for rel, rem_list in removed_asserts_by_file.items():
         add_count = added_asserts_by_file.get(rel, 0)
@@ -629,9 +638,9 @@ def evaluate_repo(repo_dir: Path, base_ref: str) -> list[Finding]:
                 n = now[idx]
                 if n.value == b.value:
                     continue
-                if direction == "min" and n.value < b.value:
-                    verdict = "threshold-loosened"
-                elif direction == "max" and n.value > b.value:
+                if (direction == "min" and n.value < b.value) or (
+                    direction == "max" and n.value > b.value
+                ):
                     verdict = "threshold-loosened"
                 elif direction is None:
                     verdict = "threshold-changed"

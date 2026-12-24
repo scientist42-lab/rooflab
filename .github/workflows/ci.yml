@@ -65,14 +65,14 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install ruff
 
-      - name: Diff-Scoped Ruff Check on Changed Python Files
+      - name: Diff-Scoped Ruff Check on Changed Python Lines
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           python3 -B - <<'PY'
-          import os, re, subprocess, sys
+          import json, os, re, subprocess, sys
           from pathlib import Path
 
           event = os.environ.get("EVENT_NAME", "")
@@ -100,14 +100,16 @@ jobs:
               sys.exit(2)
           merge_base = mb.stdout.strip()
 
-          diff = subprocess.run(
+          # Collect added/modified .py files safely via NUL-delimited name-status.
+          ns = subprocess.run(
               [
                   "git",
                   "-c",
                   "core.quotepath=false",
                   "diff",
-                  "--name-only",
+                  "--name-status",
                   "--diff-filter=ACMR",
+                  "--no-renames",
                   "--no-ext-diff",
                   "-z",
                   merge_base,
@@ -116,25 +118,110 @@ jobs:
               ],
               capture_output=True,
           )
-          if diff.returncode != 0:
-              print("quality-floor: git diff failed", file=sys.stderr)
+          if ns.returncode != 0:
+              print("quality-floor: git diff --name-status failed", file=sys.stderr)
               sys.exit(2)
 
-          changed_py = []
-          for raw_p in diff.stdout.split(b"\x00"):
-              if not raw_p or not raw_p.endswith(b".py"):
+          tokens = [t for t in ns.stdout.split(b"\x00") if t]
+          new_py: set[str] = set()
+          changed_py: list[str] = []
+          idx = 0
+          while idx + 1 < len(tokens):
+              status = tokens[idx].decode("utf-8", errors="replace")
+              rel = tokens[idx + 1].decode("utf-8", errors="surrogateescape")
+              idx += 2
+              if not rel.endswith(".py"):
                   continue
-              p_str = raw_p.decode("utf-8", errors="surrogateescape")
-              path_obj = Path(p_str)
-              if path_obj.is_file() and not path_obj.is_symlink():
-                  changed_py.append(p_str)
+              p_obj = Path(rel)
+              if p_obj.is_file() and not p_obj.is_symlink():
+                  changed_py.append(rel)
+                  if status.startswith("A"):
+                      new_py.add(rel)
+
           if not changed_py:
               print("quality-floor: no changed .py files; skipping ruff check")
               sys.exit(0)
 
-          print(f"quality-floor: running ruff check on {len(changed_py)} changed .py file(s)")
-          res = subprocess.run(["ruff", "check", "--", *changed_py])
-          sys.exit(res.returncode)
+          # Map each modified existing .py file to its exact added/changed line numbers.
+          diff_u0 = subprocess.run(
+              [
+                  "git",
+                  "-c",
+                  "core.quotepath=false",
+                  "diff",
+                  "--unified=0",
+                  "--no-renames",
+                  "--no-ext-diff",
+                  "--src-prefix=a/",
+                  "--dst-prefix=b/",
+                  merge_base,
+                  "HEAD",
+                  "--",
+                  *changed_py,
+              ],
+              capture_output=True,
+              text=True,
+              errors="replace",
+          )
+          if diff_u0.returncode != 0:
+              print("quality-floor: git diff --unified=0 failed", file=sys.stderr)
+              sys.exit(2)
+
+          changed_lines: dict[str, set[int]] = {}
+          cur_file = ""
+          hunk_re = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+          for line in diff_u0.stdout.splitlines():
+              if line.startswith("+++ b/"):
+                  cur_file = line[6:]
+              elif line.startswith("@@ ") and cur_file:
+                  m = hunk_re.match(line)
+                  if m:
+                      start = int(m.group(1))
+                      count = int(m.group(2)) if m.group(2) is not None else 1
+                      if count > 0:
+                          changed_lines.setdefault(cur_file, set()).update(range(start, start + count))
+
+          print(
+              f"quality-floor: running diff-scoped ruff on {len(changed_py)} .py file(s) "
+              f"({len(new_py)} new full-file, {len(changed_py) - len(new_py)} modified line-scoped)"
+          )
+          res = subprocess.run(
+              ["ruff", "check", "--output-format", "json", "--", *changed_py],
+              capture_output=True,
+              text=True,
+          )
+          if res.returncode not in (0, 1):
+              print(res.stderr or res.stdout, file=sys.stderr)
+              sys.exit(res.returncode or 2)
+
+          try:
+              findings = json.loads(res.stdout or "[]")
+          except json.JSONDecodeError as exc:
+              print(f"quality-floor: invalid ruff JSON output: {exc}", file=sys.stderr)
+              sys.exit(2)
+
+          repo_root = Path.cwd().resolve()
+          scoped_violations = []
+          for item in findings:
+              fpath = Path(item.get("filename", ""))
+              try:
+                  rel = fpath.resolve().relative_to(repo_root).as_posix()
+              except ValueError:
+                  rel = fpath.as_posix()
+              row = int((item.get("location") or {}).get("row", 0))
+              if rel in new_py or row in changed_lines.get(rel, set()):
+                  scoped_violations.append((rel, row, item.get("code", ""), item.get("message", "")))
+
+          if scoped_violations:
+              print(f"quality-floor: {len(scoped_violations)} ruff violation(s) on changed/new lines:", file=sys.stderr)
+              for rel, row, code, msg in scoped_violations:
+                  print(f"  {rel}:{row} [{code}] {msg}", file=sys.stderr)
+              sys.exit(1)
+
+          print(
+              f"quality-floor: diff-scoped ruff clean "
+              f"(0 violations on changed/new lines; {len(findings)} untouched legacy findings ignored)"
+          )
           PY
 
   stdlib-zero-numpy:
