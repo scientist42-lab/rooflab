@@ -3,16 +3,18 @@ name: rooflab macOS CI - Zero-NumPy Stdlib Gate
 on:
   push:
     branches: [ main ]
-    paths-ignore:
-      - "**.md"
-      - "assets/**"
-      - "docs/**"
+    paths:
+      - "rooflab/**"
+      - "tests/**"
+      - "pyproject.toml"
+      - ".github/workflows/macos-ci.yml"
   pull_request:
     branches: [ main ]
-    paths-ignore:
-      - "**.md"
-      - "assets/**"
-      - "docs/**"
+    paths:
+      - "rooflab/**"
+      - "tests/**"
+      - "pyproject.toml"
+      - ".github/workflows/macos-ci.yml"
   schedule:
     # Daily off-peak UTC run to catch macOS regressions even during daytime runner-pool spikes.
     - cron: "17 4 * * *"
