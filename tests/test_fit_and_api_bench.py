@@ -14,6 +14,7 @@ import http.server
 import json
 import os
 import pathlib
+import socket
 import struct
 import sys
 import tempfile
@@ -141,6 +142,13 @@ def _make_mock_sse_server(
     class MockSSEHandler(http.server.BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args: Any) -> None:
             return
+
+        def setup(self) -> None:
+            super().setup()
+            try:
+                self.request.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
 
         def do_GET(self) -> None:
             if self.path.rstrip("/") == "/v1/models":
@@ -1403,10 +1411,12 @@ class TestApiBench(unittest.TestCase):
         self.assertEqual(parsed["schema_version"], "1.0.0")
 
     def test_serialized_mock_server_classified_compute_bound(self) -> None:
+        # Use ~330 ms of serialized server work per request so parallel TCP connect/setup
+        # overhead on virtualized CI VMs (macOS/Windows) cannot inflate C=4/C=1 scaling >= 1.25x.
         srv = _make_mock_sse_server(
-            ttft_s=0.04,
-            token_delay_s=0.025,
-            n_tokens=6,
+            ttft_s=0.05,
+            token_delay_s=0.04,
+            n_tokens=8,
             serialize_requests=True,
         )
         th = threading.Thread(target=srv.serve_forever, daemon=True)

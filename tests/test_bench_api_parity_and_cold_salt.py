@@ -335,9 +335,10 @@ class TestBenchApiParityAndColdSalt(unittest.TestCase):
         plain_380 = [2.5, 2.7, 2.6, 2.4, 2.8, 1.9, 2.6, 2.5]
         self.assertFalse(detect_speculative_burst(plain_380))
 
-        # 6. End-to-end live SSE >300 tok/s burst stream (16 tokens with 25 ms verify pause -> ~600 t/s)
+        # 6. End-to-end live SSE >300 tok/s burst stream (48 tokens with 25 ms verify pause -> >1,800 t/s ideal,
+        # still >450 t/s even under ~70 ms virtualized macOS CI timer jitter; warmup=1 removes cold-socket hiccup)
         srv, url, _ = _start_mock_openai_server(
-            response_fn=lambda _i, _pr, _p: [f"t{k} " for k in range(16)],
+            response_fn=lambda _i, _pr, _p: [f"t{k} " for k in range(48)],
             burst_delay_s=0.025,
         )
         try:
@@ -345,8 +346,8 @@ class TestBenchApiParityAndColdSalt(unittest.TestCase):
                 url,
                 concurrency=(1,),
                 rounds=1,
-                warmup=0,
-                max_tokens=32,
+                warmup=1,
+                max_tokens=64,
                 cache_mode="cold-frozen",
                 poll_memory=False,
             )
