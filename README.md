@@ -4,13 +4,23 @@
 
 # rooflab
 
+[![PyPI](https://img.shields.io/pypi/v/rooflab?style=flat-square)](https://pypi.org/project/rooflab/)
 [![CI](https://github.com/scientist42-lab/rooflab/actions/workflows/ci.yml/badge.svg)](https://github.com/scientist42-lab/rooflab/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/scientist42-lab/rooflab?style=flat-square)](https://github.com/scientist42-lab/rooflab/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-slate?style=flat-square)](LICENSE)
 
-`rooflab` is a zero-dependency hardware-roofline, telemetry, and statistical A/B benchmarking toolkit for GPU and CPU workloads, with its deepest built-in stack targeting LLM, VLM, and OCR inference across workstations, self-hosted servers, and cloud GPUs (`llama.cpp`, `vLLM`, `SGLang`, `Ollama`, `MLX`, and any OpenAI-compatible HTTP server), paired with an optional 0-spill CUDA kernel patchset for `llama.cpp`.
+Find out in 5 seconds if your GPU is leaving 20-50% of its local LLM inference speed on the table (NVIDIA P2 clock clamps, PCIe downgrades, host swap, AMD TTM caps, Apple wired memory limits), and measure exact hardware rooflines, `J/tok` energy, and counterbalanced A/B speedups with zero third-party dependencies.
 
-The core tooling (`doctor`, `probe`, `cuda-bench layer-probe`, `sass-audit`, `stats ab`, `ledger`) works for any GPU or CPU performance workload (inference, training, diffusion, or custom kernels) to measure where time and energy actually go instead of guessing from spec sheets. It runs across NVIDIA CUDA, AMD ROCm / Vulkan (including Strix Halo UMA), Apple Silicon (Metal / MLX), and x86/ARM CPUs, stays strictly measurement-driven, and keeps failed ideas documented next to the wins.
+```bash
+# Try immediately with zero install (Python 3.10+, Linux / macOS / Windows)
+uvx rooflab doctor
+uvx rooflab fit --profile auto
+
+# Or install permanently from PyPI (0 dependencies)
+pip install rooflab
+```
+
+Works across `llama.cpp`, `vLLM`, `SGLang`, `Ollama`, `MLX`, and any OpenAI-compatible HTTP server on NVIDIA CUDA, AMD ROCm / Vulkan (including Strix Halo UMA), Apple Silicon (Metal / MLX), and x86/ARM CPUs, paired with an optional 0-spill CUDA kernel patchset for `llama.cpp`. The core tooling (`doctor`, `probe`, `cuda-bench layer-probe`, `sass-audit`, `stats ab`, `card`, `ledger`) also works for general GPU/CPU performance workloads and keeps disproven ideas documented next to the wins.
 
 > **Work in progress & collaborators welcome:** `rooflab` is under active development, and I rely on help, ideas, corrections, feedback, and real-world hardware measurements or tests from others. Collaborators and PRs are very welcome, whether you want to run a probe on your own GPU/CPU, add a hardware profile, challenge a roofline, fix a bug, or work on kernels and benchmarks. See the [status & ideas thread (#5)](https://github.com/scientist42-lab/rooflab/discussions/5), open an [issue](https://github.com/scientist42-lab/rooflab/issues), or check [CONTRIBUTING.md](CONTRIBUTING.md).
 
@@ -22,11 +32,11 @@ The core tooling (`doctor`, `probe`, `cuda-bench layer-probe`, `sass-audit`, `st
 
 ### 1. Engine-agnostic Python CLI (zero dependencies, Python 3.10+)
 
-Works across `llama.cpp`, `vLLM`, `SGLang`, `Ollama`, `MLX`, and any OpenAI-compatible endpoint (`pip install -e .` installs no third-party packages).
+Works across `llama.cpp`, `vLLM`, `SGLang`, `Ollama`, `MLX`, and any OpenAI-compatible endpoint (`pip install rooflab` installs zero third-party packages).
 
 ```bash
-pip install git+https://github.com/scientist42-lab/rooflab.git
-# or from a local clone: pip install -e .
+pip install rooflab
+# or run without installing: uvx rooflab doctor
 
 # 1. Any GPU/CPU workload: scan OS and hardware traps (P2 clamp, PCIe, ReBAR, AMD TTM, swap)
 rooflab doctor
@@ -35,10 +45,11 @@ rooflab doctor
 rooflab probe --detect-only
 rooflab stats ab --off 100.1,99.8,100.4,100.0,99.9,100.2 --on 114.2,113.8,114.5,114.1,113.9,114.3 --orders AB,BA,AB,BA,AB,BA --md
 
-# 3. Any inference engine (llama.cpp, vLLM, SGLang, Ollama, MLX): fit and API benchmark
+# 3. Any inference engine (llama.cpp, vLLM, SGLang, Ollama, MLX): fit, API benchmark, and shareable proof card
 rooflab fit --profile auto
 rooflab fit --hf hf://Qwen/Qwen3-32B --profile rtx3090 --engine vllm
 rooflab bench-api --url http://127.0.0.1:8000/v1 --concurrency 1,2,4 --cache-mode cold --out api_run.json
+rooflab card api_run.json --md --out scorecard.md
 
 # 4. Local GGUF inspection (<0.1s, 0 MiB VRAM) and realtime physical limits view (--web for browser UI)
 rooflab cmd /path/to/model.gguf

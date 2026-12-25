@@ -615,7 +615,7 @@ def _extract_card_view(report: Mapping[str, Any], title_override: str | None) ->
         hw_prov_label = "MEAS/A" if "MEAS/A" in hw_prov else ("MEAS/B" if hw_meas else hw_prov)
 
         pred_tg = _to_float(best.get("pred_tg_tps"))
-        pred_pp = _to_float(best.get("pred_pp_tps"))
+        pred_pp = _to_float(best.get("pred_pp_tps") if best.get("pred_pp_tps") is not None else best.get("pred_pp512_tps"))
         if pred_tg is not None:
             kpi_decode_val = f"{pred_tg:.1f} t/s"
             kpi_decode_sub = str(best.get("model_name") or "Best runnable")
@@ -624,8 +624,8 @@ def _extract_card_view(report: Mapping[str, Any], title_override: str | None) ->
             kpi_prefill_val = f"{pred_pp:.0f} t/s"
             kpi_prefill_sub = f"Prefill ({report.get('kv_dtype', 'q8_0')} KV)"
             kpi_prefill_note = f"Runnable: {len(runnable)}/{len(models)}"
-        v_used = _to_float(best.get("vram_used_mib"))
-        v_cap = _to_float(hw.get("vram_usable_mib"))
+        v_used = _to_float(best.get("vram_used_mib") if best.get("vram_used_mib") is not None else best.get("est_primary_mem_mib"))
+        v_cap = _to_float(hw.get("vram_usable_mib") if hw.get("vram_usable_mib") is not None else hw.get("usable_vram_mib"))
         if v_used is not None:
             kpi_vram_val = f"{v_used:.0f} MiB"
             kpi_vram_sub = f"Usable cap {v_cap:.0f} MiB" if v_cap is not None else "Est. VRAM"

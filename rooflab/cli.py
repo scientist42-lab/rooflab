@@ -2181,17 +2181,41 @@ def cmd_compare(args: argparse.Namespace) -> int:
 
 def cmd_card(args: argparse.Namespace) -> int:
     from .card import render_svg_card, write_svg_card
+    from .card_md import render_markdown_card, write_markdown_card
 
     try:
         report = _load_json_dict(str(args.report))
         title = getattr(args, "title", None)
-        theme = str(getattr(args, "theme", "light") or "light")
         out_arg = getattr(args, "out", None)
-        if out_arg:
-            dst = write_svg_card(report, out_arg, title=title, theme=theme)
-            print(f"Wrote SVG scorecard: {dst}")
+        if getattr(args, "md", False):
+            command = getattr(args, "command", None)
+            image_url = getattr(args, "image_url", None)
+            if out_arg:
+                dst = write_markdown_card(
+                    report,
+                    out_arg,
+                    title=title,
+                    command=command,
+                    image_url=image_url,
+                )
+                print(f"Wrote Markdown scorecard: {dst}")
+            else:
+                print(
+                    render_markdown_card(
+                        report,
+                        title=title,
+                        command=command,
+                        image_url=image_url,
+                    ),
+                    end="",
+                )
         else:
-            print(render_svg_card(report, title=title, theme=theme), end="")
+            theme = str(getattr(args, "theme", "light") or "light")
+            if out_arg:
+                dst = write_svg_card(report, out_arg, title=title, theme=theme)
+                print(f"Wrote SVG scorecard: {dst}")
+            else:
+                print(render_svg_card(report, title=title, theme=theme), end="")
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
@@ -4144,12 +4168,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     pcard = sub.add_parser(
         "card",
-        help="Zero-dependency 880x440 pure-SVG benchmark scorecard renderer (light/dark Okabe-Ito theme)",
+        help="Zero-dependency pure-SVG (880x440) or shareable Markdown (--md) benchmark scorecard renderer",
     )
     pcard.add_argument("report", help="Path to bench-api, compare, autopilot, fit, or tier_b_probe JSON report")
-    pcard.add_argument("--out", help="Output path for SVG scorecard (prints SVG to stdout if omitted)")
+    pcard.add_argument("--out", help="Output path for SVG (or Markdown with --md) scorecard (prints to stdout if omitted)")
     pcard.add_argument("--title", help="Optional custom scorecard title")
-    pcard.add_argument("--theme", choices=["light", "dark"], default="light", help="Color theme (default: light)")
+    pcard.add_argument("--theme", choices=["light", "dark"], default="light", help="SVG color theme (default: light)")
+    pcard.add_argument("--md", action="store_true", help="Render copy-paste Markdown proof card for model cards, issues, or posts")
+    pcard.add_argument("--command", help="Optional reproduce command shown in --md footer")
+    pcard.add_argument("--image-url", dest="image_url", help="Optional SVG/PNG image URL or relative path embedded in --md output")
     pcard.set_defaults(func=cmd_card)
 
     plive = sub.add_parser(

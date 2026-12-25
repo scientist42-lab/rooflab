@@ -75,6 +75,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "render_fit_table": (".model_fit", "render_fit_table"),
     "render_fleet_audit_ascii": (".fleet_audit", "render_fleet_audit_ascii"),
     "render_fleet_audit_markdown": (".fleet_audit", "render_fleet_audit_markdown"),
+    "render_markdown_card": (".card_md", "render_markdown_card"),
     "render_ocr_bench_table": (".ocr_pipeline", "render_ocr_bench_table"),
     "render_parity_gate_ascii": (".parity_gate", "render_parity_gate_ascii"),
     "render_sensors_ascii": (".sensor_forensics", "render_sensors_ascii"),
@@ -102,6 +103,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "trace_audit_to_json": (".trace_audit", "trace_audit_to_json"),
     "turnkey_plan_to_json": (".turnkey", "turnkey_plan_to_json"),
     "write_discover_json": (".discover", "write_discover_json"),
+    "write_markdown_card": (".card_md", "write_markdown_card"),
     "write_svg_card": (".card", "write_svg_card"),
     "xray_to_json": (".layer_model", "xray_to_json"),
 }
@@ -175,6 +177,7 @@ __all__ = [
     "render_fit_table",
     "render_fleet_audit_ascii",
     "render_fleet_audit_markdown",
+    "render_markdown_card",
     "render_ocr_bench_table",
     "render_parity_gate_ascii",
     "render_sensors_ascii",
@@ -202,6 +205,7 @@ __all__ = [
     "trace_audit_to_json",
     "turnkey_plan_to_json",
     "write_discover_json",
+    "write_markdown_card",
     "write_svg_card",
     "xray_to_json",
 ]

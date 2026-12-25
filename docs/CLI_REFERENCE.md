@@ -196,18 +196,22 @@ rooflab compare run_a.json run_b.json --md --out compare.md
 
 ---
 
-### `card` -- Zero-Dependency Pure-SVG Benchmark Scorecard
-Generates a clean, publication-grade `880 x 440 px` colorblind-safe SVG scorecard (zero `matplotlib` or `numpy`) directly from any `bench-api`, `compare`, `autopilot`, `fit`, or `tier_b_probe` JSON report (displaying `MEAS/B` / `MEAS/A` / `EST` / `PRIOR` / `VOID` provenance badges).
+### `card` -- Zero-Dependency Pure-SVG & Shareable Markdown Benchmark Scorecard
+Generates either a publication-grade `880 x 440 px` colorblind-safe SVG scorecard (zero `matplotlib` or `numpy`) or a copy-paste-ready Markdown proof card (`--md`, for Hugging Face Model Cards, GitHub READMEs, or benchmark posts) directly from any `bench-api`, `compare`, `autopilot`, `fit`, or `tier_b_probe` JSON report (displaying `MEAS/B` / `MEAS/A` / `EST` / `PRIOR` / `VOID` provenance badges).
 
 ```bash
 rooflab card api_run.json --out scorecard.svg --theme light
 rooflab card compare.json --out scorecard_dark.svg --title "Vulkan vs ROCm" --theme dark
+rooflab card compare.json --md --out scorecard.md --command "uvx rooflab compare a.json b.json"
 ```
 
 - `report.json`: Path to a `bench-api`, `compare`, `autopilot`, `fit`, `tier_b_probe`, or `ab_gate` JSON file.
-- `--out PATH`: Optional destination `.svg` file path (prints SVG XML to stdout if omitted).
+- `--out PATH`: Optional destination `.svg` (or `.md` with `--md`) file path (prints to stdout if omitted).
 - `--title TEXT`: Optional custom card header title.
-- `--theme {light,dark}`: Scorecard color palette theme (default: `light`).
+- `--theme {light,dark}`: SVG scorecard color palette theme (default: `light`).
+- `--md`: Render a shareable GitHub/Hugging Face Markdown proof card instead of SVG.
+- `--command TEXT`: Optional reproduce CLI string included in the `--md` footer.
+- `--image-url URL`: Optional SVG/PNG URL or relative image path embedded at the top of the `--md` output.
 
 ---
 

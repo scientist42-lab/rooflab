@@ -194,9 +194,11 @@ assert parity["cer_pct"] == 0.0
 - `render_compare_ascii(report: Mapping[str, Any], *, max_width: int = 78) -> str` -- Pure-ASCII comparison table.
 - `render_compare_markdown(report: Mapping[str, Any]) -> str` -- GitHub-flavored Markdown comparison table.
 
-### Pure-SVG Scorecards (`rooflab.card`)
+### Pure-SVG & Shareable Markdown Scorecards (`rooflab.card`, `rooflab.card_md`)
 - `render_svg_card(report: Mapping[str, Any], *, title: str | None = None, theme: str = 'light') -> str` -- Renders an `880 x 440 px` pure-SVG scorecard (`theme` in `{'light', 'dark'}`).
 - `write_svg_card(report: Mapping[str, Any], out_path: str | Path, *, title: str | None = None, theme: str = 'light') -> Path` -- Atomically writes the SVG scorecard to `out_path` and returns its `Path`.
+- `render_markdown_card(report: Mapping[str, Any], *, title: str | None = None, command: str | None = None, image_url: str | None = None) -> str` -- Renders a copy-paste-ready Markdown proof card for model cards, issues, or posts with strict `VOID` propagation.
+- `write_markdown_card(report: Mapping[str, Any], out_path: str | Path, *, title: str | None = None, command: str | None = None, image_url: str | None = None) -> Path` -- Atomically writes the Markdown proof card to `out_path` and returns its `Path`.
 
 ### Verified Stdlib Example
 ```python
