@@ -78,14 +78,18 @@ Checks include:
 
 ---
 
-### `probe` -- Tier-A Discovery, Engine Listing & Tier-B Engine Auto-Calibrator
-Discovers host hardware (`--detect-only`), lists available engines (`--list-engines`), or calibrates true attained bandwidth and per-quant efficiency via engine-native binaries (`--engine`).
+### `probe` -- Tier-A Discovery, Engine Listing, Tier-B Engine Auto-Calibrator & Community Submission
+Discovers host hardware (`--detect-only`), lists available engines (`--list-engines`), calibrates true attained bandwidth and per-quant efficiency via engine-native binaries (`--engine`), or generates a privacy-scrubbed 1-click GitHub Hardware Profile submission URL (`--submit-url`).
 
 ```bash
 rooflab probe --detect-only
+rooflab probe --detect-only --submit-url
 rooflab probe --list-engines
 rooflab probe --engine llamacpp --model /path/to/model.gguf --out silicon_profile_v4.json
 ```
+
+- `--submit-url`: Generate a privacy-scrubbed receipt (redacting GPU UUIDs, usernames, local paths, and private IPs) and a prefilled 1-click GitHub Hardware Profile issue URL without making network requests.
+- `--open-browser`: Optional flag with `--submit-url` to open the generated submission URL in the default browser.
 
 - `--profile NAME`: Inspect a built-in reference profile (`orion-p52`, `rtx-3090`, `strix-halo-128g`, `yoga7-6800u`, `apple-silicon-uma`, `cpu-only`).
 - `--detect-only`: Zero-load OS/sysfs/NVML/Metal discovery (safe while inference is running).

@@ -22,7 +22,7 @@ pip install rooflab
 
 Works across `llama.cpp`, `vLLM`, `SGLang`, `Ollama`, `MLX`, and any OpenAI-compatible HTTP server on NVIDIA CUDA, AMD ROCm / Vulkan (including Strix Halo UMA), Apple Silicon (Metal / MLX), and x86/ARM CPUs, paired with an optional 0-spill CUDA kernel patchset for `llama.cpp`. The core tooling (`doctor`, `probe`, `cuda-bench layer-probe`, `sass-audit`, `stats ab`, `card`, `ledger`) also works for general GPU/CPU performance workloads and keeps disproven ideas documented next to the wins.
 
-> **Work in progress & collaborators welcome:** `rooflab` is under active development, and I rely on help, ideas, corrections, feedback, and real-world hardware measurements or tests from others. Collaborators and PRs are very welcome, whether you want to run a probe on your own GPU/CPU, add a hardware profile, challenge a roofline, fix a bug, or work on kernels and benchmarks. See the [status & ideas thread (#5)](https://github.com/scientist42-lab/rooflab/discussions/5), open an [issue](https://github.com/scientist42-lab/rooflab/issues), or check [CONTRIBUTING.md](CONTRIBUTING.md).
+> **Work in progress & collaborators welcome:** `rooflab` is under active development, and I rely on help, ideas, corrections, feedback, and real-world hardware measurements or tests from others. Collaborators and PRs are very welcome: run `uvx rooflab probe --detect-only --submit-url` to add your GPU/APU/Mac to the [Verified Hardware Matrix](docs/HARDWARE_MATRIX.md) in 10 seconds, join the [status & ideas thread (#5)](https://github.com/scientist42-lab/rooflab/discussions/5), open an [issue](https://github.com/scientist42-lab/rooflab/issues), or check [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ![RTX 3090 Stock llama.cpp vs rooflab + Measured Physical Decode Limits](https://raw.githubusercontent.com/scientist42-lab/rooflab/main/assets/figures/01_rtx3090_speedups_v063.png)
 
@@ -161,6 +161,7 @@ Across 4 NVIDIA GPUs (plain `Gemma-4-26B` `UD-Q4_K_XL`): RTX 5090 `269 -> 454 to
 - [docs/models/README.md](docs/models/README.md) - Per-model recipes (`16 / 24 / 32 / 128 GB`) and `.ini` configs (`configs/models/`) for `Qwen4-35B`, `Gemma-4-26B`, `Qwen3.6-35B`, `Qwen3.8-27B`, `Inkling-2-Mini`, `LFM2.5-24B`, and `Chandra-OCR-2`
 - [STRIX_HALO_AUDIT_REPORT.md](STRIX_HALO_AUDIT_REPORT.md) - AMD Strix Halo (`gfx1151`, 128 GiB UMA) Layer-0 telemetry, Vulkan vs ROCm audit, and Phase 0-7B verified benchmarks
 - [docs/BENCHMARKS.md](docs/BENCHMARKS.md) - Full 9-model, 4-GPU, 11-GPU atlas, `vLLM` comparison, parity proofs, and methodology
+- [docs/HARDWARE_MATRIX.md](docs/HARDWARE_MATRIX.md) - Verified measured GPU/APU roofline matrix + 1-command community submission (`rooflab probe --detect-only --submit-url`)
 - [docs/CLI_REFERENCE.md](docs/CLI_REFERENCE.md) - Full CLI reference (`cmd`, `run`, `fit`, `doctor`, `probe`, `live`, `xray`, `stats ab`, `bench-api`)
 - [docs/RTX3090_PRESETS.md](docs/RTX3090_PRESETS.md) - Ready-to-run `llama-server` presets & pre-flight checks
 - [docs/HARDWARE_GUIDES.md](docs/HARDWARE_GUIDES.md) - Playbooks for RTX 3090, AMD Strix Halo, Apple Silicon, and 4-8 GiB hybrid laptops

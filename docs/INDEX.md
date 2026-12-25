@@ -11,7 +11,8 @@ Role-based navigation across all **rooflab** guides, architecture decision recor
 2. [DOCKER.md](DOCKER.md) -- 1-command GHCR CUDA container (`ghcr.io/scientist42-lab/rooflab-llamacpp:cuda`), Compose, and local SHA-256 build.
 3. [models/README.md](models/README.md) -- Per-model launch recipes across `16 / 24 / 32 / 128 GB` (`Qwen4-35B`, `Gemma-4-26B`, `Qwen3.6-35B`, `Qwen3.8-27B`, `Inkling-2-Mini`, `LFM2.5-24B`, `Chandra-OCR-2`).
 4. [BENCHMARKS.md](BENCHMARKS.md) -- Full 9-model, 4-GPU, 11-GPU atlas, `vLLM` comparison, parity proofs, and methodology.
-5. [HOW_IT_WORKS.md](HOW_IT_WORKS.md) -- 2-minute overview of the Logistics + Timing + Workbench physics engine.
+5. [HARDWARE_MATRIX.md](HARDWARE_MATRIX.md) -- Verified community & silicon roofline matrix across 13 measured GPUs/APUs + 1-command submission (`uvx rooflab probe --detect-only --submit-url`).
+6. [HOW_IT_WORKS.md](HOW_IT_WORKS.md) -- 2-minute overview of the Logistics + Timing + Workbench physics engine.
 6. [CLI_REFERENCE.md](CLI_REFERENCE.md) -- Complete CLI subcommand and flag reference (`cmd`, `run`, `fit`, `doctor`, `discover`, `probe`, `autopilot`, `bench-api`, `ocr-bench`, `live`, `explain`, `xray`, `compare`, `card`, `stats`, `ledger`).
 7. [PYTHON_API.md](PYTHON_API.md) -- Verified public Python API reference for all `96` lazy exports (plus `__version__`) in `rooflab/__init__.py` with runnable stdlib examples.
 
@@ -57,6 +58,7 @@ Role-based navigation across all **rooflab** guides, architecture decision recor
 | [DOCKER.md](DOCKER.md) | Quickstart | 1-command GHCR CUDA container (`sm_80..120`) and Compose setup |
 | [models/README.md](models/README.md) | Recipes | Per-model launch guides (`16 / 24 / 32 / 128 GB`) and `.ini` configs |
 | [BENCHMARKS.md](BENCHMARKS.md) | Benchmarks | Full 9-model, 4-GPU, 11-GPU atlas, `vLLM` comparison, and parity proofs |
+| [HARDWARE_MATRIX.md](HARDWARE_MATRIX.md) | Benchmarks | Verified measured silicon roofline matrix (`profiles/*.json`) + 1-click community submission |
 | [../STRIX_HALO_AUDIT_REPORT.md](../STRIX_HALO_AUDIT_REPORT.md) | Benchmark / Audit | AMD Strix Halo (`gfx1151`, 128 GiB UMA) Layer-0 telemetry, Vulkan vs ROCm, and Phase 0-7B verified benchmarks |
 | [PYTHON_API.md](PYTHON_API.md) | Reference | Verified signatures, invariants, and runnable examples for all `96` lazy `rooflab` exports |
 | [CLI_REFERENCE.md](CLI_REFERENCE.md) | Reference | Complete CLI command and flag reference |

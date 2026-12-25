@@ -200,6 +200,11 @@ assert parity["cer_pct"] == 0.0
 - `render_markdown_card(report: Mapping[str, Any], *, title: str | None = None, command: str | None = None, image_url: str | None = None) -> str` -- Renders a copy-paste-ready Markdown proof card for model cards, issues, or posts with strict `VOID` propagation.
 - `write_markdown_card(report: Mapping[str, Any], out_path: str | Path, *, title: str | None = None, command: str | None = None, image_url: str | None = None) -> Path` -- Atomically writes the Markdown proof card to `out_path` and returns its `Path`.
 
+### Privacy-Scrubbed Hardware Submissions & Matrix (`rooflab.submit`)
+- `sanitize_probe_receipt(payload: Mapping[str, Any]) -> dict[str, Any]` -- Deeply redacts GPU UUIDs, hostnames, usernames, local paths, and private IPs and attaches a SHA-256 `receipt_fingerprint`.
+- `build_hardware_submission_url(payload: Mapping[str, Any], *, repo: str = 'scientist42-lab/rooflab', max_url_len: int = 7500) -> dict[str, Any]` -- Builds a 1-click prefilled GitHub Hardware Profile issue URL with URL-length protection.
+- `render_hardware_matrix_markdown(profiles_dir: str | Path) -> str` -- Generates a verified Markdown Hardware Roofline Matrix directly from checked-in `profiles/*.json` files.
+
 ### Verified Stdlib Example
 ```python
 import rooflab

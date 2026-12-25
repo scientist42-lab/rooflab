@@ -175,6 +175,8 @@ def cmd_probe(args: argparse.Namespace) -> int:
                 json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
                 mode=0o644,
             )
+        if getattr(args, "submit_url", False):
+            return _emit_probe_submission(report, json_mode=bool(json_arg), open_browser=bool(getattr(args, "open_browser", False)))
         if json_arg:
             print(json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False))
         else:
@@ -196,7 +198,31 @@ def cmd_probe(args: argparse.Namespace) -> int:
         _atomic_write_text(out_arg, text + "\n", mode=0o644)
     if json_arg and json_arg != "__STDOUT__":
         _atomic_write_text(json_arg, text + "\n", mode=0o644)
+    if getattr(args, "submit_url", False):
+        return _emit_probe_submission(out, json_mode=bool(json_arg), open_browser=bool(getattr(args, "open_browser", False)))
     print(text)
+    return 0
+
+
+def _emit_probe_submission(payload: dict[str, Any], *, json_mode: bool, open_browser: bool) -> int:
+    import webbrowser
+    from .submit import build_hardware_submission_url
+
+    sub = build_hardware_submission_url(payload)
+    if open_browser:
+        webbrowser.open(sub["url"])
+    if json_mode:
+        print(json.dumps(sub, indent=2, ensure_ascii=False, allow_nan=False))
+        return 0
+    print(f"Hardware:    {sub['hardware_name']}")
+    print(f"Tier:        {sub['platform']}")
+    print(f"Fingerprint: {sub['sanitized_receipt'].get('receipt_fingerprint', '?')}")
+    print("Privacy:     GPU UUIDs, local paths, usernames, and private IPs redacted")
+    if sub["truncated_json"]:
+        print("Note:        Receipt compacted to fit browser URL limit (attach --out JSON if needed)")
+    print("")
+    print("1-Click GitHub Hardware Profile Submission URL:")
+    print(sub["url"])
     return 0
 
 
@@ -3294,6 +3320,18 @@ def build_parser() -> argparse.ArgumentParser:
         const="__STDOUT__",
         default=None,
         help="Print JSON to stdout or write probe JSON to PATH",
+    )
+    pp.add_argument(
+        "--submit-url",
+        action="store_true",
+        dest="submit_url",
+        help="Print a privacy-scrubbed 1-click GitHub Hardware Profile submission URL (no network call)",
+    )
+    pp.add_argument(
+        "--open-browser",
+        action="store_true",
+        dest="open_browser",
+        help="Open the generated --submit-url link in the default browser",
     )
     pp.set_defaults(func=cmd_probe)
 
