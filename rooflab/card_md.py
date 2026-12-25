@@ -8,8 +8,9 @@ JSON report, preserving strict VOID safety propagation and deterministic fingerp
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
 
 from .card import (
     _ascii_clean,
@@ -115,7 +116,7 @@ def _render_fit_rows(report: Mapping[str, Any], *, max_rows: int = 8) -> list[st
         ctx = _to_float(m.get("max_safe_ctx"))
         tg = _to_float(m.get("pred_tg_tps"))
         vram_s = f"`{vram:.0f}`" if vram is not None else "`n/a`"
-        ctx_s = f"`{int(round(ctx))}`" if ctx is not None else "`n/a`"
+        ctx_s = f"`{round(ctx)}`" if ctx is not None else "`n/a`"
         tg_s = f"`{tg:.1f}`" if tg is not None else "`n/a`"
         rows.append(f"| {name} | `{mode}` | {vram_s} | {ctx_s} | {tg_s} |")
     return [
