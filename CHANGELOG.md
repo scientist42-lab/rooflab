@@ -8,7 +8,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+---
+
+## [0.6.4] - 2026-12-25
+
 ### Added
+- **Shareable Markdown Proof Cards (`rooflab card --md`, `rooflab/card_md.py`):**
+  - Added pure-stdlib `render_markdown_card` and `write_markdown_card` (`rooflab card <report.json> --md [--command ...] [--image-url ...] [--out ...]`) producing copy-paste-ready GitHub, Hugging Face Model Card, and forum proof blocks with strict `VOID` delta suppression, pipe/URL sanitization, and deterministic SHA-256 fingerprints.
+- **Privacy-Scrubbed 1-Click Hardware Submissions & Verified Hardware Matrix (`rooflab probe --submit-url`, `rooflab/submit.py`, `docs/HARDWARE_MATRIX.md`):**
+  - Added `sanitize_probe_receipt`, `build_hardware_submission_url`, and `render_hardware_matrix_markdown` plus `rooflab probe --submit-url [--open-browser]` to generate prefilled GitHub Hardware Profile URLs with GPU UUIDs, hostnames, usernames, local paths, and private IPs automatically redacted.
+  - Added generated [docs/HARDWARE_MATRIX.md](docs/HARDWARE_MATRIX.md) covering 13 measured GPUs/APUs from checked-in `profiles/*.json`.
+- **PyPI Distribution & Quality Floor Guardrails (`.github/workflows/publish-pypi.yml`, `scripts/floor_guard.py`, `CONSTRAINTS.md`):**
+  - Published `rooflab` on PyPI with zero third-party dependencies (`pip install rooflab`, `uvx rooflab doctor`), migrated `pyproject.toml` to PEP 639 (`license = "MIT"`, `license-files = ["LICENSE"]`), hardened `publish-pypi.yml` with tag-version checks and `dry_run` mode, and added diff-scoped `floor_guard.py` + `ruff` CI gates.
 - **Physics Guards, Pure-Stdlib Step Audit/Render & Event Store (`35b1059`, `38fe1b2`):**
   - Merged Phase 1+2 consolidation adding unified gate policies (`rooflab/gate_policy.py`), pure-stdlib `step_render`/`step_audit`/`step_diff`, tamper-evident `event_store`, Weave routing-skew diagnostics, and two-sided permutation p-values in `evolve`.
 - **`bench-api` & `compare` Benchmarking Upgrades (`f154d5c`, `87ad020`):**
@@ -16,11 +27,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Task-Grouped CLI Help & Complete 50-Command Sync (`94fab20`):**
   - Grouped `rooflab --help` into Core, Telemetry/Gates, and Kernel Dev/Research sections and synced all 50 commands/aliases in `docs/CLI_REFERENCE.md`.
 - **Automated Version, Python API & CLI Documentation Drift Gates (`scripts/repo_integrity_check.py`, `docs/PYTHON_API.md`):**
-  - Documented all `96` lazy exports (plus `__version__`) in `docs/PYTHON_API.md`, aligned `docs/INDEX.md`, and extended `scripts/repo_integrity_check.py` (enforced in CI) with automated version-sync (`pyproject.toml` / `__init__.py` / `CITATION.cff` / `CHANGELOG.md`), `__all__` API-doc coverage, and CLI-reference coverage checks.
+  - Documented all lazy exports (plus `__version__`) in `docs/PYTHON_API.md`, aligned `docs/INDEX.md`, and extended `scripts/repo_integrity_check.py` (enforced in CI) with automated version-sync (`pyproject.toml` / `__init__.py` / `CITATION.cff` / `CHANGELOG.md`), `__all__` API-doc coverage, and CLI-reference coverage checks.
 
 ### Fixed
-- **Default RTX 3090 Host Profile & 3-OS CI Stability (`7b701fc`, `a65485c`, `bcc0120`):**
-  - Corrected default RTX 3090 host profile CPU, L2, timer, TB3 specs, and provenance; restored 3-OS Python 3.10+ stdlib `unittest` compatibility and eased macOS arm64 runner-pool contention.
+- **Live `fit` JSON Field Parity in Scorecards (`rooflab/card.py`, `rooflab/card_md.py`):**
+  - Added fallbacks for `est_primary_mem_mib` and `pred_pp512_tps` emitted by `rooflab fit --json` so both SVG and Markdown scorecards render real VRAM and prefill metrics instead of `n/a`.
+- **Default RTX 3090 Host Profile & 3-OS CI Stability (`7b701fc`, `a65485c`, `bcc0120`, `6a634aa`, `c8a4f7f`):**
+  - Corrected default RTX 3090 host profile specs and provenance, hardened macOS VM timing tests, migrated macOS CI to `macos-latest` with path-scoped triggers, and restored full 3-OS Python 3.10+ stdlib `unittest` compatibility.
 
 ---
 
