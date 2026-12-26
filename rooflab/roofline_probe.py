@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .instruction_roofline import GPU_ARCH_SPECS
+from .windows_host import collect_windows_host_info, is_windows_system
 from .wsp_inspect import expected_unique_experts
 
 NVML_FI_DEV_MEMORY_TEMP: int = 82
@@ -688,9 +689,12 @@ def detect_host_hardware(
     which_fn: Callable[[str], str | None] | None = None,
     system_name: str | None = None,
     nvml_probe_fn: Callable[[int], dict[str, Any]] | None = None,
+    windows_probe_fn: Callable[[], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Detect local CPU, RAM, swap, hugepages, PCIe, TTM/GTT, and multi-vendor GPU topology."""
     sys_name = (system_name or platform.system()).strip().lower()
+    is_win_mode = is_windows_system(sys_name) and proc_root is None and drm_root is None and ttm_root is None
+    win_adapters: list[dict[str, Any]] = []
     which = which_fn or shutil.which
     proc_base = Path(proc_root) if proc_root is not None else Path("/proc")
     drm_base = Path(drm_root) if drm_root is not None else Path("/sys/class/drm")
@@ -777,6 +781,33 @@ def detect_host_hardware(
                     "vram_free_mib": wired_mib,
                 }
             )
+    elif is_win_mode:
+        win_info = (
+            dict(windows_probe_fn() or {})
+            if windows_probe_fn is not None
+            else collect_windows_host_info(
+                cmd_runner=cmd_runner,
+                allow_live=(cmd_runner is None and which_fn is None),
+            )
+        )
+        if win_info.get("cpu_model"):
+            info["cpu_model"] = str(win_info["cpu_model"])
+        if win_info.get("logical_cpus"):
+            info["logical_cpus"] = int(win_info["logical_cpus"])
+        if win_info.get("physical_cores"):
+            info["physical_cores"] = int(win_info["physical_cores"])
+        if win_info.get("cpu_isa"):
+            info["cpu_isa"] = list(win_info["cpu_isa"])
+        if win_info.get("ram_total_mib"):
+            info["ram_total_mib"] = int(win_info["ram_total_mib"])
+        if win_info.get("ram_available_mib") is not None:
+            info["ram_available_mib"] = int(win_info["ram_available_mib"])
+        if win_info.get("swap_used_mib") is not None:
+            info["swap_used_mib"] = int(win_info["swap_used_mib"])
+        for opt_k in ("commit_limit_mib", "commit_used_mib", "power_plan", "power_plan_name", "power_plan_guid"):
+            if win_info.get(opt_k) is not None:
+                info[opt_k] = win_info[opt_k]
+        win_adapters = [dict(a) for a in (win_info.get("display_adapters") or []) if isinstance(a, dict)]
     else:
         cpuinfo = proc_base / "cpuinfo"
         if cpuinfo.exists():
@@ -830,9 +861,15 @@ def detect_host_hardware(
         info["physical_cores"] = max(1, int(info["logical_cpus"]) // 2 if int(info["logical_cpus"]) >= 2 else 1)
 
     if info["swap_used_mib"] is not None and int(info["swap_used_mib"]) > 0:
-        info["os_warnings"].append(
-            f"Host swap is non-zero ({info['swap_used_mib']} MiB used). Clear swap before benchmarking for deterministic memory timing."
-        )
+        if is_win_mode:
+            info["os_warnings"].append(
+                f"Windows committed memory exceeds physical RAM by {info['swap_used_mib']} MiB (pagefile spill). "
+                "Close memory-heavy apps before benchmarking for deterministic memory timing."
+            )
+        else:
+            info["os_warnings"].append(
+                f"Host swap is non-zero ({info['swap_used_mib']} MiB used). Clear swap before benchmarking for deterministic memory timing."
+            )
 
     # --- Lightweight NVIDIA probe (metadata query only, does not allocate CUDA context) ---
     if which("nvidia-smi"):
@@ -1002,10 +1039,22 @@ def detect_host_hardware(
                     )
                     amd_indices.append(len(info["gpus"]) - 1)
 
+    # --- Windows registry display-adapter fallback for AMD/Intel (or driverless NVIDIA) ---
+    if win_adapters:
+        present_vendors = {str(g.get("vendor") or "").upper() for g in info["gpus"]}
+        for adapter in win_adapters:
+            ad_vendor = str(adapter.get("vendor") or "").upper()
+            if ad_vendor in present_vendors:
+                continue
+            info["gpus"].append(adapter)
+            if ad_vendor == "AMD":
+                amd_indices.append(len(info["gpus"]) - 1)
+
     # --- Linux TTM parameters check (/sys/module/ttm/parameters/pages_limit & page_pool_size) ---
-    ttm_info, ttm_warns = _parse_ttm_parameters(ttm_base, int(info["ram_total_mib"]), has_amd_gpu=bool(amd_indices))
-    info["ttm"] = ttm_info
-    info["os_warnings"].extend(ttm_warns)
+    if not is_win_mode:
+        ttm_info, ttm_warns = _parse_ttm_parameters(ttm_base, int(info["ram_total_mib"]), has_amd_gpu=bool(amd_indices))
+        info["ttm"] = ttm_info
+        info["os_warnings"].extend(ttm_warns)
 
     # --- Vulkan summary probe (RADV / NVIDIA / Apple MoltenVK) ---
     if which("vulkaninfo"):
@@ -1243,6 +1292,61 @@ def _profile_from_detected_host(host_info: dict[str, Any]) -> tuple[HardwareProf
             canon,
         )
 
+    if vendor == "INTEL":
+        v_tot = int(gpu.get("vram_total_mib") or 0)
+        is_igpu = bool(gpu.get("is_uma", False)) or v_tot <= 2048
+        if is_igpu:
+            pool_tot = max(v_tot, int(ram_mib * 0.50))
+            bw_est = round(float(bench_bw), 2) if bench_bw else 50.0
+            return (
+                HardwareProfile(
+                    name="intel-igpu-prior",
+                    description=f"Detected Intel Integrated {gname} (UMA ~{pool_tot} MiB)",
+                    architecture_class="uma_intel_vulkan",
+                    cpu_model=cpu_model,
+                    cpu_cores=phys_cores,
+                    cpu_isa=cpu_isa,
+                    host_ram_mib=ram_mib,
+                    host_mem_bw_gbs=bw_est,
+                    gpu_name=gname,
+                    gpu_arch="intel_igpu",
+                    gpu_vram_mib=pool_tot,
+                    gpu_usable_vram_mib=max(1024, int(pool_tot * 0.90)),
+                    gpu_mem_bw_gbs=bw_est,
+                    gpu_fp32_tflops=4.0,
+                    gpu_int8_or_fp16_tops=8.0,
+                    pcie_bw_gbs=bw_est,
+                    is_unified_memory=True,
+                    notes=["uncalibrated: Generic Intel integrated GPU prior; calibrate with llama-bench."],
+                ),
+                "intel-igpu-prior",
+            )
+        eff_vram = max(4096, v_tot)
+        bw_est = 450.0 if eff_vram >= 12000 else 256.0
+        return (
+            HardwareProfile(
+                name="intel-arc",
+                description=f"Detected Discrete Intel {gname} ({eff_vram} MiB VRAM)",
+                architecture_class="discrete_vulkan",
+                cpu_model=cpu_model,
+                cpu_cores=phys_cores,
+                cpu_isa=cpu_isa,
+                host_ram_mib=ram_mib,
+                host_mem_bw_gbs=round(float(bench_bw), 2) if bench_bw else 50.0,
+                gpu_name=gname,
+                gpu_arch="intel_arc",
+                gpu_vram_mib=eff_vram,
+                gpu_usable_vram_mib=max(1024, eff_vram - 256),
+                gpu_mem_bw_gbs=bw_est,
+                gpu_fp32_tflops=16.0 if eff_vram >= 12000 else 10.0,
+                gpu_int8_or_fp16_tops=64.0 if eff_vram >= 12000 else 40.0,
+                pcie_bw_gbs=24.0,
+                is_unified_memory=False,
+                notes=["uncalibrated: Intel Arc discrete GPU prior; benchmark Vulkan/SYCL with llama-bench."],
+            ),
+            "intel-arc",
+        )
+
     # AMD GPU (APU UMA vs discrete ROCm/Vulkan)
     v_tot = int(gpu.get("vram_total_mib") or 0)
     gtt_tot = int(gpu.get("gtt_total_mib") or 0)
@@ -1286,7 +1390,11 @@ def _profile_from_detected_host(host_info: dict[str, Any]) -> tuple[HardwareProf
                 "Do not assume Strix Halo 215 GB/s without --bench-mem / llama-bench calibration."
             ]
         ttm_lim = (host_info.get("ttm") or {}).get("pages_limit_mib")
-        pool_tot = max(v_tot + gtt_tot, gtt_tot, v_tot) or int(ram_mib * 0.85)
+        if is_windows_system(str(host_info.get("system") or "")) and gtt_tot <= 0 and ram_mib > 0:
+            # Windows WDDM exposes dedicated BIOS/VGM carve-out + ~50% of OS-visible RAM as shared GPU memory.
+            pool_tot = v_tot + int(ram_mib * 0.50)
+        else:
+            pool_tot = max(v_tot + gtt_tot, gtt_tot, v_tot) or int(ram_mib * 0.85)
         if ttm_lim is not None and int(ttm_lim) > 0:
             pool_tot = min(pool_tot, int(ttm_lim) + v_tot)
         pool_free = max(v_free + gtt_free, gtt_free, v_free) if (gtt_free or v_free) else int(pool_tot * 0.92)

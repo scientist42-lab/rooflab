@@ -47,6 +47,13 @@ from .roofline_probe import (
     detect_host_hardware,
     probe_nvml_device_telemetry,
 )
+from .windows_host import (
+    check_windows_amd_uma,
+    check_windows_general_host,
+    is_windows_system,
+    windows_nvml_mem_clock_restore_guidance,
+    windows_nvml_power_limit_restore_guidance,
+)
 
 __all__ = [
     "DOCTOR_SCHEMA_VERSION",
@@ -379,11 +386,15 @@ def _nvml_mem_clock_restore_guidance(
     idx: int,
     mem_clk: float | None,
     max_mem_clk: float | None,
+    *,
+    sys_name: str = "linux",
 ) -> str:
-    """Return zero-dependency ctypes libnvidia-ml.so.1 memory clock restore & reset guidance."""
-    target_mhz = int(round(max_mem_clk)) if (max_mem_clk is not None and max_mem_clk > 0) else 0
+    """Return zero-dependency ctypes NVML memory clock restore & reset guidance."""
+    if is_windows_system(sys_name):
+        return windows_nvml_mem_clock_restore_guidance(idx, mem_clk, max_mem_clk)
+    target_mhz = round(max_mem_clk) if (max_mem_clk is not None and max_mem_clk > 0) else 0
     delta_mhz = (
-        int(round(max_mem_clk - mem_clk))
+        round(max_mem_clk - mem_clk)
         if (mem_clk is not None and max_mem_clk is not None and max_mem_clk > mem_clk)
         else 0
     )
@@ -402,9 +413,11 @@ def _nvml_mem_clock_restore_guidance(
     )
 
 
-def _nvml_power_limit_restore_guidance(idx: int, default_tdp_w: float) -> str:
-    """Return zero-dependency ctypes libnvidia-ml.so.1 power-limit restore & reset guidance."""
-    target_w = int(round(default_tdp_w))
+def _nvml_power_limit_restore_guidance(idx: int, default_tdp_w: float, *, sys_name: str = "linux") -> str:
+    """Return zero-dependency ctypes NVML power-limit restore & reset guidance."""
+    if is_windows_system(sys_name):
+        return windows_nvml_power_limit_restore_guidance(idx, default_tdp_w)
+    target_w = round(default_tdp_w)
     target_mw = target_w * 1000
     return (
         f"ctypes libnvidia-ml.so.1 restore/reset (needs CAP_SYS_ADMIN/root): "
@@ -691,7 +704,10 @@ def _check_amd_uma(
     *,
     sys_base: Path,
     read_sysfs: bool,
+    sys_name: str = "linux",
 ) -> list[dict[str, str]]:
+    if is_windows_system(sys_name):
+        return check_windows_amd_uma(host, amd_gpus)
     checks: list[dict[str, str]] = []
     ram_total_mib = _to_int(host.get("ram_total_mib")) or 0
 
@@ -935,6 +951,7 @@ def _check_nvidia_gpus(
     smi_power: Mapping[int, Mapping[str, Any]] | None = None,
     cmd_runner: Callable[..., Any] | None = None,
     allow_smi_fallback: bool = False,
+    sys_name: str = "linux",
 ) -> list[dict[str, str]]:
     checks: list[dict[str, str]] = []
     smi_bar1_cache: dict[int, float] | None = None
@@ -989,7 +1006,7 @@ def _check_nvidia_gpus(
                             f"Memory clock is clamped below maximum (clocks.current.memory < clocks.max.memory), "
                             f"cutting bandwidth-bound decode t/s{bw_note}. Safe user-space tip: restore P0 memory clock via NVML or record clock-adjusted A/B telemetry."
                         ),
-                        fix_cmd=_nvml_mem_clock_restore_guidance(idx, mem_clk, max_mem_clk),
+                        fix_cmd=_nvml_mem_clock_restore_guidance(idx, mem_clk, max_mem_clk, sys_name=sys_name),
                     )
                 )
             elif clocks_valid and mem_clk >= 0.99 * max_mem_clk:
@@ -1018,6 +1035,7 @@ def _check_nvidia_gpus(
         elif ps == 2 or ps_lbl.upper() == "P2":
             clk_delta, lost_gbps = _format_p2_bw_loss(merged, mem_clk, max_mem_clk, p0_label=False)
             bw_note = f" (est. ~-{lost_gbps:.0f} GB/s lost)" if lost_gbps is not None else ""
+            priv_note = "Administrator privileges" if is_windows_system(sys_name) else "CAP_SYS_ADMIN"
             checks.append(
                 _make_check(
                     f"{pfx}_p2_clamp",
@@ -1028,9 +1046,9 @@ def _check_nvidia_gpus(
                     detail=(
                         f"CUDA Force P2 State clamps GDDR6/GDDR6X memory clock (clocks.mem < clocks.max.mem), "
                         f"cutting bandwidth-bound decode t/s{bw_note}. Safe user-space tip: verify P0 vs P2 under active "
-                        "compute load and record clock-adjusted A/B telemetry; rootless users cannot unlock Force P2 without CAP_SYS_ADMIN."
+                        f"compute load and record clock-adjusted A/B telemetry; unprivileged users cannot unlock Force P2 without {priv_note}."
                     ),
-                    fix_cmd=_nvml_mem_clock_restore_guidance(idx, mem_clk, max_mem_clk),
+                    fix_cmd=_nvml_mem_clock_restore_guidance(idx, mem_clk, max_mem_clk, sys_name=sys_name),
                 )
             )
         elif ps in (0, 1):
@@ -1048,7 +1066,7 @@ def _check_nvidia_gpus(
                             f"Memory clock is below P0 maximum (clocks.mem < clocks.max.mem) in active state, "
                             f"cutting effective VRAM bandwidth{bw_note}. Safe user-space tip: restore P0 memory clock via NVML or use clock-adjusted A/B stats."
                         ),
-                        fix_cmd=_nvml_mem_clock_restore_guidance(idx, mem_clk, max_mem_clk),
+                        fix_cmd=_nvml_mem_clock_restore_guidance(idx, mem_clk, max_mem_clk, sys_name=sys_name),
                     )
                 )
             else:
@@ -1099,7 +1117,7 @@ def _check_nvidia_gpus(
                             f"Active GPU power limit ({power_lim:.0f} W) is capped below default board TDP ({default_tdp:.0f} W), "
                             "risking SW_POWER_CAP clock sag during sustained decode and prefill."
                         ),
-                        fix_cmd=_nvml_power_limit_restore_guidance(idx, default_tdp),
+                        fix_cmd=_nvml_power_limit_restore_guidance(idx, default_tdp, sys_name=sys_name),
                     )
                 )
             else:
@@ -1130,9 +1148,10 @@ def _check_nvidia_gpus(
         if mem_temp is None:
             if _gpu_likely_has_vram_temp_sensor(merged):
                 temp_meas = "unavailable (NVML Field 82 probe failed or blocked by driver/permissions)"
+                nvml_lbl = "nvml.dll" if is_windows_system(sys_name) else "libnvidia-ml"
                 temp_detail = (
                     f"{gname} architecture/memory class supports NVML_FI_DEV_MEMORY_TEMP "
-                    f"(Field {NVML_FI_DEV_MEMORY_TEMP}); check libnvidia-ml access, container permissions, "
+                    f"(Field {NVML_FI_DEV_MEMORY_TEMP}); check {nvml_lbl} access, container permissions, "
                     "or driver version."
                 )
             else:
@@ -1490,7 +1509,11 @@ def _check_general_host(
     sys_name: str,
     sys_base: Path,
     read_sysfs: bool,
+    cmd_runner: Callable[..., Any] | None = None,
+    allow_powercfg: bool = False,
 ) -> list[dict[str, str]]:
+    if is_windows_system(sys_name):
+        return check_windows_general_host(host, cmd_runner=cmd_runner, allow_powercfg=allow_powercfg)
     checks: list[dict[str, str]] = []
     ram_tot = _to_int(host.get("ram_total_mib")) or 0
     ram_avail = _to_int(host.get("ram_available_mib"))
@@ -1748,6 +1771,8 @@ def run_doctor(
                 host[k] = v
 
     sys_name = str(host.get("system") or platform.system()).strip().lower()
+    use_linux_fixture = (sys_root is not None) or (proc_root is not None)
+    eff_sys_name = "linux" if use_linux_fixture else sys_name
     read_sysfs = (not host_injected) or (sys_root is not None)
 
     gpus = [dict(g) for g in (host.get("gpus") or []) if isinstance(g, Mapping)]
@@ -1779,7 +1804,7 @@ def run_doctor(
 
     has_amd_uma = bool(amd_gpus)
     if has_amd_uma:
-        checks.extend(_check_amd_uma(host, amd_gpus, sys_base=sys_base, read_sysfs=read_sysfs))
+        checks.extend(_check_amd_uma(host, amd_gpus, sys_base=sys_base, read_sysfs=read_sysfs, sys_name=eff_sys_name))
 
     if nvidia_gpus:
         allow_smi = (not host_injected) or (cmd_runner is not None)
@@ -1797,6 +1822,7 @@ def run_doctor(
                 smi_power=smi_power,
                 cmd_runner=cmd_runner,
                 allow_smi_fallback=allow_smi,
+                sys_name=eff_sys_name,
             )
         )
         checks.extend(
@@ -1828,7 +1854,16 @@ def run_doctor(
             )
         )
 
-    checks.extend(_check_general_host(host, sys_name=sys_name, sys_base=sys_base, read_sysfs=read_sysfs))
+    checks.extend(
+        _check_general_host(
+            host,
+            sys_name=eff_sys_name,
+            sys_base=sys_base,
+            read_sysfs=read_sysfs,
+            cmd_runner=cmd_runner,
+            allow_powercfg=(is_windows_system(eff_sys_name) and (not host_injected or cmd_runner is not None)),
+        )
+    )
 
     fals_guard = check_known_falsifications(
         flags=check_flags,

@@ -10,6 +10,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.6.5] - 2026-12-26
+
+### Added
+- **Zero-Dependency Windows Host Detection & Doctor Support (`rooflab/windows_host.py`, `tests/test_windows_host_and_doctor.py`):**
+  - Added pure-stdlib Win32 host hardware probes using `ctypes.windll.kernel32` (`GlobalMemoryStatusEx` physical RAM & commit/pagefile headroom, `GetLogicalProcessorInformationEx` physical core count, `IsProcessorFeaturePresent` AVX2/AVX512F/NEON/DOTPROD flags), `winreg` (`ProcessorNameString` CPU model and Display Adapter registry discovery for AMD/Intel/NVIDIA GPUs without `wmic.exe`), and read-only `powercfg /getactivescheme` GUID parsing across localized Windows installs.
+  - Added Windows-native `rooflab doctor` and `tier_b_probe` checks and copy-paste guidance: `nvml.dll` restore commands (replacing Linux `libnvidia-ml.so.1` hints), Windows commit/pagefile overflow guidance (replacing `sudo swapoff -a`), Windows Power Plan checks, Windows AMD UMA Variable Graphics Memory / BIOS carve-out guidance (replacing Linux `GRUB_CMDLINE_LINUX` / sysfs hints), and POSIX-only `ulimit -c` suppression on Windows.
+  - Added Windows WDDM unified pool accounting (`BIOS VRAM + 50% RAM`) and Intel Arc / integrated GPU profile handling in `_profile_from_detected_host` so `rooflab fit --profile auto` uses real Windows RAM and GPU memory instead of falling back to `32768 MiB` or misclassifying Intel GPUs.
+
+### Fixed
+- **Multi-GPU Primary Selection in `rooflab fit --profile auto` (`653d5e9`):**
+  - Updated `_select_primary_gpu` in `rooflab/roofline_probe.py` to prefer the largest discrete VRAM GPU when `CUDA_VISIBLE_DEVICES` is unpinned (matching `rooflab/submit.py`), avoiding selecting secondary low-VRAM display cards on multi-GPU hosts.
+- **Strix Halo Architecture Diagram Parity (`8c7537d`):**
+  - Synced `assets/figures/fig_strix_halo_apu_architecture.{svg,png}` and `scripts/generate_strix_halo_architecture_diagram.py` with verified Phase 2-7B findings, exact cache working-set labels, BIOS `1.07` `8000` vs `8533 MT/s` clarification, and dynamic HIP pinned H2D/D2H bandwidth reads.
+
+---
+
 ## [0.6.4] - 2026-12-25
 
 ### Added

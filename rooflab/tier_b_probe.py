@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 from .roofline_probe import detect_host_hardware, probe_nvml_device_telemetry
+from .windows_host import is_windows_system, windows_swap_fix_guidance
 
 __all__ = [
     "TIER_B_SCHEMA_VERSION",
@@ -902,14 +903,24 @@ def _build_os_recommendations(
         )
     sw_used = host_info.get("swap_used_mib")
     if sw_used is not None and int(sw_used) > 0:
-        recs.append(
-            {
-                "scope": "linux_swap",
-                "action": "advisory_only",
-                "command": "sudo swapoff -a && sudo swapon -a",
-                "reason": "Non-zero host swap risks page-fault latency spikes during A/B runs.",
-            }
-        )
+        if is_windows_system(system_name):
+            recs.append(
+                {
+                    "scope": "windows_pagefile_pressure",
+                    "action": "advisory_only",
+                    "command": windows_swap_fix_guidance(),
+                    "reason": "Committed memory exceeds physical RAM, forcing Windows pagefile I/O during A/B runs.",
+                }
+            )
+        else:
+            recs.append(
+                {
+                    "scope": "linux_swap",
+                    "action": "advisory_only",
+                    "command": "sudo swapoff -a && sudo swapon -a",
+                    "reason": "Non-zero host swap risks page-fault latency spikes during A/B runs.",
+                }
+            )
     if system_name == "darwin":
         wired_rec = int(ram_mib * 0.80) if ram_mib > 0 else 0
         if wired_rec > 0:
