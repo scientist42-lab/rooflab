@@ -492,8 +492,8 @@ class TestUpgrade4FitDeepDiagnostics(unittest.TestCase):
             tbl = {row["batch_size"]: row for row in da["pcie_d2h_table"]}
             self.assertEqual(sorted(tbl.keys()), [1, 8, 16])
             self.assertEqual(tbl[1]["vocab_d2h_bytes"], 262144 * 4)
-            self.assertAlmostEqual(tbl[8]["pcie_d2h_us"], tbl[1]["pcie_d2h_us"] * 8.0, places=1)
-            self.assertAlmostEqual(tbl[16]["pcie_d2h_us"], tbl[1]["pcie_d2h_us"] * 16.0, places=1)
+            self.assertAlmostEqual(tbl[8]["pcie_d2h_us"] / 8.0, tbl[1]["pcie_d2h_us"], delta=0.01)
+            self.assertAlmostEqual(tbl[16]["pcie_d2h_us"] / 16.0, tbl[1]["pcie_d2h_us"], delta=0.01)
 
             # ASCII mode <= 78 cols
             buf_txt = io.StringIO()

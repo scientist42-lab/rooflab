@@ -1064,7 +1064,7 @@ def _is_strix_halo_apu(garch: str, gname_low: str, cpu_model_low: str, pci_id: s
 
 
 def _select_primary_gpu(gpus: list[dict[str, Any]]) -> dict[str, Any]:
-    """Select active GPU, honoring CUDA_VISIBLE_DEVICES (index or GPU-... UUID) if set."""
+    """Select active GPU: honor CUDA_VISIBLE_DEVICES if set, else prefer largest discrete VRAM."""
     raw = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
     if raw:
         sel = raw.split(",")[0].strip()
@@ -1074,7 +1074,13 @@ def _select_primary_gpu(gpus: list[dict[str, Any]]) -> dict[str, Any]:
                 gidx = g.get("index", idx)
                 if sel == gid or (sel.isdigit() and int(sel) == int(gidx)):
                     return g
-    return gpus[0]
+    return max(
+        gpus,
+        key=lambda g: (
+            0 if g.get("is_uma") else 1,
+            float(g.get("vram_total_mib") or 0.0),
+        ),
+    )
 
 
 def _profile_from_detected_host(host_info: dict[str, Any]) -> tuple[HardwareProfile, str]:

@@ -7,10 +7,12 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import pathlib
 import struct
 import tempfile
 import unittest
+from unittest import mock
 
 from rooflab.cli import main as cli_main
 from rooflab.discover import DEFAULT_ATLAS_PATH, run_discover
@@ -501,6 +503,31 @@ class TestXrayGgufAndLayerModelAudit3Fixes(unittest.TestCase):
             b1_blocks = rep_l1["breakdown"]["total_mb_per_tok"] - rep_l1["breakdown"]["embed_lm_head_mb_per_tok"]
             b2_blocks = rep_l2["breakdown"]["total_mb_per_tok"] - rep_l2["breakdown"]["embed_lm_head_mb_per_tok"]
             self.assertAlmostEqual(b2_blocks, b1_blocks * 2.0, places=1)
+
+
+class TestPrimaryGpuSelection(unittest.TestCase):
+    def test_select_primary_gpu_prefers_largest_discrete_unless_pinned(self) -> None:
+        from rooflab.roofline_probe import _select_primary_gpu
+
+        gpus = [
+            {"index": 0, "vendor": "NVIDIA", "name": "Quadro P1000", "is_uma": False, "vram_total_mib": 4096},
+            {"index": 1, "vendor": "NVIDIA", "name": "NVIDIA GeForce RTX 3090", "is_uma": False, "vram_total_mib": 24576},
+        ]
+        with mock.patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": ""}, clear=False):
+            picked = _select_primary_gpu(gpus)
+            self.assertEqual(picked["name"], "NVIDIA GeForce RTX 3090")
+
+        with mock.patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "0"}, clear=False):
+            pinned = _select_primary_gpu(gpus)
+            self.assertEqual(pinned["name"], "Quadro P1000")
+
+        mixed = [
+            {"index": 0, "vendor": "AMD", "name": "Radeon iGPU", "is_uma": True, "vram_total_mib": 32768},
+            {"index": 1, "vendor": "NVIDIA", "name": "RTX 4090", "is_uma": False, "vram_total_mib": 24576},
+        ]
+        with mock.patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": ""}, clear=False):
+            picked_dgpu = _select_primary_gpu(mixed)
+            self.assertEqual(picked_dgpu["name"], "RTX 4090")
 
 
 if __name__ == "__main__":
