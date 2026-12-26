@@ -2836,7 +2836,8 @@ bool run_probe3_contention(
     out.cpu_threads = cpu_threads;
 
     size_t avail_ram = get_host_avail_ram_bytes();
-    size_t cpu_bytes = std::max<size_t>(16ULL << 20, (std::min<size_t>(256ULL << 20, avail_ram / 6) / 256ULL) * 256ULL);
+    // Use >= 1 GiB (when RAM allows) to defeat large multi-CCD L3 + APU MALL/SLC (e.g. 64M L3 + 32M MALL).
+    size_t cpu_bytes = std::max<size_t>(16ULL << 20, (std::min<size_t>(1024ULL << 20, avail_ram / 6) / 256ULL) * 256ULL);
     out.cpu_buf_bytes = cpu_bytes;
 
     size_t dma_bytes = std::min<size_t>(
@@ -3100,7 +3101,8 @@ bool run_probe3_overlap_tensor(
     if (nproc >= 2 && cpu_threads >= nproc) cpu_threads = nproc - 1;
     if (cpu_threads < 1) cpu_threads = 1;
     size_t avail_ram = get_host_avail_ram_bytes();
-    size_t cpu_bytes = std::max<size_t>(16ULL << 20, (std::min<size_t>(256ULL << 20, avail_ram / 6) / 256ULL) * 256ULL);
+    // Use >= 1 GiB (when RAM allows) so solo CPU read stays strictly off-L3/off-MALL DRAM.
+    size_t cpu_bytes = std::max<size_t>(16ULL << 20, (std::min<size_t>(1024ULL << 20, avail_ram / 6) / 256ULL) * 256ULL);
     size_t cpu_elems = (cpu_bytes / sizeof(double)) & ~31ULL;
 
     double * cpu_buf = static_cast<double *>(alloc_aligned(64, cpu_elems * sizeof(double)));
@@ -4265,11 +4267,16 @@ __device__ __forceinline__ void probe5b_unpack_q4_k_scale_min(
     }
 }
 
-__global__ void probe5b_l2_flush_kernel(uint32_t * __restrict__ buf, size_t n, uint32_t seed) {
+// Clean READ-ONLY LLC/MALL flush (evicts weights without leaving 32 MiB of dirty writeback lines in MALL!)
+__global__ void probe5b_l2_flush_kernel(const uint32_t * __restrict__ buf, size_t n, uint32_t seed, uint32_t * __restrict__ sink) {
     size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    uint32_t acc = seed;
     for (size_t i = idx; i < n; i += stride) {
-        buf[i] = static_cast<uint32_t>(i + seed);
+        acc ^= buf[i];
+    }
+    if (idx == 0 || acc == 0xDEADBEEFu) {
+        sink[idx & 15] = acc;
     }
 }
 
@@ -4280,24 +4287,26 @@ __global__ void probe5b_mmvq_q4_0_dp4a_kernel(
     int rows_m,
     int n_blocks_k
 ) {
+    // Coalesced 2-lanes-per-block (8B/lane, 16 blocks/warp step = 288B contiguous, matching llama.cpp VDR=2).
     const int warp_id = static_cast<int>(threadIdx.x >> 5);
     const int lane = static_cast<int>(threadIdx.x & 31);
     const int row = static_cast<int>(blockIdx.x) * 4 + warp_id;
     if (row >= rows_m) return;
     const probe5b_block_q4_0 * w_row = w + static_cast<size_t>(row) * static_cast<size_t>(n_blocks_k);
+    const int blk_lane = lane >> 1;
+    const int q_base = (lane & 1) * 2;
     float acc = 0.0f;
-    for (int ib = lane; ib < n_blocks_k; ib += 32) {
+    for (int ib = blk_lane; ib < n_blocks_k; ib += 16) {
         const probe5b_block_q4_0 * wb = w_row + ib;
         const probe5b_block_q8_1 * xb = x + ib;
-        int sumi = 0;
-        #pragma unroll
-        for (int i = 0; i < PROBE5B_QI4_0; ++i) {
-            int32_t v = probe5b_get_int_b2(wb->qs, i);
-            sumi = probe5b_dp4a(v & 0x0F0F0F0F, xb->qs[i], sumi);
-            sumi = probe5b_dp4a((v >> 4) & 0x0F0F0F0F, xb->qs[i + 4], sumi);
-        }
+        int32_t v0 = probe5b_get_int_b2(wb->qs, q_base + 0);
+        int32_t v1 = probe5b_get_int_b2(wb->qs, q_base + 1);
+        int sumi = probe5b_dp4a(v0 & 0x0F0F0F0F, xb->qs[q_base + 0], 0);
+        sumi = probe5b_dp4a((v0 >> 4) & 0x0F0F0F0F, xb->qs[q_base + PROBE5B_QI4_0 + 0], sumi);
+        sumi = probe5b_dp4a(v1 & 0x0F0F0F0F, xb->qs[q_base + 1], sumi);
+        sumi = probe5b_dp4a((v1 >> 4) & 0x0F0F0F0F, xb->qs[q_base + PROBE5B_QI4_0 + 1], sumi);
         float2 ds = __half22float2(xb->ds);
-        acc += probe5b_half_to_float(wb->d) * (ds.x * static_cast<float>(sumi) - 8.0f * ds.y);
+        acc += probe5b_half_to_float(wb->d) * (ds.x * static_cast<float>(sumi) - 4.0f * ds.y);
     }
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) acc += probe_shfl_down(acc, off);
@@ -4311,19 +4320,22 @@ __global__ void probe5b_mmvq_q8_0_dp4a_kernel(
     int rows_m,
     int n_blocks_k
 ) {
+    // Coalesced 2-lanes-per-block (16B/lane, 16 blocks/warp step = 544B contiguous, 4 dp4a per scale load).
     const int warp_id = static_cast<int>(threadIdx.x >> 5);
     const int lane = static_cast<int>(threadIdx.x & 31);
     const int row = static_cast<int>(blockIdx.x) * 4 + warp_id;
     if (row >= rows_m) return;
     const probe5b_block_q8_0 * w_row = w + static_cast<size_t>(row) * static_cast<size_t>(n_blocks_k);
+    const int blk_lane = lane >> 1;
+    const int q_base = (lane & 1) * 4;
     float acc = 0.0f;
-    for (int ib = lane; ib < n_blocks_k; ib += 32) {
+    for (int ib = blk_lane; ib < n_blocks_k; ib += 16) {
         const probe5b_block_q8_0 * wb = w_row + ib;
         const probe5b_block_q8_1 * xb = x + ib;
         int sumi = 0;
         #pragma unroll
-        for (int i = 0; i < PROBE5B_QI8_0; ++i) {
-            sumi = probe5b_dp4a(probe5b_get_int_b2(wb->qs, i), xb->qs[i], sumi);
+        for (int i = 0; i < 4; ++i) {
+            sumi = probe5b_dp4a(probe5b_get_int_b2(wb->qs, q_base + i), xb->qs[q_base + i], sumi);
         }
         float2 ds = __half22float2(xb->ds);
         acc += probe5b_half_to_float(wb->d) * ds.x * static_cast<float>(sumi);
@@ -4340,29 +4352,41 @@ __global__ void probe5b_mmvq_q4_k_dp4a_kernel(
     int rows_m,
     int n_superblocks_k
 ) {
+    // Coalesced 8-lanes-per-superblock (16B int4 weight load/lane, 4 superblocks/warp step = 576B contiguous).
     const int warp_id = static_cast<int>(threadIdx.x >> 5);
     const int lane = static_cast<int>(threadIdx.x & 31);
     const int row = static_cast<int>(blockIdx.x) * 4 + warp_id;
     if (row >= rows_m) return;
     const probe5b_block_q4_K * w_row = w + static_cast<size_t>(row) * static_cast<size_t>(n_superblocks_k);
+    const int sb_lane = lane >> 3;
+    const int s_lane = lane & 7;
+    const int group = s_lane >> 1;
+    const int q_off = (s_lane & 1) * 4;
+    const int is_lo = group * 2;
+    const int is_hi = is_lo + 1;
     float acc = 0.0f;
-    for (int sb = 0; sb < n_superblocks_k; ++sb) {
+    for (int sb = sb_lane; sb < n_superblocks_k; sb += 4) {
         const probe5b_block_q4_K * wb = w_row + sb;
-        const int pair = lane >> 2;
-        const int sub_lane = lane & 3;
-        const int32_t * q32 = reinterpret_cast<const int32_t *>(wb->qs);
-        int32_t v0 = q32[(pair >> 1) * 8 + sub_lane];
-        int32_t v1 = q32[(pair >> 1) * 8 + sub_lane + 4];
-        int32_t q0 = (pair & 1) ? ((v0 >> 4) & 0x0F0F0F0F) : (v0 & 0x0F0F0F0F);
-        int32_t q1 = (pair & 1) ? ((v1 >> 4) & 0x0F0F0F0F) : (v1 & 0x0F0F0F0F);
-        const probe5b_block_q8_1 * xb = x + sb * 8 + pair;
-        int sumi = probe5b_dp4a(q0, xb->qs[sub_lane], 0);
-        sumi = probe5b_dp4a(q1, xb->qs[sub_lane + 4], sumi);
-        uint8_t sc = 0, mv = 0;
-        probe5b_unpack_q4_k_scale_min(wb->scales, pair, sc, mv);
-        float2 ds = __half22float2(xb->ds);
-        acc += probe5b_half_to_float(wb->d) * static_cast<float>(sc) * ds.x * static_cast<float>(sumi)
-             - probe5b_half_to_float(wb->dmin) * static_cast<float>(mv) * ds.y * 0.25f;
+        const int4 v4 = reinterpret_cast<const int4 *>(wb->qs)[s_lane];
+        const int32_t vs[4] = {v4.x, v4.y, v4.z, v4.w};
+        const probe5b_block_q8_1 * xb_lo = x + sb * 8 + is_lo;
+        const probe5b_block_q8_1 * xb_hi = x + sb * 8 + is_hi;
+        int sum_lo = 0, sum_hi = 0;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            sum_lo = probe5b_dp4a(vs[i] & 0x0F0F0F0F, xb_lo->qs[q_off + i], sum_lo);
+            sum_hi = probe5b_dp4a((vs[i] >> 4) & 0x0F0F0F0F, xb_hi->qs[q_off + i], sum_hi);
+        }
+        uint8_t sc_lo = 0, mv_lo = 0, sc_hi = 0, mv_hi = 0;
+        probe5b_unpack_q4_k_scale_min(wb->scales, is_lo, sc_lo, mv_lo);
+        probe5b_unpack_q4_k_scale_min(wb->scales, is_hi, sc_hi, mv_hi);
+        float2 ds_lo = __half22float2(xb_lo->ds);
+        float2 ds_hi = __half22float2(xb_hi->ds);
+        float d = probe5b_half_to_float(wb->d);
+        float dmin = probe5b_half_to_float(wb->dmin);
+        acc += d * (static_cast<float>(sc_lo) * ds_lo.x * static_cast<float>(sum_lo)
+                  + static_cast<float>(sc_hi) * ds_hi.x * static_cast<float>(sum_hi))
+             - dmin * (static_cast<float>(mv_lo) * ds_lo.y + static_cast<float>(mv_hi) * ds_hi.y) * 0.5f;
     }
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) acc += probe_shfl_down(acc, off);
@@ -4376,25 +4400,32 @@ __global__ void probe5b_mmvq_q6_k_dp4a_kernel(
     int rows_m,
     int n_superblocks_k
 ) {
+    // Coalesced 16-lanes-per-superblock (2 superblocks/warp step = 420B contiguous).
     const int warp_id = static_cast<int>(threadIdx.x >> 5);
     const int lane = static_cast<int>(threadIdx.x & 31);
     const int row = static_cast<int>(blockIdx.x) * 4 + warp_id;
     if (row >= rows_m) return;
     const probe5b_block_q6_K * w_row = w + static_cast<size_t>(row) * static_cast<size_t>(n_superblocks_k);
+    const int sb_lane = lane >> 4;
+    const int s_lane = lane & 15;
     float acc = 0.0f;
-    for (int sb = 0; sb < n_superblocks_k; ++sb) {
+    for (int sb = sb_lane; sb < n_superblocks_k; sb += 2) {
         const probe5b_block_q6_K * wb = w_row + sb;
-        int32_t ql_v = probe5b_get_int_b2(wb->ql, lane);
-        int32_t qh_v = probe5b_get_int_b2(wb->qh, lane & 15);
-        int shift_h = ((lane >> 4) & 1) * 4;
-        int32_t q6_lo = ((ql_v & 0x0F0F0F0F) | (((qh_v >> shift_h) & 0x03030303) << 4)) - 0x20202020;
-        int32_t q6_hi = (((ql_v >> 4) & 0x0F0F0F0F) | (((qh_v >> (shift_h + 2)) & 0x03030303) << 4)) - 0x20202020;
-        const probe5b_block_q8_1 * xb = x + sb * 8 + (lane >> 2);
-        int qidx = (lane & 3) * 2;
-        int sumi = probe5b_dp4a(q6_lo, xb->qs[qidx], 0);
-        sumi = probe5b_dp4a(q6_hi, xb->qs[qidx + 1], sumi);
+        int32_t ql0 = probe5b_get_int_b2(wb->ql, s_lane * 2 + 0);
+        int32_t ql1 = probe5b_get_int_b2(wb->ql, s_lane * 2 + 1);
+        int32_t qh_v = probe5b_get_int_b2(wb->qh, s_lane);
+        int32_t q6_0 = ((ql0 & 0x0F0F0F0F) | ((qh_v & 0x03030303) << 4)) - 0x20202020;
+        int32_t q6_1 = (((ql0 >> 4) & 0x0F0F0F0F) | (((qh_v >> 2) & 0x03030303) << 4)) - 0x20202020;
+        int32_t q6_2 = ((ql1 & 0x0F0F0F0F) | (((qh_v >> 4) & 0x03030303) << 4)) - 0x20202020;
+        int32_t q6_3 = (((ql1 >> 4) & 0x0F0F0F0F) | (((qh_v >> 6) & 0x03030303) << 4)) - 0x20202020;
+        const probe5b_block_q8_1 * xb = x + sb * 8 + (s_lane >> 1);
+        int qidx = (s_lane & 1) * 4;
+        int sumi = probe5b_dp4a(q6_0, xb->qs[qidx + 0], 0);
+        sumi = probe5b_dp4a(q6_1, xb->qs[qidx + 1], sumi);
+        sumi = probe5b_dp4a(q6_2, xb->qs[qidx + 2], sumi);
+        sumi = probe5b_dp4a(q6_3, xb->qs[qidx + 3], sumi);
         float2 ds = __half22float2(xb->ds);
-        acc += probe5b_half_to_float(wb->d) * static_cast<float>(wb->scales[lane >> 1]) * ds.x * static_cast<float>(sumi);
+        acc += probe5b_half_to_float(wb->d) * static_cast<float>(wb->scales[s_lane]) * ds.x * static_cast<float>(sumi);
     }
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) acc += probe_shfl_down(acc, off);
@@ -4534,8 +4565,10 @@ bool run_probe5b_eta_q_anchors(
     if (l2_flush_bytes + (16ULL << 20) > budget_bytes) {
         l2_flush_bytes = l2_2x;
     }
-    int rows_m = quick ? 2048 : 4096;
-    int cols_k = quick ? 2048 : 4096;
+    // Size matrix past 32 MiB MALL (8192x8192 -> 37.7 MiB Q4_0/Q4_K, 71.3 MiB Q8_0) when budget allows
+    // so B=1 MMVQ measures true off-LLC streaming instead of launch-overhead-dominated 9 MiB matrices.
+    int rows_m = quick ? 2048 : 8192;
+    int cols_k = quick ? 2048 : 8192;
     // Largest quant matrix (Q8_0: 34/32 bytes per weight) must stay safely within remaining budget
     while (rows_m > 1024 &&
            l2_flush_bytes + static_cast<size_t>(rows_m) * static_cast<size_t>(cols_k) * 2ULL > budget_bytes) {
@@ -4547,6 +4580,7 @@ bool run_probe5b_eta_q_anchors(
     out.l2_flush_bytes = l2_flush_bytes;
 
     uint32_t * d_flush = nullptr;
+    uint32_t * d_flush_sink = nullptr;
     probe5b_block_q8_1 * d_x_q8 = nullptr;
     float * d_y = nullptr;
     cudaEvent_t ev_s = nullptr;
@@ -4556,12 +4590,14 @@ bool run_probe5b_eta_q_anchors(
         if (ev_s) cudaEventDestroy(ev_s);
         if (ev_e) cudaEventDestroy(ev_e);
         if (d_flush) cudaFree(d_flush);
+        if (d_flush_sink) cudaFree(d_flush_sink);
         if (d_x_q8) cudaFree(d_x_q8);
         if (d_y) cudaFree(d_y);
     };
 
     const int n_q8_k = cols_k / 32;
     if (cudaMalloc(&d_flush, l2_flush_bytes) != cudaSuccess ||
+        cudaMalloc(&d_flush_sink, 16 * sizeof(uint32_t)) != cudaSuccess ||
         cudaMalloc(&d_x_q8, static_cast<size_t>(8) * static_cast<size_t>(n_q8_k) * sizeof(probe5b_block_q8_1)) != cudaSuccess ||
         cudaMalloc(&d_y, static_cast<size_t>(8) * static_cast<size_t>(rows_m) * sizeof(float)) != cudaSuccess ||
         cudaEventCreate(&ev_s) != cudaSuccess ||
@@ -4570,6 +4606,7 @@ bool run_probe5b_eta_q_anchors(
         cleanup();
         return false;
     }
+    (void)cudaMemset(d_flush, 0x3A, l2_flush_bytes);
     (void)cudaMemset(d_x_q8, 0x11, static_cast<size_t>(8) * static_cast<size_t>(n_q8_k) * sizeof(probe5b_block_q8_1));
 
     struct QSpec { const char * name; int qid; int bw; int bb; };
@@ -4619,7 +4656,7 @@ bool run_probe5b_eta_q_anchors(
             };
 
             for (int w = 0; w < n_warm; ++w) {
-                probe5b_l2_flush_kernel<<<256, 256>>>(d_flush, l2_flush_bytes / 4ULL, static_cast<uint32_t>(w));
+                probe5b_l2_flush_kernel<<<256, 256>>>(d_flush, l2_flush_bytes / 4ULL, static_cast<uint32_t>(w), d_flush_sink);
                 launch_one();
             }
             (void)cudaDeviceSynchronize();
@@ -4627,7 +4664,7 @@ bool run_probe5b_eta_q_anchors(
             std::vector<double> samples_us;
             samples_us.reserve(static_cast<size_t>(n_samp));
             for (int s = 0; s < n_samp; ++s) {
-                probe5b_l2_flush_kernel<<<256, 256>>>(d_flush, l2_flush_bytes / 4ULL, static_cast<uint32_t>(s + b * 17));
+                probe5b_l2_flush_kernel<<<256, 256>>>(d_flush, l2_flush_bytes / 4ULL, static_cast<uint32_t>(s + b * 17), d_flush_sink);
                 float ms = 0.0f;
                 (void)cudaEventRecord(ev_s, 0);
                 launch_one();
@@ -4677,7 +4714,8 @@ int run_thermal_load_mode(const std::string & mode, double duration_sec, double 
     int cpu_threads = (do_gpu && nproc >= 2) ? (nproc - 1) : nproc;
 
     size_t avail_ram = get_host_avail_ram_bytes();
-    size_t arr_bytes = std::max<size_t>(8ULL << 20, (std::min<size_t>(64ULL << 20, avail_ram / 8) / 64ULL) * 64ULL);
+    // 3 arrays x 256 MiB = 768 MiB (when RAM allows) so sustained triad stays strictly off-L3/off-MALL.
+    size_t arr_bytes = std::max<size_t>(8ULL << 20, (std::min<size_t>(256ULL << 20, avail_ram / 8) / 64ULL) * 64ULL);
     size_t n_elem = arr_bytes / sizeof(double);
     double * a = nullptr; double * b = nullptr; double * c = nullptr;
 

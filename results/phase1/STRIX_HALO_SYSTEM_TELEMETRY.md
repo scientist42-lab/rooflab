@@ -3,7 +3,6 @@
 - **Host / SoC:** AMD Ryzen AI Max+ 395 (`Family 1Ah Model 70h A0`, `CPUID 0x00B70F00`, 16 Zen 5 cores / 32 threads, 2x 32 MiB L3), Board `BeyondMax AXB35-02` BIOS `1.07`
 - **GPU / Memory:** AMD Radeon 8060S (`gfx1151`, 20 WGP / 40 CU, `2 MiB GL2`, `32 MiB MALL`, 128 GiB Unified LPDDR5X-8000 `256-bit`, `256.0 GB/s` theoretical peak, DPM=`high`)
 - **OS / Stack:** Linux `7.1.13-2-MANJARO`, ROCm `7.2.4` / HIP, Mesa RADV `26.2.2`, `amd-uncore` kernel module loaded (`amd_df`, `amd_l3`, `amd_umc_0..15`), zero sudo telemetry via `gpu_metrics_v3_0` + `perf_event_open`
-- **Architecture Blueprint:** [fig_strix_halo_apu_architecture.png](../../assets/figures/fig_strix_halo_apu_architecture.png) ([SVG](../../assets/figures/fig_strix_halo_apu_architecture.svg))
 
 ---
 
@@ -13,15 +12,15 @@
 |---|---|---|---|
 | Architecture / CUs | `sm_86` / 82 SMs (`1.695 GHz`) | `gfx1151` / 20 WGP (40 CU, `2.900 GHz`) | RDNA 3.5 integrated BigAPU |
 | Memory / Theor. Peak | Discrete 24 GiB GDDR6X (`936.2 GB/s`) | Unified 128 GiB LPDDR5X-8000 (`256.0 GB/s`)* | Board runs 8000 MT/s (`PPR` IMC rated to `8533 MT/s` = `273.1 GB/s`) |
-| DRAM STREAM Read (off-LLC) | `862.32 GB/s` | `225.05 GB/s` (Probe 5) / `237.46 GB/s` (NT Atlas) | `92.8%` wire efficiency via `__builtin_nontemporal_load` (`+7.0%` vs cached `221.9 GB/s`) |
-| L1 / GL2 Peak BW | `L1=1372.48 GB/s`, `L2(6M)=2231.79 GB/s` | `L0/L1=2061.79 GB/s`, `GL2(2M)=8441.63 GB/s` | Massive on-chip `2 MiB` GL2 bandwidth (`1.0 MiB = 8,442 GB/s`) |
-| MALL / Last-Level Cliff | `L2 cliff = 9.754 MiB` | `GL2 cliff = 2.0 MiB` (`2604 -> 985 GB/s`), **`MALL cliff = 32.0 MiB` (`653.5 -> 214.8 GB/s`)** | **`3.04x` drop past `32 MiB`**; streaming NT bypasses MALL completely (`16M NT = 241.9 GB/s`) |
-| H2D / D2H Transfer (`Probe 2`) | PCIe (`H2D=2.38 / D2H=2.88 GB/s` in atlas) | UMA Pinned `H2D=69.9 / D2H=70.2 / Dup=71.2 GB/s` | Coherent UMA (`alpha=9.50 us`), no discrete PCIe bottleneck |
-| CPU + GPU Contention (`Probe 3b`) | Discrete independent (`e_mem ~ 1.0`) | **`domain_is_uma=True`, `k_gpu_cpu=1.0136`, `k_cpu_gpu=0.0593`** | Hardware DF QoS strictly prioritizes GPU (`177.5 -> 179.9 GB/s`) while throttling CPU streaming (`262.1 -> 15.5 GB/s` at 16T/GPU load) |
-| Graph / Kernel Launch (`Probe 4`) | `graph_node=1.0199 us`, `ovh=1.894 us` | `single_sync=38.64 us`, `stream_submit=0.77 us`, `warm_graph128_node=2.65 us` | Cold-sync ROCm Graph `o_s_graph=42.11 us` > Stream until batched (`>=20` nodes) |
-| Barrier & Fence (`Atlas`) | `grid_bar=0.9626 us`, `fence=0.17954 us` | `grid_bar(20WGP)=2.805 us`, `fence_dev=0.363 us`, **`fence_sys=0.368 us`** | Coherent UMA `__threadfence_system()` adds almost zero penalty (`+4 ns` vs device fence) |
-| Mapped-Memory Clock Align | CUPTI / mapped ping-pong | **`clock_align_ok=True`, `rtt_min=460 ns`, `bound=230 ns`** | Zero-privilege coherent CPU-GPU handshake |
-| Cold-DRAM `eta_q` (`Probe 5b`, 96M flush) | Anchored on `sm_86` | **`B=1: Q4_0=0.3825, Q4_K=0.3585, Q6_K=0.2819, Q8_0=0.3839`** (BW `~72-98 GB/s`) | Cold off-MALL `__builtin_amdgcn_sudot4` micro-anchors (`Q4_K B=8` hits `0.0882` unoptimized SMEM cliff) |
+| DRAM STREAM Read (off-LLC) | `862.32 GB/s` | `240.52 GB/s` (Probe 5) / `239.85 GB/s` (NT 128M) | `93.7%` wire efficiency via `__builtin_nontemporal_load` (`+9.2%` vs cached `219.6 GB/s`) |
+| L0 / SA-L1 / GL2 Peak BW | `L1=1372.48 GB/s`, `L2(6M)=2231.79 GB/s` | `L0(32K/CU)=7569.4 GB/s` (priv `7417.2`), `SA-L1(256K)=5971.7 GB/s`, `GL2(2M)=3423.6 GB/s` | Separate per-CU L0 (`40x32 KiB = 1.25 MiB`), per-SA L1 (`4x256 KiB`), and shared `2 MiB` GL2 (`1-2M: 3424->2998 GB/s`) |
+| MALL / Last-Level Cliff | `L2 cliff = 9.754 MiB` | `GL2 cliff = 2.0 MiB` (`2998 -> 939 GB/s`), **`MALL cliff = 32.0 MiB` (`839.5 -> 225.6 GB/s`)** | **`3.72x` drop past `32 MiB`**; streaming NT bypasses MALL (`32M NT = 243.4 GB/s` vs `839.5 GB/s` cached) |
+| H2D / D2H Transfer (`Probe 2`) | PCIe (`H2D=2.38 / D2H=2.88 GB/s` in atlas) | UMA Pinned `H2D=92.1 / D2H=93.4 / Dup=92.8 GB/s` | Coherent UMA (`alpha=6.44 us`), no discrete PCIe bottleneck |
+| CPU + GPU Contention (`Probe 3b`, 1 GiB CPU) | Discrete independent (`e_mem ~ 1.0`) | **`domain_is_uma=True`, `k_gpu_cpu=0.9489`, `k_cpu_gpu=0.0774`** | Hardware DF QoS strictly prioritizes GPU (`209.7 -> 199.0 GB/s`) while throttling 1 GiB off-L3 CPU read (`118.5 -> 9.2 GB/s`) |
+| Graph / Kernel Launch (`Probe 4`) | `graph_node=1.0199 us`, `ovh=1.894 us` | `single_sync=7.34 us`, `stream_submit=0.96 us`, `warm_graph128_node=1.79 us` | Cold-sync ROCm Graph `o_s_graph=4.52 us` > Stream until batched (`>=20` nodes) |
+| Barrier & Fence (`Atlas`) | `grid_bar=0.9626 us`, `fence=0.17954 us` | `grid_bar(20WGP)=0.537 us`, `fence_dev=0.108 us`, **`fence_sys=0.115 us`** | Coherent UMA `__threadfence_system()` adds minimal penalty (`+7 ns` vs device fence) |
+| Mapped-Memory Clock Align | CUPTI / mapped ping-pong | **`clock_align_ok=True`, `rtt_min=510 ns`, `bound=255 ns`** | Zero-privilege coherent CPU-GPU handshake |
+| Cold-DRAM MMVQ `eta_q` (`Probe 5b`, clean RO flush, 38-71M) | Anchored on `sm_86` | **`B=1: Q4_0=0.9112, Q4_K=0.8595, Q6_K=0.9332, Q8_0=0.9174`** (BW `206.7-224.4 GB/s`) | Coalesced `VDR/int4` `__builtin_amdgcn_sudot4` micro-anchors matching real `llama.cpp` `Q8_0` (`220.6` vs `221.6 GB/s`) |
 | Telemetry & Throttling | NVML bitmask `0xEC` + `nvidia-smi` | **`gpu_metrics_v3_0` (264 B) + `amd_df` (16 CS) + `amd_l3` + `power/power_core`** | Complete power-rail split + per-reason SMU throttle residency + wrap-free 48-bit DRAM BW |
 
 ## 2. Curve Optimizer & Zen 5 16-Core 1T Sweep Verdict
@@ -70,5 +69,5 @@
 - **`amd_df` (Data Fabric, 16 CS-Instanzen, `modprobe amd-uncore`):** Misst ueberlauffrei **48-bit DRAM Read BW**: Idle **`0.176 GB/s`** (`FCLK=131.88 MHz`), HIP STREAM **`237.751 GB/s`** (gegen `236.89 GB/s` Kernel-Wahrheit, Kanal-CV `0.0043`, `FCLK=1995.18 MHz`), `min_rr=1.0`.
 - **`amd_l3` (`0xAC`/`0xAD` `XiSampledLatency`):** Hardware-gemessene CPU-DRAM-Latenz bei 16T-Last: CCD0 **`141.18 ns`** (`L3 Hit 65.0%`), CCD1 **`148.95 ns`** (`L3 Hit 46.66%`).
 - **`amd_umc_0..15`:** Sysfs-Nodes (`types 18..33`) nach `modprobe amd-uncore` vorhanden, `UMC_PerfMonCntr` wird auf dieser Client-APU/BIOS-Firmware jedoch auf `0` gegatet -> `amd_df` ist der exakte, kalibrierte Hardware-Ersatz.
-- **`wave32 vs wave64` RMSNorm-Reduktion (Atlas-Precheck fuer Phase 3.2):** Ueberraschendes empirisches Ergebnis auf `gfx1151`: eine 256-Thread-Reduktion war mit **`wave64` schneller** als mit `wave32` (`dim=2048: 27.4 vs 30.5 us`, `dim=4096: 22.7 vs 47.3 us`, `dim=5120: 44.1 vs 68.7 us`), weil `wave64` weniger Cross-Wave-SHMEM-Syncs (`4` vs `8` Waves) und besseres Dual-Issue-Latency-Hiding bietet. Fuer Phase 3.2 muessen daher `wave32` vs `wave64` fuer `MUL_MAT_VEC` vs `RMS_NORM` getrennt in `llama-bench` geprueft werden.
+- **`wave32 vs wave64` RMSNorm-Reduktion (`results/phase1/wave32_vs_wave64_rmsnorm.hip.cpp`, AB/BA-interleaved, identischer `float4` 256T-Kernel):** Auf RDNA 3.5 (`gfx1151`, native SIMD32) schlaegt **`wave32` `wave64` sauber** bei allen `B=1`-Decode-Dimensionen (`dim=2048: 2.73 vs 2.93 us [+7.4%]`, `dim=4096: 3.15 vs 3.40 us [+7.6%]`, `dim=5120: 3.37 vs 3.65 us [+8.2%]`) sowie im Batched-Throughput (`4096` Zeilen: `dim=2048 +6.7%`, `dim=4096 +1.8%`; `dim=5120` DRAM-R+W-limitiert bei `207 GB/s` gleichauf). Der fruehere nicht-monotone Ad-hoc-Wert (`22.7 vs 47.3 us`) war ein Mess-/Kernel-Artefakt und wurde entfernt.
 
