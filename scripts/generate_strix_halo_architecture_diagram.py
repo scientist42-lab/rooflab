@@ -62,6 +62,10 @@ def build_svg() -> str:
     dgctrl = hw["derived"]["gpu_control"]
     rtt_ns = dgctrl["clock_align_rtt_min_ns"]
     rtt_bound_ns = dgctrl["clock_align_bound_ns"]
+    pcie_pin = hw["derived"]["pcie"]["pinned"]
+    pin_h2d = float(pcie_pin["h2d"]["beta_gbps"])
+    pin_d2h = float(pcie_pin["d2h"]["beta_gbps"])
+    pin_alpha = float(pcie_pin["h2d"]["alpha_us"])
 
     pv = ga["probe_vector"]
     l1_bw = pv["L0_L1_peak_gbps"]
@@ -164,7 +168,7 @@ def build_svg() -> str:
     svg.append('<text x="482" y="388" class="box-hdr">Coherent UMA Link &amp; IOMMU (iommu=pt)</text>')
     svg.append(f'<text x="482" y="407" class="body">Clock-align RTT: <tspan font-weight="700">{rtt_ns:.0f} ns</tspan> (bound {rtt_bound_ns:.0f} ns)</text>')
     svg.append(f'<text x="482" y="425" class="body">Fence: dev <tspan font-weight="700">{fence_dev:.3f} us</tspan> vs sys <tspan font-weight="700">{fence_sys:.3f} us</tspan> (+4 ns)</text>')
-    svg.append('<text x="482" y="443" class="small">HIP pinned copy: H2D 89.7 / D2H 117.1 GB/s (a=6.6 us)</text>')
+    svg.append(f'<text x="482" y="443" class="small">HIP pinned copy: H2D {pin_h2d:.1f} / D2H {pin_d2h:.1f} GB/s (a={pin_alpha:.1f} us)</text>')
 
     # Arrows CPU <-> DF (clean gap x=396..454, width=58)
     svg.append('<line x1="398" y1="234" x2="452" y2="234" stroke="#4B5563" stroke-width="2.2" marker-start="url(#arr-slate)" marker-end="url(#arr-slate)"/>')
@@ -174,16 +178,16 @@ def build_svg() -> str:
     # RIGHT: GPU Complex (x=926..1324, width=398)
     svg.append('<rect x="926" y="80" width="398" height="396" rx="6" fill="#FFFFFF" stroke="#0072B2" stroke-width="1.8"/>')
     svg.append('<text x="942" y="103" class="sec-hdr" style="fill:#0072B2;">Radeon 8060S GPU (gfx1151, RDNA 3.5)</text>')
-    svg.append('<text x="942" y="120" class="small">20 WGP / 40 CU | 2900 MHz GFXCLK | 25-29 W GFX (0 thm_gfx)</text>')
+    svg.append('<text x="942" y="120" class="small">20 WGP / 40 CU | 2900 MHz GFXCLK | 25-29 W GFX on STREAM (0 thm_gfx)</text>')
 
     # L0/L1 + GL2 row
     svg.append('<rect x="942" y="134" width="176" height="72" rx="5" fill="#F8FAFC" stroke="#4B5563" stroke-width="1.2"/>')
-    svg.append('<text x="952" y="153" class="box-hdr">CU L0 / L1 Cache</text>')
-    svg.append(f'<text x="952" y="172" class="num-blue">{l1_bw:.0f} GB/s Peak</text>')
+    svg.append('<text x="952" y="153" class="box-hdr">128 KiB Working Set</text>')
+    svg.append(f'<text x="952" y="172" class="num-blue">{l1_bw:.0f} GB/s (grid-lim.)</text>')
     svg.append('<text x="952" y="191" class="small">64 KB LDS / CU | 32 ns</text>')
 
     svg.append('<rect x="1130" y="134" width="178" height="72" rx="5" fill="#EFF6FF" stroke="#0072B2" stroke-width="1.4"/>')
-    svg.append('<text x="1140" y="153" class="box-hdr" style="fill:#0072B2;">GL2 Shared (2 MiB)</text>')
+    svg.append('<text x="1140" y="153" class="box-hdr" style="fill:#0072B2;">L1 + GL2 (2 MiB)</text>')
     svg.append(f'<text x="1140" y="172" class="num-blue">{gl2_bw:.0f} GB/s @ 1M</text>')
     svg.append('<text x="1140" y="191" class="small">4 GL2C PMCs/pass</text>')
 
@@ -220,7 +224,7 @@ def build_svg() -> str:
     svg.append('<text x="54" y="544" class="sec-hdr">128 GiB Unified Memory: 16x x16-bit (256-bit) LPDDR5X-8000 (UCLK = 1000 MHz | AXB35-02 Board BIOS 1.07)</text>')
     svg.append('<text x="54" y="564" class="body">'
                f'Theoretical Peak: <tspan font-weight="700">256.0 GB/s</tspan> (Board 8000 MT/s) | '
-               f'PPR 57930 IMC Spec: <tspan font-weight="700">8533 MT/s (273.1 GB/s, +6.7%)</tspan> on future refresh boards | '
+               f'Micron -023 / IMC Spec: <tspan font-weight="700">8533 MT/s (273.1 GB/s, +6.7%)</tspan> capped in BIOS 1.07 | '
                f'Measured Best: <tspan font-weight="700" style="fill:#009E73;">{dram_nt:.1f} GB/s (92.8% wire eff.)</tspan>'
                '</text>')
 
@@ -241,8 +245,8 @@ def build_svg() -> str:
     svg.append('<rect x="36" y="652" width="606" height="186" rx="6" fill="#FFFFFF" stroke="#E5E7EB" stroke-width="1.3"/>')
     svg.append('<text x="52" y="675" class="box-hdr">Measured Memory Hierarchy Bandwidth Ladder (gfx1151, GB/s)</text>')
     ladder_items = [
-        ("GL2 Shared (1 MiB)", gl2_bw, "#0072B2"),
-        ("CU L0 / L1 (128 KiB)", l1_bw, "#0072B2"),
+        ("L1 + GL2 Agg. (1 MiB)", gl2_bw, "#0072B2"),
+        ("128 KiB (grid-limited)", l1_bw, "#0072B2"),
         ("MALL Inf. Cache (3 MiB)", mall_bw, "#009E73"),
         ("MALL Edge (32 MiB)", mall_32m_pt, "#009E73"),
         ("DRAM Streaming-NT (128M)", dram_nt, "#009E73"),
@@ -265,9 +269,9 @@ def build_svg() -> str:
         ("1. SMU (gpu_metrics_v3_0):", "264 B sysfs; u16 dram_reads wraps @ 65.5G -> 10 Hz unwrap + 7 throttle stats."),
         ("2. Uncore (amd-uncore):", "amd_df 16-CS 48-bit (237.75 GB/s) + amd_l3 XiLatency; amd_umc fused 0."),
         ("3. Core / Power:", "Zen 5 13/13 PMUs (rdpmc=1); RAPL energy-pkg matches hwmon3 PPT (<0.8%)."),
-        ("4. Phase 2 Spec Wins:", "DFlash-2 Qwen3.8 2.66x (+165.8%); Qwen3.6 MTP +39.3%; Gemma-4 MTP +28.0%."),
-        ("5. Phase 3.2/3.3 Targets:", "Vulkan RADV Graphics Queue + COOPMAT fix; ROCm MMVQ_PARAMETERS_RDNA3_5."),
-        ("6. Allocation Rules:", "2 MiB THP (-16,443x walks), zero VmSwap, Streaming-NT weights (>32M MALL)."),
+        ("4. Ph 2-7B Wins (RADV):", "Qwen3.8 12.2->35.5 (56 edit); Qwen3.6 57.9->104.4; Gemma-4 73.8->109 (196 edit)."),
+        ("5. Kept Patches (7):", "Vk B=5..8 rows, 0-copy GDN CPY (-1.97G/step), iq3_xxs draft head, ROCm mmvq."),
+        ("6. Reverted / Host:", "2M THP + 0 VmSwap + --no-mmap; reverted Vk Graphics Queue & global NT weights."),
     ]
     for idx, (head, desc) in enumerate(notes):
         ny = 699 + idx * 21

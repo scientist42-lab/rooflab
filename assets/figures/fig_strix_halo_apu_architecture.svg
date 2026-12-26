@@ -60,19 +60,19 @@ text { font-family: "DejaVu Sans", Arial, sans-serif; fill: #111827; }
 <text x="482" y="388" class="box-hdr">Coherent UMA Link &amp; IOMMU (iommu=pt)</text>
 <text x="482" y="407" class="body">Clock-align RTT: <tspan font-weight="700">460 ns</tspan> (bound 230 ns)</text>
 <text x="482" y="425" class="body">Fence: dev <tspan font-weight="700">0.363 us</tspan> vs sys <tspan font-weight="700">0.368 us</tspan> (+4 ns)</text>
-<text x="482" y="443" class="small">HIP pinned copy: H2D 89.7 / D2H 117.1 GB/s (a=6.6 us)</text>
+<text x="482" y="443" class="small">HIP pinned copy: H2D 69.9 / D2H 70.2 GB/s (a=9.5 us)</text>
 <line x1="398" y1="234" x2="452" y2="234" stroke="#4B5563" stroke-width="2.2" marker-start="url(#arr-slate)" marker-end="url(#arr-slate)"/>
 <text x="425" y="222" class="small" text-anchor="middle">93.9</text>
 <text x="425" y="250" class="small" text-anchor="middle">GB/s</text>
 <rect x="926" y="80" width="398" height="396" rx="6" fill="#FFFFFF" stroke="#0072B2" stroke-width="1.8"/>
 <text x="942" y="103" class="sec-hdr" style="fill:#0072B2;">Radeon 8060S GPU (gfx1151, RDNA 3.5)</text>
-<text x="942" y="120" class="small">20 WGP / 40 CU | 2900 MHz GFXCLK | 25-29 W GFX (0 thm_gfx)</text>
+<text x="942" y="120" class="small">20 WGP / 40 CU | 2900 MHz GFXCLK | 25-29 W GFX on STREAM (0 thm_gfx)</text>
 <rect x="942" y="134" width="176" height="72" rx="5" fill="#F8FAFC" stroke="#4B5563" stroke-width="1.2"/>
-<text x="952" y="153" class="box-hdr">CU L0 / L1 Cache</text>
-<text x="952" y="172" class="num-blue">2062 GB/s Peak</text>
+<text x="952" y="153" class="box-hdr">128 KiB Working Set</text>
+<text x="952" y="172" class="num-blue">2062 GB/s (grid-lim.)</text>
 <text x="952" y="191" class="small">64 KB LDS / CU | 32 ns</text>
 <rect x="1130" y="134" width="178" height="72" rx="5" fill="#EFF6FF" stroke="#0072B2" stroke-width="1.4"/>
-<text x="1140" y="153" class="box-hdr" style="fill:#0072B2;">GL2 Shared (2 MiB)</text>
+<text x="1140" y="153" class="box-hdr" style="fill:#0072B2;">L1 + GL2 (2 MiB)</text>
 <text x="1140" y="172" class="num-blue">8442 GB/s @ 1M</text>
 <text x="1140" y="191" class="small">4 GL2C PMCs/pass</text>
 <rect x="942" y="218" width="366" height="96" rx="5" fill="#F0FDF4" stroke="#009E73" stroke-width="1.6"/>
@@ -96,7 +96,7 @@ text { font-family: "DejaVu Sans", Arial, sans-serif; fill: #111827; }
 <text x="776" y="502" class="small" style="fill:#009E73;font-weight:700;">Streaming-NT Bypass: 237.5 GB/s (+7.0%)</text>
 <rect x="36" y="520" width="1288" height="114" rx="6" fill="#F8FAFC" stroke="#111827" stroke-width="1.6"/>
 <text x="54" y="544" class="sec-hdr">128 GiB Unified Memory: 16x x16-bit (256-bit) LPDDR5X-8000 (UCLK = 1000 MHz | AXB35-02 Board BIOS 1.07)</text>
-<text x="54" y="564" class="body">Theoretical Peak: <tspan font-weight="700">256.0 GB/s</tspan> (Board 8000 MT/s) | PPR 57930 IMC Spec: <tspan font-weight="700">8533 MT/s (273.1 GB/s, +6.7%)</tspan> on future refresh boards | Measured Best: <tspan font-weight="700" style="fill:#009E73;">237.5 GB/s (92.8% wire eff.)</tspan></text>
+<text x="54" y="564" class="body">Theoretical Peak: <tspan font-weight="700">256.0 GB/s</tspan> (Board 8000 MT/s) | Micron -023 / IMC Spec: <tspan font-weight="700">8533 MT/s (273.1 GB/s, +6.7%)</tspan> capped in BIOS 1.07 | Measured Best: <tspan font-weight="700" style="fill:#009E73;">237.5 GB/s (92.8% wire eff.)</tspan></text>
 <rect x="54.0" y="576" width="72.0" height="24" rx="3" fill="#DBEAFE" stroke="#0072B2" stroke-width="1"/>
 <text x="90.0" y="592" font-size="9.5" font-weight="700" text-anchor="middle" fill="#1E3A8A">UMC0 x16</text>
 <rect x="132.5" y="576" width="72.0" height="24" rx="3" fill="#DBEAFE" stroke="#0072B2" stroke-width="1"/>
@@ -132,10 +132,10 @@ text { font-family: "DejaVu Sans", Arial, sans-serif; fill: #111827; }
 <text x="54" y="620" class="small">140 W PPT Envelope: GPU STREAM (230.2 GB/s) draws 80.8 W Socket = 24.8 W GFX + 11.5 W Cores + ~44.4 W SoC/DF/PHYs | 30s Soak: 134.9 -&gt; 80.3 W (65 C GFX, 0 thm_gfx)</text>
 <rect x="36" y="652" width="606" height="186" rx="6" fill="#FFFFFF" stroke="#E5E7EB" stroke-width="1.3"/>
 <text x="52" y="675" class="box-hdr">Measured Memory Hierarchy Bandwidth Ladder (gfx1151, GB/s)</text>
-<text x="52" y="700.5" font-size="10.2" fill="#1F2937">GL2 Shared (1 MiB)</text>
+<text x="52" y="700.5" font-size="10.2" fill="#1F2937">L1 + GL2 Agg. (1 MiB)</text>
 <rect x="218" y="691.0" width="310.6" height="11" rx="2" fill="#0072B2"/>
 <text x="534.6" y="700.5" font-size="10.2" font-weight="700" fill="#0072B2">8,441.6 GB/s</text>
-<text x="52" y="717.5" font-size="10.2" fill="#1F2937">CU L0 / L1 (128 KiB)</text>
+<text x="52" y="717.5" font-size="10.2" fill="#1F2937">128 KiB (grid-limited)</text>
 <rect x="218" y="708.0" width="232.2" height="11" rx="2" fill="#0072B2"/>
 <text x="456.2" y="717.5" font-size="10.2" font-weight="700" fill="#0072B2">2,061.8 GB/s</text>
 <text x="52" y="734.5" font-size="10.2" fill="#1F2937">MALL Inf. Cache (3 MiB)</text>
@@ -161,8 +161,8 @@ text { font-family: "DejaVu Sans", Arial, sans-serif; fill: #111827; }
 <text x="674" y="699" font-size="10.5" fill="#1F2937"><tspan font-weight="700" style="fill:#0072B2;">1. SMU (gpu_metrics_v3_0):</tspan> 264 B sysfs; u16 dram_reads wraps @ 65.5G -&gt; 10 Hz unwrap + 7 throttle stats.</text>
 <text x="674" y="720" font-size="10.5" fill="#1F2937"><tspan font-weight="700" style="fill:#0072B2;">2. Uncore (amd-uncore):</tspan> amd_df 16-CS 48-bit (237.75 GB/s) + amd_l3 XiLatency; amd_umc fused 0.</text>
 <text x="674" y="741" font-size="10.5" fill="#1F2937"><tspan font-weight="700" style="fill:#0072B2;">3. Core / Power:</tspan> Zen 5 13/13 PMUs (rdpmc=1); RAPL energy-pkg matches hwmon3 PPT (&lt;0.8%).</text>
-<text x="674" y="762" font-size="10.5" fill="#1F2937"><tspan font-weight="700" style="fill:#0072B2;">4. Phase 2 Spec Wins:</tspan> DFlash-2 Qwen3.8 2.66x (+165.8%); Qwen3.6 MTP +39.3%; Gemma-4 MTP +28.0%.</text>
-<text x="674" y="783" font-size="10.5" fill="#1F2937"><tspan font-weight="700" style="fill:#0072B2;">5. Phase 3.2/3.3 Targets:</tspan> Vulkan RADV Graphics Queue + COOPMAT fix; ROCm MMVQ_PARAMETERS_RDNA3_5.</text>
-<text x="674" y="804" font-size="10.5" fill="#1F2937"><tspan font-weight="700" style="fill:#0072B2;">6. Allocation Rules:</tspan> 2 MiB THP (-16,443x walks), zero VmSwap, Streaming-NT weights (&gt;32M MALL).</text>
+<text x="674" y="762" font-size="10.5" fill="#1F2937"><tspan font-weight="700" style="fill:#0072B2;">4. Ph 2-7B Wins (RADV):</tspan> Qwen3.8 12.2-&gt;35.5 (56 edit); Qwen3.6 57.9-&gt;104.4; Gemma-4 73.8-&gt;109 (196 edit).</text>
+<text x="674" y="783" font-size="10.5" fill="#1F2937"><tspan font-weight="700" style="fill:#0072B2;">5. Kept Patches (7):</tspan> Vk B=5..8 rows, 0-copy GDN CPY (-1.97G/step), iq3_xxs draft head, ROCm mmvq.</text>
+<text x="674" y="804" font-size="10.5" fill="#1F2937"><tspan font-weight="700" style="fill:#0072B2;">6. Reverted / Host:</tspan> 2M THP + 0 VmSwap + --no-mmap; reverted Vk Graphics Queue &amp; global NT weights.</text>
 <text x="36" y="866" class="cap">Figure S1 | Complete verified Strix Halo (AXB35-02, BIOS 1.07, ROCm 7.2.4, Mesa RADV 26.2.2) architecture &amp; physical limits. All values directly measured on live hardware (VmSwap = 0 kB).</text>
 </svg>
