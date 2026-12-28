@@ -4,11 +4,13 @@ Individual `rooflab` commands (`doctor`, `probe`, `fit`, `bench-api`, `stats ab`
 
 ## 1. Three-Layer Structure & Worked Example
 
+Formal machine-readable JSON Schema (Draft 2020-12): [`schema/rooflab_bundle_v1.schema.json`](../schema/rooflab_bundle_v1.schema.json).
+
 1. **Envelope & Privacy-Scrubbed Provenance (`schema_version`, `bundle_id`, `rooflab_version`, `provenance`, `hygiene`):**
    Records OS/platform, hardware label, CPU/GPU summary, `VmSwap` pre/post, and automated redaction of local home paths, GPU/disk UUIDs, private IPv4/Tailscale addresses, and em/en-dashes.
 2. **Extensible Records Map (`records["<record_id>"]`):**
    Each record holds:
-   - `kind`: built-in (`doctor`, `probe`, `fit`, `bench_api`, `stats_ab`, `step_audit`, `layer_probe`, `benchmark_suite`, `atlas_probe`) or any future custom slug (`npu_probe`, `thermal_soak`, etc.).
+   - `kind`: built-in (`doctor`, `probe`, `tier_b_probe`, `fit`, `bench_api`, `shootout`, `drafter_audit`, `parity_gate`, `stats_ab`, `step_audit`, `layer_probe`, `benchmark_suite`, `atlas_probe`) or any future custom slug (`npu_probe`, `thermal_soak`, etc.).
    - `metrics[]`: flat, typed list of `{name, value, unit, kind}` entries where `kind` is one of `invariant`, `board_dependent`, or `diagnostic`.
    - `controls[]`: explicit positive and negative control booleans (`{name, passed}`).
    - `raw_sha256` plus either inline `raw` (self-contained single-file submission) or repo-relative `raw_ref` (zero-duplication checked-in baselines).
@@ -76,8 +78,8 @@ Collect a zero-root, privacy-scrubbed host bundle (`doctor` + `probe`, optionall
 # 1. Collect standardized host bundle (+ optional 1-click GitHub submission URL)
 rooflab bundle collect --out my_host_bundle.json --submit-url
 
-# 2. Attach additional bench-api, stats ab, step-audit, or custom JSON receipts
-rooflab bundle collect --with-fit \
+# 2. Include measured Tier-B bandwidth (`test-backend-ops` / `llama-bench`) and extra receipts
+rooflab bundle collect --with-fit --with-tier-b \
   --pack api_bench=api_run.json \
   --pack ab_gate=ab_stats.json \
   --out my_full_bundle.json
@@ -85,8 +87,8 @@ rooflab bundle collect --with-fit \
 # 3. Validate offline (schema, finite numbers, SHA-256 bindings, zero PII/UUID leaks)
 rooflab bundle validate my_host_bundle.json
 
-# 4. Compare across machines or export tidy CSV / JSONL for DuckDB, pandas, or plots
-rooflab bundle compare bundles/strix_halo_gfx1151_v070.json my_host_bundle.json --format md
+# 4. Compare across machines (`--by-metric` aligns canonical `silicon.*` metrics across record IDs)
+rooflab bundle compare bundles/rtx3090_gemma4_26b_v070.json bundles/strix_halo_gfx1151_v070.json --by-metric --format md
 rooflab bundle compare bundles/rtx3090_gemma4_26b_v070.json my_host_bundle.json --format csv --out compare.csv
 rooflab bundle compare bundles/rtx3090_gemma4_26b_v070.json my_host_bundle.json --format jsonl --out compare.jsonl
 ```

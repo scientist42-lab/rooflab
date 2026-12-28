@@ -43,6 +43,7 @@ __all__ = [
     "find_bundle_privacy_leaks",
     "flatten_bundle_rows",
     "import_atlas_bundle",
+    "infer_record_kind",
     "render_bundle_csv",
     "render_bundle_jsonl",
     "sanitize_bundle_value",
@@ -92,6 +93,9 @@ UNIT_INVARIANT_TOL_ABS: dict[str, float] = {
     "count": 0.0,
     "B": 0.0,
     "MiB": 0.0,
+    "kl": 1e-4,
+    "nmse": 1e-5,
+    "ppl": 0.005,
 }
 
 
@@ -223,25 +227,40 @@ def find_bundle_privacy_leaks(obj: Any, path: str = "$") -> list[str]:
 # ---------------------------------------------------------------------------
 
 def infer_record_kind(raw: Mapping[str, Any], hint: str | None = None) -> str:
+    """Infer canonical rooflab record kind from raw JSON payload."""
     if hint and hint != "auto":
         return hint
     if raw.get("schema_version") == ATLAS_SCHEMA_VERSION:
         return "atlas_bundle"
     if str(raw.get("atlas_type") or "").startswith("cuda_layer_probe_v3_"):
         return "layer_probe"
+    if "stage1_op_nmse" in raw and "stage2_step0_logits" in raw and "stage3_moe_router_and_ppl" in raw:
+        return "parity_gate"
+    if "draft" in raw and "checks" in raw and "counts" in raw and "verdict" in raw:
+        return "drafter_audit"
+    if "baseline_arm" in raw and "arms" in raw and "contexts" in raw and "results" in raw:
+        return "shootout"
+    if "levels" in raw and "roofline_verdict" in raw and isinstance(raw.get("levels"), list):
+        return "bench_api"
     if "checks" in raw and "summary" in raw and isinstance(raw.get("checks"), list):
         return "doctor"
+    if "tier_b" in raw and "facts" in raw:
+        return "tier_b_probe"
     if "detected_host" in raw or "gpu_device" in raw or "host_meta" in raw:
         return "probe"
-    if "models" in raw and isinstance(raw.get("models"), list) and "hardware" in raw:
-        return "fit"
+    if "models" in raw and isinstance(raw.get("models"), list):
+        models = raw.get("models") or []
+        if models and isinstance(models[0], Mapping) and "step_wall_us" in models[0]:
+            return "step_audit"
+        if "hardware" in raw:
+            return "fit"
     if "paired_ab_ba_n6_plain_and_concurrent" in raw and "slices_evaluated" in raw:
         return "benchmark_suite"
     if "mean_delta_pct" in raw and "perm_p_two_sided" in raw:
         return "stats_ab"
-    if "concurrency_results" in raw or ("results" in raw and "endpoint_url" in raw):
-        return "bench_api"
-    if "unexplained_residual_pct" in raw and "t_wall_us" in raw:
+    if ("measured_ro_stream_gbps" in raw and "tot_cal_us" in raw) or (
+        "unexplained_residual_pct" in raw and "t_wall_us" in raw
+    ):
         return "step_audit"
     return "custom"
 
@@ -305,54 +324,77 @@ def _extract_doctor(raw: Mapping[str, Any]) -> tuple[list[dict[str, Any]], list[
 
 
 def _extract_probe(raw: Mapping[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Extract canonical silicon.* and host.* metrics from Tier-A, Tier-B v4, or silicon v2 profiles."""
     metrics: list[dict[str, Any]] = []
     controls: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    def _add(name: str, val: float, unit: str, kind: str) -> None:
+        if name not in seen:
+            metrics.append(_make_metric(name, val, unit, kind))
+            seen.add(name)
+
     host = raw.get("detected_host") if isinstance(raw.get("detected_host"), Mapping) else {}
+    tier_a_host = (raw.get("tier_a") or {}).get("host") if isinstance(raw.get("tier_a"), Mapping) else {}
+    hmeta = raw.get("host_meta") if isinstance(raw.get("host_meta"), Mapping) else {}
     gpu = raw.get("gpu_device") if isinstance(raw.get("gpu_device"), Mapping) else {}
-    gpus = [g for g in (host.get("gpus") or []) if isinstance(g, Mapping)]
+    gpus = [g for g in (host.get("gpus") or tier_a_host.get("gpus") or []) if isinstance(g, Mapping)]
     if not gpu and gpus:
         gpu = max(gpus, key=lambda g: (0 if g.get("is_uma") else 1, _to_float(g.get("vram_total_mib")) or 0.0))
 
-    ram_mib = _to_float(host.get("ram_total_mib") or (raw.get("host_meta") or {}).get("ram_total_mib"))
+    ram_mib = _to_float(
+        host.get("ram_total_mib") or tier_a_host.get("ram_total_mib") or hmeta.get("ram_total_mib")
+    )
     if ram_mib is not None and ram_mib > 0:
-        metrics.append(_make_metric("host.ram_total_mib", round(ram_mib, 2), "MiB", "board_dependent"))
-    cores = host.get("physical_cores") or (raw.get("host_meta") or {}).get("physical_cores")
+        _add("host.ram_total_mib", round(ram_mib, 2), "MiB", "board_dependent")
+    cores = (
+        host.get("physical_cores")
+        or tier_a_host.get("physical_cores")
+        or hmeta.get("physical_cores")
+        or (raw.get("env_hygiene") or {}).get("physical_cores")
+    )
     if _is_finite_number(cores) and int(cores) > 0:
-        metrics.append(_make_metric("host.physical_cores", int(cores), "count", "board_dependent"))
+        _add("host.physical_cores", int(cores), "count", "board_dependent")
 
     vram_mib = _to_float(gpu.get("vram_total_mib") or gpu.get("total_vram_mib"))
     if vram_mib is not None and vram_mib > 0:
-        metrics.append(_make_metric("gpu.vram_total_mib", round(vram_mib, 2), "MiB", "board_dependent"))
+        _add("silicon.vram_mib", round(vram_mib, 2), "MiB", "invariant")
     gtt_mib = _to_float(gpu.get("gtt_total_mib"))
     if gtt_mib is not None and gtt_mib > 0:
-        metrics.append(_make_metric("gpu.gtt_total_mib", round(gtt_mib, 2), "MiB", "board_dependent"))
+        _add("silicon.gtt_mib", round(gtt_mib, 2), "MiB", "board_dependent")
 
-    # Silicon profile v2/v4 measured bandwidths if present.
+    p5 = raw.get("probe5_gpu_mem_controller") if isinstance(raw.get("probe5_gpu_mem_controller"), Mapping) else {}
     bw_gpu = _to_float(
-        (raw.get("gpu_mem_bw") or {}).get("read_gbps")
+        p5.get("peak_read_gbps")
+        or p5.get("peak_copy_gbps")
+        or (raw.get("gpu_mem_bw") or {}).get("read_gbps")
         or (raw.get("gpu_mem_bw") or {}).get("stream_gbps")
         or (raw.get("gpu_bandwidth") or {}).get("peak_gbps")
         or (raw.get("memory_roofs") or {}).get("gpu_bw_gbps")
     )
     if bw_gpu is not None and bw_gpu > 0:
-        metrics.append(_make_metric("silicon.gpu_bw_gbps", bw_gpu, "GB/s", "board_dependent"))
+        _add("silicon.gpu_bw_gbps", round(bw_gpu, 3), "GB/s", "board_dependent")
+
     bw_cpu = _to_float(
         (raw.get("cpu_mem_bw") or {}).get("read_gbps")
         or (raw.get("cpu_mem_bw") or {}).get("stream_gbps")
         or (raw.get("memory_roofs") or {}).get("cpu_bw_gbps")
     )
     if bw_cpu is not None and bw_cpu > 0:
-        metrics.append(_make_metric("silicon.cpu_bw_gbps", bw_cpu, "GB/s", "board_dependent"))
+        _add("silicon.cpu_bw_gbps", round(bw_cpu, 3), "GB/s", "board_dependent")
+
     pcie_d2h = _to_float(
         (raw.get("pcie_bw") or {}).get("d2h_gbps")
         or (raw.get("pcie_transfer") or {}).get("d2h_gbps")
         or (raw.get("memory_roofs") or {}).get("pcie_d2h_gbps")
     )
     if pcie_d2h is not None and pcie_d2h > 0:
-        metrics.append(_make_metric("silicon.pcie_d2h_gbps", pcie_d2h, "GB/s", "board_dependent"))
+        _add("silicon.pcie_d2h_gbps", round(pcie_d2h, 3), "GB/s", "board_dependent")
 
-    # Fallback: resolve SiliconModel directly from silicon_v2/v4 profiles.
-    if bw_gpu is None and ("derived" in raw or "gpu_device" in raw):
+    # Resolve SiliconModel from silicon_v2/v4 derived fields when top-level keys were absent.
+    if ("derived" in raw or "gpu_device" in raw) and (
+        "silicon.gpu_bw_gbps" not in seen or "silicon.cpu_bw_gbps" not in seen
+    ):
         from .dag_solver import SiliconModel
 
         try:
@@ -361,17 +403,25 @@ def _extract_probe(raw: Mapping[str, Any]) -> tuple[list[dict[str, Any]], list[d
             sm = None
         if sm is not None:
             if sm.bw_gpu_gbps > 0:
-                metrics.append(_make_metric("silicon.gpu_bw_gbps", round(float(sm.bw_gpu_gbps), 3), "GB/s", "board_dependent"))
+                _add("silicon.gpu_bw_gbps", round(float(sm.bw_gpu_gbps), 3), "GB/s", "board_dependent")
             if sm.bw_cpu_gbps > 0:
-                metrics.append(_make_metric("silicon.cpu_bw_gbps", round(float(sm.bw_cpu_gbps), 3), "GB/s", "board_dependent"))
+                _add("silicon.cpu_bw_gbps", round(float(sm.bw_cpu_gbps), 3), "GB/s", "board_dependent")
             if sm.beta_d2h_gbps > 0:
-                metrics.append(_make_metric("silicon.pcie_d2h_gbps", round(float(sm.beta_d2h_gbps), 3), "GB/s", "board_dependent"))
+                _add("silicon.pcie_d2h_gbps", round(float(sm.beta_d2h_gbps), 3), "GB/s", "board_dependent")
             if getattr(sm, "gpu_l2_bytes", 0) > 0:
-                metrics.append(_make_metric("silicon.gpu_l2_mib", round(float(sm.gpu_l2_bytes) / (1024.0 * 1024.0), 3), "MiB", "invariant"))
+                _add("silicon.l2_mib", round(float(sm.gpu_l2_bytes) / (1024.0 * 1024.0), 3), "MiB", "invariant")
             if getattr(sm, "sm_count", 0) > 0:
-                metrics.append(_make_metric("silicon.sm_count", int(sm.sm_count), "count", "invariant"))
+                _add("silicon.sm_count", int(sm.sm_count), "count", "invariant")
 
-    controls.append(_make_control("host_detected", bool(host or gpu or raw.get("host_meta"))))
+    # Tier-B specific controls & flash-attention floor
+    tier_b = raw.get("tier_b") if isinstance(raw.get("tier_b"), Mapping) else None
+    if tier_b is not None:
+        fa_us = _to_float(tier_b.get("flash_attn_long_ctx_floor_us"))
+        if fa_us is not None and fa_us > 0:
+            _add("tier_b.flash_attn_long_ctx_floor_us", round(fa_us, 3), "us", "board_dependent")
+        controls.append(_make_control("tier_b_measured", bool(p5.get("measured") or tier_b.get("status") == "ok")))
+
+    controls.append(_make_control("host_detected", bool(host or tier_a_host or gpu or hmeta)))
     return metrics, controls
 
 
@@ -379,7 +429,7 @@ def _extract_layer_probe(raw: Mapping[str, Any]) -> tuple[list[dict[str, Any]], 
     metrics: list[dict[str, Any]] = []
     controls: list[dict[str, Any]] = []
     profs = raw.get("profiles") if isinstance(raw.get("profiles"), Mapping) else {}
-    live_count = 0
+    live_profs: list[tuple[str, Mapping[str, Any]]] = []
     for arch_key, prof in sorted(profs.items()):
         if not isinstance(prof, Mapping):
             continue
@@ -387,7 +437,7 @@ def _extract_layer_probe(raw: Mapping[str, Any]) -> tuple[list[dict[str, Any]], 
         tag = slugify(str(prof.get("arch") or arch_key), "arch")
         bw = _to_float(pv.get("vram_stream_gbps"))
         if bw is not None and bw > 0:
-            live_count += 1
+            live_profs.append((tag, pv))
             metrics.append(_make_metric(f"layer_probe.{tag}.vram_stream_gbps", bw, "GB/s", "board_dependent"))
         l2_bw = _to_float(pv.get("L2_bw_gbps") or pv.get("l2_bw_gbps"))
         if l2_bw is not None and l2_bw > 0:
@@ -401,7 +451,24 @@ def _extract_layer_probe(raw: Mapping[str, Any]) -> tuple[list[dict[str, Any]], 
         sms = pv.get("sm_count")
         if _is_finite_number(sms) and int(sms) > 0:
             metrics.append(_make_metric(f"layer_probe.{tag}.sm_count", int(sms), "count", "invariant"))
-    controls.append(_make_control("layer_probe_has_measured_stream", live_count > 0))
+
+    # If atlas has exactly one live architecture, also emit canonical silicon.* keys for direct comparison.
+    if len(live_profs) == 1:
+        _, pv0 = live_profs[0]
+        bw0 = _to_float(pv0.get("vram_stream_gbps"))
+        if bw0 is not None and bw0 > 0:
+            metrics.append(_make_metric("silicon.gpu_bw_gbps", bw0, "GB/s", "board_dependent"))
+        pcie0 = _to_float(pv0.get("pcie_d2h_gbps"))
+        if pcie0 is not None and pcie0 > 0:
+            metrics.append(_make_metric("silicon.pcie_d2h_gbps", pcie0, "GB/s", "board_dependent"))
+        l20 = _to_float(pv0.get("l2_hw_mb") or pv0.get("L2_cliff_mb"))
+        if l20 is not None and l20 > 0:
+            metrics.append(_make_metric("silicon.l2_mib", l20, "MiB", "invariant"))
+        sm0 = pv0.get("sm_count")
+        if _is_finite_number(sm0) and int(sm0) > 0:
+            metrics.append(_make_metric("silicon.sm_count", int(sm0), "count", "invariant"))
+
+    controls.append(_make_control("layer_probe_has_measured_stream", len(live_profs) > 0))
     return metrics, controls
 
 
@@ -410,7 +477,7 @@ def _extract_benchmark_suite(raw: Mapping[str, Any]) -> tuple[list[dict[str, Any
     controls: list[dict[str, Any]] = []
     hw = raw.get("hardware") if isinstance(raw.get("hardware"), Mapping) else {}
     for src_k, mname, unit, kind in (
-        ("measured_gddr6x_read_gbps", "silicon.gpu_read_bw", "GB/s", "board_dependent"),
+        ("measured_gddr6x_read_gbps", "silicon.gpu_bw_gbps", "GB/s", "board_dependent"),
         ("rooflab_fit_ceiling_tps_b1", "roofline.fit_ceiling_b1", "tok/s", "board_dependent"),
         ("sms", "silicon.sm_count", "count", "invariant"),
         ("vram_mib", "silicon.vram_mib", "MiB", "invariant"),
@@ -449,7 +516,9 @@ def _extract_benchmark_suite(raw: Mapping[str, Any]) -> tuple[list[dict[str, Any
 
     xray = (raw.get("profile_xray") or {}).get("plain_b1_83_evals")
     if isinstance(xray, Mapping) and _is_finite_number(xray.get("kernel_reduction_pct")):
-        metrics.append(_make_metric("xray.kernel_reduction_pct", float(xray["kernel_reduction_pct"]), "pct", "invariant", tol_abs=2.0))
+        metrics.append(
+            _make_metric("xray.kernel_reduction_pct", float(xray["kernel_reduction_pct"]), "pct", "invariant", tol_abs=2.0)
+        )
 
     slices = raw.get("slices_evaluated")
     if isinstance(slices, Mapping):
@@ -465,6 +534,125 @@ def _extract_benchmark_suite(raw: Mapping[str, Any]) -> tuple[list[dict[str, Any
                         all_zero_spills = False
         if saw_ptxas:
             controls.append(_make_control("ptxas_zero_register_spills", all_zero_spills))
+    return metrics, controls
+
+
+def _extract_bench_api(raw: Mapping[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    metrics: list[dict[str, Any]] = []
+    controls: list[dict[str, Any]] = []
+    levels = [lv for lv in (raw.get("levels") or []) if isinstance(lv, Mapping)]
+    if levels:
+        c1 = next((lv for lv in levels if int(lv.get("concurrency") or 0) == 1), levels[0])
+        for src_k, mname, unit in (
+            ("per_stream_decode_tps", "api_bench.c1_decode_tps", "tok/s"),
+            ("ttft_p50_ms", "api_bench.c1_ttft_p50_ms", "ms"),
+            ("ttft_p95_ms", "api_bench.c1_ttft_p95_ms", "ms"),
+            ("itl_p50_ms", "api_bench.c1_itl_p50_ms", "ms"),
+            ("itl_p99_ms", "api_bench.c1_itl_p99_ms", "ms"),
+        ):
+            val = _to_float(c1.get(src_k))
+            if val is not None:
+                metrics.append(_make_metric(mname, val, unit, "board_dependent"))
+        agg_vals = [_to_float(lv.get("aggregate_tps")) for lv in levels]
+        agg_clean = [v for v in agg_vals if v is not None]
+        if agg_clean:
+            metrics.append(_make_metric("api_bench.peak_aggregate_tps", max(agg_clean), "tok/s", "board_dependent"))
+        scale_vals = [_to_float(lv.get("scaling_vs_c1")) for lv in levels]
+        scale_clean = [v for v in scale_vals if v is not None]
+        if scale_clean:
+            metrics.append(_make_metric("api_bench.max_scaling_vs_c1", max(scale_clean), "x", "board_dependent"))
+        total_failed = sum(int(lv.get("requests_failed") or 0) for lv in levels)
+        controls.append(_make_control("api_bench_zero_failed_requests", total_failed == 0))
+
+    swap_kb = raw.get("vm_swap_kb")
+    if isinstance(swap_kb, int) and not isinstance(swap_kb, bool):
+        metrics.append(_make_metric("api_bench.vm_swap_kb", swap_kb, "KiB", "diagnostic"))
+        controls.append(_make_control("api_bench_zero_swap", swap_kb == 0))
+    if isinstance(raw.get("void"), bool):
+        controls.append(_make_control("api_bench_not_void", not raw["void"]))
+    if isinstance(raw.get("prefix_cache_contaminated"), bool):
+        controls.append(_make_control("api_bench_clean_cold_cache", not raw["prefix_cache_contaminated"]))
+    return metrics, controls
+
+
+def _extract_shootout(raw: Mapping[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    metrics: list[dict[str, Any]] = []
+    controls: list[dict[str, Any]] = []
+    results = raw.get("results") if isinstance(raw.get("results"), Mapping) else {}
+    any_swap = False
+    parity_ok = True
+    saw_parity = False
+    for ctx_key, ctx_entry in sorted(results.items()):
+        if not isinstance(ctx_entry, Mapping):
+            continue
+        ctag = slugify(str(ctx_key), "ctx")
+        arm_map = ctx_entry.get("arms") if isinstance(ctx_entry.get("arms"), Mapping) else ctx_entry
+        for arm_name, arm_data in sorted(arm_map.items()):
+            if not isinstance(arm_data, Mapping):
+                continue
+            atag = slugify(str(arm_name), "arm")
+            tps = _to_float(arm_data.get("decode_tps_mean") or arm_data.get("decode_tps"))
+            if tps is not None:
+                metrics.append(_make_metric(f"shootout.{atag}.{ctag}.decode_tps", tps, "tok/s", "board_dependent"))
+            ttft = _to_float(arm_data.get("ttft_ms_mean") or arm_data.get("ttft_ms"))
+            if ttft is not None:
+                metrics.append(_make_metric(f"shootout.{atag}.{ctag}.ttft_ms", ttft, "ms", "board_dependent"))
+            swap = _to_float(arm_data.get("max_vm_swap_kb") or arm_data.get("vm_swap_kb"))
+            if swap is not None and swap > 0:
+                any_swap = True
+            if isinstance(arm_data.get("parity_passed"), bool):
+                saw_parity = True
+                if not arm_data["parity_passed"]:
+                    parity_ok = False
+    controls.append(_make_control("shootout_zero_swap", not any_swap))
+    if saw_parity:
+        controls.append(_make_control("shootout_parity_ok", parity_ok))
+    return metrics, controls
+
+
+def _extract_drafter_audit(raw: Mapping[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    metrics: list[dict[str, Any]] = []
+    controls: list[dict[str, Any]] = []
+    draft = raw.get("draft") if isinstance(raw.get("draft"), Mapping) else {}
+    for src_k, mname, unit, kind in (
+        ("size_mib", "drafter.size_mib", "MiB", "board_dependent"),
+        ("context_length", "drafter.context_length", "count", "invariant"),
+        ("vocab_size", "drafter.vocab_size", "count", "invariant"),
+    ):
+        val = draft.get(src_k)
+        if _is_finite_number(val):
+            metrics.append(_make_metric(mname, val, unit, kind))
+    counts = raw.get("counts") if isinstance(raw.get("counts"), Mapping) else {}
+    for ck in ("pass", "warn", "fail"):
+        if _is_finite_number(counts.get(ck)):
+            metrics.append(_make_metric(f"drafter.{ck}_count", int(counts[ck]), "count", "diagnostic"))
+    verdict = str(raw.get("verdict") or "").upper()
+    if verdict:
+        controls.append(_make_control("drafter_audit_no_fail", verdict != "FAIL"))
+        controls.append(_make_control("drafter_audit_clean", verdict == "PASS"))
+    return metrics, controls
+
+
+def _extract_parity_gate(raw: Mapping[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    metrics: list[dict[str, Any]] = []
+    controls: list[dict[str, Any]] = []
+    s1 = raw.get("stage1_op_nmse") if isinstance(raw.get("stage1_op_nmse"), Mapping) else {}
+    s2 = raw.get("stage2_step0_logits") if isinstance(raw.get("stage2_step0_logits"), Mapping) else {}
+    s3 = raw.get("stage3_moe_router_and_ppl") if isinstance(raw.get("stage3_moe_router_and_ppl"), Mapping) else {}
+    if _is_finite_number(s1.get("max_nmse")):
+        metrics.append(_make_metric("parity.stage1_max_nmse", float(s1["max_nmse"]), "nmse", "invariant"))
+    if _is_finite_number(s2.get("max_kl")):
+        metrics.append(_make_metric("parity.stage2_max_kl", float(s2["max_kl"]), "kl", "invariant"))
+    if _is_finite_number(s3.get("abs_delta_ppl")):
+        metrics.append(_make_metric("parity.abs_delta_ppl", float(s3["abs_delta_ppl"]), "ppl", "invariant"))
+    if isinstance(raw.get("passed"), bool):
+        controls.append(_make_control("parity_gate_passed", raw["passed"]))
+    if isinstance(s1.get("passed"), bool):
+        controls.append(_make_control("parity_stage1_nmse_ok", s1["passed"]))
+    if isinstance(s2.get("kl_passed"), bool):
+        controls.append(_make_control("parity_stage2_kl_ok", s2["kl_passed"]))
+    if isinstance(s2.get("top1_all_match"), bool):
+        controls.append(_make_control("parity_top1_all_match", s2["top1_all_match"]))
     return metrics, controls
 
 
@@ -500,16 +688,55 @@ def _extract_fit(raw: Mapping[str, Any]) -> tuple[list[dict[str, Any]], list[dic
 
 
 def _extract_step_audit(raw: Mapping[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Extract step-audit metrics from live-capture, Baustein summary, or valleys JSON."""
     metrics: list[dict[str, Any]] = []
     controls: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    def _add(name: str, val: float, unit: str, kind: str) -> None:
+        if name not in seen:
+            metrics.append(_make_metric(name, val, unit, kind))
+            seen.add(name)
+
+    # 1. Live capture receipt (step_audit.py)
+    for src_k, mname, unit, kind in (
+        ("measured_ro_stream_gbps", "silicon.gpu_bw_gbps", "GB/s", "board_dependent"),
+        ("bus_peak_gbps", "step.bus_peak_gbps", "GB/s", "board_dependent"),
+        ("tot_cal_us", "step.tot_cal_us", "us", "board_dependent"),
+        ("live_tps", "step.live_tps", "tok/s", "board_dependent"),
+        ("n_steps", "step.n_steps", "count", "diagnostic"),
+    ):
+        val = _to_float(raw.get(src_k))
+        if val is not None and val > 0:
+            _add(mname, val, unit, kind)
+    peak_swap = raw.get("peak_vmswap_kb")
+    if isinstance(peak_swap, int) and not isinstance(peak_swap, bool):
+        controls.append(_make_control("step_zero_vmswap", peak_swap == 0))
+
+    # 2. Baustein summary dict (step_render.build_summary_dict)
+    models = [m for m in (raw.get("models") or []) if isinstance(m, Mapping)]
+    if models:
+        m0 = models[0]
+        for src_k, mname, unit, kind in (
+            ("step_wall_us", "step.wall_us", "us", "board_dependent"),
+            ("eff_bw_wall_gbps", "step.eff_bw_wall_gbps", "GB/s", "board_dependent"),
+            ("eff_bw_wall_pct_p2", "step.eff_bw_wall_pct_p2", "pct", "board_dependent"),
+            ("live_greedy_tps", "step.live_tps", "tok/s", "board_dependent"),
+            ("tot_phys_mb", "step.tot_phys_mb", "MiB", "board_dependent"),
+        ):
+            val = _to_float(m0.get(src_k))
+            if val is not None:
+                _add(mname, val, unit, kind)
+
+    # 3. Valleys / trace-audit conservation summary
     for src_k, mname, unit, kind in (
         ("t_wall_us", "step.wall_us", "us", "board_dependent"),
-        ("stream_gbps", "step.stream_gbps", "GB/s", "board_dependent"),
+        ("stream_gbps", "silicon.gpu_bw_gbps", "GB/s", "board_dependent"),
         ("valley_lt75_pct", "step.valley_lt75_pct", "pct", "board_dependent"),
         ("unexplained_residual_pct", "step.unexplained_residual_pct", "pct", "invariant"),
     ):
         if _is_finite_number(raw.get(src_k)):
-            metrics.append(_make_metric(mname, float(raw[src_k]), unit, kind))
+            _add(mname, float(raw[src_k]), unit, kind)
     res_pct = _to_float(raw.get("unexplained_residual_pct"))
     if res_pct is not None:
         controls.append(_make_control("conservation_residual_lt_1pct", abs(res_pct) < 1.0))
@@ -521,9 +748,14 @@ def extract_record_summary(kind: str, raw: Mapping[str, Any]) -> tuple[list[dict
     extractors = {
         "doctor": _extract_doctor,
         "probe": _extract_probe,
+        "tier_b_probe": _extract_probe,
         "silicon_profile": _extract_probe,
         "layer_probe": _extract_layer_probe,
         "benchmark_suite": _extract_benchmark_suite,
+        "bench_api": _extract_bench_api,
+        "shootout": _extract_shootout,
+        "drafter_audit": _extract_drafter_audit,
+        "parity_gate": _extract_parity_gate,
         "stats_ab": _extract_stats_ab,
         "fit": _extract_fit,
         "step_audit": _extract_step_audit,
@@ -700,6 +932,11 @@ def collect_host_bundle(
     bundle_id: str | None = None,
     include_fit: bool = False,
     fit_profile: str = "auto",
+    include_tier_b: bool = False,
+    test_backend_ops_bin: str | Path | None = None,
+    llama_bench_bin: str | Path | None = None,
+    model_path: str | Path | None = None,
+    backend: str | None = None,
     extra_records: Mapping[str, tuple[Mapping[str, Any], str]] | None = None,
     notes: str | None = None,
 ) -> dict[str, Any]:
@@ -720,6 +957,22 @@ def collect_host_bundle(
     if include_fit:
         fit_report = run_fit_matrix(fit_profile)
         records["fit"] = build_record_entry(record_id="fit", raw=fit_report, kind="fit")
+
+    if include_tier_b:
+        from .tier_b_probe import run_tier_b_probe
+
+        tier_b_report = run_tier_b_probe(
+            test_backend_ops_bin=test_backend_ops_bin,
+            llama_bench_bin=llama_bench_bin,
+            model_path=model_path,
+            backend=backend,
+            host_info=host_info,
+        )
+        records["tier_b_probe"] = build_record_entry(
+            record_id="tier_b_probe",
+            raw=tier_b_report,
+            kind="tier_b_probe",
+        )
 
     if extra_records:
         for rid, (raw_doc, rkind) in extra_records.items():
@@ -963,8 +1216,18 @@ def _fmt_num(val: float | None) -> str:
     return f"{float(val):.2f}"
 
 
-def compare_measurement_bundles(bundles: Sequence[Mapping[str, Any]], *, kind_filter: str = "all") -> str:
-    """Compare one or more `rooflab_bundle_v1` / `atlas_bundle_v1` bundles as GFM Markdown."""
+def compare_measurement_bundles(
+    bundles: Sequence[Mapping[str, Any]],
+    *,
+    kind_filter: str = "all",
+    by_metric: bool = False,
+) -> str:
+    """Compare one or more `rooflab_bundle_v1` / `atlas_bundle_v1` bundles as GFM Markdown.
+
+    When `by_metric=True`, aligns rows by canonical metric name across different record IDs
+    (so e.g. `silicon.gpu_bw_gbps` from `gemma4_26b`, `silicon_profile`, and `tier_b_probe`
+    appears on one shared comparison row).
+    """
     if not bundles:
         raise ValueError("At least one bundle is required")
 
@@ -982,7 +1245,7 @@ def compare_measurement_bundles(bundles: Sequence[Mapping[str, Any]], *, kind_fi
             for m in entry.get("metrics") or []:
                 if kind_filter != "all" and m["kind"] != kind_filter:
                     continue
-                key = (str(rid), str(m["name"]))
+                key = ("*", str(m["name"])) if by_metric else (str(rid), str(m["name"]))
                 if key not in index:
                     ordered_keys.append(key)
                     index[key] = {
@@ -993,7 +1256,8 @@ def compare_measurement_bundles(bundles: Sequence[Mapping[str, Any]], *, kind_fi
                         "tol_abs": m.get("tol_abs"),
                         "values": {},
                     }
-                index[key]["values"][bid] = m["value"]
+                if bid not in index[key]["values"]:
+                    index[key]["values"][bid] = m["value"]
 
     lines: list[str] = ["# rooflab Bundle Comparison", "", "## Systems", ""]
     lines.append("| Bundle ID | Hardware | Platform | Version | Records OK | Controls passed |")
@@ -1020,17 +1284,18 @@ def compare_measurement_bundles(bundles: Sequence[Mapping[str, Any]], *, kind_fi
         if not sec_keys:
             continue
         lines.extend([f"## {heading}", ""])
+        lead_hdr = ["Metric", "Unit"] if by_metric else ["Record", "Metric", "Unit"]
+        lead_sep = [":---", ":---"] if by_metric else [":---", ":---", ":---"]
         if not others:
-            lines.append(f"| Record | Metric | Unit | `{ref['bundle_id']}` |")
-            lines.append("| :--- | :--- | :--- | ---: |")
+            lines.append("| " + " | ".join([*lead_hdr, f"`{ref['bundle_id']}`"]) + " |")
+            lines.append("| " + " | ".join([*lead_sep, "---:"]) + " |")
             for k in sec_keys:
                 rec = index[k]
-                lines.append(
-                    f"| `{rec['record_id']}` | `{rec['metric']}` | {rec['unit']} | {_fmt_num(rec['values'].get(ref['bundle_id']))} |"
-                )
+                lead_vals = [f"`{rec['metric']}`", rec["unit"]] if by_metric else [f"`{rec['record_id']}`", f"`{rec['metric']}`", rec["unit"]]
+                lines.append("| " + " | ".join([*lead_vals, _fmt_num(rec["values"].get(ref["bundle_id"]))]) + " |")
         else:
-            hdr = ["Record", "Metric", "Unit", f"`{ref['bundle_id']}`"]
-            sep = [":---", ":---", ":---", "---:"]
+            hdr = [*lead_hdr, f"`{ref['bundle_id']}`"]
+            sep = [*lead_sep, "---:"]
             for o in others:
                 hdr.append(f"`{o['bundle_id']}`")
                 sep.append("---:")
@@ -1041,7 +1306,8 @@ def compare_measurement_bundles(bundles: Sequence[Mapping[str, Any]], *, kind_fi
             for k in sec_keys:
                 rec = index[k]
                 base_v = rec["values"].get(ref["bundle_id"])
-                row = [f"`{rec['record_id']}`", f"`{rec['metric']}`", rec["unit"], _fmt_num(base_v)]
+                lead_vals = [f"`{rec['metric']}`", rec["unit"]] if by_metric else [f"`{rec['record_id']}`", f"`{rec['metric']}`", rec["unit"]]
+                row = [*lead_vals, _fmt_num(base_v)]
                 for o in others:
                     cand_v = rec["values"].get(o["bundle_id"])
                     row.append(_fmt_num(cand_v))

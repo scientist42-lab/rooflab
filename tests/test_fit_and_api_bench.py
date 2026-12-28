@@ -1365,9 +1365,11 @@ class TestApiBench(unittest.TestCase):
             self.assertLessEqual(len(line), 78, f"Line exceeded 78 cols ({len(line)}): {line}")
 
     def test_sse_concurrency_sweep_memory_bw_bound_and_timings_retry(self) -> None:
+        # Use ~136 ms simulated server sleep per request so 4-way concurrency stays
+        # comfortably above 2.0x of C=1 even under noisy 3-core macOS/Windows CI scheduling.
         srv = _make_mock_sse_server(
-            ttft_s=0.012,
-            token_delay_s=0.002,
+            ttft_s=0.04,
+            token_delay_s=0.008,
             n_tokens=12,
             reject_stream_options=True,
             use_timings_only=True,

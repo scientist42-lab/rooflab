@@ -49,6 +49,11 @@ def _cmd_bundle_collect(args: argparse.Namespace) -> int:
         bundle_id=args.bundle_id,
         include_fit=bool(args.with_fit),
         fit_profile=str(args.profile),
+        include_tier_b=bool(args.with_tier_b),
+        test_backend_ops_bin=args.test_backend_ops,
+        llama_bench_bin=args.llama_bench,
+        model_path=args.model,
+        backend=args.backend,
         extra_records=extra_records or None,
         notes=args.notes,
     )
@@ -200,7 +205,7 @@ def _cmd_bundle_compare(args: argparse.Namespace) -> int:
         loaded.append(data)
 
     if args.format == "md":
-        output = compare_measurement_bundles(loaded, kind_filter=args.kind)
+        output = compare_measurement_bundles(loaded, kind_filter=args.kind, by_metric=bool(args.by_metric))
     elif args.format == "csv":
         output = render_bundle_csv(loaded, kind_filter=args.kind)
     else:
@@ -227,6 +232,11 @@ def register_bundle_subparser(sub: argparse._SubParsersAction[argparse.ArgumentP
     pcol.add_argument("--bundle-id", default=None, help="Explicit bundle_id slug")
     pcol.add_argument("--with-fit", action="store_true", help="Include model fit matrix record")
     pcol.add_argument("--profile", default="auto", help="Hardware profile for --with-fit (default: auto)")
+    pcol.add_argument("--with-tier-b", action="store_true", help="Run Tier-B engine-native microprobe (test-backend-ops / llama-bench)")
+    pcol.add_argument("--test-backend-ops", default=None, help="Path to test-backend-ops binary or build dir (with --with-tier-b)")
+    pcol.add_argument("--llama-bench", default=None, help="Path to llama-bench binary or build dir (with --with-tier-b)")
+    pcol.add_argument("--model", default=None, help="Optional GGUF model path (with --with-tier-b)")
+    pcol.add_argument("--backend", default=None, help="Explicit backend device e.g. CUDA0,Vulkan0 (with --with-tier-b)")
     pcol.add_argument("--pack", action="append", default=[], help="Attach extra JSON receipt as id[:kind]=path.json")
     pcol.add_argument("--notes", default=None, help="Optional bundle notes")
     pcol.add_argument("--out", default=None, help="Output bundle JSON file path")
@@ -260,6 +270,7 @@ def register_bundle_subparser(sub: argparse._SubParsersAction[argparse.ArgumentP
     pcmp.add_argument("bundles", nargs="+", help="Bundle JSON paths (first is reference baseline)")
     pcmp.add_argument("--format", choices=("md", "csv", "jsonl"), default="md", help="Output format (default: md)")
     pcmp.add_argument("--kind", choices=("all", *VALID_METRIC_KINDS), default="all", help="Metric kind filter")
+    pcmp.add_argument("--by-metric", action="store_true", help="Align rows by canonical metric name across different record IDs")
     pcmp.add_argument("--repo-root", default=None, help="Repository root for raw_ref resolution (default: cwd)")
     pcmp.add_argument("--skip-validate", action="store_true", help="Skip bundle validation before comparing")
     pcmp.add_argument("--out", default=None, help="Optional output file path")

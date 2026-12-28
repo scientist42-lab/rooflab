@@ -1,0 +1,218 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/scientist42-lab/rooflab/main/schema/rooflab_bundle_v1.schema.json",
+  "title": "rooflab_bundle_v1",
+  "description": "Standardized, forward-extensible hardware and inference measurement bundle schema for rooflab.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "bundle_id",
+    "provenance",
+    "records"
+  ],
+  "additionalProperties": true,
+  "properties": {
+    "schema_version": {
+      "const": "rooflab_bundle_v1"
+    },
+    "bundle_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._-]+$"
+    },
+    "rooflab_version": {
+      "type": "string",
+      "minLength": 1
+    },
+    "provenance": {
+      "type": "object",
+      "required": [
+        "timestamp_utc",
+        "platform"
+      ],
+      "additionalProperties": true,
+      "properties": {
+        "timestamp_utc": {
+          "type": "string",
+          "minLength": 1
+        },
+        "system": {
+          "type": ["string", "null"]
+        },
+        "platform": {
+          "type": "string",
+          "minLength": 1
+        },
+        "hardware_label": {
+          "type": ["string", "null"]
+        },
+        "cpu_model": {
+          "type": ["string", "null"]
+        },
+        "physical_cores": {
+          "type": ["integer", "null"],
+          "minimum": 1
+        },
+        "ram_total_mib": {
+          "type": ["number", "null"],
+          "minimum": 0
+        },
+        "primary_gpu": {
+          "type": ["object", "null"]
+        },
+        "vmswap_kb_pre": {
+          "type": ["integer", "null"],
+          "minimum": 0
+        },
+        "vmswap_kb_post": {
+          "type": ["integer", "null"],
+          "minimum": 0
+        }
+      }
+    },
+    "hygiene": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "sanitized": {
+          "type": "boolean"
+        },
+        "privacy_leaks": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "notes": {
+      "type": "string"
+    },
+    "extensions": {
+      "type": "object",
+      "additionalProperties": true
+    },
+    "records": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": {
+        "pattern": "^[A-Za-z0-9._-]+$"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/record"
+      }
+    }
+  },
+  "$defs": {
+    "metric": {
+      "type": "object",
+      "required": [
+        "name",
+        "value",
+        "unit",
+        "kind"
+      ],
+      "additionalProperties": true,
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "value": {
+          "type": "number"
+        },
+        "unit": {
+          "type": "string",
+          "minLength": 1
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "invariant",
+            "board_dependent",
+            "diagnostic"
+          ]
+        },
+        "tol_abs": {
+          "type": "number",
+          "minimum": 0
+        }
+      }
+    },
+    "control": {
+      "type": "object",
+      "required": [
+        "name",
+        "passed"
+      ],
+      "additionalProperties": true,
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "passed": {
+          "type": "boolean"
+        },
+        "detail": {
+          "type": "string"
+        }
+      }
+    },
+    "record": {
+      "type": "object",
+      "required": [
+        "kind",
+        "status",
+        "metrics",
+        "controls"
+      ],
+      "additionalProperties": true,
+      "properties": {
+        "kind": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]+$"
+        },
+        "record_version": {
+          "type": "string",
+          "minLength": 1
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "ok",
+            "skipped",
+            "error"
+          ]
+        },
+        "metrics": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/metric"
+          }
+        },
+        "controls": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/control"
+          }
+        },
+        "raw_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "raw_ref": {
+          "type": "string",
+          "minLength": 1
+        },
+        "raw": {
+          "type": "object"
+        },
+        "error": {
+          "type": "string"
+        },
+        "extensions": {
+          "type": "object",
+          "additionalProperties": true
+        }
+      }
+    }
+  }
+}

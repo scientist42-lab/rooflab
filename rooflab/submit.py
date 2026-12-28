@@ -8,12 +8,12 @@ and private IPv4 addresses scrubbed by construction.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 import hashlib
 import json
 import math
-from pathlib import Path
 import re
+from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
 
@@ -297,7 +297,80 @@ def build_hardware_submission_url(
     }
 
 
-def _collect_profile_entries(profiles_dir: Path) -> list[dict[str, Any]]:
+def _collect_bundle_entries(bundles_dir: Path) -> list[dict[str, Any]]:
+    """Extract Hardware Matrix rows from checked-in `bundles/*.json` artifacts."""
+    if not bundles_dir.is_dir():
+        return []
+    rows: list[dict[str, Any]] = []
+    for path in sorted(bundles_dir.glob("*.json")):
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(raw, Mapping):
+            continue
+        schema = str(raw.get("schema_version") or "")
+        if schema not in ("rooflab_bundle_v1", "atlas_bundle_v1"):
+            continue
+        prov = raw.get("provenance") if isinstance(raw.get("provenance"), Mapping) else {}
+        pgpu = prov.get("primary_gpu") if isinstance(prov.get("primary_gpu"), Mapping) else {}
+        rec_map = raw.get("records") if schema == "rooflab_bundle_v1" else raw.get("probes")
+        if not isinstance(rec_map, Mapping):
+            continue
+
+        metrics_by_name: dict[str, float] = {}
+        for rec in rec_map.values():
+            if not isinstance(rec, Mapping):
+                continue
+            for m in rec.get("metrics") or []:
+                if not isinstance(m, Mapping):
+                    continue
+                mname = str(m.get("name") or "")
+                mval = _to_float(m.get("value"))
+                if mname and mval is not None and mname not in metrics_by_name:
+                    metrics_by_name[mname] = mval
+
+        bw = metrics_by_name.get("silicon.gpu_bw_gbps") or metrics_by_name.get("dram.bw_128mib_cached")
+        if bw is None or bw <= 0.0:
+            continue
+        hw_name = str(
+            pgpu.get("name")
+            or prov.get("hardware_label")
+            or prov.get("board_product")
+            or raw.get("bundle_id")
+            or path.stem
+        )
+        arch = str(pgpu.get("arch") or "")
+        if not arch:
+            m_arch = re.search(
+                r"\b(sm_\d+|gfx\d+|apple-m\d+|metal)\b",
+                hw_name + " " + str(prov.get("platform") or ""),
+                re.IGNORECASE,
+            )
+            arch = m_arch.group(1).lower() if m_arch else "-"
+        sm_cnt = metrics_by_name.get("silicon.sm_count")
+        vram_mib = metrics_by_name.get("silicon.vram_mib") or _to_float(pgpu.get("vram_total_mib"))
+        l2_mib = metrics_by_name.get("silicon.l2_mib")
+        mem_parts: list[str] = []
+        if vram_mib is not None and vram_mib > 0:
+            mem_parts.append(f"{vram_mib / 1024.0:.1f} GiB" + (" UMA" if pgpu.get("is_uma") else ""))
+        if l2_mib is not None and l2_mib > 0:
+            mem_parts.append(f"L2 {l2_mib:.0f} MiB")
+        rows.append(
+            {
+                "hardware": _clean_text(hw_name),
+                "arch": _clean_text(arch),
+                "compute_units": f"{int(sm_cnt)} SMs" if sm_cnt is not None and sm_cnt > 0 else "-",
+                "memory": " / ".join(mem_parts) if mem_parts else "-",
+                "gpu_bw_gbps": float(bw),
+                "pcie_d2h_gbps": metrics_by_name.get("silicon.pcie_d2h_gbps"),
+                "source": f"bundles/{path.name}",
+            }
+        )
+    return rows
+
+
+def _collect_profile_entries(profiles_dir: Path, *, bundles_dir: Path | None = None) -> list[dict[str, Any]]:
     from .dag_solver import SiliconModel
 
     scan_paths = sorted(profiles_dir.glob("*.json"))
@@ -371,6 +444,9 @@ def _collect_profile_entries(profiles_dir: Path) -> list[dict[str, Any]]:
                 }
             )
 
+    bdir = bundles_dir if bundles_dir is not None else (profiles_dir.parent / "bundles")
+    rows.extend(_collect_bundle_entries(bdir))
+
     # Merge same (hardware, arch) entries: combine VRAM + L2 + SMs and keep highest measured BW.
     dedup: dict[tuple[str, str], dict[str, Any]] = {}
     for r in rows:
@@ -399,10 +475,15 @@ def _collect_profile_entries(profiles_dir: Path) -> list[dict[str, Any]]:
     return sorted(dedup.values(), key=lambda x: (-x["gpu_bw_gbps"], x["hardware"]))
 
 
-def render_hardware_matrix_markdown(profiles_dir: str | Path) -> str:
-    """Render a verified Markdown Hardware Roofline Matrix directly from `profiles/*.json`."""
+def render_hardware_matrix_markdown(
+    profiles_dir: str | Path,
+    *,
+    bundles_dir: str | Path | None = None,
+) -> str:
+    """Render a verified Markdown Hardware Roofline Matrix from `profiles/*.json` and `bundles/*.json`."""
     pdir = Path(profiles_dir)
-    entries = _collect_profile_entries(pdir)
+    bdir = Path(bundles_dir) if bundles_dir is not None else None
+    entries = _collect_profile_entries(pdir, bundles_dir=bdir)
 
     lines = [
         "# Verified Hardware Roofline Matrix",

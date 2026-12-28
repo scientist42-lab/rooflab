@@ -6,7 +6,7 @@
     "timestamp_utc": "2026-12-28T00:00:00Z",
     "system": "linux",
     "platform": "Linux x86_64 CUDA sm_86",
-    "hardware_label": "NVIDIA GeForce RTX 3090 (24 GiB, sm_86)"
+    "hardware_label": "NVIDIA GeForce RTX 3090"
   },
   "hygiene": {
     "sanitized": true,
@@ -19,7 +19,7 @@
       "status": "ok",
       "metrics": [
         {
-          "name": "silicon.gpu_read_bw",
+          "name": "silicon.gpu_bw_gbps",
           "value": 865.2,
           "unit": "GB/s",
           "kind": "board_dependent"
