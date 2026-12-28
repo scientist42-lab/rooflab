@@ -436,6 +436,7 @@ rooflab export-patches --repo /path/to/llama.cpp --out ./patches --base e300919
 | `shootout` | Counterbalanced AB/BA multi-context OpenAI cross-engine referee (`tok/s`, `TTFT`, `J/tok`, `VRAM`, `VmSwap`, CER/exact parity, JSON + MD + zero-dep SVG) | `rooflab shootout --arm llama=http://127.0.0.1:8080/v1 --arm alt=http://127.0.0.1:8081/v1 --contexts 1024,16384 --pairs 6 --out-dir ./out` |
 | `drafter-audit` | Pre-upload 0-VRAM GGUF drafter gate checking `context_length >= target`, `d2t` standalone/sidecar alignment, tokenizer parity, SHA-256, and README hygiene | `rooflab drafter-audit ./draft.gguf --target ./target.gguf --readme ./README.md` |
 | `contract-smoke` | Fast 5-second OpenAI server contract smoke suite (`ignore_eos`, streaming, stop tokens, logprobs) | `rooflab contract-smoke --url http://127.0.0.1:8080/v1 --json` |
+| `bundle` | Collect, pack, validate, and compare standardized, forward-extensible `rooflab_bundle_v1` / `atlas_bundle_v1` JSON bundles (`collect`, `pack`, `validate`, `compare`, `--format md\|csv\|jsonl`, `--submit-url`; see [docs/BUNDLE_SCHEMA.md](BUNDLE_SCHEMA.md)) | `rooflab bundle collect --out my_host.json && rooflab bundle compare bundles/strix_halo_gfx1151_v070.json my_host.json --format csv` |
 | `negctl` | Planted-bug negative-control verifier (`run`) and strict `ORION_*`/`ROOFLAB_*` env-flag typo auditor (`audit-env`) | `rooflab negctl audit-env --json` |
 
 ---

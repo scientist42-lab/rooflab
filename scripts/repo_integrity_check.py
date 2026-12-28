@@ -236,6 +236,27 @@ def audit_repo(root: pathlib.Path) -> list[str]:
             if f"`{cmd}`" not in cli_txt:
                 errors.append(f"[CLI_DOC_DRIFT] docs/CLI_REFERENCE.md: missing CLI command '{cmd}'")
 
+    # 9. Checked-in standardized bundles validation (bundles/*.json)
+    bundles_dir = root_res / "bundles"
+    if bundles_dir.is_dir():
+        bundle_files = sorted(bundles_dir.glob("*.json"))
+        if bundle_files:
+            if str(root_res) not in sys.path:
+                sys.path.insert(0, str(root_res))
+            try:
+                from rooflab.bundle import validate_measurement_bundle
+            except ImportError as exc:
+                errors.append(f"[BUNDLE_CHECK] failed to import rooflab.bundle: {exc}")
+            else:
+                for bf in bundle_files:
+                    try:
+                        bdata = json.loads(bf.read_text(encoding="utf-8"))
+                    except (OSError, json.JSONDecodeError) as exc:
+                        errors.append(f"[BAD_BUNDLE] {bf.relative_to(root_res)}: {exc}")
+                        continue
+                    for berr in validate_measurement_bundle(bdata, repo_root=root_res, check_hashes=True):
+                        errors.append(f"[BAD_BUNDLE] {bf.relative_to(root_res)}: {berr}")
+
     if scanned == 0:
         errors.append(f"[NO_FILES_SCANNED] {root_res}: 0 repository files scanned")
 

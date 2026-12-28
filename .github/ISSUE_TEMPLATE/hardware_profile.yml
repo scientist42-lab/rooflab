@@ -6,7 +6,11 @@ body:
   - type: markdown
     attributes:
       value: |
-        Help expand **rooflab**'s verified `profiles/` database across GPUs, APUs, and unified-memory systems!
+        Help expand **rooflab**'s verified `profiles/` and `bundles/` database across GPUs, APUs, and unified-memory systems!
+        Recommended 1-command standardized bundle (automatically strips usernames, local paths, UUIDs, and private IPs):
+        ```bash
+        uvx rooflab bundle collect --out my_host_bundle.json --submit-url
+        ```
         Do **not** include personal file paths, usernames, or private hostnames.
   - type: input
     id: hardware_name

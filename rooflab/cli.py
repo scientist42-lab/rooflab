@@ -4833,6 +4833,10 @@ def build_parser() -> argparse.ArgumentParser:
     psh.add_argument("--json", action="store_true", help="Emit strict finite JSON")
     psh.set_defaults(func=cmd_shootout)
 
+    from .bundle_cli import register_bundle_subparser
+
+    register_bundle_subparser(sub)
+
     return p
 
 

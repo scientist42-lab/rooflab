@@ -177,7 +177,8 @@ Across 4 NVIDIA GPUs (plain `Gemma-4-26B` `UD-Q4_K_XL`): RTX 5090 `269 -> 454 to
 - [docs/MEASUREMENT_RIGOR_V2.md](docs/MEASUREMENT_RIGOR_V2.md) - `v0.7.0` fair-comparison and experimental-design specification (`#1..#17`)
 - [docs/V07_RELEASE_GATE_REPORT_RTX3090.md](docs/V07_RELEASE_GATE_REPORT_RTX3090.md) - 4-phase quiet-host RTX 3090 (`330 W`) release gate (`3`-arm AB/BA, fixed-text KLD, `N=400` paired non-inferiority)
 - [docs/HARDWARE_MATRIX.md](docs/HARDWARE_MATRIX.md) - Verified measured GPU/APU roofline matrix + 1-command community submission (`rooflab probe --detect-only --submit-url`)
-- [docs/CLI_REFERENCE.md](docs/CLI_REFERENCE.md) - Full CLI reference (`cmd`, `run`, `fit`, `doctor`, `probe`, `live`, `xray`, `stats ab`, `bench-api`)
+- [docs/BUNDLE_SCHEMA.md](docs/BUNDLE_SCHEMA.md) - Standardized, forward-extensible `rooflab_bundle_v1` measurement bundle format (`rooflab bundle collect --out my_host.json`, `validate`, `compare`, tidy CSV/JSONL export, and `atlas_bundle_v1` interop)
+- [docs/CLI_REFERENCE.md](docs/CLI_REFERENCE.md) - Full CLI reference (`cmd`, `run`, `fit`, `doctor`, `probe`, `bundle`, `live`, `xray`, `stats ab`, `bench-api`)
 - [docs/RTX3090_PRESETS.md](docs/RTX3090_PRESETS.md) - Ready-to-run `llama-server` presets & pre-flight checks
 - [docs/HARDWARE_GUIDES.md](docs/HARDWARE_GUIDES.md) - Playbooks for RTX 3090, AMD Strix Halo, Apple Silicon, and 4-8 GiB hybrid laptops
 - [docs/DRAFTERS.md](docs/DRAFTERS.md) - Lossless speculative drafters on Hugging Face (`Gemma-4-26B` balanced 65K, `Qwen4-35B` full-256 `1.3 GiB`, `Chandra-OCR-2` MMFlash v4/v3 & native MTP)

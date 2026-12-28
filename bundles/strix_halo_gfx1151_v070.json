@@ -1,0 +1,63 @@
+{
+  "schema_version": "rooflab_bundle_v1",
+  "bundle_id": "strix_halo_gfx1151_v070",
+  "rooflab_version": "0.7.0",
+  "provenance": {
+    "timestamp_utc": "2026-12-28T00:00:00Z",
+    "system": "linux",
+    "platform": "Linux x86_64 ROCm HIP gfx1151",
+    "hardware_label": "AMD Ryzen AI Max+ 395 / Radeon 8060S (128 GiB UMA, gfx1151)"
+  },
+  "hygiene": {
+    "sanitized": true,
+    "privacy_leaks": 0
+  },
+  "records": {
+    "silicon_profile": {
+      "kind": "probe",
+      "record_version": "1.0",
+      "status": "ok",
+      "metrics": [
+        {
+          "name": "gpu.vram_total_mib",
+          "value": 126976.0,
+          "unit": "MiB",
+          "kind": "board_dependent"
+        },
+        {
+          "name": "silicon.gpu_bw_gbps",
+          "value": 240.518,
+          "unit": "GB/s",
+          "kind": "board_dependent"
+        },
+        {
+          "name": "silicon.cpu_bw_gbps",
+          "value": 146.936,
+          "unit": "GB/s",
+          "kind": "board_dependent"
+        },
+        {
+          "name": "silicon.pcie_d2h_gbps",
+          "value": 93.396,
+          "unit": "GB/s",
+          "kind": "board_dependent"
+        },
+        {
+          "name": "silicon.gpu_l2_mib",
+          "value": 2.0,
+          "unit": "MiB",
+          "kind": "invariant"
+        }
+      ],
+      "controls": [
+        {
+          "name": "host_detected",
+          "passed": true
+        }
+      ],
+      "raw_sha256": "3033e1b10de92308a62d158841aa627d0a72eaab69c02e3c6f07603bf8730b80",
+      "raw_ref": "profiles/strix_halo_v2.json"
+    }
+  },
+  "notes": "Reference Strix Halo 128 GiB UMA silicon baseline bundle (SHA-256 raw_ref bound)."
+}

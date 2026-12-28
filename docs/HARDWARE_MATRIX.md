@@ -8,9 +8,14 @@ Want your hardware in this matrix (Apple M1-M4, RTX 3060/4070/4080/5080, AMD RX 
 
 ```bash
 uvx rooflab probe --detect-only --submit-url
+# Or collect a standardized, validated rooflab_bundle_v1 artifact (doctor + probe + CSV/MD diff):
+uvx rooflab bundle collect --out my_host_bundle.json --submit-url
+uvx rooflab bundle compare bundles/strix_halo_gfx1151_v070.json my_host_bundle.json --format md
 # Or with measured llama-bench / test-backend-ops bandwidth:
 uvx rooflab probe --engine llamacpp --out silicon_profile_v4.json --submit-url
 ```
+
+See [docs/BUNDLE_SCHEMA.md](BUNDLE_SCHEMA.md) for submitting a validated `rooflab_bundle_v1` JSON directly via PR under `bundles/` (automatically checked by CI).
 
 ## Verified Silicon Baselines
 

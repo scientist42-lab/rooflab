@@ -1,6 +1,6 @@
 # Public Python API Reference (`docs/PYTHON_API.md`)
 
-Verified reference for all **`96` lazy-exported symbols** (plus `__version__`, `97` entries in `__all__`) in [`rooflab/__init__.py`](../rooflab/__init__.py). Every symbol loads on demand via module-level `__getattr__` with **zero required third-party dependencies** (pure Python `>= 3.10` stdlib).
+Verified reference for all **`102` lazy-exported symbols** (plus `__version__`, `103` entries in `__all__`) in [`rooflab/__init__.py`](../rooflab/__init__.py). Every symbol loads on demand via module-level `__getattr__` with **zero required third-party dependencies** (pure Python `>= 3.10` stdlib).
 
 ## Global Package Contracts & Invariants
 
@@ -298,4 +298,26 @@ import rooflab
 key = rooflab.normalize_hypothesis_key("Gemma-4-26B", "Plain B=1", "flash_attn", "q8_split_kv")
 sig = rooflab.compute_hypothesis_signature("Gemma-4-26B", "Plain B=1", "flash_attn", "q8_split_kv")
 assert len(sig) == 24 and "flash_attn" in key
+```
+
+---
+
+## 11. Standardized Measurement Bundles (`rooflab.bundle`)
+
+Forward-extensible `rooflab_bundle_v1` schema (also natively validating and comparing `atlas_bundle_v1` bundles from `strix-halo-silicon-atlas`); see [docs/BUNDLE_SCHEMA.md](BUNDLE_SCHEMA.md).
+
+- `build_measurement_bundle(*, bundle_id: str, provenance: Mapping[str, Any], records: Mapping[str, Mapping[str, Any]], notes: str | None = None, extensions: Mapping[str, Any] | None = None) -> dict[str, Any]` -- Builds a privacy-scrubbed `rooflab_bundle_v1` JSON object.
+- `collect_host_bundle(*, bundle_id: str | None = None, include_fit: bool = False, fit_profile: str = 'auto', extra_records: Mapping[str, tuple[Mapping[str, Any], str]] | None = None, notes: str | None = None) -> dict[str, Any]` -- Collects a zero-root `doctor` + `probe` (+ optional `fit` and attached receipts) bundle from the local host.
+- `validate_measurement_bundle(bundle: Any, *, repo_root: str | Path | None = None, check_hashes: bool = True, strict_controls: bool = False) -> list[str]` -- Validates schema, finite numeric metrics, SHA-256 payload bindings (`raw` and `raw_ref`), and zero path/UUID/IP/dash leaks; returns an empty list on success.
+- `compare_measurement_bundles(bundles: Sequence[Mapping[str, Any]], *, kind_filter: str = 'all') -> str` -- Renders a GFM Markdown comparison table separating hardware invariants (`MATCH`/`DIFF`) from board/workload deltas.
+- `render_bundle_csv(bundles: Sequence[Mapping[str, Any]], *, kind_filter: str = 'all') -> str` -- Exports tidy long-format CSV rows across one or more bundles.
+- `render_bundle_jsonl(bundles: Sequence[Mapping[str, Any]], *, kind_filter: str = 'all') -> str` -- Exports tidy JSONL rows (`allow_nan=False`) across one or more bundles.
+
+### Verified Stdlib Example
+```python
+import rooflab
+
+bundle = rooflab.collect_host_bundle(bundle_id="local_smoke")
+assert rooflab.validate_measurement_bundle(bundle) == []
+print(rooflab.render_bundle_csv([bundle]))
 ```

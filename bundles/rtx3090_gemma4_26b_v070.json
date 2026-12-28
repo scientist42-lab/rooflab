@@ -1,0 +1,277 @@
+{
+  "schema_version": "rooflab_bundle_v1",
+  "bundle_id": "rtx3090_gemma4_26b_v070",
+  "rooflab_version": "0.7.0",
+  "provenance": {
+    "timestamp_utc": "2026-12-28T00:00:00Z",
+    "system": "linux",
+    "platform": "Linux x86_64 CUDA sm_86",
+    "hardware_label": "NVIDIA GeForce RTX 3090 (24 GiB, sm_86)"
+  },
+  "hygiene": {
+    "sanitized": true,
+    "privacy_leaks": 0
+  },
+  "records": {
+    "gemma4_26b": {
+      "kind": "benchmark_suite",
+      "record_version": "1.0",
+      "status": "ok",
+      "metrics": [
+        {
+          "name": "silicon.gpu_read_bw",
+          "value": 865.2,
+          "unit": "GB/s",
+          "kind": "board_dependent"
+        },
+        {
+          "name": "roofline.fit_ceiling_b1",
+          "value": 251.22,
+          "unit": "tok/s",
+          "kind": "board_dependent"
+        },
+        {
+          "name": "silicon.sm_count",
+          "value": 82,
+          "unit": "count",
+          "kind": "invariant"
+        },
+        {
+          "name": "silicon.vram_mib",
+          "value": 24576,
+          "unit": "MiB",
+          "kind": "invariant"
+        },
+        {
+          "name": "bench.tg128.baseline",
+          "value": 176.46,
+          "unit": "tok/s",
+          "kind": "board_dependent"
+        },
+        {
+          "name": "bench.tg128.candidate",
+          "value": 199.47,
+          "unit": "tok/s",
+          "kind": "board_dependent"
+        },
+        {
+          "name": "bench.tg128.delta_pct",
+          "value": 13.04,
+          "unit": "pct",
+          "kind": "board_dependent"
+        },
+        {
+          "name": "bench.pp512.baseline",
+          "value": 5970.55,
+          "unit": "tok/s",
+          "kind": "board_dependent"
+        },
+        {
+          "name": "bench.pp512.candidate",
+          "value": 6126.0,
+          "unit": "tok/s",
+          "kind": "board_dependent"
+        },
+        {
+          "name": "bench.pp512.delta_pct",
+          "value": 2.6,
+          "unit": "pct",
+          "kind": "board_dependent"
+        },
+        {
+          "name": "server.plain_b1.baseline",
+          "value": 169.56,
+          "unit": "tok/s",
+          "kind": "board_dependent"
+        },
+        {
+          "name": "server.plain_b1.candidate",
+          "value": 189.58,
+          "unit": "tok/s",
+          "kind": "board_dependent"
+        },
+        {
+          "name": "server.plain_b1.delta_pct",
+          "value": 11.81,
+          "unit": "pct",
+          "kind": "board_dependent"
+        },
+        {
+          "name": "server.c4_concurrent.baseline",
+          "value": 309.41,
+          "unit": "tok/s",
+          "kind": "board_dependent"
+        },
+        {
+          "name": "server.c4_concurrent.candidate",
+          "value": 322.24,
+          "unit": "tok/s",
+          "kind": "board_dependent"
+        },
+        {
+          "name": "server.c4_concurrent.delta_pct",
+          "value": 4.15,
+          "unit": "pct",
+          "kind": "board_dependent"
+        },
+        {
+          "name": "xray.kernel_reduction_pct",
+          "value": -41.68,
+          "unit": "pct",
+          "kind": "invariant",
+          "tol_abs": 2.0
+        }
+      ],
+      "controls": [
+        {
+          "name": "bench.tg128.stat_win",
+          "passed": true
+        },
+        {
+          "name": "bench.tg128.no_position_bias",
+          "passed": true
+        },
+        {
+          "name": "bench.tg128.no_drift",
+          "passed": true
+        },
+        {
+          "name": "server.plain_b1.stat_win",
+          "passed": true
+        },
+        {
+          "name": "server.plain_b1.no_position_bias",
+          "passed": true
+        },
+        {
+          "name": "server.plain_b1.no_drift",
+          "passed": true
+        },
+        {
+          "name": "server.c4_concurrent.stat_win",
+          "passed": true
+        },
+        {
+          "name": "server.c4_concurrent.no_position_bias",
+          "passed": true
+        },
+        {
+          "name": "server.c4_concurrent.no_drift",
+          "passed": true
+        },
+        {
+          "name": "ptxas_zero_register_spills",
+          "passed": true
+        }
+      ],
+      "raw_sha256": "96f8c8e1e8637315a74c0c58db7ebf0c3505a6a7eccafbdab6a85d85de69479c",
+      "raw_ref": "benchmarks/rtx-3090/gemma-4-26b-a4b.json"
+    },
+    "layer_probe": {
+      "kind": "layer_probe",
+      "record_version": "1.0",
+      "status": "ok",
+      "metrics": [
+        {
+          "name": "layer_probe.sm_120.vram_stream_gbps",
+          "value": 1610.11,
+          "unit": "GB/s",
+          "kind": "board_dependent"
+        },
+        {
+          "name": "layer_probe.sm_120.l2_bw_gbps",
+          "value": 8579.5,
+          "unit": "GB/s",
+          "kind": "board_dependent"
+        },
+        {
+          "name": "layer_probe.sm_120.l2_mib",
+          "value": 128.0,
+          "unit": "MiB",
+          "kind": "invariant"
+        },
+        {
+          "name": "layer_probe.sm_120.pcie_d2h_gbps",
+          "value": 14.14,
+          "unit": "GB/s",
+          "kind": "board_dependent"
+        },
+        {
+          "name": "layer_probe.sm_120.sm_count",
+          "value": 188,
+          "unit": "count",
+          "kind": "invariant"
+        },
+        {
+          "name": "layer_probe.sm_86.vram_stream_gbps",
+          "value": 862.32,
+          "unit": "GB/s",
+          "kind": "board_dependent"
+        },
+        {
+          "name": "layer_probe.sm_86.l2_bw_gbps",
+          "value": 2231.79,
+          "unit": "GB/s",
+          "kind": "board_dependent"
+        },
+        {
+          "name": "layer_probe.sm_86.l2_mib",
+          "value": 6.0,
+          "unit": "MiB",
+          "kind": "invariant"
+        },
+        {
+          "name": "layer_probe.sm_86.pcie_d2h_gbps",
+          "value": 2.88,
+          "unit": "GB/s",
+          "kind": "board_dependent"
+        },
+        {
+          "name": "layer_probe.sm_86.sm_count",
+          "value": 82,
+          "unit": "count",
+          "kind": "invariant"
+        },
+        {
+          "name": "layer_probe.sm_89.vram_stream_gbps",
+          "value": 946.05,
+          "unit": "GB/s",
+          "kind": "board_dependent"
+        },
+        {
+          "name": "layer_probe.sm_89.l2_bw_gbps",
+          "value": 4632.67,
+          "unit": "GB/s",
+          "kind": "board_dependent"
+        },
+        {
+          "name": "layer_probe.sm_89.l2_mib",
+          "value": 72.0,
+          "unit": "MiB",
+          "kind": "invariant"
+        },
+        {
+          "name": "layer_probe.sm_89.pcie_d2h_gbps",
+          "value": 26.31,
+          "unit": "GB/s",
+          "kind": "board_dependent"
+        },
+        {
+          "name": "layer_probe.sm_89.sm_count",
+          "value": 128,
+          "unit": "count",
+          "kind": "invariant"
+        }
+      ],
+      "controls": [
+        {
+          "name": "layer_probe_has_measured_stream",
+          "passed": true
+        }
+      ],
+      "raw_sha256": "2b27fef9e98253f11d079efc6bdf983b6cc6739348953915fd9b7aa1d1f66a91",
+      "raw_ref": "profiles/blackwell_workstation_atlas_v3.json"
+    }
+  },
+  "notes": "Reference RTX 3090 Gemma-4-26B + Layer-0 atlas bundle (SHA-256 raw_ref bound)."
+}

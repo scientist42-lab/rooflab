@@ -265,6 +265,9 @@ jobs:
           rooflab xray --demo --measured-tps 28.8 --json
           rooflab ocr-bench --demo
           rooflab ocr-bench --demo --json
+          rooflab bundle collect --bundle-id ci_stdlib_smoke --out "$RUNNER_TEMP/ci_host_bundle.json"
+          rooflab bundle validate "$RUNNER_TEMP/ci_host_bundle.json"
+          rooflab bundle compare "$RUNNER_TEMP/ci_host_bundle.json" --format csv > /dev/null
 
       - name: Run Full Stdlib Unit Test Suite (Zero numpy)
         shell: bash
