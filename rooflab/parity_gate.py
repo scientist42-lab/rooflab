@@ -145,6 +145,9 @@ def compute_step0_logits_kl(
 
     top1_off = max(range(len(v_off)), key=lambda idx: v_off[idx])
     top1_on = max(range(len(v_on)), key=lambda idx: v_on[idx])
+    top2_margin_off = compute_top2_margin(v_off)
+    eff_margin = max(top2_margin_off, 1e-6)
+    mw_kl_risk = float(sym_kl) / (eff_margin * eff_margin)
     max_abs = max(abs(a - b) for a, b in zip(v_off, v_on))
     cos = _cosine_similarity(v_off, v_on)
 
@@ -162,7 +165,95 @@ def compute_step0_logits_kl(
         "top1_off": int(top1_off),
         "top1_on": int(top1_on),
         "top1_match": bool(top1_off == top1_on),
+        "top2_margin_off": float(top2_margin_off),
+        "margin_weighted_kl_risk": float(mw_kl_risk),
         "passed": bool(kl_ok and diff_ok),
+    }
+
+
+def compute_top2_margin(logits: Sequence[float]) -> float:
+    """Return exact Top-2 logit decision margin m = z_(1) - z_(2) >= 0."""
+    vals = _to_float_seq(logits, "logits")
+    if len(vals) < 2:
+        return 0.0
+    top1 = -math.inf
+    top2 = -math.inf
+    for v in vals:
+        if v >= top1:
+            top2 = top1
+            top1 = v
+        elif v > top2:
+            top2 = v
+    return max(0.0, top1 - top2)
+
+
+def compute_margin_weighted_kl_risk(
+    steps: Sequence[tuple[float, float]],
+) -> dict[str, float]:
+    """Compute unweighted KL mean, margin-weighted risk sum(d_t / m_t^2), and sandwich ratio.
+
+    Pure-stdlib implementation of Theorem 18a (Apache-2.0, nagisanzenin/nagi-quant-theory).
+    Detects when scalar mean KL improves while critical low-margin decision tokens regress.
+    """
+    if not steps:
+        raise ValueError("steps must be non-empty")
+    total_d = 0.0
+    mw_risk = 0.0
+    m_min = math.inf
+    m_max = -math.inf
+    for idx, (d_t, m_t) in enumerate(steps):
+        d_f = _validate_nonneg_finite(d_t, f"steps[{idx}].kl", min_val=0.0)
+        m_f = _validate_nonneg_finite(m_t, f"steps[{idx}].margin", min_val=0.0)
+        if m_f <= 0.0:
+            raise ValueError(f"steps[{idx}].margin must be strictly positive, got {m_t!r}")
+        total_d += d_f
+        mw_risk += d_f / (m_f * m_f)
+        if m_f < m_min:
+            m_min = m_f
+        if m_f > m_max:
+            m_max = m_f
+    mean_unw = total_d / float(len(steps))
+    envelope_ratio = (m_max * m_max) / (m_min * m_min)
+    return {
+        "n_steps": float(len(steps)),
+        "mean_kl": float(mean_unw),
+        "margin_weighted_risk": float(mw_risk),
+        "min_margin": float(m_min),
+        "max_margin": float(m_max),
+        "envelope_ratio": float(envelope_ratio),
+    }
+
+
+def compute_goodhart_inversion_window(
+    wc: float,
+    woff: float,
+    alpha: float,
+    beta: float,
+    delta_c: float,
+) -> dict[str, Any]:
+    """Compute multi-channel Goodhart proxy inversion cone and proportionality collapse (T18b).
+
+    Pure-stdlib implementation (Apache-2.0, nagisanzenin/nagi-quant-theory).
+    Flags when a proxy S = alpha*L_c + beta*L_off can strictly improve while true risk
+    R = wc*L_c + woff*L_off degrades. Exact proportionality (alpha*woff == beta*wc)
+    collapses the inversion cone to zero.
+    """
+    for lbl, val in (("wc", wc), ("woff", woff), ("alpha", alpha), ("beta", beta)):
+        fv = _validate_nonneg_finite(val, lbl, min_val=0.0)
+        if fv <= 0.0:
+            raise ValueError(f"{lbl} must be strictly positive, got {val!r}")
+    dc = _validate_nonneg_finite(delta_c, "delta_c", min_val=0.0)
+    lb = (float(wc) / float(woff)) * dc
+    ub = (float(alpha) / float(beta)) * dc
+    is_prop = math.isclose(float(alpha) * float(woff), float(beta) * float(wc), rel_tol=1e-12, abs_tol=1e-15)
+    nonempty = (dc > 0.0) and (ub > lb) and (not is_prop)
+    return {
+        "lower_bound": float(lb),
+        "upper_bound": float(ub),
+        "cone_width": float(ub - lb) if nonempty else 0.0,
+        "is_proportional": bool(is_prop),
+        "zero_inversion_guaranteed": bool(is_prop),
+        "inversion_cone_nonempty": bool(nonempty),
     }
 
 
@@ -420,6 +511,13 @@ def evaluate_three_stage_parity(
 
     max_nmse = max((r["nmse"] for r in stage1_results), default=0.0)
     max_kl = max((r["sym_kl_max"] for r in stage2_results), default=0.0)
+    mw_summary: dict[str, float] | None = None
+    if stage2_results:
+        mw_steps = [
+            (float(r["sym_kl_max"]), max(float(r.get("top2_margin_off", 0.0)), 1e-6))
+            for r in stage2_results
+        ]
+        mw_summary = compute_margin_weighted_kl_risk(mw_steps)
 
     return {
         "schema_version": PARITY_GATE_SCHEMA_VERSION,
@@ -448,6 +546,7 @@ def evaluate_three_stage_parity(
             "top1_all_match": stage2_top1_all_match,
             "token_exact_match": token_exact_match,
             "max_kl": float(max_kl),
+            "margin_weighted_risk": mw_summary,
             "prompts": stage2_results,
         },
         "stage3_moe_router_and_ppl": {
