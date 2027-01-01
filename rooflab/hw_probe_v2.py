@@ -1239,6 +1239,8 @@ def _run_native_omp_barrier_probe(
     *,
     cache_dir: str | Path | None = None,
     cxx_compiler: str | None = None,
+    compile_timeout_s: float = 120.0,
+    run_timeout_s: float = 60.0,
 ) -> dict[str, Any] | None:
     """Compile and execute native C++ OpenMP (or pthread) barrier probe (pure CPU, 0% GPU)."""
     import hashlib as _hashlib
@@ -1298,6 +1300,9 @@ def _run_native_omp_barrier_probe(
         chosen_bin: Path | None = None
         used_omp = False
 
+        compile_to = max(1.0, float(compile_timeout_s))
+        run_to = max(1.0, float(run_timeout_s))
+
         if bin_omp.is_file() and os.access(bin_omp, os.X_OK):
             chosen_bin = bin_omp
             used_omp = True
@@ -1313,49 +1318,45 @@ def _run_native_omp_barrier_probe(
                     tmp_src.unlink(missing_ok=True)
                     raise
             tmp_suf = ".exe" if os.name == "nt" else ".tmp"
-            bfd, tmp_out_s = _tempfile.mkstemp(dir=str(work_dir), prefix=f".omp_barrier_{os.getpid()}_", suffix=tmp_suf)
-            os.close(bfd)
-            tmp_out = Path(tmp_out_s)
             compile_env = dict(os.environ)
             if Path("/usr/bin/as").is_file():
                 compile_env["PATH"] = "/usr/bin:/bin:" + compile_env.get("PATH", "")
-            res_omp = _subprocess.run(
-                [cxx, "-O3", "-std=c++17", "-fopenmp", str(src_file), "-o", str(tmp_out)],
-                stdin=_subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                env=compile_env,
-                timeout=30,
-                check=False,
-            )
-            if res_omp.returncode == 0 and tmp_out.is_file():
-                os.chmod(tmp_out, 0o755)
-                os.replace(str(tmp_out), str(bin_omp))
-                chosen_bin = bin_omp
-                used_omp = True
-            else:
-                tmp_out.unlink(missing_ok=True)
-                if bin_pth.is_file() and os.access(bin_pth, os.X_OK):
-                    chosen_bin = bin_pth
-                else:
-                    pfd, tmp_out2_s = _tempfile.mkstemp(dir=str(work_dir), prefix=f".omp_barrier_{os.getpid()}_", suffix=tmp_suf)
-                    os.close(pfd)
-                    tmp_out = Path(tmp_out2_s)
-                    res_pth = _subprocess.run(
-                        [cxx, "-O3", "-std=c++17", "-pthread", str(src_file), "-o", str(tmp_out)],
+
+            def _try_compile(flags: list[str], dest_bin: Path) -> bool:
+                bfd, tmp_out_s = _tempfile.mkstemp(
+                    dir=str(work_dir),
+                    prefix=f".omp_barrier_{os.getpid()}_",
+                    suffix=tmp_suf,
+                )
+                os.close(bfd)
+                tmp_out = Path(tmp_out_s)
+                try:
+                    res = _subprocess.run(
+                        [cxx, "-O3", "-std=c++17", *flags, str(src_file), "-o", str(tmp_out)],
                         stdin=_subprocess.DEVNULL,
                         capture_output=True,
                         text=True,
                         env=compile_env,
-                        timeout=30,
+                        timeout=compile_to,
                         check=False,
                     )
-                    if res_pth.returncode == 0 and tmp_out.is_file():
-                        os.chmod(tmp_out, 0o755)
-                        os.replace(str(tmp_out), str(bin_pth))
-                        chosen_bin = bin_pth
-                    else:
-                        tmp_out.unlink(missing_ok=True)
+                except (_subprocess.TimeoutExpired, OSError):
+                    tmp_out.unlink(missing_ok=True)
+                    return False
+                if res.returncode == 0 and tmp_out.is_file():
+                    os.chmod(tmp_out, 0o755)
+                    os.replace(str(tmp_out), str(dest_bin))
+                    return True
+                tmp_out.unlink(missing_ok=True)
+                return False
+
+            if _try_compile(["-fopenmp", "-pthread"], bin_omp):
+                chosen_bin = bin_omp
+                used_omp = True
+            elif bin_pth.is_file() and os.access(bin_pth, os.X_OK):
+                chosen_bin = bin_pth
+            elif _try_compile(["-pthread"], bin_pth):
+                chosen_bin = bin_pth
 
         if chosen_bin is None:
             return None
@@ -1365,7 +1366,7 @@ def _run_native_omp_barrier_probe(
             stdin=_subprocess.DEVNULL,
             capture_output=True,
             text=True,
-            timeout=30,
+            timeout=run_to,
             check=False,
         )
         if run_res.returncode != 0 or not run_res.stdout.strip():
@@ -1396,6 +1397,8 @@ def measure_cpu_omp_barrier_us(
     prefer_native_omp: bool = True,
     cache_dir: str | Path | None = None,
     cxx_compiler: str | None = None,
+    compile_timeout_s: float = 120.0,
+    run_timeout_s: float = 60.0,
 ) -> dict[str, Any]:
     """Pure-CPU, zero-GPU OpenMP barrier micro-probe (compiles native -fopenmp C++ first).
 
@@ -1416,6 +1419,8 @@ def measure_cpu_omp_barrier_us(
             iters,
             cache_dir=cache_dir,
             cxx_compiler=cxx_compiler,
+            compile_timeout_s=compile_timeout_s,
+            run_timeout_s=run_timeout_s,
         )
         if native is not None:
             return native

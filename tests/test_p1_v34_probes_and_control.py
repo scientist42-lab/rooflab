@@ -178,6 +178,53 @@ class TestP1SassProbesAndM2Wiring(unittest.TestCase):
             self.assertTrue(fb["fallback_used"])
             self.assertIn("GIL", str(fb.get("fallback_warning", "")))
 
+    def test_measure_cpu_omp_barrier_openmp_compile_timeout_falls_back_to_pthread_and_cleans_tmp(self) -> None:
+        calls: list[tuple[list[str], float | None]] = []
+
+        def _fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            timeout_val = kwargs.get("timeout")
+            calls.append((list(cmd), float(timeout_val) if isinstance(timeout_val, (int, float)) else None))
+            if "-fopenmp" in cmd:
+                raise subprocess.TimeoutExpired(cmd=cmd, timeout=float(timeout_val or 0.0))
+            if "-pthread" in cmd:
+                out_path = Path(cmd[cmd.index("-o") + 1])
+                out_path.write_bytes(b"#!/bin/sh\nexit 0\n")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            payload = json.dumps(
+                {
+                    "mode": "omp_barrier_probe",
+                    "method": "atomic_spin_barrier",
+                    "threads": 2,
+                    "iters_per_sample": 40,
+                    "sink": 0,
+                    "samples_us": [1.1, 1.2, 1.0, 1.3, 1.1, 1.2, 1.1],
+                }
+            )
+            return subprocess.CompletedProcess(cmd, 0, stdout=payload + "\n", stderr="")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch("subprocess.run", side_effect=_fake_run):
+                res = measure_cpu_omp_barrier_us(
+                    n_threads=2,
+                    n_samples=7,
+                    iters_per_sample=40,
+                    warmup=1,
+                    prefer_native_omp=True,
+                    cache_dir=tmp,
+                    cxx_compiler="/usr/bin/clang++",
+                )
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["method"], "atomic_spin_barrier")
+            self.assertEqual(res["provenance"], "native_pthread_cpp")
+            self.assertFalse(res["openmp_enabled"])
+            self.assertTrue(res["fallback_used"])
+            self.assertEqual(len(calls), 3)
+            self.assertGreaterEqual(calls[0][1] or 0.0, 120.0)
+            self.assertGreaterEqual(calls[1][1] or 0.0, 120.0)
+            self.assertGreaterEqual(calls[2][1] or 0.0, 60.0)
+            leftovers = [p.name for p in Path(tmp).iterdir() if p.name.startswith(".omp_barrier_")]
+            self.assertEqual(leftovers, [])
+
     def test_orion_hw_probe_cu_m2_wiring_and_cpu_only_e2e(self) -> None:
         src = CSRC_PATH.read_text(encoding="utf-8")
         for token in (
