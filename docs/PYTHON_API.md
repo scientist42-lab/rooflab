@@ -55,7 +55,7 @@ print(rooflab.render_fit_table(report, max_width=78))
   - Renders a pure-ASCII summary of `silicon_profile_v4`.
 
 ### Multi-Engine Adapters (`rooflab.engine_adapters`)
-- `list_engine_adapters() -> list[str]` -- Returns canonical registered adapter names (`llamacpp`, `vllm`, `sglang`, `ollama`, `mlx`, `openai-http`).
+- `list_engine_adapters() -> list[str]` -- Returns canonical registered adapter names (`llamacpp`, `vllm`, `sglang`, `ollama`, `mlx`, `openai-http`, `decodrs`, `llamampere`).
 - `get_engine_adapter(name: str, *, orion_fork: bool | None = None) -> EngineAdapter` -- Resolves canonical name or alias; raises `ValueError` on unknown engine.
 - `detect_available_engines(*, which_fn: Callable[[str], str | None] | None = None, cmd_runner: Callable[..., Any] | None = None, env: Mapping[str, str] | None = None, system_name: str | None = None) -> list[EngineInfo]` -- Probes host PATH/environment for all 6 supported engines.
 - `recommend_engine_for_model(model: str | Path | Mapping[str, Any] | Any, *, preferred_engine: str = 'auto', topology_class: str | None = None, which_fn: Callable[[str], str | None] | None = None, cmd_runner: Callable[..., Any] | None = None, system_name: str | None = None, orion_fork: bool | None = None) -> tuple[EngineAdapter, EngineInfo]` -- Selects the best adapter for model format + host topology.

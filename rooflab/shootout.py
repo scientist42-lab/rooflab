@@ -499,3 +499,69 @@ def write_shootout_artifacts(report: Mapping[str, Any], out_dir: str | Path) -> 
     p_md.write_text(render_shootout_markdown(report), encoding="utf-8")
     p_svg.write_text(render_shootout_svg(report), encoding="utf-8")
     return {"json": str(p_json), "markdown": str(p_md), "svg": str(p_svg)}
+
+
+SHOOTOUT_ENGINE_PRESETS: dict[str, tuple[str, ...]] = {
+    "ampere-gguf-3way": ("llamacpp", "llamampere", "decodrs"),
+    "gguf-2way-decodrs": ("llamacpp", "decodrs"),
+    "gguf-2way-llamampere": ("llamacpp", "llamampere"),
+}
+
+
+def build_shootout_arm_plan(
+    model: str | Path,
+    *,
+    engines: Sequence[str] | str = "ampere-gguf-3way",
+    host: str = "127.0.0.1",
+    base_port: int = 8080,
+    ctx_size: int = 8192,
+    kv_dtype: str = "f16",
+    parallel: int = 1,
+) -> dict[str, Any]:
+    """Build apples-to-apples OpenAI shootout arm specs + launch commands for GGUF engines.
+
+    Enforces identical context length, lossless KV dtype (TVD=0 default), and parallel slots
+    across `llamacpp`, `llamampere`, and `decodrs` endpoints.
+    """
+    from .engine_adapters import get_engine_adapter
+
+    if isinstance(engines, str):
+        if engines in SHOOTOUT_ENGINE_PRESETS:
+            engine_list = list(SHOOTOUT_ENGINE_PRESETS[engines])
+        else:
+            engine_list = [e.strip() for e in engines.split(",") if e.strip()]
+    else:
+        engine_list = [str(e).strip() for e in engines if str(e).strip()]
+    if len(engine_list) < 2:
+        raise ValueError("build_shootout_arm_plan requires at least 2 engines")
+
+    arms: list[dict[str, Any]] = []
+    plan = {
+        "ctx_size": int(ctx_size),
+        "kv_dtype": str(kv_dtype),
+        "parallel": int(parallel),
+    }
+    for idx, eng in enumerate(engine_list):
+        adapter = get_engine_adapter(eng)
+        port = int(base_port) + idx
+        url = f"http://{_clean_ascii(host)}:{port}/v1"
+        launch_cmd = adapter.render_launch_cmd(model, plan, host=host, port=port)
+        arms.append(
+            {
+                "name": adapter.name,
+                "engine": adapter.name,
+                "url": url,
+                "port": port,
+                "arm_cli_arg": f"{adapter.name}={url}",
+                "launch_cmd": launch_cmd,
+            }
+        )
+    cli_args = " ".join(f"--arm {a['arm_cli_arg']}" for a in arms)
+    return {
+        "model": str(model),
+        "ctx_size": int(ctx_size),
+        "kv_dtype": str(kv_dtype),
+        "parallel": int(parallel),
+        "arms": arms,
+        "shootout_cli_cmd": f"rooflab shootout {cli_args} --contexts 1024,{int(ctx_size)} --pairs 6 --max-cer 0.02",
+    }

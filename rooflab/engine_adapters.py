@@ -1,6 +1,6 @@
 """Multi-Engine Adapter Layer for rooflab (Pure Python stdlib >= 3.10).
 
-Provides a unified, honest EngineAdapter Protocol and registry across 6 engines:
+Provides a unified, honest EngineAdapter Protocol and registry across 8 engines:
   1. llamacpp    - Stock llama.cpp (llama-server / llama-bench / test-backend-ops),
                    auto-detecting vulkan/hip/cuda/metal/cpu and rejecting ORION_*
                    fork-only knobs unless orion_fork=True.
@@ -11,6 +11,11 @@ Provides a unified, honest EngineAdapter Protocol and registry across 6 engines:
   6. openai-http - Universal OpenAI-compatible HTTP adapter (TabbyAPI/ExLlamaV3,
                    OpenVINO, TensorRT-LLM, etc.) emitting launch template +
                    `rooflab bench-api` verification command.
+  7. decodrs     - Rust + handwritten sm_86 PTX inference engine (`decodrs-server`,
+                   Apache-2.0 lingster/decodrs) with OpenAI HTTP server and DFlash.
+  8. llamampere  - Ampere-tuned llama.cpp fork (`llamAmpere`, MIT JakeATX/llamAmpere)
+                   with lossless GPU logit filter & DFlash VRAM fix (rejects lossy
+                   SJ-KVaRN / Turbo3 / LSA knobs unless explicitly opted in).
 """
 
 from __future__ import annotations
@@ -29,11 +34,13 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Protocol, Sequence, runtime_checkable
 
 __all__ = [
+    "DecodrsAdapter",
     "ENGINE_ADAPTER_ALIASES",
     "ENGINE_NAMES",
     "EngineAdapter",
     "EngineCapabilities",
     "EngineInfo",
+    "LlamAmpereAdapter",
     "LlamaCppAdapter",
     "MlxAdapter",
     "OllamaAdapter",
@@ -53,6 +60,8 @@ ENGINE_NAMES: tuple[str, ...] = (
     "ollama",
     "mlx",
     "openai-http",
+    "decodrs",
+    "llamampere",
 )
 
 ENGINE_ADAPTER_ALIASES: dict[str, tuple[str, bool]] = {
@@ -79,6 +88,13 @@ ENGINE_ADAPTER_ALIASES: dict[str, tuple[str, bool]] = {
     "openvino": ("openai-http", False),
     "tensorrt-llm": ("openai-http", False),
     "trt-llm": ("openai-http", False),
+    "decodrs": ("decodrs", False),
+    "decodrs-server": ("decodrs", False),
+    "decodrs_server": ("decodrs", False),
+    "llamampere": ("llamampere", False),
+    "llama-ampere": ("llamampere", False),
+    "llama_ampere": ("llamampere", False),
+    "llamampere-server": ("llamampere", False),
 }
 
 _ORION_FORK_ONLY_KNOBS: frozenset[str] = frozenset(
@@ -2248,6 +2264,431 @@ class OpenAIHttpAdapter:
         return "\n".join(lines) + "\n"
 
 
+_DECODRS_VALID_KV_DTYPES: frozenset[str] = frozenset({"f16", "q8_0", "q4_0"})
+_DECODRS_VALID_BACKENDS: frozenset[str] = frozenset({"cpu", "gpu", "gpu2"})
+_LLAMAMPERE_LOSSY_KV_DTYPES: frozenset[str] = frozenset({"sjkvarn4", "sjkvarn", "turbo3", "turbo4"})
+_LLAMAMPERE_LOSSY_KNOBS: frozenset[str] = frozenset({"lsa", "lsa_ratio", "turbo3", "sjkvarn4", "amp_integer"})
+
+
+class DecodrsAdapter:
+    """Adapter for decodrs (Rust + handwritten sm_86 PTX inference engine, Apache-2.0 lingster/decodrs)."""
+
+    name: str = "decodrs"
+    display_name: str = "decodrs (Rust + sm_86 PTX)"
+
+    def detect(
+        self,
+        *,
+        which_fn: Callable[[str], str | None] | None = None,
+        cmd_runner: Callable[..., Any] | None = None,
+        env: Mapping[str, str] | None = None,
+        system_name: str | None = None,
+        orion_fork: bool | None = None,
+    ) -> EngineInfo:
+        which = which_fn or shutil.which
+        srv_bin = which("decodrs-server") or which("decodrs")
+        version_str: str | None = None
+        backends: tuple[str, ...] = ("cuda", "cpu")
+        if srv_bin:
+            rc, out, err = _run_cmd_capture([srv_bin, "--version"], cmd_runner=cmd_runner)
+            txt = (out + "\n" + err).strip()
+            if rc == 0 and txt:
+                version_str = txt.splitlines()[0].strip()
+        return EngineInfo(
+            name=self.name,
+            display_name=self.display_name,
+            available=bool(srv_bin),
+            binary_path=srv_bin,
+            version=version_str,
+            backends=backends if srv_bin else (),
+            orion_fork=False,
+            details={"decodrs_server": srv_bin, "target_arch": "sm_86"},
+        )
+
+    def capabilities(
+        self,
+        info: EngineInfo | None = None,
+        *,
+        orion_fork: bool | None = None,
+    ) -> EngineCapabilities:
+        backends = info.backends if (info is not None and info.backends) else ("cuda", "cpu")
+        return EngineCapabilities(
+            engine=self.name,
+            formats=("gguf",),
+            backends=tuple(backends),
+            supports_paged_attention=False,
+            supports_radix_attention=False,
+            supports_flash_attn=True,
+            supports_kv_quant=True,
+            supported_kv_dtypes=("f16", "q8_0", "q4_0"),
+            supports_speculative=True,
+            supports_moe_offload=True,
+            supports_moe_cache=True,
+            supports_orion_env=False,
+            supports_tensor_parallel=False,
+            supports_no_mmap=False,
+            supports_marlin=False,
+            supports_wired_memory_limit=False,
+            supports_openai_http=True,
+            supports_kernel_probe=False,
+            features=("SM86_PTX", "FLASH_ATTN", "KV_QUANT", "SPEC_DECODE", "EXPERT_CACHE", "OPENAI_HTTP"),
+        )
+
+    def validate_knobs(
+        self,
+        plan_knobs: Mapping[str, Any],
+        *,
+        orion_fork: bool | None = None,
+        info: EngineInfo | None = None,
+    ) -> tuple[dict[str, Any], dict[str, str]]:
+        knobs = _extract_plan_knobs(plan_knobs)
+        supported: dict[str, Any] = {}
+        unsupported: dict[str, str] = {}
+        for ek, ev in _collect_orion_env_keys(knobs).items():
+            unsupported[ek] = f"decodrs rejects llama.cpp/Orion fork env var {ek}={ev!r}."
+
+        allowed = {
+            "ctx_size",
+            "c",
+            "parallel",
+            "parallel_slots",
+            "np",
+            "kv_dtype",
+            "cache_type_k",
+            "cache_type_v",
+            "backend",
+            "spec_type",
+            "dflash_model",
+            "expert_cache",
+            "gemma4_mode",
+            "host",
+            "port",
+            "model",
+            "model_summary",
+            "mock",
+        }
+        for k, v in knobs.items():
+            kl = str(k).lower()
+            if str(k).upper().startswith("ORION_") or k == "env_vars":
+                continue
+            if kl in _ORION_FORK_ONLY_KNOBS:
+                unsupported[k] = f"decodrs does not support Orion llama.cpp knob {k}."
+                continue
+            if kl in ("kv_dtype", "cache_type_k", "cache_type_v"):
+                kvd = str(v or "").strip().lower()
+                if kvd not in _DECODRS_VALID_KV_DTYPES:
+                    unsupported[k] = f"decodrs {k} expects one of {sorted(_DECODRS_VALID_KV_DTYPES)}, got {v!r}."
+                else:
+                    supported[k] = kvd
+                continue
+            if kl == "backend":
+                bk = str(v or "").strip().lower()
+                if bk not in _DECODRS_VALID_BACKENDS:
+                    unsupported[k] = f"decodrs backend expects one of {sorted(_DECODRS_VALID_BACKENDS)}, got {v!r}."
+                else:
+                    supported[k] = bk
+                continue
+            if kl in allowed:
+                supported[k] = v
+            else:
+                unsupported[k] = f"Knob {k!r} is not supported by decodrs-server CLI."
+        return supported, unsupported
+
+    def render_launch_cmd(
+        self,
+        model: str | Path | Mapping[str, Any] | Any,
+        plan: Mapping[str, Any] | None = None,
+        *,
+        host: str = "127.0.0.1",
+        port: int = 8082,
+        orion_fork: bool | None = None,
+    ) -> str:
+        m = _extract_model_meta(model)
+        valid, _ = self.validate_knobs(plan or {})
+        eff_host = _validate_no_ctrl(valid.get("host") or host, field="host")
+        eff_port = int(valid.get("port") or port)
+        ctx = int(valid.get("ctx_size") or valid.get("c") or m.get("native_ctx") or 8192)
+        np_val = int(valid.get("parallel") or valid.get("parallel_slots") or valid.get("np") or 1)
+        backend = str(valid.get("backend") or "gpu")
+        kv_k = str(valid.get("cache_type_k") or valid.get("kv_dtype") or "f16")
+        kv_v = str(valid.get("cache_type_v") or valid.get("kv_dtype") or "f16")
+
+        env_parts: list[str] = []
+        if valid.get("dflash_model"):
+            env_parts.append(f"DECODRS_Q4_DFLASH={shlex.quote(_validate_no_ctrl(valid['dflash_model'], field='dflash_model'))}")
+        if valid.get("expert_cache"):
+            env_parts.append(f"DECODRS_Q4_EXPERT_CACHE={shlex.quote(_validate_no_ctrl(valid['expert_cache'], field='expert_cache'))}")
+        if valid.get("gemma4_mode"):
+            env_parts.append(f"DECODRS_GEMMA4_MODE={shlex.quote(_validate_no_ctrl(valid['gemma4_mode'], field='gemma4_mode'))}")
+
+        cmd_parts = [
+            "decodrs-server",
+            "-m",
+            shlex.quote(_validate_no_ctrl(m["model_arg"], field="model")),
+            "--backend",
+            shlex.quote(backend),
+            "--host",
+            shlex.quote(eff_host),
+            "--port",
+            shlex.quote(str(eff_port)),
+            "-c",
+            shlex.quote(str(ctx)),
+            "-np",
+            shlex.quote(str(np_val)),
+            "-ctk",
+            shlex.quote(kv_k),
+            "-ctv",
+            shlex.quote(kv_v),
+        ]
+        if valid.get("spec_type"):
+            cmd_parts.extend(["--spec-type", shlex.quote(_validate_no_ctrl(valid["spec_type"], field="spec_type"))])
+        if valid.get("mock"):
+            cmd_parts.append("--mock")
+        prefix = (" ".join(env_parts) + " ") if env_parts else ""
+        return prefix + " ".join(cmd_parts)
+
+    def render_config_snippet(
+        self,
+        model: str | Path | Mapping[str, Any] | Any,
+        plan: Mapping[str, Any] | None = None,
+        *,
+        host: str = "127.0.0.1",
+        port: int = 8082,
+        orion_fork: bool | None = None,
+    ) -> str:
+        m = _extract_model_meta(model)
+        valid, unsupported = self.validate_knobs(plan or {})
+        eff_host = _validate_no_ctrl(valid.get("host") or host, field="host")
+        eff_port = int(valid.get("port") or port)
+        lines = [
+            "# decodrs-server (Rust + sm_86 PTX) launch template",
+            f"engine: {_yaml_quote(self.name)}",
+            f"model: {_yaml_quote(m['model_arg'])}",
+            f"endpoint_url: {_yaml_quote(f'http://{eff_host}:{eff_port}/v1')}",
+            f"launch_cmd: {_yaml_quote(self.render_launch_cmd(model, plan, host=eff_host, port=eff_port))}",
+        ]
+        if unsupported:
+            lines.append(
+                "# Ignored unsupported knobs: "
+                + ", ".join(_strip_ctrl_comment(k) for k in sorted(unsupported))
+            )
+        return "\n".join(lines) + "\n"
+
+
+class LlamAmpereAdapter:
+    """Adapter for JakeATX/llamAmpere (MIT) with lossless-first TVD=0 guardrails."""
+
+    name: str = "llamampere"
+    display_name: str = "llamAmpere (Ampere sm_86 llama.cpp fork)"
+
+    def detect(
+        self,
+        *,
+        which_fn: Callable[[str], str | None] | None = None,
+        cmd_runner: Callable[..., Any] | None = None,
+        env: Mapping[str, str] | None = None,
+        system_name: str | None = None,
+        orion_fork: bool | None = None,
+    ) -> EngineInfo:
+        which = which_fn or shutil.which
+        srv_bin = which("llamampere-server") or which("llama-ampere-server")
+        version_str: str | None = None
+        if srv_bin:
+            rc, out, err = _run_cmd_capture([srv_bin, "--version"], cmd_runner=cmd_runner)
+            txt = (out + "\n" + err).strip()
+            if rc == 0 and txt:
+                version_str = txt.splitlines()[0].strip()
+        return EngineInfo(
+            name=self.name,
+            display_name=self.display_name,
+            available=bool(srv_bin),
+            binary_path=srv_bin,
+            version=version_str,
+            backends=("cuda", "cpu") if srv_bin else (),
+            orion_fork=False,
+            details={"llamampere_server": srv_bin, "lossless_default": True},
+        )
+
+    def capabilities(
+        self,
+        info: EngineInfo | None = None,
+        *,
+        orion_fork: bool | None = None,
+    ) -> EngineCapabilities:
+        backends = info.backends if (info is not None and info.backends) else ("cuda", "cpu")
+        return EngineCapabilities(
+            engine=self.name,
+            formats=("gguf",),
+            backends=tuple(backends),
+            supports_paged_attention=False,
+            supports_radix_attention=False,
+            supports_flash_attn=True,
+            supports_kv_quant=True,
+            supported_kv_dtypes=("f16", "bf16", "q8_0", "q4_0"),
+            supports_speculative=True,
+            supports_moe_offload=True,
+            supports_moe_cache=False,
+            supports_orion_env=False,
+            supports_tensor_parallel=False,
+            supports_no_mmap=True,
+            supports_marlin=False,
+            supports_wired_memory_limit=False,
+            supports_openai_http=True,
+            supports_kernel_probe=True,
+            features=("FLASH_ATTN", "KV_QUANT", "SPEC_DECODE", "GPU_LOGIT_FILTER", "DFLASH_VRAM_FIX", "LOSSY_KV_GUARD"),
+        )
+
+    def validate_knobs(
+        self,
+        plan_knobs: Mapping[str, Any],
+        *,
+        orion_fork: bool | None = None,
+        info: EngineInfo | None = None,
+    ) -> tuple[dict[str, Any], dict[str, str]]:
+        knobs = _extract_plan_knobs(plan_knobs)
+        allow_lossy = bool(knobs.get("allow_lossy_kv", False))
+        supported: dict[str, Any] = {}
+        unsupported: dict[str, str] = {}
+        for ek, ev in _collect_orion_env_keys(knobs).items():
+            unsupported[ek] = f"llamAmpere rejects Orion-only env var {ek}={ev!r}."
+
+        allowed = {
+            "ctx_size",
+            "c",
+            "ngl",
+            "n_gpu_layers",
+            "parallel",
+            "parallel_slots",
+            "flash_attn",
+            "fa",
+            "kv_dtype",
+            "cache_type_k",
+            "cache_type_v",
+            "no_mmap",
+            "gpu_logit_filter",
+            "dflash2_plan_slots",
+            "drafter",
+            "draft_model",
+            "draft_max",
+            "allow_lossy_kv",
+            "host",
+            "port",
+            "model",
+            "model_summary",
+        }
+        for k, v in knobs.items():
+            kl = str(k).lower()
+            if str(k).upper().startswith("ORION_") or k == "env_vars":
+                continue
+            if kl in _ORION_FORK_ONLY_KNOBS:
+                unsupported[k] = f"llamAmpere does not support Orion fork-only knob {k}."
+                continue
+            if kl in _LLAMAMPERE_LOSSY_KNOBS and not allow_lossy:
+                unsupported[k] = (
+                    f"Lossy llamAmpere knob {k!r} rejected by default TVD=0 lossless policy "
+                    "(pass allow_lossy_kv=True only for explicit lossy experiments)."
+                )
+                continue
+            if kl in ("kv_dtype", "cache_type_k", "cache_type_v"):
+                kvd = str(v or "").strip().lower()
+                if kvd in _LLAMAMPERE_LOSSY_KV_DTYPES and not allow_lossy:
+                    unsupported[k] = (
+                        f"Lossy KV dtype {kvd!r} (SJ-KVaRN/Turbo3) rejected by default TVD=0 policy."
+                    )
+                elif kvd not in _LLAMACPP_VALID_KV_DTYPES and not (allow_lossy and kvd in _LLAMAMPERE_LOSSY_KV_DTYPES):
+                    unsupported[k] = f"llamAmpere {k} expects lossless KV dtype in {sorted(_LLAMACPP_VALID_KV_DTYPES)}, got {v!r}."
+                else:
+                    supported[k] = kvd
+                continue
+            if kl in allowed:
+                supported[k] = v
+            else:
+                unsupported[k] = f"Knob {k!r} is not supported by llamAmpere adapter."
+        return supported, unsupported
+
+    def render_launch_cmd(
+        self,
+        model: str | Path | Mapping[str, Any] | Any,
+        plan: Mapping[str, Any] | None = None,
+        *,
+        host: str = "127.0.0.1",
+        port: int = 8081,
+        orion_fork: bool | None = None,
+    ) -> str:
+        m = _extract_model_meta(model)
+        valid, _ = self.validate_knobs(plan or {})
+        eff_host = _validate_no_ctrl(valid.get("host") or host, field="host")
+        eff_port = int(valid.get("port") or port)
+        ctx = int(valid.get("ctx_size") or valid.get("c") or m.get("native_ctx") or 8192)
+        ngl = int(valid.get("ngl") if valid.get("ngl") is not None else (valid.get("n_gpu_layers") if valid.get("n_gpu_layers") is not None else 999))
+        np_val = int(valid.get("parallel") or valid.get("parallel_slots") or 1)
+        kv_k = str(valid.get("cache_type_k") or valid.get("kv_dtype") or "f16")
+        kv_v = str(valid.get("cache_type_v") or valid.get("kv_dtype") or "f16")
+
+        env_parts = [
+            f"LLAMA_GPU_LOGIT_FILTER={1 if valid.get('gpu_logit_filter', True) else 0}",
+        ]
+        if valid.get("dflash2_plan_slots"):
+            env_parts.append("LLAMA_DFLASH2_PLAN_SLOTS=1")
+
+        cmd_parts = [
+            "llamampere-server",
+            "-m",
+            shlex.quote(_validate_no_ctrl(m["model_arg"], field="model")),
+            "--host",
+            shlex.quote(eff_host),
+            "--port",
+            shlex.quote(str(eff_port)),
+            "-ngl",
+            shlex.quote(str(ngl)),
+            "-c",
+            shlex.quote(str(ctx)),
+            "-np",
+            shlex.quote(str(np_val)),
+            "-fa",
+            "on",
+            "-ctk",
+            shlex.quote(kv_k),
+            "-ctv",
+            shlex.quote(kv_v),
+        ]
+        if valid.get("no_mmap", True):
+            cmd_parts.append("--no-mmap")
+        draft = valid.get("draft_model") or valid.get("drafter")
+        if draft:
+            cmd_parts.extend(["-md", shlex.quote(_validate_no_ctrl(draft, field="draft_model"))])
+            if valid.get("draft_max"):
+                cmd_parts.extend(["--draft-max", shlex.quote(str(int(valid["draft_max"])))])
+        return " ".join(env_parts) + " " + " ".join(cmd_parts)
+
+    def render_config_snippet(
+        self,
+        model: str | Path | Mapping[str, Any] | Any,
+        plan: Mapping[str, Any] | None = None,
+        *,
+        host: str = "127.0.0.1",
+        port: int = 8081,
+        orion_fork: bool | None = None,
+    ) -> str:
+        m = _extract_model_meta(model)
+        valid, unsupported = self.validate_knobs(plan or {})
+        eff_host = _validate_no_ctrl(valid.get("host") or host, field="host")
+        eff_port = int(valid.get("port") or port)
+        lines = [
+            "# llamAmpere (lossless sm_86 subset) launch template",
+            f"engine: {_yaml_quote(self.name)}",
+            f"model: {_yaml_quote(m['model_arg'])}",
+            f"endpoint_url: {_yaml_quote(f'http://{eff_host}:{eff_port}/v1')}",
+            f"launch_cmd: {_yaml_quote(self.render_launch_cmd(model, plan, host=eff_host, port=eff_port))}",
+        ]
+        if unsupported:
+            lines.append(
+                "# Rejected or unsupported knobs: "
+                + ", ".join(_strip_ctrl_comment(k) for k in sorted(unsupported))
+            )
+        return "\n".join(lines) + "\n"
+
+
 _ADAPTER_CLASSES: dict[str, type[Any]] = {
     "llamacpp": LlamaCppAdapter,
     "vllm": VllmAdapter,
@@ -2255,6 +2696,8 @@ _ADAPTER_CLASSES: dict[str, type[Any]] = {
     "ollama": OllamaAdapter,
     "mlx": MlxAdapter,
     "openai-http": OpenAIHttpAdapter,
+    "decodrs": DecodrsAdapter,
+    "llamampere": LlamAmpereAdapter,
 }
 
 

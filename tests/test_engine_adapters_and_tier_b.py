@@ -119,7 +119,7 @@ class TestZeroNumpyConstraint(unittest.TestCase):
         code = (
             "import sys; sys.modules['numpy'] = None; "
             "from rooflab import engine_adapters, tier_b_probe; "
-            "assert len(engine_adapters.list_engine_adapters()) == 6; "
+            "assert len(engine_adapters.list_engine_adapters()) == 8; "
             "assert tier_b_probe.TIER_B_SCHEMA_VERSION == '4.0.0'"
         )
         proc = subprocess.run(
@@ -135,7 +135,10 @@ class TestZeroNumpyConstraint(unittest.TestCase):
 class TestEngineAdapters(unittest.TestCase):
     def test_registry_and_protocol_compliance(self) -> None:
         names = list_engine_adapters()
-        self.assertEqual(names, ["llamacpp", "vllm", "sglang", "ollama", "mlx", "openai-http"])
+        self.assertEqual(
+            names,
+            ["llamacpp", "vllm", "sglang", "ollama", "mlx", "openai-http", "decodrs", "llamampere"],
+        )
         for name in names:
             adapter = get_engine_adapter(name)
             self.assertIsInstance(adapter, EngineAdapter)
