@@ -10,6 +10,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.7.1] - 2027-01-01
+
+### Added
+- **Standardized Measurement Bundle Schema & CLI (`rooflab/bundle.py`, `rooflab/bundle_cli.py`, `schema/rooflab_bundle_v1.schema.json`, `docs/BUNDLE_SCHEMA.md`):**
+  - Added the zero-dependency `rooflab_bundle_v1` three-layer JSON schema (formal Draft 2020-12 JSON Schema, privacy-scrubbed provenance, typed `invariant`/`board_dependent`/`diagnostic` metrics, explicit positive/negative controls, and SHA-256 `raw_ref` bindings).
+  - Added `rooflab bundle collect|pack|validate|compare` with `--with-tier-b`, `--by-metric`, native extractors (`bench-api`, `step-audit`, `shootout`, `drafter-audit`, `parity-gate`, Tier-B `silicon_profile_v4`), `atlas_bundle_v1` cross-repo compatibility, checked-in reference bundles (`bundles/rtx3090_gemma4_26b_v070.json`, `bundles/strix_halo_gfx1151_v070.json`), and automatic `Hardware Matrix` integration (`rooflab/submit.py`).
+- **Self-Hosted README Badges (`assets/badges/*.svg`):**
+  - Replaced external dynamic badge fetches with crisp self-hosted SVGs (`pypi.svg`, `release.svg`, `license.svg`) to eliminate GitHub Camo rendering breakage.
+
+### Fixed
+- **macOS Native OpenMP/pthread Barrier Probe Resilience (`rooflab/hw_probe_v2.py`):**
+  - Raised default native barrier probe timeouts (`compile_timeout_s = 120.0`, `run_timeout_s = 60.0`) and isolated `-fopenmp -pthread` vs `-pthread` compilation attempts so slow cold Apple Clang invocations clean up temporary artifacts and fall back to native `atomic_spin_barrier` instead of dropping to `python_threading_barrier`.
+- **Boundary Validation & CI Hardening (`rooflab/doe_tuner.py`, `rooflab/stats_gate.py`, `tests/test_fit_and_api_bench.py`, `.github/workflows/macos-ci.yml`):**
+  - Hardened Plackett-Burman design schema validation (`TypeError` on non-dict inputs, balanced `+1/-1` columns) and finite `alpha in (0, 1)` bounds across `spec-decompose` and `non-inferiority`.
+  - Stabilized three mock SSE timing budgets on virtualized `macos-15-intel` runners without weakening assertions, and cleaned minor internal audit wording across scripts and tests.
+
+---
+
 ## [0.7.0] - 2026-12-27
 
 ### Added

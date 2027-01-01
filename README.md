@@ -4,9 +4,9 @@
 
 # rooflab
 
-[![PyPI: v0.7.0](assets/badges/pypi.svg)](https://pypi.org/project/rooflab/)
+[![PyPI: v0.7.1](assets/badges/pypi.svg)](https://pypi.org/project/rooflab/)
 [![CI](https://github.com/scientist42-lab/rooflab/actions/workflows/ci.yml/badge.svg)](https://github.com/scientist42-lab/rooflab/actions/workflows/ci.yml)
-[![Release: v0.7.0](assets/badges/release.svg)](https://github.com/scientist42-lab/rooflab/releases/latest)
+[![Release: v0.7.1](assets/badges/release.svg)](https://github.com/scientist42-lab/rooflab/releases/latest)
 [![License: MIT](assets/badges/license.svg)](LICENSE)
 
 Find out in 5 seconds if your GPU is leaving 20-50% of its local LLM inference speed on the table (NVIDIA P2 clock clamps, PCIe downgrades, host swap, AMD TTM caps, Apple wired memory limits), and measure exact hardware rooflines, `J/tok` energy, and counterbalanced A/B speedups with zero third-party dependencies.
@@ -184,7 +184,7 @@ Across 4 NVIDIA GPUs (plain `Gemma-4-26B` `UD-Q4_K_XL`): RTX 5090 `269 -> 454 to
 - [docs/DRAFTERS.md](docs/DRAFTERS.md) - Lossless speculative drafters on Hugging Face (`Gemma-4-26B` balanced 65K, `Qwen4-35B` full-256 `1.3 GiB`, `Chandra-OCR-2` MMFlash v4/v3 & native MTP)
 - [patches/MANIFEST.md](patches/MANIFEST.md) - All 43 standalone `llama.cpp` patches with SHA-256 digests and kill-switches
 - [docs/INDEX.md](docs/INDEX.md) - Complete documentation map, ADRs (`docs/decisions/`), and Python API ([docs/PYTHON_API.md](docs/PYTHON_API.md))
-- [CHANGELOG.md](CHANGELOG.md) - Release history (`v0.1.0` to `v0.7.0`)
+- [CHANGELOG.md](CHANGELOG.md) - Release history (`v0.1.0` to `v0.7.1`)
 
 ---
 
