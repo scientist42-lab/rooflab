@@ -1,11 +1,11 @@
-"""Unit tests for Package G (/teamwork P1 #5, #6, #8):
-- P1 #5: SASS-representative Cold-L2 __dp4a eta_q(B) probe, zero-spill ptxas check,
-         native OpenMP C++ barrier probe + explicit GIL fallback provenance, and
-         M2 probe1b/4b/5b wiring in orion_hw_probe.cu (CPU-only compile & E2E).
-- P1 #6: Separated deterministic parity lab arm vs async production performance A/B
-         and zero-fork 50 ms ctypes NVML C-API VRAM polling with nvidia-smi fallback.
-- P1 #8: Variance-normalized Page-Hinkley GhostHitCusum (eliminating stationary false
-         resets) and closed-loop Huber-EWMA + exact PAV SpeculativeKController.
+"""Unit tests for Layer-0 micro-probes, parity/NVML gating, and closed-loop speculative control:
+- SASS-representative Cold-L2 __dp4a eta_q(B) probe, zero-spill ptxas check,
+  native OpenMP C++ barrier probe + explicit GIL fallback provenance, and
+  M2 probe1b/4b/5b wiring in orion_hw_probe.cu (CPU-only compile & E2E).
+- Separated deterministic parity lab arm vs async production performance A/B
+  and zero-fork 50 ms ctypes NVML C-API VRAM polling with nvidia-smi fallback.
+- Variance-normalized Page-Hinkley GhostHitCusum (eliminating stationary false
+  resets) and closed-loop Huber-EWMA + exact PAV SpeculativeKController.
 """
 
 from __future__ import annotations

@@ -25,7 +25,7 @@ PII_SCRUB_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"[A-Za-z]:\\Users\\[A-Za-z0-9._-]+"), "%USERPROFILE%"),
     (re.compile(r"/[r]oot/[A-Za-z0-9._/-]*"), "$HOME/"),
     (re.compile(r"/run/user/[0-9]+"), "/run/user/<uid>"),
-    (re.compile(r"\.[g]emini/antigravity-cli/brain/[0-9a-fA-F-]+"), ".brain/<session>"),
+    (re.compile(r"\.[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+/brain/[0-9a-fA-F-]+"), ".session/<id>"),
     (re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"), "<redacted-email>"),
     (re.compile(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"), "<uuid>"),
 ]

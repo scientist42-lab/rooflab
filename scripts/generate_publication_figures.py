@@ -28,8 +28,8 @@ live rooflab physics modules, and optionally auto-ingests live JSONs from
   - w5_11_longctx_fa_ab.json
   - w5_11v2_longctx_splitkv_ab.json
   - w5_12_e2b_longctx_fa_ab.json
-  - opus_audit_context_ladder.json
-  - opus_audit_vendor_probe.json
+  - context_ladder_audit.json
+  - vendor_probe_audit.json
   - c2_qwen36_672_vram_verify.json
   - l3_l5_real_showdown.json
 """
@@ -282,9 +282,9 @@ def load_external_data(data_dir: Path | None) -> dict[str, Any]:
         "w5_11": _load_json_if_exists(data_dir, "w5_11_longctx_fa_ab.json"),
         "w5_11v2": _load_json_if_exists(data_dir, "w5_11v2_longctx_splitkv_ab.json"),
         "w5_12": _load_json_if_exists(data_dir, "w5_12_e2b_longctx_fa_ab.json"),
-        "context_ladder": _load_json_if_exists(data_dir, "opus_audit_context_ladder.json"),
-        "vendor_probe": _load_json_if_exists(data_dir, "opus_audit_vendor_probe.json"),
-        "config_sweep": _load_json_if_exists(data_dir, "opus_audit_config_sweep.json"),
+        "context_ladder": _load_json_if_exists(data_dir, "context_ladder_audit.json"),
+        "vendor_probe": _load_json_if_exists(data_dir, "vendor_probe_audit.json"),
+        "config_sweep": _load_json_if_exists(data_dir, "config_sweep_audit.json"),
         "c2_vram_verify": _load_json_if_exists(data_dir, "c2_qwen36_672_vram_verify.json"),
         "l3_showdown": _load_json_if_exists(data_dir, "l3_l5_real_showdown.json"),
     }
@@ -2795,7 +2795,7 @@ def build_figure_3(out_dir: Path, ext: Mapping[str, Any]) -> dict[str, Any]:
 # 6. FIGURE 4: LIVE LONG-CONTEXT SCALING (ALL 6 MODELS) & 3 HARDWARE TIERS
 # =============================================================================
 def _default_live_context_curves() -> list[dict[str, Any]]:
-    """Verified bare-metal ThinkPad P52 context ladders (opus_audit_context_ladder.json, 0 kB swap)."""
+    """Verified bare-metal ThinkPad P52 context ladders (context_ladder_audit.json, 0 kB swap)."""
     specs: list[dict[str, Any]] = [
         {
             "preset": "gemma4-e2b-mtp",
@@ -3678,7 +3678,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--data-dir",
         type=Path,
         default=Path(os.environ["ROOFLAB_DATA_DIR"]) if os.environ.get("ROOFLAB_DATA_DIR") else None,
-        help="Optional directory with live Phase-5 JSONs (w5_11_longctx_fa_ab.json, opus_audit_context_ladder.json, etc.).",
+        help="Optional directory with live Phase-5 JSONs (w5_11_longctx_fa_ab.json, context_ladder_audit.json, etc.).",
     )
     parser.add_argument(
         "--only",

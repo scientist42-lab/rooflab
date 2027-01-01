@@ -1,4 +1,4 @@
-"""Unit tests for Weave Idea #3 (E1-E5): MoE Routing-Skew, Pairs, and Straggler Model."""
+"""Unit tests for MoE routing-skew, duplicate-pair, and straggler models (E1-E5)."""
 
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ from rooflab.spec_control import (
 
 
 class TestWeaveRoutingSkew(unittest.TestCase):
-    """Verify Fable E1-E5 identities, continuity at s->0+, empirical validation, and CLI."""
+    """Verify routing-skew E1-E5 identities, continuity at s->0+, empirical validation, and CLI."""
 
     def test_e1_to_e4_identities_and_reference_table(self) -> None:
         # Reference table (Section 3.2, s=0, C=8)

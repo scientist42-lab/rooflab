@@ -257,7 +257,7 @@ class TestMeasurementBundle(unittest.TestCase):
         self.assertAlmostEqual(m_api["api_bench.max_scaling_vs_c1"], 1.628)
         self.assertTrue(all(c["passed"] for c in rec_api["controls"]))
 
-        # 2. step_audit live-capture AND Baustein summary shapes
+        # 2. step_audit live-capture AND conservation summary shapes
         step_live = {
             "mode": "live_capture",
             "measured_ro_stream_gbps": 861.5,

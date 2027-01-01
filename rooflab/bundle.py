@@ -688,7 +688,7 @@ def _extract_fit(raw: Mapping[str, Any]) -> tuple[list[dict[str, Any]], list[dic
 
 
 def _extract_step_audit(raw: Mapping[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Extract step-audit metrics from live-capture, Baustein summary, or valleys JSON."""
+    """Extract step-audit metrics from live-capture, conservation summary, or valleys JSON."""
     metrics: list[dict[str, Any]] = []
     controls: list[dict[str, Any]] = []
     seen: set[str] = set()
@@ -713,7 +713,7 @@ def _extract_step_audit(raw: Mapping[str, Any]) -> tuple[list[dict[str, Any]], l
     if isinstance(peak_swap, int) and not isinstance(peak_swap, bool):
         controls.append(_make_control("step_zero_vmswap", peak_swap == 0))
 
-    # 2. Baustein summary dict (step_render.build_summary_dict)
+    # 2. Conservation summary dict (step_render.build_summary_dict)
     models = [m for m in (raw.get("models") or []) if isinstance(m, Mapping)]
     if models:
         m0 = models[0]
