@@ -1413,11 +1413,11 @@ class TestApiBench(unittest.TestCase):
         self.assertEqual(parsed["schema_version"], "1.0.0")
 
     def test_serialized_mock_server_classified_compute_bound(self) -> None:
-        # Use ~330 ms of serialized server work per request so parallel TCP connect/setup
-        # overhead on virtualized CI VMs (macOS/Windows) cannot inflate C=4/C=1 scaling >= 1.25x.
+        # Use ~430 ms of serialized server work across 3 rounds (~1.29 s at C=1) so a
+        # single virtualized CI VM scheduling stall (macOS/Windows) cannot inflate C=4/C=1 >= 1.25x.
         srv = _make_mock_sse_server(
-            ttft_s=0.05,
-            token_delay_s=0.04,
+            ttft_s=0.08,
+            token_delay_s=0.05,
             n_tokens=8,
             serialize_requests=True,
         )
@@ -1428,7 +1428,7 @@ class TestApiBench(unittest.TestCase):
             rep = run_api_bench(
                 url,
                 concurrency=(1, 2, 4),
-                rounds=2,
+                rounds=3,
                 warmup=1,
                 max_tokens=32,
                 poll_memory=False,
@@ -2411,7 +2411,9 @@ class TestHardeningRegressions(unittest.TestCase):
                 self.end_headers()
                 self.wfile.write(part_a)
                 self.wfile.flush()
-                time.sleep(0.060)
+                # Keep the simulated verify pause wide enough that virtualized macOS CI
+                # timer jitter cannot push step-cycle p95/p50 above the 2.2x host-bound gate.
+                time.sleep(0.140)
                 self.wfile.write(part_b)
                 self.wfile.flush()
 
