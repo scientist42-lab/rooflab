@@ -1353,9 +1353,7 @@ def _run_native_omp_barrier_probe(
             if _try_compile(["-fopenmp", "-pthread"], bin_omp):
                 chosen_bin = bin_omp
                 used_omp = True
-            elif bin_pth.is_file() and os.access(bin_pth, os.X_OK):
-                chosen_bin = bin_pth
-            elif _try_compile(["-pthread"], bin_pth):
+            elif (bin_pth.is_file() and os.access(bin_pth, os.X_OK)) or _try_compile(["-pthread"], bin_pth):
                 chosen_bin = bin_pth
 
         if chosen_bin is None:
